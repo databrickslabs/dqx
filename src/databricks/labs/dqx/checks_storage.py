@@ -555,7 +555,13 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
         prefix = "postgresql+psycopg2"
         port = config.port
         database = config.database_name
-        user = config.client_id if config.client_id else self.ws.current_user.me().user_name
+        if config.client_id:
+            user = config.client_id
+        else:
+            identity = self.ws.current_user.me()
+            user = identity.user_name or identity.id or ""
+            if not user:
+                raise InvalidConfigError("Could not determine the workspace identity for the Lakebase connection.")
 
         return f"{prefix}://{user}@{host}:{port}/{database}?sslmode=require"
 
@@ -570,16 +576,21 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
             The read/write host.
 
         Raises:
-            InvalidConfigError: If neither instance_name nor endpoint is provided, if the Autoscaling endpoint is
-                not a read/write endpoint or has no host, or if the database instance has no read/write DNS.
+            InvalidConfigError: If neither instance_name nor endpoint is provided, if the Autoscaling endpoint
+                returns no status, has no host or is not a read/write endpoint, or if the database instance has no
+                read/write DNS.
         """
         if config.endpoint:
             status = self.ws.postgres.get_endpoint(name=config.endpoint).status
-            host = status.hosts.host if status and status.hosts else None
-            if not host or status is None or status.endpoint_type != EndpointType.ENDPOINT_TYPE_READ_WRITE:
+            if status is None:
+                raise InvalidConfigError(f"Lakebase endpoint '{config.endpoint}' returned no status.")
+            host = status.hosts.host if status.hosts else None
+            if not host:
+                raise InvalidConfigError(f"Lakebase endpoint '{config.endpoint}' has no host.")
+            if status.endpoint_type != EndpointType.ENDPOINT_TYPE_READ_WRITE:
                 raise InvalidConfigError(
-                    f"Lakebase endpoint '{config.endpoint}' has no read/write host. "
-                    "Check that the endpoint exists and is a read/write endpoint."
+                    f"Lakebase endpoint '{config.endpoint}' is not a read/write endpoint "
+                    f"(endpoint type: {status.endpoint_type})."
                 )
             return host
 

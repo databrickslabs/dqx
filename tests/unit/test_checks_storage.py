@@ -9,6 +9,7 @@ from databricks.sdk.errors import NotFound
 from databricks.sdk.service.database import DatabaseAPI, DatabaseCredential, DatabaseInstance
 from databricks.sdk.service.postgres import DatabaseCredential as PostgresDatabaseCredential
 from databricks.sdk.service.postgres import Endpoint, EndpointHosts, EndpointStatus, EndpointType, PostgresAPI
+from databricks.sdk.service.iam import User
 
 from databricks.labs.dqx.check_funcs import make_condition
 from databricks.labs.dqx.checks_serializer import deserialize_checks, serialize_checks
@@ -387,20 +388,51 @@ def test_lakebase_connection_url_uses_client_id_with_autoscaling_endpoint():
 
 
 @pytest.mark.parametrize(
-    "endpoint",
+    "endpoint, error",
     [
-        Endpoint(status=None),
-        Endpoint(status=EndpointStatus(hosts=None, endpoint_type=EndpointType.ENDPOINT_TYPE_READ_WRITE)),
-        _endpoint(None),
-        _endpoint("ep-replica.database.example.com", EndpointType.ENDPOINT_TYPE_READ_ONLY),
+        (Endpoint(status=None), "returned no status"),
+        (
+            Endpoint(status=EndpointStatus(hosts=None, endpoint_type=EndpointType.ENDPOINT_TYPE_READ_WRITE)),
+            "has no host",
+        ),
+        (_endpoint(None), "has no host"),
+        (
+            _endpoint("ep-replica.database.example.com", EndpointType.ENDPOINT_TYPE_READ_ONLY),
+            "is not a read/write endpoint",
+        ),
     ],
 )
-def test_lakebase_connection_url_raises_when_autoscaling_endpoint_is_not_read_write(endpoint):
+def test_lakebase_connection_url_raises_when_autoscaling_endpoint_is_not_usable(endpoint, error):
     ws = _lakebase_ws()
     ws.postgres.get_endpoint.return_value = endpoint
     config = LakebaseChecksStorageConfig(location="db.schema.table", endpoint=_LAKEBASE_ENDPOINT)
 
-    with pytest.raises(InvalidConfigError, match="has no read/write host"):
+    with pytest.raises(InvalidConfigError, match=error):
+        _lakebase_handler(ws)._get_connection_url(config)
+
+
+@pytest.mark.parametrize(
+    "user_name, user_id, expected_user",
+    [("user@example.com", "123", "user@example.com"), (None, "123", "123"), ("", "123", "123")],
+)
+def test_lakebase_connection_url_falls_back_to_identity_id(user_name, user_id, expected_user):
+    ws = _lakebase_ws()
+    ws.postgres.get_endpoint.return_value = _endpoint("ep-primary.database.example.com")
+    ws.current_user.me.return_value = User(user_name=user_name, id=user_id)
+    config = LakebaseChecksStorageConfig(location="db.schema.table", endpoint=_LAKEBASE_ENDPOINT)
+
+    url = _lakebase_handler(ws)._get_connection_url(config)
+
+    assert url.startswith(f"postgresql+psycopg2://{expected_user}@ep-primary.database.example.com:")
+
+
+def test_lakebase_connection_url_raises_when_identity_is_unknown():
+    ws = _lakebase_ws()
+    ws.postgres.get_endpoint.return_value = _endpoint("ep-primary.database.example.com")
+    ws.current_user.me.return_value = User(user_name=None, id=None)
+    config = LakebaseChecksStorageConfig(location="db.schema.table", endpoint=_LAKEBASE_ENDPOINT)
+
+    with pytest.raises(InvalidConfigError, match="Could not determine the workspace identity"):
         _lakebase_handler(ws)._get_connection_url(config)
 
 
