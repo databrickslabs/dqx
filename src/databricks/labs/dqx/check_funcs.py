@@ -5,7 +5,7 @@ import warnings
 import ipaddress
 import uuid
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache, reduce
 from importlib.resources import files
 from collections.abc import Callable, Sequence
@@ -5207,8 +5207,10 @@ def _match_values_with_tolerance(df_col: Column, ref_col: Column, abs_tolerance:
         - Relative tolerance is scaled by the maximum absolute value of the two numbers,
         making it suitable for comparing values of different magnitudes
     """
-    abs_diff = F.abs(df_col - ref_col)
-    tolerance_val_relative = rel_tolerance * F.greatest(F.abs(df_col), F.abs(ref_col))
+    df_col_double = df_col.cast("double")
+    ref_col_double = ref_col.cast("double")
+    abs_diff = F.abs(df_col_double - ref_col_double)
+    tolerance_val_relative = rel_tolerance * F.greatest(F.abs(df_col_double), F.abs(ref_col_double))
     return (abs_diff <= F.lit(abs_tolerance)) | (abs_diff <= tolerance_val_relative)
 
 
@@ -5872,6 +5874,35 @@ def _cleanup_alias_name(column: str) -> str:
     return column.replace(".", "_")
 
 
+def float_to_decimal_if_fits_decimal38(value: float) -> Decimal | float:
+    """Convert a finite float to Decimal if it fits in DECIMAL(38), else return the float as is.
+
+    Spark's maximum precision and scale for DECIMAL are 38. A float whose decimal representation
+    exceeds 38 digits of precision or 38 scale (e.g. 1e38 or 1e-39) cannot be represented as DECIMAL(38)
+    and stays as a float (DOUBLE literal in Spark).
+    """
+    if not math.isfinite(value):
+        return value
+    try:
+        decimal_val = Decimal(str(value))
+    except (ValueError, InvalidOperation):
+        return value
+
+    _, digits, exponent = decimal_val.as_tuple()
+    if not isinstance(exponent, int):
+        return value
+    if exponent >= 0:
+        scale = 0
+        precision = len(digits) + exponent
+    else:
+        scale = -exponent
+        int_digits = max(0, len(digits) + exponent)
+        precision = int_digits + scale
+    if precision <= 38 and scale <= 38:
+        return decimal_val
+    return value
+
+
 def get_limit_expr(
     limit: int | float | Decimal | datetime.date | datetime.datetime | str | Column | None = None,
 ) -> Column:
@@ -5879,7 +5910,9 @@ def get_limit_expr(
     Generate a Spark Column expression for a limit value.
 
     This helper converts the provided limit (literal, string expression, or Column)
-    into a Spark Column expression suitable for use in conditions.
+    into a Spark Column expression suitable for use in conditions. Finite float limits
+    that fit in DECIMAL(38) are converted to Decimal literals so comparisons with DECIMAL
+    and large BIGINT columns preserve exact decimal precision without floating-point distortion.
 
     Args:
         limit: The limit to use in the condition. Can be a literal (int, float, date, datetime),
@@ -5914,6 +5947,8 @@ def get_limit_expr(
         return F.expr(limit)
     if isinstance(limit, Column):
         return limit
+    if isinstance(limit, float) and not isinstance(limit, bool):
+        limit = float_to_decimal_if_fits_decimal38(limit)
     return F.lit(limit)
 
 

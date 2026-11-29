@@ -1,5 +1,7 @@
+import math
 import re
 from collections.abc import Callable
+from decimal import Decimal
 from typing import cast
 
 import pytest
@@ -8,6 +10,8 @@ from pyspark.sql import Column
 from databricks.labs.dqx.utils import get_column_name_or_alias
 from databricks.labs.dqx.check_funcs import (
     DQPattern,
+    float_to_decimal_if_fits_decimal38,
+    get_limit_expr,
     get_normalized_column_and_expr,
     is_equal_to,
     is_not_equal_to,
@@ -517,3 +521,94 @@ def test_row_check_rejects_invalid_arguments(
 ):
     with pytest.raises(expected_error, match=re.escape(expected_message)):
         check_func(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "val, expected",
+    [
+        (0.1, Decimal("0.1")),
+        (9007199254740992.0, Decimal("9007199254740992.0")),
+        (0.0, Decimal("0.0")),
+        (-0.0, Decimal("-0.0")),
+        (1.5e3, Decimal("1500.0")),
+        (1e-5, Decimal("0.00001")),
+        (1e-38, Decimal("1E-38")),
+        (1e37, Decimal("1E+37")),
+        (1e38, 1e38),
+        (1e-39, 1e-39),
+        (1e100, 1e100),
+        (float("inf"), float("inf")),
+        (float("-inf"), float("-inf")),
+    ],
+)
+def test_float_to_decimal_if_fits_decimal38(val: float, expected: Decimal | float):
+    result = float_to_decimal_if_fits_decimal38(val)
+    if isinstance(expected, float) and math.isinf(expected):
+        assert math.isinf(result) and (result > 0) == (expected > 0)
+    else:
+        assert result == expected
+        assert type(result) is type(expected)
+
+
+def test_float_to_decimal_if_fits_decimal38_nan():
+    result = float_to_decimal_if_fits_decimal38(float("nan"))
+    assert math.isnan(result)
+    assert isinstance(result, float)
+
+
+def test_get_limit_expr_finite_float_fits_decimal38():
+    """Finite float limits fitting in DECIMAL(38) produce Decimal literals."""
+    col = get_limit_expr(0.1)
+    if hasattr(col, "to_plan"):
+        plan = col.to_plan(None)
+        assert plan.literal.HasField("decimal")
+        assert plan.literal.decimal.value == "0.1"
+
+
+def test_get_limit_expr_float_overflow_keeps_double():
+    """Float limits exceeding DECIMAL(38) stay as double literals."""
+    col = get_limit_expr(1e38)
+    if hasattr(col, "to_plan"):
+        plan = col.to_plan(None)
+        assert plan.literal.HasField("double")
+
+
+def test_get_limit_expr_non_finite_float_keeps_double():
+    """Non-finite float limits stay as double literals."""
+    col = get_limit_expr(float("inf"))
+    if hasattr(col, "to_plan"):
+        plan = col.to_plan(None)
+        assert plan.literal.HasField("double")
+
+
+def test_get_limit_expr_integer_literal():
+    """Integer limits stay as integer literals."""
+    col = get_limit_expr(42)
+    if hasattr(col, "to_plan"):
+        plan = col.to_plan(None)
+        assert plan.literal.HasField("integer") or plan.literal.HasField("long")
+
+
+def test_get_limit_expr_decimal_literal():
+    """Decimal limits stay as decimal literals."""
+    col = get_limit_expr(Decimal("0.5"))
+    if hasattr(col, "to_plan"):
+        plan = col.to_plan(None)
+        assert plan.literal.HasField("decimal")
+        assert plan.literal.decimal.value == "0.5"
+
+
+def test_row_checks_with_float_limits_construct_valid_columns():
+    """Verify row comparison checks with float limits construct Column expressions properly."""
+    assert is_not_greater_than("d", 0.1) is not None
+    assert is_not_less_than("d", 0.1) is not None
+    assert is_greater_than("d", 0.1) is not None
+    assert is_less_than("d", 0.1) is not None
+    assert is_in_range("d", 0.1, 0.9) is not None
+    assert is_not_in_range("d", 0.1, 0.9) is not None
+    assert is_equal_to("d", 0.1) is not None
+    assert is_not_equal_to("d", 0.1) is not None
+    assert is_in_list("d", [0.1, 0.2]) is not None
+    assert is_not_in_list("d", [0.1, 0.2]) is not None
+    assert is_equal_to("d", 0.1, abs_tolerance=0.01) is not None
+    assert is_not_equal_to("d", 0.1, rel_tolerance=0.01) is not None

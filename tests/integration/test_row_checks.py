@@ -1338,6 +1338,36 @@ def test_col_is_not_greater_than(spark, set_utc_timezone):
     assertDataFrameEqual(actual, expected)
 
 
+def test_col_is_not_greater_than_float_limit_exact_precision(spark):
+    """Regression test for issue #1745: float limit compares exactly with DECIMAL and large BIGINT columns."""
+    schema = "d: decimal(20, 18), b: bigint"
+    test_df = spark.createDataFrame(
+        [
+            [Decimal("0.100000000000000001"), 9007199254740993],
+            [Decimal("0.100000000000000000"), 9007199254740992],
+        ],
+        schema,
+    )
+
+    actual = test_df.select(
+        is_not_greater_than("d", 0.1),
+        is_not_greater_than("b", 9007199254740992.0),
+    )
+
+    expected = spark.createDataFrame(
+        [
+            [
+                "Value '0.100000000000000001' in Column 'd' is greater than limit: 0.1",
+                "Value '9007199254740993' in Column 'b' is greater than limit: 9007199254740992.0",
+            ],
+            [None, None],
+        ],
+        "d_greater_than_limit: string, b_greater_than_limit: string",
+    )
+
+    assertDataFrameEqual(actual, expected)
+
+
 def test_col_is_greater_than(spark, set_utc_timezone):
     schema = "a: int, b: int, c: date, d: timestamp, e: decimal(10,2), f: array<int>, g: float"
     test_df = spark.createDataFrame(
