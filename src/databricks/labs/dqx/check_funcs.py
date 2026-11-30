@@ -27,6 +27,7 @@ from databricks.labs.dqx.utils import (
     safe_filter_expr,
     normalize_col_str,
     normalize_column_expr,
+    quote_column_name,
     get_columns_as_strings,
     get_template_placeholders,
     replace_template,
@@ -4272,7 +4273,11 @@ def has_valid_schema(
         if exclude_column_names:
             ignore_set = set(exclude_column_names)
             selected_column_names = [col for col in selected_column_names if col not in ignore_set]
-        actual_schema = source_df.select(*selected_column_names).schema
+        # Quote exact column names so a dot in a name is not read as a field path; leave anything else as given.
+        source_columns = set(source_df.columns)
+        actual_schema = source_df.select(
+            *[quote_column_name(col) if col in source_columns else col for col in selected_column_names]
+        ).schema
 
         if strict:
             errors = _get_strict_schema_comparison(actual_schema, _expected_schema)

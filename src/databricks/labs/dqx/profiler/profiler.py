@@ -422,6 +422,7 @@ class DQProfiler(DQEngineBase):
         """
         if sample_by_column not in df.columns:
             raise InvalidConfigError(f"sample_by_column '{sample_by_column}' is not a column of the input DataFrame.")
+        sample_by_col = F.col(quote_column_name(sample_by_column))
 
         if isinstance(sample_fraction, dict):
             sample_fractions = sample_fraction
@@ -431,14 +432,14 @@ class DQProfiler(DQEngineBase):
             # Order before limiting so that *which* strata are kept is deterministic; otherwise
             # ``distinct().limit()`` returns an arbitrary subset and the sample would not be
             # reproducible across runs even when ``sample_seed`` is set.
-            distinct_values = df.select(sample_by_column).distinct().orderBy(sample_by_column)
+            distinct_values = df.select(sample_by_col).distinct().orderBy(sample_by_col)
             if sample_by_values_limit is not None:
                 distinct_values = distinct_values.limit(sample_by_values_limit)
             slice_values = [row[0] for row in distinct_values.toLocalIterator()]
             sample_fractions = {slice_value: sample_fraction for slice_value in slice_values}
 
         logger.info(f"Stratified sampling on column '{sample_by_column}'")
-        return df.sampleBy(sample_by_column, fractions=sample_fractions, seed=sample_seed)
+        return df.sampleBy(sample_by_col, fractions=sample_fractions, seed=sample_seed)
 
     def _profile(
         self,

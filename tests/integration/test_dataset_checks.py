@@ -4543,6 +4543,21 @@ def test_has_valid_schema_permissive_mode_extra_column(spark):
     assertDataFrameEqual(actual_condition_df, expected_condition_df)
 
 
+def test_has_valid_schema_with_column_names_containing_dots(spark):
+    # Without explicit columns every column is selected; a dot in a name used to be read as a field path.
+    test_df = spark.createDataFrame([["str1", 1], ["str2", 2]], "a string, `x.y z.` int")
+
+    condition, apply_method = has_valid_schema("a string")
+    actual_apply_df = apply_method(test_df, spark, {})
+    actual_condition_df = actual_apply_df.select("a", "`x.y z.`", condition)
+
+    expected_condition_df = spark.createDataFrame(
+        [["str1", 1, None], ["str2", 2, None]],
+        "a string, `x.y z.` int, has_invalid_schema string",
+    )
+    assertDataFrameEqual(actual_condition_df, expected_condition_df)
+
+
 def test_has_valid_schema_permissive_mode_type_widening(spark):
     test_df = spark.createDataFrame(
         [
