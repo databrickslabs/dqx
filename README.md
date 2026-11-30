@@ -39,7 +39,7 @@ The complete documentation is available at: [https://databrickslabs.github.io/dq
 
 # 🛠️ Contribution
 
-Please see the contribution guidance [here](https://databrickslabs.github.io/dqx/docs/dev/contributing/) on how to contribute to the project (build, test, and submit a PR).
+Please see [CONTRIBUTING.md](https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md) for how to contribute to the project (issues, assignment, pull requests), and the [development guide](https://databrickslabs.github.io/dqx/docs/dev/contributing/) for how to build and test.
 
 # 💬 Project Support
 

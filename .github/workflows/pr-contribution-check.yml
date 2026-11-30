@@ -1,0 +1,44 @@
+name: PR contribution check
+
+# Comments on pull requests that don't follow CONTRIBUTING.md (no linked issue, issue not
+# assigned to the author, no component prefix in the title). It never closes a pull request.
+#
+# pull_request_target is needed so the token can comment on and label pull requests from forks.
+# It is safe here because PR code is never checked out or run: only the base branch's
+# .github/scripts is checked out, and the script reads PR data through the GitHub API.
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-contribution-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check-contribution:
+    name: Check contribution process
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on:
+      group: databrickslabs-protected-runner-group
+      labels: linux-ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+    steps:
+      # For pull_request_target the default ref is the base branch, never the PR head.
+      - name: Checkout scripts from the base branch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Check linked issue and title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/check-pr-contribution.sh "$PR_NUMBER"

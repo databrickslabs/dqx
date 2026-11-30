@@ -6,25 +6,18 @@ import Admonition from '@theme/Admonition';
 
 # Contributing
 
-## Guidelines for Working on Issues
+## Contribution Process
 
-DQX issues (tickets) are tracked on Github [here](https://github.com/databrickslabs/dqx/issues).
-You can view all open issues, including those actively being worked on and those available for contribution.
-Issues with an assigned username are already in progress, while unassigned ones are open for anyone to pick up.
+The contribution process is described in [CONTRIBUTING.md](https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md) in the repository.
+In short:
 
-Label issues (and related PRs) so Core and Studio work stays easy to find:
+1. Search the [existing issues](https://github.com/databrickslabs/dqx/issues) first. Issues assigned to someone are already being worked on.
+2. If no issue exists, open one using the issue templates. Ask questions or start broader conversations in [Discussions](https://github.com/databrickslabs/dqx/discussions).
+3. Get the issue assigned to you, and agree on the approach for non-trivial changes, before opening a pull request.
+4. Open a pull request that links the issue, follows the pull request template, starts its title with the component (e.g. `[CORE]: Add new check function`),
+   and meets the [Definition of Done](https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md#definition-of-done).
 
-| Label | Use for |
-|-------|---------|
-| **`DQX Core`** | Python library, CLI, workflows, MCP server, Core docs under `docs/dqx/docs/guide/` / `reference/` |
-| **`DQX App`** | DQX Studio (code under `app/`, user docs under `docs/dqx/docs/studio/`) |
-
-If you'd like to work on an issue, please either assign it to yourself or leave a comment to indicate that you’re taking it on.
-Before starting work, it's a good idea to discuss the issue in the comments, especially if you have questions, need clarification, or want to confirm the proposed approach.
-
-If you have a new idea, consider opening a new issue first to gather feedback and ensure alignment with the project’s goals.
-This helps avoid duplicated efforts and ensures contributions fit well with the roadmap.
-You can also start broader conversations or ask questions in [here](https://github.com/databrickslabs/dqx/discussions).
+This page is the development guide: how to set up your environment, run tests, and follow the project's coding conventions.
 
 ## First Principles
 
@@ -56,7 +49,7 @@ Here are the example steps to submit your first contribution:
 3. `git checkout main` (or `gcm` if you're using [ohmyzsh](https://ohmyz.sh/)).
 4. `git pull` (or `gl` if you're using [ohmyzsh](https://ohmyz.sh/)).
 5. `git checkout -b FEATURENAME` (or `gcb FEATURENAME` if you're using [ohmyzsh](https://ohmyz.sh/)).
-6. .. do the work and make sure [Definition of Done (DoD) items](#definition-of-done) are fulfilled.
+6. .. do the work and make sure [Definition of Done (DoD) items](https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md#definition-of-done) are fulfilled.
 7. Setup your [local environment](#local-setup).
 8. `make fmt` (Note: If you have an issue with `make fmt`, ensure your IDE folder is ignored in .gitignore. Already added for .idea/ and .cursor/)
 9. `make lint`
@@ -88,25 +81,13 @@ Please make sure the following items are set up correctly in your local git conf
 
     To access the repository, you must use the HTTPS remote with a personal access token or SSH with an SSH key and passphrase that has been authorized for the `databrickslabs` organization.
 14. Go to GitHub UI and create PR. Alternatively, `gh pr create` (if you have [GitHub CLI](https://cli.github.com/) installed).
-    Use a meaningful pull request title because it'll appear in the release notes. Use `Resolves #NUMBER` in pull
-    request description to [automatically link it](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/using-keywords-in-issues-and-pull-requests#linking-a-pull-request-to-an-issue)
-    to an existing issue.
+    Start the pull request title with the component, e.g. `[CORE]: Add new check function`, because it'll appear in the release notes
+    (see [CONTRIBUTING.md](https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md#pull-requests) for the list of components).
+    Use `Resolves #NUMBER` in the pull request description to [automatically link it](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/using-keywords-in-issues-and-pull-requests#linking-a-pull-request-to-an-issue)
+    to the issue assigned to you.
 15. Reviewers will be automatically assigned. Project maintainers will also add `Copilot` AI assistant as one of the reviewers to evaluate the code automatically.
 
-## Definition of Done
-
-Please ensure the following DoDs are met before submitting your pull request:
-- [ ] **Code formatting** — Code is formatted consistently with the project style (`make fmt`).
-- [ ] **Linting & checks** — Code passes linting and static analysis (`make lint`).
-- [ ] **Testing** — Unit, integration, and e2e tests cover changes and all tests pass (`make test`, `make integration`, `make e2e`). Performance tests (`make perf`) run nightly and do not need to pass before submitting a PR. Follow the [test pyramid](https://martinfowler.com/articles/practical-test-pyramid.html) principles. Most changes should be covered with unit tests, supplemented by integration tests when necessary, and only rarely with end-to-end or performance tests.
-- [ ] **Docstrings** — Public functions, classes, and modules include [Google Style Python Docstrings](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html). Docstrings are clean and consistent ([guidance](#writing-docstrings)).
-- [ ] **Documentation** — If user-facing behavior changes, ensure docs are updated. See [docs authoring](/docs/dev/docs_authoring).
-- [ ] **Demos** — If applicable, update or create demos to showcase new features or changes.
-- [ ] **Commit signing** — Commits are GPG-signed (e.g., `git commit -S -a -m "your message"`).
-- [ ] **Pull request requirements** — PR is linked to an existing issue and includes a clear description of the changes.
-- [ ] **Backward compatibility** — Check that changes don't break existing APIs or document breaking changes clearly in the PR.
-- [ ] **Security considerations** — Sensitive data (keys, passwords, etc.) are not hardcoded or exposed.
-- [ ] **Performance considerations** — New code does not introduce obvious performance bottlenecks. Benchmarks added if performance is a concern.
+Before submitting, check the [Definition of Done](https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md#definition-of-done) in CONTRIBUTING.md.
 
 Alternatively, you may open a [Draft PR](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/changing-the-stage-of-a-pull-request) if your work is not yet ready for submission.
 This is a good way to gather early feedback without needing to meet all Definition of Done (DoD) requirements.
@@ -174,7 +155,7 @@ Always use `make` targets instead of running `uv` commands directly. The Makefil
 
 ### DQX Studio development
 
-The DQX Studio (under `app/`) is a FastAPI backend + React frontend packaged as a single Python wheel and deployed as a [Databricks App](https://docs.databricks.com/en/dev-tools/databricks-apps/index.html). It is a **separate track** from DQX Core: Studio code lives in `app/`, end-user docs in [`docs/dqx/docs/studio/`](/docs/studio/), and GitHub issues/PRs should carry the **`DQX App`** label. Agent-oriented architecture notes live in [`app/AGENTS.md`](https://github.com/databrickslabs/dqx/blob/main/app/AGENTS.md) (thin `CLAUDE.md` files under `app/` link there). See [`app/README.md`](https://github.com/databrickslabs/dqx/blob/main/app/README.md) for architecture and local development, and [DQX Studio deployment](#dqx-studio-deployment) below for the end-to-end deployment guide.
+The DQX Studio (under `app/`) is a FastAPI backend + React frontend packaged as a single Python wheel and deployed as a [Databricks App](https://docs.databricks.com/en/dev-tools/databricks-apps/index.html). It is a **separate track** from DQX Core: Studio code lives in `app/`, end-user docs in [`docs/dqx/docs/studio/`](/docs/studio/), and GitHub issues/PRs should carry the **`DQX Studio`** label. Agent-oriented architecture notes live in [`app/AGENTS.md`](https://github.com/databrickslabs/dqx/blob/main/app/AGENTS.md) (thin `CLAUDE.md` files under `app/` link there). See [`app/README.md`](https://github.com/databrickslabs/dqx/blob/main/app/README.md) for architecture and local development, and [DQX Studio deployment](#dqx-studio-deployment) below for the end-to-end deployment guide.
 
 The Studio's frontend tooling requires **Node.js 22.18+** (which provides `npm`), **yarn** (classic v1), and **bun**. Install them before running any `make app-*` target:
 ```shell
