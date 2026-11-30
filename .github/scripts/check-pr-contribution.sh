@@ -82,7 +82,7 @@ comment_id=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
 if [ -n "$problems" ]; then
   echo "PR #${PR_NUMBER}: found problems:"
   echo "$problems"
-  body=$(printf '%s\nThanks for your contribution! Before review, please check the following (see [CONTRIBUTING.md](https://github.com/%s/blob/main/CONTRIBUTING.md)):\n\n%s\n\nThis comment updates when you edit the pull request.' \
+  body=$(printf '%s\nThanks for your contribution! Before review, please check the following (see [CONTRIBUTING.md](https://github.com/%s/blob/main/CONTRIBUTING.md)):\n\n%s\n\nThis comment updates when you edit the pull request or the linked issue is assigned.' \
     "$MARKER" "$REPO" "$problems")
   if [ -n "$comment_id" ]; then
     run gh api -X PATCH "repos/${REPO}/issues/comments/${comment_id}" -f body="$body"

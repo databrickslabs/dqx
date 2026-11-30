@@ -61,8 +61,9 @@ Release pull requests don't need an issue.
 ### Automated pull request check
 
 A GitHub Action checks each pull request into `main` (bots excluded) against these rules and leaves one comment listing
-anything to fix; issue problems also add the `needs-issue` label. It re-checks when you edit the pull request, removes the
-comment and label once everything is fixed, and never closes a pull request. On release pull requests, ignore it.
+anything to fix; issue problems also add the `needs-issue` label. It re-checks when you edit the pull request or the linked
+issue is assigned, closed or reopened, removes the comment and label once everything is fixed, and never closes a pull
+request. On release pull requests, ignore it.
 
 ## Definition of Done
 

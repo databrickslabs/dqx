@@ -6,22 +6,35 @@ name: PR contribution check
 # pull_request_target is needed so the token can comment on and label pull requests from forks.
 # It is safe here because PR code is never checked out or run: only the base branch's
 # .github/scripts is checked out, and the script reads PR data through the GitHub API.
+#
+# When a linked issue is assigned, unassigned, closed or reopened, the open pull requests that close
+# it are re-checked through workflow_dispatch, so those runs join the pull request's own queue.
 on:
   pull_request_target:
     types: [opened, edited, reopened]
+  issues:
+    types: [assigned, unassigned, closed, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request to check
+        required: true
+        type: number
 
 permissions:
   contents: read
 
 # Runs for the same pull request queue instead of overlapping, so they never race on the comment.
 concurrency:
-  group: pr-contribution-check-${{ github.event.pull_request.number }}
+  group: pr-contribution-check-${{ github.event.pull_request.number || inputs.pr_number || format('issue-{0}', github.event.issue.number) }}
   cancel-in-progress: false
 
 jobs:
   check-contribution:
     name: Check contribution process
-    if: github.event.pull_request.user.type != 'Bot'
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.pull_request.user.type != 'Bot')
+      || github.event_name == 'workflow_dispatch'
     runs-on:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest
@@ -30,7 +43,7 @@ jobs:
       issues: read
       pull-requests: write
     steps:
-      # For pull_request_target the default ref is the base branch, never the PR head.
+      # For pull_request_target and workflow_dispatch the ref is the default branch, never the PR head.
       - name: Checkout scripts from the base branch
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -41,5 +54,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: bash .github/scripts/check-pr-contribution.sh "$PR_NUMBER"
+
+  recheck-linked-prs:
+    name: Re-check pull requests that close the issue
+    if: github.event_name == 'issues'
+    runs-on:
+      group: databrickslabs-protected-runner-group
+      labels: linux-ubuntu-latest
+    permissions:
+      actions: write # dispatch this workflow for each pull request
+      contents: read
+    steps:
+      - name: Dispatch a check for each open pull request that closes the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          prs=$(gh api graphql -F owner="${REPO%%/*}" -F name="${REPO#*/}" -F number="$ISSUE_NUMBER" -f query='
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                issue(number: $number) {
+                  closedByPullRequestsReferences(first: 25, includeClosedPrs: false) {
+                    nodes { number repository { nameWithOwner } }
+                  }
+                }
+              }
+            }' --jq ".data.repository.issue.closedByPullRequestsReferences.nodes[] | select(.repository.nameWithOwner == \"${REPO}\") | .number")
+          for pr in $prs; do
+            echo "Re-checking PR #${pr}"
+            gh workflow run pr-contribution-check.yml --repo "$REPO" --ref "$DEFAULT_BRANCH" -f pr_number="$pr"
+          done
