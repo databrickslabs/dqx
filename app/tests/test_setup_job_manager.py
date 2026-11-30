@@ -39,7 +39,9 @@ def managed_job(job_id: int) -> Job:
     """Build the minimal Jobs API response for a Studio-managed job."""
     return Job(
         job_id=job_id,
-        settings=JobSettings(tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner"}),
+        settings=JobSettings(
+            tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_studio_component": "task_runner"}
+        ),
     )
 
 
@@ -108,13 +110,26 @@ def test_resolve_creates_tagged_job_with_setup_admin_access(manager: TaskRunnerJ
     assert created["tags"] == {
         "app": "dqx-studio",
         "dqx_studio_managed": "true",
-        "dqx_component": "task_runner",
+        "dqx_studio_component": "task_runner",
     }
     assert created["access_control_list"][0].user_name == "admin@example.com"
 
 
+def test_resolve_creates_a_job_older_releases_cannot_discover(manager: TaskRunnerJobManager) -> None:
+    """Studio 0.1.2 adopts any visible job tagged dqx_studio_managed=true and dqx_component=task_runner.
+
+    A new job must never carry that pair, or an older install sharing the workspace takes it over.
+    """
+    manager.workspace.jobs.create.return_value.job_id = 44
+
+    manager.resolve(None)
+
+    tags = manager.workspace.jobs.create.call_args.kwargs["tags"]
+    assert not (tags.get("dqx_studio_managed") == "true" and tags.get("dqx_component") == "task_runner")
+
+
 def test_resolve_creates_the_job_with_only_the_setup_admin_access(manager: TaskRunnerJobManager) -> None:
-    """Workspace users' view access is granted separately, so a failed view grant can't stop the job being created."""
+    """The audience's view access is granted separately, so a failed view grant can't stop the job being created."""
     manager.workspace.jobs.create.return_value.job_id = 44
 
     manager.resolve(None)
@@ -124,18 +139,21 @@ def test_resolve_creates_the_job_with_only_the_setup_admin_access(manager: TaskR
     assert all(entry.group_name is None for entry in acl)
 
 
-def test_grant_workspace_view_adds_view_for_all_users_additively(manager: TaskRunnerJobManager) -> None:
-    """An existing job gains workspace-wide view access through an additive update."""
+def test_grant_audience_view_adds_view_for_each_audience_group_additively(manager: TaskRunnerJobManager) -> None:
+    """Every Studio audience group gains view access through one additive update; all users never do."""
     manager.workspace.jobs.get_permissions.return_value = JobPermissions(access_control_list=[])
 
-    manager.grant_workspace_view(42)
+    manager.grant_audience_view(42, ["data-team", "dq-admins"])
 
     manager.workspace.jobs.update_permissions.assert_called_once()
     args, kwargs = manager.workspace.jobs.update_permissions.call_args
     assert args == ("42",)
-    [entry] = kwargs["access_control_list"]
-    assert entry.group_name == "users"
-    assert entry.permission_level == JobPermissionLevel.CAN_VIEW
+    acl = kwargs["access_control_list"]
+    assert [(entry.group_name, entry.permission_level) for entry in acl] == [
+        ("data-team", JobPermissionLevel.CAN_VIEW),
+        ("dq-admins", JobPermissionLevel.CAN_VIEW),
+    ]
+    assert all(entry.group_name != "users" for entry in acl)
     manager.workspace.jobs.set_permissions.assert_not_called()
 
 
@@ -143,21 +161,45 @@ def test_grant_workspace_view_adds_view_for_all_users_additively(manager: TaskRu
     "existing_level",
     [JobPermissionLevel.CAN_VIEW, JobPermissionLevel.CAN_MANAGE_RUN, JobPermissionLevel.CAN_MANAGE],
 )
-def test_grant_workspace_view_leaves_existing_view_or_higher_untouched(
+def test_grant_audience_view_leaves_existing_view_or_higher_untouched(
     manager: TaskRunnerJobManager, existing_level: JobPermissionLevel
 ) -> None:
-    """A retry does not rewrite the ACL when all users already have a view level or higher."""
+    """A retry does not rewrite the ACL when the audience already has a view level or higher."""
     manager.workspace.jobs.get_permissions.return_value = JobPermissions(
         access_control_list=[
             JobAccessControlResponse(
-                group_name="Users",
+                group_name="Data-Team",
                 all_permissions=[JobPermission(inherited=False, permission_level=existing_level)],
             )
         ]
     )
 
-    manager.grant_workspace_view(42)
+    manager.grant_audience_view(42, ["data-team"])
 
+    manager.workspace.jobs.update_permissions.assert_not_called()
+
+
+def test_grant_audience_view_grants_only_the_groups_still_missing(manager: TaskRunnerJobManager) -> None:
+    """Groups that can already view the job are left out of the update."""
+    manager.workspace.jobs.get_permissions.return_value = JobPermissions(
+        access_control_list=[
+            JobAccessControlResponse(
+                group_name="data-team",
+                all_permissions=[JobPermission(inherited=False, permission_level=JobPermissionLevel.CAN_VIEW)],
+            )
+        ]
+    )
+
+    manager.grant_audience_view(42, ["data-team", "dq-admins"])
+
+    [entry] = manager.workspace.jobs.update_permissions.call_args.kwargs["access_control_list"]
+    assert entry.group_name == "dq-admins"
+
+
+def test_grant_audience_view_without_groups_changes_nothing(manager: TaskRunnerJobManager) -> None:
+    manager.grant_audience_view(42, [])
+
+    manager.workspace.jobs.get_permissions.assert_not_called()
     manager.workspace.jobs.update_permissions.assert_not_called()
 
 
@@ -233,8 +275,33 @@ def test_configure_preserves_external_job_tags(manager: TaskRunnerJobManager) ->
         "governance": "regulated",
         "app": "dqx-studio",
         "dqx_studio_managed": "true",
-        "dqx_component": "task_runner",
+        "dqx_studio_component": "task_runner",
     }
+
+
+def test_configure_removes_the_tag_older_releases_discover_jobs_by(manager: TaskRunnerJobManager) -> None:
+    """A job created before the tag rename loses dqx_component=task_runner, so 0.1.2 installs can't adopt it."""
+    manager.workspace.jobs.get.return_value = Job(
+        settings=JobSettings(
+            tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner", "owner": "dp"}
+        )
+    )
+
+    manager.configure(42, ["/Volumes/c/s/v/runner.whl"])
+
+    tags = manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags
+    assert "dqx_component" not in tags
+    assert tags["dqx_studio_component"] == "task_runner"
+    assert tags["owner"] == "dp"
+
+
+def test_configure_keeps_a_dqx_component_tag_studio_did_not_set(manager: TaskRunnerJobManager) -> None:
+    """Only the legacy runner value is removed; a customer's own dqx_component value stays."""
+    manager.workspace.jobs.get.return_value = Job(settings=JobSettings(tags={"dqx_component": "ingest"}))
+
+    manager.configure(42, [])
+
+    assert manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags["dqx_component"] == "ingest"
 
 
 @pytest.mark.parametrize(

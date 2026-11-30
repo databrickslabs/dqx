@@ -2,7 +2,7 @@
 
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import SimpleNamespace
@@ -248,6 +248,7 @@ class FakeJobs:
     managed_by_deployment: list[bool] = field(default_factory=list)
     app_permission: str = "confirmed"
     configure_failure: Exception | None = None
+    view_groups: list[tuple[str, ...]] = field(default_factory=list)
 
     def resolve(self, configured_job_id: str | None) -> ResolvedJob:
         self.events.append(f"resolve_job:{configured_job_id or 'discover'}")
@@ -262,8 +263,9 @@ class FakeJobs:
         if self.grant_failure is not None:
             raise self.grant_failure
 
-    def grant_workspace_view(self, job_id: int) -> None:
+    def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None:
         self.events.append(f"grant_view:{job_id}")
+        self.view_groups.append(tuple(groups))
         if self.view_failure is not None:
             raise self.view_failure
 
@@ -677,6 +679,28 @@ async def test_full_setup_runs_steps_in_documented_order() -> None:
 
 
 @pytest.mark.asyncio
+async def test_task_runner_job_is_shared_with_the_studio_audience_only() -> None:
+    """The view grant goes to the configured audience, never to every workspace user."""
+    harness = _harness()
+
+    await harness.orchestrator.reconcile()
+
+    assert harness.jobs.view_groups == [("data-team",)]
+
+
+@pytest.mark.asyncio
+async def test_task_runner_reconciliation_failure_logs_the_cause(caplog: pytest.LogCaptureFixture) -> None:
+    """A failed task-runner step logs why, so the generic setup error can be diagnosed from the app logs."""
+    harness = _harness()
+    harness.jobs.run_as_failure = PermissionDenied("no access")
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).code == "task_runner_reconciliation_failed"
+    assert "Studio couldn't set up its task-runner job (PermissionDenied)." in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_task_runner_view_grant_failure_does_not_block_setup(caplog: pytest.LogCaptureFixture) -> None:
     harness = _harness()
     harness.jobs.view_failure = PermissionDenied("user=secret")
@@ -685,7 +709,7 @@ async def test_task_runner_view_grant_failure_does_not_block_setup(caplog: pytes
 
     assert report.state == SetupState.READY
     assert report.step(SetupStepId.TASK_RUNNER).state == StepState.PASSED
-    assert "Could not give workspace users view access to the task-runner job (PermissionDenied)" in caplog.text
+    assert "Could not give Studio users view access to the task-runner job (PermissionDenied)" in caplog.text
     assert "secret" not in caplog.text
 
 
@@ -701,7 +725,7 @@ async def test_task_runner_view_grant_not_found_does_not_fail_step_while_job_exi
 
     assert report.step(SetupStepId.TASK_RUNNER).state == StepState.PASSED
     assert report.step(SetupStepId.TASK_RUNNER).code != "task_runner_reconciliation_failed"
-    assert "Could not give workspace users view access to the task-runner job (NotFound)" in caplog.text
+    assert "Could not give Studio users view access to the task-runner job (NotFound)" in caplog.text
 
 
 @pytest.mark.asyncio
