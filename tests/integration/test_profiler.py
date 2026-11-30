@@ -49,6 +49,28 @@ def snapshot_profile_builder_registry():
         PROFILE_BUILDER_REGISTRY.update(original_registry)
 
 
+def test_profiler_profiles_column_names_containing_dots(spark, ws):
+    # A raw column name is parsed as a field path, so "X.Y Z." used to fail with INVALID_ATTRIBUTE_NAME_SYNTAX
+    # and "a.b" with UNRESOLVED_COLUMN, even when no check used those columns.
+    inp_df = spark.createDataFrame(
+        [[1, "x", 10], [2, "y", 20], [3, None, 30]],
+        schema="id int, `X.Y Z.` string, `a.b` int",
+    )
+
+    stats, profiles = DQProfiler(ws).profile(
+        inp_df, options={"sample_fraction": None, "llm_primary_key_detection": False, "has_no_outliers": True}
+    )
+
+    assert {"id", "X.Y Z.", "a.b"} <= set(stats)
+    assert DQProfile(name="is_not_null", column="a.b", description=None, parameters=None) in profiles
+    assert (
+        DQProfile(
+            name="min_max", column="a.b", description="Real min/max values were used", parameters={"min": 10, "max": 30}
+        )
+        in profiles
+    )
+
+
 def test_profiler(spark, ws):
     inp_schema = T.StructType(
         [
