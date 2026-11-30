@@ -2517,6 +2517,21 @@ def test_dataset_compare(spark: SparkSession, set_utc_timezone):
     assertDataFrameEqual(actual, expected, checkRowOrder=False)
 
 
+def test_compare_datasets_with_excluded_column_name_containing_dots(spark: SparkSession):
+    # The excluded column is still selected into the output; a dot in its name used to be read as a field path.
+    df = spark.createDataFrame([[1, "a", 10], [2, "b", 20]], "id long, name string, `x.y z.` int")
+    df_ref = spark.createDataFrame([[1, "a", 99], [2, "c", 20]], "id long, name string, `x.y z.` int")
+
+    condition, apply = compare_datasets(
+        columns=["id"], ref_columns=["id"], ref_df_name="df_ref", exclude_columns=["x.y z."]
+    )
+    rows = apply(df, spark, {"df_ref": df_ref}).select("id", "`x.y z.`", condition).orderBy("id").collect()
+
+    assert [(row[0], row[1]) for row in rows] == [(1, 10), (2, 20)]
+    assert rows[0][2] is None  # the only difference is in the excluded column
+    assert '"name"' in rows[1][2]
+
+
 def test_compare_datasets_with_diff_col_names_and_check_missing(spark: SparkSession, set_utc_timezone):
     schema = "id1 long, id2 long, name string, dt date, ts timestamp, score float, likes bigint, active boolean"
 
