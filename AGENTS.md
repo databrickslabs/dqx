@@ -150,7 +150,7 @@ Follow [CONTRIBUTING.md](./CONTRIBUTING.md). Before opening a pull request for a
 3. **Make sure the contributor is assigned** to the issue before opening the pull request. If not, ask them to request assignment on the issue.
 4. **Link exactly one issue** with a closing keyword in the pull request description (`Resolves #N`).
 5. **Follow the pull request template** (`.github/pull_request_template.md`): fill in every section and tick only the checkboxes that apply.
-6. **Start the pull request title with the component**: `[CORE]:`, `[APP]:`, `[MCP]:`, `[DOCS]:` or `[CI]:`, then an imperative summary, e.g. `[CORE]: Add new check function`.
+6. **Start the pull request title with the component**: `[CORE]:`, `[STUDIO]:`, `[MCP]:`, `[DOCS]:` or `[CI]:`, then an imperative summary, e.g. `[CORE]: Add new check function`.
 
 ## Critical Rules
 

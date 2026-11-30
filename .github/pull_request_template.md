@@ -1,6 +1,6 @@
 <!--
 Thanks for contributing! Please read CONTRIBUTING.md first: https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md
-- Start the title with the component, e.g. "[CORE]: Add new check function" ([CORE], [APP], [MCP], [DOCS], [CI]).
+- Start the title with the component, e.g. "[CORE]: Add new check function" ([CORE], [STUDIO], [MCP], [DOCS], [CI]).
 - Link one issue that is assigned to you.
 -->
 

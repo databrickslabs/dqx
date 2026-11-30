@@ -45,7 +45,7 @@ Label issues (and related pull requests) so Core, Studio and MCP work stays easy
   | Prefix       | Use for                                                     |
   |--------------|-------------------------------------------------------------|
   | `[CORE]:`    | Python library under `src/`, CLI, workflows                 |
-  | `[APP]:`     | DQX Studio under `app/`                                     |
+  | `[STUDIO]:`  | DQX Studio under `app/`                                     |
   | `[MCP]:`     | MCP server under `mcp-server/`                              |
   | `[DOCS]:`    | Documentation-only changes                                  |
   | `[CI]:`      | GitHub workflows, build and release tooling                 |

@@ -26,7 +26,7 @@ set -euo pipefail
 export REPO="${REPO:-databrickslabs/dqx}"
 export DRY_RUN="${DRY_RUN:-0}"
 
-COMPONENTS="CORE APP MCP DOCS CI"
+COMPONENTS="CORE STUDIO MCP DOCS CI"
 LABEL="needs-issue"
 MARKER="<!-- dqx-contribution-check -->"
 CONTRIBUTING_URL="https://github.com/${REPO}/blob/main/CONTRIBUTING.md"
