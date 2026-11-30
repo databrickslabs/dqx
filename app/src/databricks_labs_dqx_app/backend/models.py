@@ -19,6 +19,7 @@ from .registry_models import registry_display_status
 from .registry_models import AppliedRule as AppliedRuleDomain
 from .registry_models import ColumnMappingGroup
 from .registry_models import get_applied_column_pass_thresholds
+from .apply_time_params import get_applied_parameter_values
 from .registry_models import MonitoredTable as MonitoredTableDomain
 from .registry_models import MonitoredTableStatus as MonitoredTableStatusDomain
 from .registry_models import ScheduleKind as RegistryScheduleKind
@@ -627,6 +628,40 @@ class BatchImportRegistryRulesIn(BaseModel):
             "no column-specific description. See ``slot_renames`` on each result."
         ),
     )
+    reuse_rule_ids: dict[int, str] = Field(
+        default_factory=dict,
+        description=(
+            "Existing active rules the importer chose to reuse (see ``previewBatchImportRegistryRules``), "
+            "keyed by input index so two imported checks that share a similar_key can still pick "
+            "different candidates (e.g. ``case: lower`` vs ``case: upper``)."
+        ),
+    )
+
+
+class PreviewBatchImportRegistryRulesIn(BaseModel):
+    """Imported rules to look up against the registry before a batch import."""
+
+    rules: list[CreateRegistryRuleIn] = Field(min_length=1, max_length=BATCH_IMPORT_MAX_RULES)
+    generalize_slots: bool = Field(default=False, description="Same meaning as on the batch import.")
+
+
+class BatchImportRuleMatch(BaseModel):
+    """Existing rules an imported rule would duplicate or nearly duplicate."""
+
+    index: int = Field(description="Index of the input rule")
+    exact: RegistryRuleOut | None = Field(
+        default=None, description="Identical active rule the batch import reuses automatically"
+    )
+    similar: list[RegistryRuleOut] = Field(
+        default_factory=list,
+        description="Active rules running the same check with different parameters, best candidate first",
+    )
+
+
+class PreviewBatchImportRegistryRulesOut(BaseModel):
+    matches: list[BatchImportRuleMatch] = Field(
+        default_factory=list, description="Only inputs that have an identical or similar rule"
+    )
 
 
 class BatchImportRegistryRulesFailure(BaseModel):
@@ -642,7 +677,10 @@ class BatchImportRegistryRulesOut(BaseModel):
     created: list[CreateRegistryRuleOut] = Field(default_factory=list)
     reused: list[CreateRegistryRuleOut] = Field(
         default_factory=list,
-        description="Rules matched to an existing active rule by fingerprint (skip_duplicates) — not created.",
+        description=(
+            "Rules matched to an existing active rule by fingerprint (skip_duplicates) or chosen via "
+            "``reuse_rule_ids`` — not created."
+        ),
     )
     saved: int = 0
     submitted: int = 0
@@ -677,6 +715,13 @@ class RecordPendingApplicationIn(BaseModel):
         ge=0,
         le=100,
         description="Per-rule minimum % of rows that must pass, carried to the application on approval.",
+    )
+    tags: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Custom tags from the import, carried to the applied rule on approval. "
+            "Registry rules keep only reserved metadata keys; these belong on the application."
+        ),
     )
 
 
@@ -844,6 +889,10 @@ class AppliedRuleOut(BaseModel):
         default_factory=dict,
         description="Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata.",
     )
+    parameter_values: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.",
+    )
     column_mapping: list[dict[str, str]] = Field(default_factory=list)
     user_metadata: dict[str, Any] = Field(default_factory=dict)
     mapping_hash: str | None = None
@@ -867,6 +916,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied_rule.row_filter,
             pass_threshold=applied_rule.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied_rule.user_metadata),
+            parameter_values=get_applied_parameter_values(applied_rule.user_metadata),
             column_mapping=applied_rule.column_mapping,
             user_metadata=applied_rule.user_metadata,
             mapping_hash=applied_rule.mapping_hash,
@@ -894,6 +944,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied.row_filter,
             pass_threshold=applied.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied.user_metadata),
+            parameter_values=get_applied_parameter_values(applied.user_metadata),
             column_mapping=applied.column_mapping,
             user_metadata=applied.user_metadata,
             mapping_hash=applied.mapping_hash,
@@ -919,6 +970,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied.row_filter,
             pass_threshold=applied.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied.user_metadata),
+            parameter_values=get_applied_parameter_values(applied.user_metadata),
             column_mapping=applied.column_mapping,
             user_metadata=applied.user_metadata,
             mapping_hash=applied.mapping_hash,
@@ -996,6 +1048,10 @@ class DesiredAppliedRuleIn(BaseModel):
     column_pass_thresholds: dict[str, int] | None = Field(
         default=None,
         description="Per-column minimum-pass-rate overrides ({column: pct 0-100}); merged into user_metadata.",
+    )
+    parameter_values: dict[str, dict[str, Any]] | None = Field(
+        default=None,
+        description="Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.",
     )
 
 
@@ -2515,16 +2571,18 @@ class FailedRowOut(BaseModel):
 class FailedRowsOut(BaseModel):
     """Filtered failing-rows sample (dqlake shape plus *suppressed*).
 
-    *total* is the number of matching rows found within the scanned
-    window — it can exceed ``len(rows)`` when capped by *limit*.
+    *total* is the number of matching rows for the resolved run when known
+    (it can exceed ``len(rows)`` when capped by *limit*). ``None`` when the
+    run has no stored metrics. *run_id* is the run the page was read from.
     *suppressed* is True when the source table carries fine-grained
     access controls (Task 7 semantics); an empty non-suppressed response
     is also what a caller without SELECT on the source table receives.
     """
 
     rows: list[FailedRowOut] = Field(default_factory=list)
-    total: int = 0
+    total: int | None = None
     suppressed: bool = False
+    run_id: str | None = None
 
 
 class SeverityOut(BaseModel):
@@ -2807,6 +2865,7 @@ class ScheduleOverviewOut(BaseModel):
     next_run_at: str | None = None
     last_run_id: str | None = None
     run_status: str | None = None
+    awaiting_approval: bool = False
 
 
 class SchedulePauseIn(BaseModel):

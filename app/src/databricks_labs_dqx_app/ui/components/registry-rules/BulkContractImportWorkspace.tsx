@@ -67,6 +67,7 @@ import {
   type RecordPendingApplicationIn,
 } from "@/lib/api-custom";
 import { normalizeImportedCheck, parseChecksForImport } from "@/lib/import-registry-rules";
+import { applicationTagsFrom, tagSignature } from "@/lib/application-tags";
 import { resolveCriticality, severityValueCriticality } from "@/lib/registry-rule-conversion";
 import { orderSeverityValuesForDisplay, RESERVED_SEVERITY_KEY } from "@/components/RegistryRuleBadges";
 import { buildGenericSlotMapping } from "@/lib/slot-mapping";
@@ -75,6 +76,7 @@ import {
   chunk,
   classifyRuleMapping,
   resolveTableFqn,
+  shouldPreStageRule,
   type ContractResult,
   type SchemaOutcome,
 } from "@/lib/bulk-contract-import";
@@ -386,10 +388,12 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
           bindingId: string;
           tableFqn: string | null;
           ruleId: string;
-          approved: boolean;
+          status: string;
           groups: Record<string, string>[];
           groupKeys: Set<string>;
           outcomes: SchemaOutcome[];
+          rowFilter: string | null;
+          tags: Record<string, string>;
         }
       >();
 
@@ -407,6 +411,7 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
           applied: 0,
           pending: 0,
           needsMapping: 0,
+          submitFailed: 0,
           failed: entry.parseErrors.length,
           errors: [...entry.parseErrors],
         };
@@ -418,6 +423,10 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
             rule: CreateRegistryRuleOut["rule"];
             reused: boolean;
             slotRenames: Record<string, string>;
+            /** Rule default filter (part of identity); applied row_filter inherits it. */
+            rowFilter: string | null;
+            tags: Record<string, string>;
+            inputName: string | null;
           }[];
           try {
             // skip_duplicates keeps re-imports idempotent: a structurally
@@ -435,10 +444,39 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
             });
             const created = resp.data.created ?? [];
             const reused = resp.data.reused ?? [];
+            const tagsFor = (inputIndex: number | null | undefined) =>
+              applicationTagsFrom(ruleChunk[inputIndex ?? -1]?.user_metadata);
+            const nameFor = (inputIndex: number | null | undefined) => {
+              const raw = ruleChunk[inputIndex ?? -1]?.user_metadata?.["name"];
+              return typeof raw === "string" && raw ? raw : null;
+            };
+            const filterOf = (rule: CreateRegistryRuleOut["rule"]) => {
+              const f = rule.definition?.filter;
+              return typeof f === "string" && f.trim() ? f.trim() : null;
+            };
             processed = [
-              ...created.map((cr) => ({ rule: cr.rule, reused: false, slotRenames: cr.slot_renames ?? {} })),
-              ...reused.map((cr) => ({ rule: cr.rule, reused: true, slotRenames: cr.slot_renames ?? {} })),
+              ...created.map((cr) => ({
+                rule: cr.rule,
+                reused: false,
+                slotRenames: cr.slot_renames ?? {},
+                rowFilter: filterOf(cr.rule),
+                tags: tagsFor(cr.input_index),
+                inputName: nameFor(cr.input_index),
+              })),
+              ...reused.map((cr) => ({
+                rule: cr.rule,
+                reused: true,
+                slotRenames: cr.slot_renames ?? {},
+                rowFilter: filterOf(cr.rule),
+                tags: tagsFor(cr.input_index),
+                inputName: nameFor(cr.input_index),
+              })),
             ];
+            const submitFailed = resp.data.submit_failed ?? 0;
+            if (submitFailed > 0) {
+              outcome.submitFailed += submitFailed;
+              outcome.errors.push(t("rulesBulkImport.errors.submitFailed", { count: submitFailed }));
+            }
             const failed = resp.data.failed ?? [];
             // Surface the real (server-sanitized) per-rule reason instead of a
             // bare count — the backend already scrubs unexpected errors down to
@@ -463,6 +501,9 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
             const rule = entryRule.rule;
             if (entryRule.reused) outcome.reused += 1;
             else outcome.created += 1;
+
+            // Drafts are not awaiting approval: never apply or pre-stage them.
+            if (rule.status !== "approved" && rule.status !== "pending_approval") continue;
 
             // Resolve the column mapping once — shared by the auto-apply path
             // (approved rules) and the pre-stage path (pending rules). A null
@@ -494,17 +535,36 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
               continue;
             }
 
+            // One application per (table, rule) — pending storage and
+            // dq_applied_rules share that natural key. Conflicting filter or
+            // tags on a second row fail rather than silently overwriting.
             const targetKey = `${bindingId}\u0000${rule.rule_id}`;
             let target = targets.get(targetKey);
+            if (
+              target &&
+              (target.rowFilter !== entryRule.rowFilter ||
+                tagSignature(target.tags) !== tagSignature(entryRule.tags))
+            ) {
+              outcome.failed += 1;
+              outcome.errors.push(
+                t("rulesBulkImport.errors.conflictingApplication", {
+                  name: entryRule.inputName ?? rule.rule_id,
+                  fqn: entry.tableFqn,
+                }),
+              );
+              continue;
+            }
             if (!target) {
               target = {
                 bindingId: bindingId as string,
                 tableFqn: entry.tableFqn,
                 ruleId: rule.rule_id,
-                approved: rule.status === "approved",
+                status: rule.status,
                 groups: [],
                 groupKeys: new Set(),
                 outcomes: [],
+                rowFilter: entryRule.rowFilter,
+                tags: entryRule.tags,
               };
               targets.set(targetKey, target);
             }
@@ -525,13 +585,17 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
         // the (already de-duped) error messages — otherwise a 3-column apply
         // reports applied/failed/pending=3 against a single operation.
         const affectedOutcomes = new Set(target.outcomes);
-        if (!target.approved) {
+        if (shouldPreStageRule(target.status)) {
           // Rule is awaiting approval — pre-stage the application so it
           // activates automatically when the rule is approved.
           pendingRecords.push({
             binding_id: target.bindingId,
             rule_id: target.ruleId,
             column_mapping: target.groups,
+            // Filter lives on the registry rule (fingerprint identity); leave
+            // applied row_filter empty so materialize inherits the default.
+            row_filter: null,
+            ...(Object.keys(target.tags).length > 0 ? { tags: target.tags } : {}),
           });
           for (const o of affectedOutcomes) o.pending += 1;
           continue;
@@ -540,6 +604,9 @@ export function BulkContractImportWorkspace({ onDone }: { onDone: () => void }) 
           await applyRuleToTable(target.bindingId, {
             rule_id: target.ruleId,
             column_mapping: target.groups,
+            row_filter: null,
+            // Custom tags stay off the registry rule; attach them here.
+            ...(Object.keys(target.tags).length > 0 ? { tags: target.tags } : {}),
           });
           for (const o of affectedOutcomes) o.applied += 1;
           anyApplied = true;
@@ -1114,6 +1181,9 @@ function ContractResultRow({ result }: { result: ContractResult }) {
               value={result.needsMapping}
               tone="warn"
             />
+          )}
+          {result.submitFailed > 0 && (
+            <Stat label={t("rulesBulkImport.results.submitFailed")} value={result.submitFailed} tone="bad" />
           )}
           {result.failed > 0 && (
             <Stat label={t("rulesBulkImport.results.failed")} value={result.failed} tone="bad" />

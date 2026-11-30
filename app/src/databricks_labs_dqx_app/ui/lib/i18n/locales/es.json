@@ -72,6 +72,11 @@
           "unknown": "No se pudieron ejecutar estos comandos. Cópialos y ejecútalos en el SQL Editor (en la barra lateral de Databricks), o envíalos al propietario del catálogo o del esquema."
         }
       }
+    },
+    "approvalNotice": {
+      "title": "No se ejecutará hasta que se apruebe",
+      "descriptionTable": "Las ejecuciones programadas usan las últimas reglas aprobadas y esta tabla aún no tiene ninguna. Puedes guardar la programación ahora; empezará a ejecutarse cuando se apruebe la tabla.",
+      "descriptionCollection": "Las ejecuciones programadas usan la última versión aprobada y esta colección aún no tiene ninguna. Puedes guardar la programación ahora; empezará a ejecutarse cuando se apruebe la colección."
     }
   },
   "lifecycle": {
@@ -343,14 +348,14 @@
     "addLabelDefinition": "Add new key",
     "definitionsActive_one": "{{count}} definición activa",
     "definitionsActive_other": "{{count}} definiciones activas",
-    "labelKeyInvalid": "La clave \"{{key}}\" debe comenzar con una letra y contener solo letras, dígitos y guiones bajos.",
+    "labelKeyInvalid": "La clave \"{{key}}\" debe comenzar con una letra o un dígito y contener solo letras, dígitos, espacios, puntos, guiones bajos, guiones y barras.",
     "labelKeyDuplicate": "Clave duplicada \"{{key}}\".",
     "clearedLabels": "Etiquetas de reglas borradas.",
     "savedLabels_one": "Guardada {{count}} etiqueta de regla.",
     "savedLabels_other": "Guardadas {{count}} etiquetas de reglas.",
     "failedSaveLabels": "Error al guardar definiciones de etiqueta",
     "key": "Clave",
-    "keyHint": "Letras, dígitos, guion bajo. Debe comenzar con una letra.",
+    "keyHint": "Comienza con una letra o un dígito. Después, usa letras, dígitos, espacios, puntos, guiones bajos, guiones o barras.",
     "weightHint": "Controla el selector de peso en las páginas de creación de reglas.",
     "builtinKeyLockedTooltip": "Clave integrada — el nombre y la descripción no se pueden cambiar.",
     "builtinCannotDelete": "Las claves integradas no se pueden eliminar.",
@@ -539,7 +544,15 @@
     "governedKeyEmpty": "No hay claves de etiqueta gobernadas disponibles.",
     "governedKeyValueCount_one": "{{count}} valor",
     "governedKeyValueCount_other": "{{count}} valores",
-    "demoDeployShort": "Desplegar"
+    "demoDeployShort": "Desplegar",
+    "tagOptions": "Opciones",
+    "mandatoryTag": "Obligatoria",
+    "mandatoryTagHint": "Todas las reglas reciben esta etiqueta y necesitan un valor antes de poder enviarse.",
+    "mandatoryTagBuiltinHint": "Siempre obligatoria antes de poder enviar una regla.",
+    "allowCustomValuesHint": "Los autores de reglas pueden introducir un valor que no está en la lista.",
+    "defaultValueLabel": "Predeterminado",
+    "defaultValueBadge": "Predeterminado",
+    "defaultValueHint": "Usa este valor en las reglas nuevas. Solo uno por etiqueta."
   },
   "discovery": {
     "breadcrumb": "Descubrimiento",
@@ -918,12 +931,15 @@
       "previewFailed": "No se pudo crear el plan de importación.",
       "generateFailedFor": "No se pudieron generar reglas a partir de {{filename}}",
       "batchFailed": "Un lote de reglas no se pudo importar.",
+      "submitFailed_one": "{{count}} regla permaneció como borrador porque no se pudo enviar",
+      "submitFailed_other": "{{count}} reglas permanecieron como borradores porque no se pudieron enviar",
       "ruleCreateFailed_one": "{{count}} regla no se pudo crear",
       "ruleCreateFailed_other": "{{count}} reglas no se pudieron crear",
       "ruleCreateFailedNamed": "{{name}}: {{error}}",
       "ruleCreateFailedDetail": "{{error}}",
       "applyFailed": "No se pudo aplicar una regla a {{fqn}}",
-      "executeFailed": "La importación no se pudo completar."
+      "executeFailed": "La importación no se pudo completar.",
+      "conflictingApplication": "Filtro o etiquetas en conflicto para \"{{name}}\" en {{fqn}}: una aplicación por tabla y regla."
     },
     "results": {
       "title": "Resultados de la importación",
@@ -935,6 +951,7 @@
       "applied": "aplicadas",
       "pending": "pendientes de aprobación",
       "needsMapping": "necesitan asignación",
+      "submitFailed": "envío fallido",
       "failed": "fallidas",
       "errors": "Errores",
       "attention": "Tablas que necesitan seguimiento",
@@ -1025,7 +1042,23 @@
     "dryRunTooltip": "La ejecución de prueba valida solo las primeras 1–10,000 filas de la tabla destino — es una vista previa rápida, no una validación completa. Para ejecutar reglas importadas en cada fila después de la aprobación, ve a Ejecutar Reglas y selecciona \"Todas las filas\".",
     "exampleFile": "Archivo de ejemplo",
     "downloadExample": "Descargar ejemplo",
-    "functionsNotLoaded": "Las funciones de reglas aún se están cargando. Inténtalo de nuevo en un momento."
+    "functionsNotLoaded": "Las funciones de reglas aún se están cargando. Inténtalo de nuevo en un momento.",
+    "unnamedRule": "Regla sin nombre",
+    "missingRequiredFields": "{{name}} no tiene los campos obligatorios: {{fields}}",
+    "customTagsDeferred": "Etiquetas personalizadas no guardadas: {{tags}}. Añádalas al aplicar la regla a una tabla."
+  },
+  "similarRules": {
+    "title_one": "{{count}} regla importada coincide con una regla existente",
+    "title_other": "{{count}} reglas importadas coinciden con reglas existentes",
+    "description": "Estas reglas ejecutan la misma comprobación con ajustes distintos. Reutiliza la regla existente o crea una nueva.",
+    "reuse": "Reutilizar {{name}}",
+    "ruleState": "(v{{version}}, {{status}})",
+    "settings": "Existente: {{existing}}. Importada: {{imported}}.",
+    "defaultSettings": "ajustes predeterminados",
+    "willReuse_one": "Reutilizará esta regla para {{count}} comprobación importada.",
+    "willReuse_other": "Reutilizará esta regla para {{count}} comprobaciones importadas.",
+    "willCreate_one": "Creará una regla nueva para {{count}} comprobación importada.",
+    "willCreate_other": "Creará reglas nuevas para {{count}} comprobaciones importadas."
   },
   "rulesCreateSql": {
     "breadcrumb": "Reglas entre tablas",
@@ -1523,7 +1556,8 @@
     "customKeyPlaceholder": "clave personalizada…",
     "set": "Establecer",
     "currentNotInCatalog": "El valor actual {{value}} no está en el catálogo.",
-    "clickToToggle": "haz clic para alternar"
+    "clickToToggle": "haz clic para alternar",
+    "requiredTag": "Obligatoria"
   },
   "tagFilter": {
     "allTags": "Todas las etiquetas",
@@ -1817,6 +1851,7 @@
     "toastUpdated": "Regla actualizada.",
     "saveFailed": "No se pudo guardar la regla.",
     "toastSavedSubmitFailed": "La regla se guardó, pero no se pudo enviar a revisión: {{error}}",
+    "toastSavedApproveFailed": "La regla se guardó, pero no se pudo aprobar: {{error}}",
     "submitNoRevisionTooltip": "No hay nada que revisar: este cambio se aplica en cuanto lo guardas. Solo los cambios en la lógica o los metadatos de la regla crean una nueva versión que aprobar.",
     "dialogSrDescription": "Crea o edita una regla de calidad de datos reutilizable.",
     "createTitle": "Nueva regla del registro",
@@ -1942,6 +1977,8 @@
     "lowcodeTypePlaceholder": "tipo",
     "lowcodeChipPlaceholder": "valores separados por comas",
     "lowcodeValueColumnsHeader": "Columnas",
+    "lowcodeValueParametersHeader": "Parámetros",
+    "lowcodeValueColumnsAndParameters": "Columnas y parámetros",
     "lowcodeValueClearColumn": "Usar un valor literal",
     "lowcodeValueNoColumns": "Sin columnas compatibles",
     "lowcodeQuantileTitle": "Cuantil (0–1)",
@@ -2033,11 +2070,37 @@
     "slotsPanelNameLabel": "Nombre de variable",
     "slotsPanelFamilyLabel": "Tipo de dato",
     "slotsPanelRemove": "Eliminar",
+    "parametersPanelTitle": "Parámetros variables",
+    "parametersPanelTooltip": "Los parámetros son valores únicos que se asignan al aplicar la regla. Por ejemplo, \"Edad máxima de la cuenta de <x> años\".",
+    "parametersPanelAddButton": "+ Añadir parámetro",
+    "parametersPanelEmpty": "Añade parámetros que cambian cada vez que se aplica una comprobación, como un límite o una fecha",
+    "parametersPanelDefaultLabel": "Predeterminado =",
+    "parametersPanelDefaultPlaceholder": "Ninguno",
+    "parametersPanelListPlaceholder": "valor, valor",
+    "parametersPanelLockedTooltip": "Los parámetros no se pueden ajustar para las reglas integradas",
+    "parametersPanelCanOverrideTooltip": "Se puede anular al aplicar a los datos",
+    "parametersPanelCannotOverrideTooltip": "No se puede anular al aplicar a los datos",
+    "swapColumnToParameter": "Convertir esta columna variable en un parámetro",
+    "swapParameterToColumn": "Convertir este parámetro variable en una columna",
+    "parametersPanelNameLabel": "Nombre del parámetro",
+    "parametersPanelTypeLabel": "Tipo de valor",
+    "parametersPanelRemove": "Eliminar",
+    "parameterNameCollision": "Nombre(s) de parámetro ya usados por una columna o reservados: {{names}}",
+    "unusedParametersError": "Parámetro(s) declarado(s) sin usar: {{names}}. Referéncialos en el cuerpo de la regla, o elimínalos.",
     "slotFamilyNumeric": "Numérico",
     "slotFamilyText": "Texto",
     "slotFamilyTemporal": "Fecha / hora",
     "slotFamilyBoolean": "Booleano",
     "slotFamilyAny": "Cualquiera",
+    "parameterType_number": "Número",
+    "parameterType_integer": "Entero",
+    "parameterType_decimal": "Decimal",
+    "parameterType_date": "Fecha",
+    "parameterType_string": "Cadena",
+    "parameterType_list": "Lista",
+    "parameterType_boolean": "Booleano",
+    "parameterType_ref_table": "Tabla de referencia",
+    "parameterType_ref_column": "Columna de referencia",
     "slotFamilyLockedTooltip": "Esta comprobación solo funciona con un tipo de columna, por lo que su familia es fija.",
     "tabPermissions": "Permisos",
     "tabResults": "Resultados",
@@ -2052,6 +2115,7 @@
     "joinPickSchemaPlaceholder": "Seleccionar esquema…",
     "joinPickTablePlaceholder": "Seleccionar tabla…",
     "sourceMarketplace": "Marketplace",
+    "requiredTagsMissing": "Valores de etiquetas obligatorias ({{tags}})",
     "groupUncategorized": "Sin categoría",
     "groupUnowned": "Sin responsable",
     "columnTypeGroup": {
@@ -2085,7 +2149,8 @@
     "filterSeverities": "Severidades",
     "filterOwners": "Propietarios",
     "filterLabels": "Etiquetas",
-    "colTags": "Etiquetas"
+    "colTags": "Etiquetas",
+    "actionEditAndApprove": "Editar y aprobar"
   },
   "monitoredTables": {
     "breadcrumb": "Tablas",
@@ -2159,6 +2224,8 @@
     "saveAndPublishButton": "Guardar y publicar",
     "submitting": "Enviando…",
     "submitDisabledNoChangesHint": "No hay cambios que enviar — los controles de esta tabla ya están aprobados.",
+    "submitDisabledNeedsAttentionHint_one": "Corrige la {{count}} regla que requiere atención en Aplicar reglas antes de enviar.",
+    "submitDisabledNeedsAttentionHint_other": "Corrige las {{count}} reglas que requieren atención en Aplicar reglas antes de enviar.",
     "submitDisabledNeedsDraftRunHint": "Se requiere una ejecución de borrador antes de que envíes a revisión",
     "submitDisabledStaleDraftRunHint": "No puedes enviar para aprobación sin antes ejecutar tu borrador",
     "toastPublished": "Tabla publicada.",
@@ -2258,6 +2325,8 @@
     "appliedRuleCount_other": "{{count}} reglas aplicadas",
     "emptyAppliedRules": "Ninguna regla aplicada a esta tabla todavía.",
     "emptyAppliedRulesCta": "Todavía no hay reglas aplicadas",
+    "applyRowFilterLabel": "Filtro",
+    "applyRowFilterPlaceholder": "Filtro opcional, por ejemplo \"{{region}}='EU'\"",
     "pendingApplications": {
       "title_one": "{{count}} regla pendiente de aprobación",
       "title_other": "{{count}} reglas pendientes de aprobación",
@@ -2908,6 +2977,9 @@
     "manualQueryResultNote": "Esta regla se ejecuta como una consulta sobre las cuadrículas anteriores, así que los resultados aparecen en su propia cuadrícula: las filas que devuelve tu consulta, cada una marcada como aprobada o fallida según su columna de condición. Una regla de nivel de tabla devuelve una sola fila: un veredicto para toda la cuadrícula.",
     "pickTable": "Elegir tabla",
     "mapColumns": "Asignar columnas",
+    "mapParameters": "Parámetros",
+    "dataLabel": "Datos",
+    "unboundParameters": "Introduce un valor para cada parámetro antes de ejecutar la prueba.",
     "crossTableResultNote": "Esta regla se ejecuta como una consulta, así que los resultados muestran las filas que devuelve tu consulta, cada una marcada como aprobada o fallida según su columna de condición.",
     "manualTest": "Prueba manual",
     "tableTest": "Prueba con tabla",
@@ -3450,7 +3522,9 @@
     "pickCollectionTitle": "Añadir colección",
     "pickCollectionDescription": "Elige la colección que ejecuta esta programación. Todas sus tablas se ejecutan según la programación.",
     "pickCollectionSearch": "Buscar colecciones",
-    "pickCollectionEmpty": "Ninguna colección coincide."
+    "pickCollectionEmpty": "Ninguna colección coincide.",
+    "awaitingApproval": "Pendiente de aprobación",
+    "awaitingApprovalHint": "Esta programación empezará a ejecutarse cuando tenga una versión aprobada."
   },
   "tableChanges": {
     "pendingTitle": "Cambios pendientes",
@@ -3551,6 +3625,5 @@
       "share": "No se pudo compartir la vista",
       "shareDuplicate": "Ya existe una vista de la organización con este nombre. Cámbiale el nombre primero.",
       "payloadTooLarge": "Esta vista es demasiado grande para guardarla. Quita algunos valores de filtro e inténtalo de nuevo."
-    }
-  }
+    }  }
 }
