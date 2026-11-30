@@ -89,9 +89,10 @@ COLUMN_NORMALIZE_EXPRESSION = re.compile("[^a-zA-Z0-9]+")
 COLUMN_PATTERN = re.compile(r"Column<'(.*?)(?: AS (\w+))?'>$", re.DOTALL)
 INVALID_COLUMN_NAME_PATTERN = re.compile(r"[\s,;{}\(\)\n\t=]+")
 VALID_UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# Keywords that Spark SQL reserves in ANSI mode (from the keyword table in Spark's ANSI compliance docs,
-# docs/sql-ref-ansi-compliance.md). With spark.sql.ansi.enforceReservedKeywords enabled, such a word cannot be
-# used as a bare identifier, e.g. a column named "order" must be back-quoted.
+# Keywords that Spark SQL reserves in ANSI mode, from the keyword table in Spark's ANSI compliance docs:
+# https://spark.apache.org/docs/latest/sql-ref-ansi-compliance.html#sql-keywords-optional-disabled-by-default
+# With spark.sql.ansi.enforceReservedKeywords enabled, such a word cannot be used as a bare identifier, e.g. a
+# column named "order" must be back-quoted.
 ANSI_RESERVED_KEYWORDS = frozenset(
     {
         "all",

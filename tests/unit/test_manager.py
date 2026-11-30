@@ -572,11 +572,11 @@ def test_input_schema_reuse_ends_for_good_when_an_input_column_is_missing_from_t
     assert reuse.for_check(input_df, input_df) is None
 
 
-def test_input_schema_reuse_ends_when_stopped():
+def test_input_schema_reuse_ends_when_known_input_cleared():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
     reuse = InputSchemaReuse(KNOWN_INPUT)
 
-    reuse.stop()
+    reuse.clear_known_input()
 
     assert reuse.for_check(input_df, input_df) is None
 

@@ -173,7 +173,7 @@ class InputSchemaReuse:
             return self._known_input
         return replace(self._known_input, resolved_expressions=frozenset())
 
-    def stop(self) -> None:
+    def clear_known_input(self) -> None:
         """Stops reusing the facts, e.g. after a check that may have changed the rows."""
         self._known_input = None
 
@@ -545,7 +545,7 @@ class DQRuleManager:
         case-variant column names), and ambiguous duplicates return False and are resolved by Spark. So are reserved
         keywords, which may not parse as bare identifiers (depending on the session's ANSI settings).
         """
-        if not VALID_UNQUOTED_IDENTIFIER_PATTERN.match(column) or column.lower() in ANSI_RESERVED_KEYWORDS:
+        if not VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(column) or column.lower() in ANSI_RESERVED_KEYWORDS:
             return False
         columns = self._check_input_column_names
         return columns.count(column) == 1 and sum(name.casefold() == column.casefold() for name in columns) == 1

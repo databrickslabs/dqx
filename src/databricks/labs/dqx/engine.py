@@ -699,7 +699,7 @@ class DQEngineCore(DQEngineCoreBase):
             current_df = result.check_df
             if not _keeps_input_rows(check):
                 rows_df = current_df  # later checks must see the rows this check may have changed
-                schema_reuse.stop()
+                schema_reuse.clear_known_input()
 
         # Build array of non-null results
         combined_result_array = F.array_compact(F.array(*check_conditions))
