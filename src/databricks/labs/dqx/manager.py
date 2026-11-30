@@ -38,7 +38,7 @@ class KnownInputSchema:
     without its own schema analysis (an RPC on Spark Connect).
 
     Whether they still hold for the DataFrames that later checks are validated against is decided by
-    *InputSchemaReuse*: never after a check that may have changed the rows, and otherwise only while the input's
+    *KnownInputSchemaCache*: never after a check that may have changed the rows, and otherwise only while the input's
     column names and types are unchanged (see *holds_for*).
 
     Attributes:
@@ -132,7 +132,7 @@ def build_known_input_schema(df: DataFrame, checks: list[DQRule]) -> KnownInputS
     return KnownInputSchema(dtypes=dtypes, resolved_expressions=frozenset(expressions))
 
 
-class InputSchemaReuse:
+class KnownInputSchemaCache:
     """
     Decides, check by check, whether the schema facts of the input (*KnownInputSchema*) can be reused to validate a
     check.
@@ -152,7 +152,7 @@ class InputSchemaReuse:
     def __init__(self, known_input: KnownInputSchema | None):
         self._known_input = known_input
 
-    def for_check(self, check_df: DataFrame, check_input_df: DataFrame) -> KnownInputSchema | None:
+    def get(self, check_df: DataFrame, check_input_df: DataFrame) -> KnownInputSchema | None:
         """
         Returns the schema facts that hold for validating a check, or None if they can't be reused.
 
@@ -173,8 +173,8 @@ class InputSchemaReuse:
             return self._known_input
         return replace(self._known_input, resolved_expressions=frozenset())
 
-    def clear_known_input(self) -> None:
-        """Stops reusing the facts, e.g. after a check that may have changed the rows."""
+    def clear(self) -> None:
+        """Clears the schema facts, e.g. after a check that may have changed the rows."""
         self._known_input = None
 
 

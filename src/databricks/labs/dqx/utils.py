@@ -501,7 +501,7 @@ def normalize_column_expr(column: str) -> str:
         return column
 
     return ".".join(
-        segment if VALID_UNQUOTED_IDENTIFIER_PATTERN.match(segment) else quote_column_name(segment)
+        segment if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(segment) else quote_column_name(segment)
         for segment in column.split(".")
     )
 

@@ -6,9 +6,9 @@ from pyspark.sql import DataFrame, SparkSession
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.executor import DQCheckResult
 from databricks.labs.dqx.manager import (
-    InputSchemaReuse,
     DQRuleManager,
     KnownInputSchema,
+    KnownInputSchemaCache,
     build_known_input_schema,
     get_check_sql_expressions,
 )
@@ -535,53 +535,53 @@ def _df_with_dtypes(dtypes: list[tuple[str, str]]) -> DataFrame:
     return df
 
 
-def test_input_schema_reuse_keeps_the_facts_for_a_dataframe_that_only_adds_columns():
+def test_known_input_cache_keeps_the_facts_for_a_dataframe_that_only_adds_columns():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
     check_df = _df_with_dtypes([*INPUT_DTYPES, ("condition_1", "boolean")])
-    reuse = InputSchemaReuse(KNOWN_INPUT)
+    cache = KnownInputSchemaCache(KNOWN_INPUT)
 
-    assert reuse.for_check(check_df, input_df) == KNOWN_INPUT
+    assert cache.get(check_df, input_df) == KNOWN_INPUT
 
 
-def test_input_schema_reuse_drops_the_resolved_expressions_when_a_column_was_retyped():
+def test_known_input_cache_drops_the_resolved_expressions_when_a_column_was_retyped():
     """The expressions resolved against the input's types, so they can no longer be taken from the facts. The column
     names still hold, so they are still used to validate the check's own columns."""
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
     retyped_df = _df_with_dtypes([("id", "int"), ("b", "struct<v:string>")])
-    reuse = InputSchemaReuse(KNOWN_INPUT)
+    cache = KnownInputSchemaCache(KNOWN_INPUT)
 
-    assert reuse.for_check(retyped_df, input_df) == WITHOUT_RESOLVED_EXPRESSIONS
+    assert cache.get(retyped_df, input_df) == WITHOUT_RESOLVED_EXPRESSIONS
 
 
-def test_input_schema_reuse_drops_the_resolved_expressions_when_a_column_was_shadowed():
+def test_known_input_cache_drops_the_resolved_expressions_when_a_column_was_shadowed():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
     shadowed_df = _df_with_dtypes([*INPUT_DTYPES, ("B", "int")])
-    reuse = InputSchemaReuse(KNOWN_INPUT)
+    cache = KnownInputSchemaCache(KNOWN_INPUT)
 
-    assert reuse.for_check(shadowed_df, input_df) == WITHOUT_RESOLVED_EXPRESSIONS
+    assert cache.get(shadowed_df, input_df) == WITHOUT_RESOLVED_EXPRESSIONS
 
 
-def test_input_schema_reuse_ends_for_good_when_an_input_column_is_missing_from_the_check_input():
+def test_known_input_cache_ends_for_good_when_an_input_column_is_missing_from_the_check_input():
     """The check's own columns are validated against the DataFrame with its input rows, so once an input column is
     gone from there the facts cannot be used at all, for this check or any later one."""
     dropped_df = _df_with_dtypes([("id", "int")])
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
-    reuse = InputSchemaReuse(KNOWN_INPUT)
+    cache = KnownInputSchemaCache(KNOWN_INPUT)
 
-    assert reuse.for_check(dropped_df, dropped_df) is None
-    assert reuse.for_check(input_df, input_df) is None
+    assert cache.get(dropped_df, dropped_df) is None
+    assert cache.get(input_df, input_df) is None
 
 
-def test_input_schema_reuse_ends_when_known_input_cleared():
+def test_known_input_cache_ends_when_cleared():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
-    reuse = InputSchemaReuse(KNOWN_INPUT)
+    cache = KnownInputSchemaCache(KNOWN_INPUT)
 
-    reuse.clear_known_input()
+    cache.clear()
 
-    assert reuse.for_check(input_df, input_df) is None
+    assert cache.get(input_df, input_df) is None
 
 
-def test_input_schema_reuse_without_facts_never_returns_any():
+def test_known_input_cache_without_facts_never_returns_any():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
 
-    assert InputSchemaReuse(None).for_check(input_df, input_df) is None
+    assert KnownInputSchemaCache(None).get(input_df, input_df) is None
