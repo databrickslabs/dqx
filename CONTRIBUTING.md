@@ -25,12 +25,13 @@ makes sure the change fits the project's goals and roadmap, and makes reviews fa
 
 ## Labels
 
-Label issues (and related pull requests) so Core and Studio work stays easy to find:
+Label issues (and related pull requests) so Core, Studio and MCP work stays easy to find:
 
 | Label            | Use for                                                                                                  |
 |------------------|----------------------------------------------------------------------------------------------------------|
-| **`DQX Core`**   | Python library, CLI, workflows, MCP server, Core docs under `docs/dqx/docs/guide/` / `reference/`        |
+| **`DQX Core`**   | Python library, CLI, workflows, Core docs under `docs/dqx/docs/guide/` / `reference/`                    |
 | **`DQX Studio`** | DQX Studio (code under `app/`, user docs under `docs/dqx/docs/studio/`)                                  |
+| **`MCP`**        | MCP server (code under `mcp-server/`)                                                                    |
 
 ## Pull requests
 
@@ -44,7 +45,7 @@ Label issues (and related pull requests) so Core and Studio work stays easy to f
   | Prefix       | Use for                                                     |
   |--------------|-------------------------------------------------------------|
   | `[CORE]:`    | Python library under `src/`, CLI, workflows                 |
-  | `[STUDIO]:`  | DQX Studio under `app/`                                     |
+  | `[APP]:`     | DQX Studio under `app/`                                     |
   | `[MCP]:`     | MCP server under `mcp-server/`                              |
   | `[DOCS]:`    | Documentation-only changes                                  |
   | `[CI]:`      | GitHub workflows, build and release tooling                 |
@@ -55,15 +56,16 @@ Label issues (and related pull requests) so Core and Studio work stays easy to f
 - **Open a draft pull request** if the work isn't ready for review yet. Integration and end-to-end tests only run once
   the pull request is marked as ready for review. For pull requests from forks, a maintainer runs them for you.
 
-Release pull requests and dependency updates from Dependabot are exempt from the linked-issue and title rules.
+Release pull requests (opened by maintainers) and dependency updates from Dependabot are exempt from the linked-issue and
+title rules.
 
 ### Automated pull request check
 
 A GitHub Action checks pull requests into `main` from outside contributors. It never closes a pull request. If the pull
 request has no linked issue, or links an issue that is closed, unassigned or assigned to someone else, it leaves a comment
 and adds the `needs-issue` label. If the pull request closes more than one issue, or the title has no component prefix,
-it mentions this in the same comment. The check runs again when you edit the pull request, push new commits, or the
-linked issue is assigned, and removes the comment and label once everything is fixed.
+it mentions this in the same comment. The check runs again when you edit the pull request, or when the linked issue is
+assigned, closed or reopened, and removes the comment and label once everything is fixed.
 
 ## Definition of Done
 

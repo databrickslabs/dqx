@@ -6,18 +6,20 @@ name: PR contribution check
 # pull_request_target is needed so the token can comment on and label pull requests from forks.
 # It is safe here because PR code is never checked out or run: only the base branch's
 # .github/scripts is checked out, and the script reads PR data through the GitHub API.
-# Issue (un)assignment re-checks the open pull requests that close the issue.
+# Changes to an issue's assignees or state re-check the open pull requests that close it.
+# Pushes (synchronize) don't change anything that is checked, so they don't trigger a run.
 on:
   pull_request_target:
-    types: [opened, edited, reopened, synchronize]
+    types: [opened, edited, reopened]
   issues:
-    types: [assigned, unassigned]
+    types: [assigned, unassigned, closed, reopened]
 
 permissions:
   contents: read
 
-# Queue runs for the same pull request / issue instead of cancelling them, so two runs never
-# post the comment at the same time.
+# Queue runs for the same pull request / issue instead of cancelling them. A PR-triggered and an
+# issue-triggered run can still overlap; the script tolerates that (failed writes only warn, and
+# duplicate comments are removed on the next run).
 concurrency:
   group: pr-contribution-check-${{ github.event.pull_request.number || format('issue-{0}', github.event.issue.number) }}
   cancel-in-progress: false

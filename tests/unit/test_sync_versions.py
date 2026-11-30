@@ -192,6 +192,12 @@ class TestUpdateMdxFiles:
         sync_versions.update_mdx_files(tmp_path, "0.16.0")
         assert "blob/main/CONTRIBUTING.md" in mdx.read_text()
 
+    def test_pins_files_that_only_start_with_a_main_only_file_name(self, tmp_path):
+        mdx = tmp_path / "page.mdx"
+        mdx.write_text("https://github.com/databrickslabs/dqx/blob/main/CONTRIBUTING.md.bak\n")
+        sync_versions.update_mdx_files(tmp_path, "0.16.0")
+        assert "blob/v0.16.0/CONTRIBUTING.md.bak" in mdx.read_text()
+
     def test_leaves_unrelated_urls_alone(self, tmp_path):
         mdx = tmp_path / "page.mdx"
         original = "https://github.com/databrickslabs/other/blob/main/x.py\n"
