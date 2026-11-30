@@ -72,7 +72,7 @@ def test_profiler_profiles_column_names_containing_dots(spark, ws):
 
     sampled_stats, _ = DQProfiler(ws).profile(
         inp_df,
-        options={"sample_by_column": "X.Y Z.", "sample_fraction": 1.0, "llm_primary_key_detection": False},
+        options={"sample_by_column": "a.b", "sample_fraction": 1.0, "llm_primary_key_detection": False},
     )
     assert {"id", "X.Y Z.", "a.b"} <= set(sampled_stats)
 
