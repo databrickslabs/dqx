@@ -146,7 +146,7 @@ Follow [CONTRIBUTING.md](./CONTRIBUTING.md). Before opening a pull request for a
 
 1. **Search existing issues** (open and closed), e.g. `gh issue list --repo databrickslabs/dqx --state all --search "<keywords>"`.
    If a matching issue is **assigned to someone else**, stop and tell the contributor. Don't open a competing pull request; suggest commenting on the issue instead.
-2. **If no issue exists, open one** using the repo's issue templates (`.github/ISSUE_TEMPLATE/bug.yml` or `feature.yml`): same title prefix (`[BUG]: ` / `[FEATURE]: `) and the same sections.
+2. **If no issue exists, open one** using the repo's issue templates (`.github/ISSUE_TEMPLATE/bug.yml` or `feature.yml`): same title prefix (`[BUG]: ` / `[FEATURE]: `) and the same sections. Tick "I would like to work on this issue" when the contributor plans to implement it.
 3. **Make sure the contributor is assigned** to the issue before opening the pull request. If not, ask them to request assignment on the issue.
 4. **Link exactly one issue** with a closing keyword in the pull request description (`Resolves #N`).
 5. **Follow the pull request template** (`.github/pull_request_template.md`): fill in every section and tick only the checkboxes that apply.

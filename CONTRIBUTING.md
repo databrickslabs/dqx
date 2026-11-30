@@ -14,7 +14,7 @@ and makes reviews faster.
      help or have ideas, rather than opening a competing pull request.
    - If an issue exists and is **unassigned**, comment on it to say you'd like to take it on.
    - If no issue exists, open one using the [issue templates](https://github.com/databrickslabs/dqx/issues/new/choose)
-     (Bug Report or Feature Request).
+     (Bug Report or Feature Request). Tick **I would like to work on this issue** if you plan to implement it yourself.
    - For questions or broader ideas, start a [discussion](https://github.com/databrickslabs/dqx/discussions) instead.
 2. **Get the issue assigned to you.** A maintainer will assign the issue once the scope is clear. For non-trivial changes
    (new public APIs, new dependencies, behavior changes), agree on the approach in the issue comments before you start.
