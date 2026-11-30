@@ -191,6 +191,29 @@ def test_grant_audience_view_grants_only_the_groups_still_missing(manager: TaskR
     assert entry.group_name == "dq-admins"
 
 
+def test_remove_legacy_discovery_tags_strips_both_and_keeps_other_tags(manager: TaskRunnerJobManager) -> None:
+    manager.workspace.jobs.get.return_value = Job(
+        settings=JobSettings(
+            tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner", "owner": "dp"}
+        )
+    )
+
+    manager.remove_legacy_discovery_tags(42)
+
+    kwargs = manager.workspace.jobs.update.call_args.kwargs
+    assert kwargs["job_id"] == 42
+    assert kwargs["new_settings"].tags == {"app": "dqx-studio", "owner": "dp"}
+    assert kwargs["new_settings"].tasks is None
+
+
+def test_remove_legacy_discovery_tags_writes_nothing_when_absent(manager: TaskRunnerJobManager) -> None:
+    manager.workspace.jobs.get.return_value = Job(settings=JobSettings(tags={"app": "dqx-studio"}))
+
+    manager.remove_legacy_discovery_tags(42)
+
+    manager.workspace.jobs.update.assert_not_called()
+
+
 def test_grant_audience_view_without_groups_changes_nothing(manager: TaskRunnerJobManager) -> None:
     manager.grant_audience_view(42, [])
 

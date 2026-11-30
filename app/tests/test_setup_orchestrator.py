@@ -249,6 +249,7 @@ class FakeJobs:
     app_permission: str = "confirmed"
     configure_failure: Exception | None = None
     view_groups: list[tuple[str, ...]] = field(default_factory=list)
+    legacy_tag_failure: Exception | None = None
 
     def resolve(self, configured_job_id: str | None) -> ResolvedJob:
         self.events.append(f"resolve_job:{configured_job_id or 'discover'}")
@@ -262,6 +263,11 @@ class FakeJobs:
         self.events.append(f"grant_admin:{job_id}:{user_name}")
         if self.grant_failure is not None:
             raise self.grant_failure
+
+    def remove_legacy_discovery_tags(self, job_id: int) -> None:
+        self.events.append(f"remove_legacy_tags:{job_id}")
+        if self.legacy_tag_failure is not None:
+            raise self.legacy_tag_failure
 
     def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None:
         self.events.append(f"grant_view:{job_id}")
@@ -663,6 +669,7 @@ async def test_full_setup_runs_steps_in_documented_order() -> None:
         "storage",
         "warehouse",
         "resolve_job:27",
+        "remove_legacy_tags:27",
         "grant_view:27",
         "validate_run_as:27:app-service-principal",
         "runner:27",
@@ -698,6 +705,31 @@ async def test_task_runner_reconciliation_failure_logs_the_cause(caplog: pytest.
 
     assert report.step(SetupStepId.TASK_RUNNER).code == "task_runner_reconciliation_failed"
     assert "Studio couldn't set up its task-runner job (PermissionDenied)." in caplog.text
+    assert "no access" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_tag_removal_failure_does_not_block_setup(caplog: pytest.LogCaptureFixture) -> None:
+    """Removing the old discovery tags is best effort; a failure is logged without its details."""
+    harness = _harness()
+    harness.jobs.legacy_tag_failure = PermissionDenied("user=secret")
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).state == StepState.PASSED
+    assert "Could not remove legacy tags from the task-runner job (PermissionDenied)" in caplog.text
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_tags_are_removed_before_the_run_as_check() -> None:
+    """A job whose setup stops at the run-as check has already lost the tags older installs adopt by."""
+    harness = _harness()
+
+    await harness.orchestrator.reconcile()
+
+    events = harness.events
+    assert events.index("remove_legacy_tags:27") < events.index("validate_run_as:27:app-service-principal")
 
 
 @pytest.mark.asyncio

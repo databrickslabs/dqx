@@ -98,8 +98,9 @@ class TaskRunnerJobManager:
     def resolve(self, configured_job_id: str | None) -> ResolvedJob:
         """Return the configured task-runner job, or create one when there is none.
 
-        Existing jobs are never looked up by name or tag: every workspace principal can view
-        every Studio runner job, so a lookup could pick up another installation's job. An
+        Existing jobs are never looked up by name or tag: other installations' runner jobs can be
+        visible (in broad audience mode, or through grants made outside Studio), so a lookup could
+        pick up another installation's job. An
         installation from a release that found its job by tag, and never finished setup, so
         never saved the job's ID, therefore gets a new job and the old one is left unused.
 
@@ -137,10 +138,10 @@ class TaskRunnerJobManager:
     def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None:
         """Let the Studio audience *groups* view task-runner job *job_id* and its runs, without changing other grants.
 
-        Only the audience is granted, never every workspace user: an app service principal outside
-        the audience then can't see the job, so an older Studio install that finds its job by tag
-        can't adopt it. Existing grants are preserved (the update is additive), and nothing is
-        written when every group already has a view level on the job.
+        Only the audience is granted, not every workspace user, so the job and its run parameters
+        stay within Studio's users (broad audience mode is the exception: there the audience is
+        *users*). Existing grants are preserved (the update is additive, so no grant is ever
+        removed), and nothing is written when every group already has a view level on the job.
 
         Args:
             job_id: Task-runner job to share.
@@ -149,17 +150,27 @@ class TaskRunnerJobManager:
         if not groups:
             return
         permissions = self.workspace.jobs.get_permissions(str(job_id))
-        absent: list[str] = []
-        for group in groups:
-            already = _has_any_level(permissions, group, _VIEW_LEVELS, is_group=True)
-            if not already and group.casefold() not in {name.casefold() for name in absent}:
-                absent.append(group)
+        absent = [group for group in groups if not _has_any_level(permissions, group, _VIEW_LEVELS, is_group=True)]
         if not absent:
             return
         self.workspace.jobs.update_permissions(
             str(job_id),
             access_control_list=[_group_view_access(group) for group in absent],
         )
+
+    def remove_legacy_discovery_tags(self, job_id: int) -> None:
+        """Remove the tags Studio 0.1.2 and earlier find their job by from task-runner job *job_id*.
+
+        Those releases adopt the first job they can see carrying both tags, so Studio's own job must
+        never keep them. Only the tags with Studio's legacy values are removed; nothing is written
+        when the job carries neither.
+        """
+        job = self.workspace.jobs.get(job_id)
+        tags = getattr(getattr(job, "settings", None), "tags", None) or {}
+        kept = _without_legacy_discovery_tags(tags)
+        if kept == tags:
+            return
+        self.workspace.jobs.update(job_id=job_id, new_settings=JobSettings(tags=kept))
 
     def exists(self, job_id: int) -> bool:
         """Return whether task-runner job *job_id* still exists; other lookup errors propagate."""

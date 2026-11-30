@@ -172,6 +172,8 @@ class SetupJobs(Protocol):
 
     def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None: ...
 
+    def remove_legacy_discovery_tags(self, job_id: int) -> None: ...
+
     def validate_run_as(self, job_id: int, app_sp_id: str, *, managed_by_deployment: bool = False) -> SetupStep: ...
 
     def configure(self, job_id: int, wheel_paths: list[str]) -> None: ...
@@ -978,6 +980,16 @@ class SetupOrchestrator:
                 if setup_user is not None:
                     await asyncio.to_thread(self.jobs.grant_setup_admin, resolved.job_id, setup_user)
                 try:
+                    # Done here rather than only in the later job configuration, so a job whose setup
+                    # stops at this step can't keep the tags an older install would adopt it by.
+                    await asyncio.to_thread(self.jobs.remove_legacy_discovery_tags, resolved.job_id)
+                except NotFound:
+                    if not await asyncio.to_thread(self.jobs.exists, resolved.job_id):
+                        raise
+                    logger.warning(f"Could not remove legacy tags from the task-runner job ({NotFound.__name__})")
+                except Exception as error:
+                    logger.warning(f"Could not remove legacy tags from the task-runner job ({_diagnostic(error)})")
+                try:
                     await asyncio.to_thread(
                         self.jobs.grant_audience_view,
                         resolved.job_id,
@@ -1028,10 +1040,7 @@ class SetupOrchestrator:
                 bound.checkers.check_runner_access, resolved.job_id, reader_ws=reader_ws, reader_sql=reader_sql
             )
         except Exception as error:
-            logger.warning(
-                f"Studio couldn't set up its task-runner job ({type(error).__name__}).",
-                exc_info=True,
-            )
+            logger.warning(f"Studio couldn't set up its task-runner job ({_diagnostic(error)}).")
             return _failed(
                 SetupStepId.TASK_RUNNER,
                 "task_runner_reconciliation_failed",
