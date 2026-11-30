@@ -526,6 +526,7 @@ def test_row_check_rejects_invalid_arguments(
     "limit, is_timestamp, expected_value",
     [
         ("2024-01-01T10:00:00Z", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
+        ("2024-01-01T10:00:00z", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
         ("2024-01-01T10:00:00+00:00", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
         ("2020-01-01T10", True, datetime(2020, 1, 1, 10, 0, 0)),
         ("2020-01-01 10", True, datetime(2020, 1, 1, 10, 0, 0)),
