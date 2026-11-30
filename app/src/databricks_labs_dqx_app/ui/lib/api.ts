@@ -333,6 +333,11 @@ export interface AnomalyConfig {
  */
 export type AppliedRuleOutColumnPassThresholds = {[key: string]: number};
 
+/**
+ * Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.
+ */
+export type AppliedRuleOutParameterValues = {[key: string]: { [key: string]: unknown }};
+
 export type AppliedRuleOutColumnMappingItem = {[key: string]: string};
 
 export type AppliedRuleOutUserMetadata = { [key: string]: unknown };
@@ -352,6 +357,8 @@ export interface AppliedRuleOut {
   pass_threshold?: number | null;
   /** Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata. */
   column_pass_thresholds?: AppliedRuleOutColumnPassThresholds;
+  /** Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON. */
+  parameter_values?: AppliedRuleOutParameterValues;
   column_mapping?: AppliedRuleOutColumnMappingItem[];
   user_metadata?: AppliedRuleOutUserMetadata;
   mapping_hash?: string | null;
@@ -482,6 +489,9 @@ export type RuleParameterType = typeof RuleParameterType[keyof typeof RuleParame
 
 export const RuleParameterType = {
   number: 'number',
+  integer: 'integer',
+  decimal: 'decimal',
+  date: 'date',
   string: 'string',
   list: 'list',
   boolean: 'boolean',
@@ -1662,6 +1672,11 @@ export type DesiredAppliedRuleInTags = { [key: string]: unknown };
 export type DesiredAppliedRuleInColumnPassThresholds = {[key: string]: number} | null;
 
 /**
+ * Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.
+ */
+export type DesiredAppliedRuleInParameterValues = {[key: string]: { [key: string]: unknown }} | null;
+
+/**
  * One entry in the full desired set of applications for ``saveAppliedRules``.
  */
 export interface DesiredAppliedRuleIn {
@@ -1681,6 +1696,8 @@ export interface DesiredAppliedRuleIn {
   tags?: DesiredAppliedRuleInTags;
   /** Per-column minimum-pass-rate overrides ({column: pct 0-100}); merged into user_metadata. */
   column_pass_thresholds?: DesiredAppliedRuleInColumnPassThresholds;
+  /** Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON. */
+  parameter_values?: DesiredAppliedRuleInParameterValues;
 }
 
 /**
@@ -2271,6 +2288,11 @@ export interface HomeStatsOut {
  */
 export type ImplementedRuleOutColumnPassThresholds = {[key: string]: number};
 
+/**
+ * Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.
+ */
+export type ImplementedRuleOutParameterValues = {[key: string]: { [key: string]: unknown }};
+
 export type ImplementedRuleOutColumnMappingItem = {[key: string]: string};
 
 export type ImplementedRuleOutUserMetadata = { [key: string]: unknown };
@@ -2290,6 +2312,8 @@ export interface ImplementedRuleOut {
   pass_threshold?: number | null;
   /** Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata. */
   column_pass_thresholds?: ImplementedRuleOutColumnPassThresholds;
+  /** Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON. */
+  parameter_values?: ImplementedRuleOutParameterValues;
   column_mapping?: ImplementedRuleOutColumnMappingItem[];
   user_metadata?: ImplementedRuleOutUserMetadata;
   mapping_hash?: string | null;
@@ -2347,6 +2371,16 @@ export type LabelDefinitionValueCriticality = {[key: string]: string} | null;
  * built-in defaults. Pruned to keys present in ``values`` on save, like the
  * other per-value maps.
  *
+ * ``required`` marks a tag every rule must carry: the rule editor adds it to
+ * new rules, authors cannot remove it, and a rule missing it (or carrying it
+ * with an empty value) cannot be submitted for approval. Always ``False`` on
+ * the reserved ``dimension``/``severity`` keys — those already have their own
+ * dedicated, submit-gated fields on the rule form.
+ *
+ * ``default_value`` optionally names one of ``values`` that new rules start
+ * with. A tag with a default but no ``required`` flag is pre-filled yet still
+ * removable. Pruned to ``None`` on save when it is not in ``values``.
+ *
  * ``is_builtin`` flags a reserved, pre-seeded key (e.g. the Rules Registry
  * ``dimension``/``severity`` tags) — such keys cannot be deleted or renamed
  * via :func:`save_label_definitions`, though their values, colors, and
@@ -2362,6 +2396,8 @@ export interface LabelDefinition {
   value_colors?: LabelDefinitionValueColors;
   value_descriptions?: LabelDefinitionValueDescriptions;
   value_criticality?: LabelDefinitionValueCriticality;
+  required?: boolean;
+  default_value?: string | null;
   is_builtin?: boolean;
 }
 
@@ -9574,8 +9610,10 @@ export function useGetLabelDefinitionsSuspense<TData = Awaited<ReturnType<typeof
  * state, not the client payload — a caller can't strip the flag off a
  * reserved key by omitting/flipping it in the request. ``dimension`` and
  * ``severity`` additionally always save with ``allow_custom_values=False``
- * regardless of what the client sends — their value set is fixed/admin-
- * curated, never author-extensible.
+ * and ``required=False`` regardless of what the client sends — their value
+ * set is fixed/admin-curated, never author-extensible, and they are
+ * submit-gated by their own form fields. ``default_value`` is dropped when it
+ * is not one of the definition's (cleaned) values.
  * @summary Save Label Definitions
  */
 export const saveLabelDefinitions = (
@@ -9653,8 +9691,10 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  * state, not the client payload — a caller can't strip the flag off a
  * reserved key by omitting/flipping it in the request. ``dimension`` and
  * ``severity`` additionally always save with ``allow_custom_values=False``
- * regardless of what the client sends — their value set is fixed/admin-
- * curated, never author-extensible.
+ * and ``required=False`` regardless of what the client sends — their value
+ * set is fixed/admin-curated, never author-extensible, and they are
+ * submit-gated by their own form fields. ``default_value`` is dropped when it
+ * is not one of the definition's (cleaned) values.
  * @summary Save Label Definitions
  */
 export const useSaveLabelDefinitions = <TError = AxiosError<HTTPValidationError>,
