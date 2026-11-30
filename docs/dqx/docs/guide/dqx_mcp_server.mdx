@@ -149,9 +149,9 @@ These are natural-language prompts you can give any connected agent. Replace `<c
 <Admonition type="note" title="Reference-table checks">
 `run_checks` and `apply_checks_and_save_to_table` expose reference tables through full, unsampled views created with your on-behalf-of (OBO) credentials. This applies whenever reference tables are passed to DQX's built-in checks.
 
-For `ref_table`, use an unquoted, three-part name: `catalog.schema.table`. Each part can contain only letters, digits, and underscores. Two-part names, backtick-quoted names, and names containing hyphens or spaces are not supported by this path.
+For `ref_table`, use an unquoted, three-part name: `catalog.schema.table`. Each part can contain only letters, digits, and underscores. Two-part names, backtick-quoted names, and names containing hyphens or spaces are rejected before the job is submitted.
 
-You must have access to each reference table. Checks run unchanged, so their fingerprints and messages match the same checks run directly through DQX. Tables named inside `sql_query` SQL are not adapted by this mechanism.
+Reference-table checks require DQX v0.18.0 or later in the runner. You must have access to each reference table. Checks run unchanged, so their fingerprints and messages match the same checks run directly through DQX. Tables named inside `sql_query` SQL are not adapted by this mechanism.
 </Admonition>
 
 ### Recommended workflow
