@@ -4558,6 +4558,17 @@ def test_has_valid_schema_with_column_names_containing_dots(spark):
     assertDataFrameEqual(actual_condition_df, expected_condition_df)
 
 
+def test_has_valid_schema_reports_type_mismatch_for_column_names_containing_dots(spark):
+    test_df = spark.createDataFrame([["str1", 1]], "a string, `x.y z.` int")
+
+    condition, apply_method = has_valid_schema("a string, `x.y z.` string", columns=["x.y z."])
+    actual_apply_df = apply_method(test_df, spark, {})
+    message = actual_apply_df.select(condition).first()[0]
+
+    assert message is not None
+    assert "x.y z." in message
+
+
 def test_has_valid_schema_permissive_mode_type_widening(spark):
     test_df = spark.createDataFrame(
         [
