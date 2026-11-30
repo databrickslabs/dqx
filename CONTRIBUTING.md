@@ -5,8 +5,8 @@ For local setup, testing and coding guidelines, see the [development guide](http
 
 ## Contribution process
 
-Every change starts with an issue. Agreeing on the problem and the approach before writing code avoids duplicated effort
-and makes reviews faster.
+Every change starts with an issue. Agreeing on the problem and the approach before writing code avoids duplicated effort,
+makes sure the change fits the project's goals and roadmap, and makes reviews faster.
 
 1. **Search existing issues first.** Check [open and closed issues](https://github.com/databrickslabs/dqx/issues?q=is%3Aissue)
    for the bug or feature you have in mind.
@@ -16,8 +16,9 @@ and makes reviews faster.
    - If no issue exists, open one using the [issue templates](https://github.com/databrickslabs/dqx/issues/new/choose)
      (Bug Report or Feature Request). Tick **I would like to work on this issue** if you plan to implement it yourself.
    - For questions or broader ideas, start a [discussion](https://github.com/databrickslabs/dqx/discussions) instead.
-2. **Get the issue assigned to you.** A maintainer will assign the issue once the scope is clear. For non-trivial changes
-   (new public APIs, new dependencies, behavior changes), agree on the approach in the issue comments before you start.
+2. **Get the issue assigned to you.** A maintainer will assign the issue once the scope is clear (if you have write access
+   to the repository, assign it to yourself). If you have questions or need clarification, ask in the issue comments before
+   you start. For non-trivial changes (new public APIs, new dependencies, behavior changes), also agree on the approach there.
 3. **Open a pull request** that follows the [pull request guidelines](#pull-requests) below.
 4. **Address review feedback.** Reviewers are assigned automatically. Once approved, a maintainer merges the pull request
    and the change ships in the next release.
@@ -75,13 +76,13 @@ Please make sure the following items are done before marking your pull request a
   Follow the [test pyramid](https://martinfowler.com/articles/practical-test-pyramid.html) principles: most changes should be
   covered with unit tests, supplemented by integration tests when necessary, and only rarely with end-to-end or performance tests.
 - [ ] **Docstrings**: Public functions, classes, and modules include [Google Style Python Docstrings](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html)
-  ([guidance](https://databrickslabs.github.io/dqx/docs/dev/contributing/#writing-docstrings)).
+  that are clean and consistent ([guidance](https://databrickslabs.github.io/dqx/docs/dev/contributing/#writing-docstrings)).
 - [ ] **Documentation**: If user-facing behavior changes, docs are updated ([docs authoring](https://databrickslabs.github.io/dqx/docs/dev/docs_authoring/)).
 - [ ] **Agent skills**: If a public API changes, the matching skill under [`skills/`](skills/) is updated
   ([guidance](https://databrickslabs.github.io/dqx/docs/dev/contributing/#updating-ai-assistant-skills)).
 - [ ] **Demos**: If applicable, demos are updated or created to showcase new features or changes.
 - [ ] **Commit signing**: Commits are GPG-signed.
-- [ ] **Pull request requirements**: The pull request follows the [pull request guidelines](#pull-requests).
+- [ ] **Pull request requirements**: The pull request follows the [pull request guidelines](#pull-requests) and its description explains the changes clearly.
 - [ ] **Backward compatibility**: Changes don't break existing APIs, or breaking changes are clearly documented in the pull request.
 - [ ] **Security considerations**: Sensitive data (keys, passwords, etc.) is not hardcoded or exposed.
 - [ ] **Performance considerations**: New code does not introduce obvious performance bottlenecks. Benchmarks are added if performance is a concern.
