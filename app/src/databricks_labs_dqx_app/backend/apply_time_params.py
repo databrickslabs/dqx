@@ -10,6 +10,7 @@ placeholders never reach ``dq_resolved_rules`` / results.
 import json
 import math
 import re
+from collections.abc import Mapping
 from datetime import date
 
 from databricks_labs_dqx_app.backend.registry_models import (
@@ -19,21 +20,19 @@ from databricks_labs_dqx_app.backend.registry_models import (
     RuleSlot,
     is_sql_param_placeholder_name,
 )
-from databricks_labs_dqx_app.backend.sql_utils import escape_sql_string
+from databricks_labs_dqx_app.backend.sql_utils import escape_sql_string_strict
 
 RESERVED_PARAMETER_VALUES_KEY = "parameter_values"
 
 PLACEHOLDER_RE = re.compile(r"^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 ANY_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 
-_POSITIVE_INT_NAMES = frozenset(
-    {
-        "limit",
-        "max_length",
-        "min_length",
-        "column_max_length",
-    }
-)
+# Length parameters are matched by whole name tokens (``max_length``, ``column_max_length``),
+# not substrings. ``limit`` is deliberately NOT a length: DQX accepts zero, negative and
+# decimal limits (e.g. ``is_aggr_not_greater_than(limit=0)``) and validates them itself.
+_MAX_LENGTH_RE = re.compile(r"(?:^|_)max_length(?:_|$)")
+_MIN_LENGTH_RE = re.compile(r"(?:^|_)min_length(?:_|$)")
+_PERCENT_RE = re.compile(r"(?:^|_)(?:pct|percent|percentage)(?:_|$)")
 _NONNEG_INT_NAMES = frozenset({"scale", "decimal_scale"})
 _RANGE_MIN_NAMES = ("min_limit", "min_value", "min")
 _RANGE_MAX_NAMES = ("max_limit", "max_value", "max")
@@ -97,13 +96,7 @@ def must_bind_parameter(param: RuleParameter, *, bind_all: bool = False) -> bool
     lowered = param.name.lower()
     if lowered in _MUST_BIND_NAMES:
         return True
-    if (
-        _looks_like_length_param(param.name)
-        or _looks_like_scale_param(param.name)
-        or _looks_like_rate_param(param.name)
-    ):
-        return True
-    return False
+    return _looks_like_length_param(param.name) or _looks_like_scale_param(param.name)
 
 
 def mapping_group_key(group: ColumnMappingGroup) -> str:
@@ -193,17 +186,20 @@ def overlay_parameters(
     return overlaid
 
 
+def _looks_like_max_length_param(name: str) -> bool:
+    return _MAX_LENGTH_RE.search(name.lower()) is not None
+
+
 def _looks_like_length_param(name: str) -> bool:
-    lowered = name.lower()
-    return lowered in _POSITIVE_INT_NAMES or "max_length" in lowered or "min_length" in lowered
+    return _looks_like_max_length_param(name) or _MIN_LENGTH_RE.search(name.lower()) is not None
 
 
 def _looks_like_scale_param(name: str) -> bool:
     return name.lower() in _NONNEG_INT_NAMES or name.lower().endswith("_scale")
 
 
-def _looks_like_rate_param(name: str) -> bool:
-    return "rate" in name.lower()
+def _looks_like_percent_param(name: str) -> bool:
+    return _PERCENT_RE.search(name.lower()) is not None
 
 
 def _as_number(name: str, value: object) -> float:
@@ -267,13 +263,14 @@ def coerce_parameter_value(param: RuleParameter, raw: object) -> RuleParamValue:
 
     if param.type in ("number", "integer", "decimal"):
         if _looks_like_length_param(param.name):
-            return _as_int(param.name, raw, minimum=1)
+            # A maximum length of 0 matches nothing, but a minimum length of 0 is valid.
+            return _as_int(param.name, raw, minimum=1 if _looks_like_max_length_param(param.name) else 0)
         if _looks_like_scale_param(param.name):
             return _as_int(param.name, raw, minimum=0)
         if param.type == "integer":
             return _as_int(param.name, raw, minimum=None)
         number = _as_number(param.name, raw)
-        if _looks_like_rate_param(param.name) and not 0 <= number <= 100:
+        if _looks_like_percent_param(param.name) and not 0 <= number <= 100:
             raise InvalidParameterValueError(f"{param.name} must be between 0 and 100.")
         return int(number) if number == int(number) else number
 
@@ -351,14 +348,21 @@ def validate_applied_parameter_values(
     *,
     bind_all: bool = False,
     overridable: set[str] | None = None,
+    slots: list[RuleSlot] | None = None,
 ) -> dict[str, dict[str, object]]:
-    """Validate every mapped group's apply-time parameters. Empty mapping is allowed."""
+    """Validate every mapped group's apply-time parameters. Empty mapping is allowed.
+
+    An empty group is a rule *staged* for mapping later and is skipped, unless
+    the rule has no column slots at all (*slots* given and empty): its single
+    ``{}`` group is the real application and its values must be validated and kept.
+    """
     stored = stored or {}
     if not parameters:
         return {}
+    slotless = slots is not None and not slots
     validated: dict[str, dict[str, object]] = {}
     for group in column_mapping:
-        if not group:
+        if not group and not slotless:
             continue
         key = mapping_group_key(group)
         group_values = validate_group_parameter_values(
@@ -398,7 +402,10 @@ def validate_parameter_declarations(parameters: list[RuleParameter], slots: list
 
 
 def _escape_sql_string(text: str) -> str:
-    return escape_sql_string(text)
+    # Apply-time values are user-supplied and never pass through ``validate_fqn``, so
+    # backslashes must be doubled too: a trailing ``\\`` would otherwise consume the
+    # closing quote of the literal and let the value break out of it.
+    return escape_sql_string_strict(text)
 
 
 def _sql_number(param: RuleParameter, value: object) -> str:
@@ -406,11 +413,14 @@ def _sql_number(param: RuleParameter, value: object) -> str:
     return str(int(number)) if number == int(number) else repr(number)
 
 
-def sql_literal(param: RuleParameter, value: object, *, quoted: bool) -> str:
+def sql_literal(param: RuleParameter, value: object, *, quoted: bool, whole_literal: bool = False) -> str:
     """Render *value* for a ``{{token}}`` in SQL text.
 
-    *quoted* means the author already wrapped the token in single quotes
-    (``'{{name}}'``), so only the escaped content is returned.
+    *quoted* means the token sits inside a single-quoted literal the author
+    wrote (``'{{name}}'``, ``'^{{name}}$'``), so only the escaped content is
+    returned. *whole_literal* means the token is the entire literal; a list
+    value is then rendered as separately quoted items so ``IN ('{{vals}}')``
+    becomes ``IN ('a', 'b')`` rather than the single string ``'a, b'``.
     """
     if param.type == "boolean" or isinstance(value, bool):
         flag = value if isinstance(value, bool) else str(value).strip().lower() == "true"
@@ -419,7 +429,9 @@ def sql_literal(param: RuleParameter, value: object, *, quoted: bool) -> str:
         return _sql_number(param, value)
     if isinstance(value, list):
         items = [_escape_sql_string(str(item)) for item in value]
-        return ", ".join(items) if quoted else ", ".join(f"'{item}'" for item in items)
+        if not quoted:
+            return ", ".join(f"'{item}'" for item in items)
+        return "', '".join(items) if whole_literal else ", ".join(items)
     text = _escape_sql_string(str(value))
     if quoted:
         return text
@@ -428,21 +440,90 @@ def sql_literal(param: RuleParameter, value: object, *, quoted: bool) -> str:
     return f"'{text}'"
 
 
-def substitute_sql_parameters(text: str, parameters: list[RuleParameter]) -> str:
-    """Replace bound ``{{param}}`` tokens in SQL text with literals formatted by parameter type."""
-    for param in parameters:
-        if is_unbound_parameter_value(param.value):
+_SQL_TOKEN_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+
+
+def _skip_sql_region(text: str, start: int, delimiter: str) -> int:
+    """Return the index just past the quoted region opening at *start* (doubled / backslash escapes honoured)."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and delimiter != "`":
+            i += 2
             continue
-        token_re = re.compile(r"(')?\{\{\s*" + re.escape(param.name) + r"\s*\}\}(')?")
+        if ch == delimiter:
+            if text[i + 1 : i + 2] == delimiter:
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
 
-        def render(match: re.Match[str], param: RuleParameter = param) -> str:
-            before, after = match.group(1) or "", match.group(2) or ""
-            if before and after:
-                return f"'{sql_literal(param, param.value, quoted=True)}'"
-            return before + sql_literal(param, param.value, quoted=False) + after
 
-        text = token_re.sub(render, text)
-    return text
+def substitute_sql_parameters(text: str, parameters: list[RuleParameter]) -> str:
+    """Replace bound ``{{param}}`` tokens in SQL text with literals formatted by parameter type.
+
+    The text is scanned (not regex-replaced) so each token is rendered for the
+    context it sits in: bare tokens become full literals, tokens inside a
+    single-quoted literal are escaped for that literal (also when embedded in a
+    longer string such as ``'^{{prefix}}.*'``). Tokens inside comments are left
+    untouched, and a token inside a double-quoted string or backticked identifier
+    is rejected because it cannot be escaped safely there.
+    """
+    bound = {param.name: param for param in parameters if not is_unbound_parameter_value(param.value)}
+    if not bound:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if text.startswith("--", i):
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            out.append(text[i:end])
+            i = end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            out.append(text[i:end])
+            i = end
+            continue
+        if ch in ("'", '"', "`"):
+            end = _skip_sql_region(text, i, ch)
+            region = text[i:end]
+            out.append(_substitute_in_region(region, ch, bound) if _SQL_TOKEN_RE.search(region) else region)
+            i = end
+            continue
+        match = _SQL_TOKEN_RE.match(text, i)
+        if match and match.group(1) in bound:
+            param = bound[match.group(1)]
+            out.append(sql_literal(param, param.value, quoted=False))
+            i = match.end()
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _substitute_in_region(region: str, delimiter: str, bound: dict[str, RuleParameter]) -> str:
+    """Render tokens inside one quoted region (*region* includes its delimiters)."""
+
+    def render(match: re.Match[str]) -> str:
+        param = bound.get(match.group(1))
+        if param is None:
+            return match.group(0)
+        if delimiter != "'":
+            raise InvalidParameterValueError(
+                f"{param.name} cannot be used inside a double-quoted string or backticked identifier; "
+                "use a single-quoted literal or a bare token instead."
+            )
+        whole = match.start() == 1 and match.end() == len(region) - 1 and region.endswith("'")
+        return sql_literal(param, param.value, quoted=True, whole_literal=whole)
+
+    return _SQL_TOKEN_RE.sub(render, region)
 
 
 def leftover_placeholders(value: object, *, ignore: frozenset[str] = _RESERVED_PLACEHOLDERS) -> list[str]:
@@ -482,7 +563,7 @@ def assert_no_placeholders(value: object) -> None:
         )
 
 
-def substitute_param_placeholders(value: object, values: dict[str, object]) -> object:
+def substitute_param_placeholders(value: object, values: Mapping[str, object]) -> object:
     """Replace ``{{param}}`` tokens inside strings using *values* (JSON-scalar)."""
     if isinstance(value, list):
         return [substitute_param_placeholders(item, values) for item in value]
