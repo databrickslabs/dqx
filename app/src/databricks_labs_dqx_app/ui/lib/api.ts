@@ -333,6 +333,11 @@ export interface AnomalyConfig {
  */
 export type AppliedRuleOutColumnPassThresholds = {[key: string]: number};
 
+/**
+ * Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.
+ */
+export type AppliedRuleOutParameterValues = {[key: string]: { [key: string]: unknown }};
+
 export type AppliedRuleOutColumnMappingItem = {[key: string]: string};
 
 export type AppliedRuleOutUserMetadata = { [key: string]: unknown };
@@ -352,6 +357,8 @@ export interface AppliedRuleOut {
   pass_threshold?: number | null;
   /** Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata. */
   column_pass_thresholds?: AppliedRuleOutColumnPassThresholds;
+  /** Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON. */
+  parameter_values?: AppliedRuleOutParameterValues;
   column_mapping?: AppliedRuleOutColumnMappingItem[];
   user_metadata?: AppliedRuleOutUserMetadata;
   mapping_hash?: string | null;
@@ -458,6 +465,11 @@ export interface BatchImportRegistryRulesFailure {
 }
 
 /**
+ * Existing active rules the importer chose to reuse (see ``previewBatchImportRegistryRules``), keyed by input index so two imported checks that share a similar_key can still pick different candidates (e.g. ``case: lower`` vs ``case: upper``).
+ */
+export type BatchImportRegistryRulesInReuseRuleIds = {[key: string]: string};
+
+/**
  * Authoring type: dqx_native | lowcode | sql
  */
 export type CreateRegistryRuleInMode = typeof CreateRegistryRuleInMode[keyof typeof CreateRegistryRuleInMode];
@@ -477,6 +489,9 @@ export type RuleParameterType = typeof RuleParameterType[keyof typeof RuleParame
 
 export const RuleParameterType = {
   number: 'number',
+  integer: 'integer',
+  decimal: 'decimal',
+  date: 'date',
   string: 'string',
   list: 'list',
   boolean: 'boolean',
@@ -520,7 +535,7 @@ export interface RuleDefinition {
   parameters?: RuleParameter[];
   /** Optional custom failure message (a Spark SQL expression string), mirroring DQRule.message_expr. Threaded through create/update and frozen into each dq_rule_versions snapshot as part of the definition. Materialized as a top-level 'message_expr' key on the rendered dq_resolved_rules check when set; omitted entirely when None or empty. */
   error_message?: string | null;
-  /** Optional rule-level row filter (a SQL WHERE predicate), mirroring DQRule.filter. Supports {{slot}} placeholders substituted at materialize time. Validated for SQL safety on create/update. Threaded through create/update and frozen into each dq_rule_versions snapshot as part of the definition. Materialized as a top-level 'filter' key on the rendered dq_resolved_rules check when set; omitted entirely when None or empty. */
+  /** Default row filter (a SQL WHERE predicate) for tables this rule is applied to. Applied rules may override it with ``row_filter``; an empty applied filter inherits this default. Supports {{slot}} placeholders substituted at materialize time. Validated for SQL safety on create/update. Part of the rule fingerprint — two rules that differ only by filter are different checks. */
   filter?: string | null;
 }
 
@@ -593,6 +608,8 @@ export interface BatchImportRegistryRulesIn {
   source?: string;
   /** When true, rules whose slots are named after concrete columns (data contracts) are created as generic rules: slots renamed to 'column'/'column_N', a generic name, and no column-specific description. See ``slot_renames`` on each result. */
   generalize_slots?: boolean;
+  /** Existing active rules the importer chose to reuse (see ``previewBatchImportRegistryRules``), keyed by input index so two imported checks that share a similar_key can still pick different candidates (e.g. ``case: lower`` vs ``case: upper``). */
+  reuse_rule_ids?: BatchImportRegistryRulesInReuseRuleIds;
 }
 
 export type RegistryRuleOutMode = typeof RegistryRuleOutMode[keyof typeof RegistryRuleOutMode];
@@ -706,12 +723,24 @@ export interface CreateRegistryRuleOut {
  */
 export interface BatchImportRegistryRulesOut {
   created?: CreateRegistryRuleOut[];
-  /** Rules matched to an existing active rule by fingerprint (skip_duplicates) — not created. */
+  /** Rules matched to an existing active rule by fingerprint (skip_duplicates) or chosen via ``reuse_rule_ids`` — not created. */
   reused?: CreateRegistryRuleOut[];
   saved?: number;
   submitted?: number;
   submit_failed?: number;
   failed?: BatchImportRegistryRulesFailure[];
+}
+
+/**
+ * Existing rules an imported rule would duplicate or nearly duplicate.
+ */
+export interface BatchImportRuleMatch {
+  /** Index of the input rule */
+  index: number;
+  /** Identical active rule the batch import reuses automatically */
+  exact?: RegistryRuleOut | null;
+  /** Active rules running the same check with different parameters, best candidate first */
+  similar?: RegistryRuleOut[];
 }
 
 /**
@@ -785,6 +814,11 @@ export interface BatchRecordPendingApplicationsFailure {
 export type RecordPendingApplicationInColumnMappingItem = {[key: string]: string};
 
 /**
+ * Custom tags from the import, carried to the applied rule on approval. Registry rules keep only reserved metadata keys; these belong on the application.
+ */
+export type RecordPendingApplicationInTags = {[key: string]: string};
+
+/**
  * One staged (binding, rule, mapping) application awaiting the rule's approval.
  */
 export interface RecordPendingApplicationIn {
@@ -798,6 +832,8 @@ export interface RecordPendingApplicationIn {
   row_filter?: string | null;
   /** Per-rule minimum % of rows that must pass, carried to the application on approval. */
   pass_threshold?: number | null;
+  /** Custom tags from the import, carried to the applied rule on approval. Registry rules keep only reserved metadata keys; these belong on the application. */
+  tags?: RecordPendingApplicationInTags;
 }
 
 /**
@@ -1636,6 +1672,11 @@ export type DesiredAppliedRuleInTags = { [key: string]: unknown };
 export type DesiredAppliedRuleInColumnPassThresholds = {[key: string]: number} | null;
 
 /**
+ * Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.
+ */
+export type DesiredAppliedRuleInParameterValues = {[key: string]: { [key: string]: unknown }} | null;
+
+/**
  * One entry in the full desired set of applications for ``saveAppliedRules``.
  */
 export interface DesiredAppliedRuleIn {
@@ -1655,6 +1696,8 @@ export interface DesiredAppliedRuleIn {
   tags?: DesiredAppliedRuleInTags;
   /** Per-column minimum-pass-rate overrides ({column: pct 0-100}); merged into user_metadata. */
   column_pass_thresholds?: DesiredAppliedRuleInColumnPassThresholds;
+  /** Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON. */
+  parameter_values?: DesiredAppliedRuleInParameterValues;
 }
 
 /**
@@ -2241,6 +2284,11 @@ export interface HomeStatsOut {
  */
 export type ImplementedRuleOutColumnPassThresholds = {[key: string]: number};
 
+/**
+ * Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.
+ */
+export type ImplementedRuleOutParameterValues = {[key: string]: { [key: string]: unknown }};
+
 export type ImplementedRuleOutColumnMappingItem = {[key: string]: string};
 
 export type ImplementedRuleOutUserMetadata = { [key: string]: unknown };
@@ -2260,6 +2308,8 @@ export interface ImplementedRuleOut {
   pass_threshold?: number | null;
   /** Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata. */
   column_pass_thresholds?: ImplementedRuleOutColumnPassThresholds;
+  /** Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON. */
+  parameter_values?: ImplementedRuleOutParameterValues;
   column_mapping?: ImplementedRuleOutColumnMappingItem[];
   user_metadata?: ImplementedRuleOutUserMetadata;
   mapping_hash?: string | null;
@@ -2317,6 +2367,16 @@ export type LabelDefinitionValueCriticality = {[key: string]: string} | null;
  * built-in defaults. Pruned to keys present in ``values`` on save, like the
  * other per-value maps.
  *
+ * ``required`` marks a tag every rule must carry: the rule editor adds it to
+ * new rules, authors cannot remove it, and a rule missing it (or carrying it
+ * with an empty value) cannot be submitted for approval. Always ``False`` on
+ * the reserved ``dimension``/``severity`` keys — those already have their own
+ * dedicated, submit-gated fields on the rule form.
+ *
+ * ``default_value`` optionally names one of ``values`` that new rules start
+ * with. A tag with a default but no ``required`` flag is pre-filled yet still
+ * removable. Pruned to ``None`` on save when it is not in ``values``.
+ *
  * ``is_builtin`` flags a reserved, pre-seeded key (e.g. the Rules Registry
  * ``dimension``/``severity`` tags) — such keys cannot be deleted or renamed
  * via :func:`save_label_definitions`, though their values, colors, and
@@ -2332,6 +2392,8 @@ export interface LabelDefinition {
   value_colors?: LabelDefinitionValueColors;
   value_descriptions?: LabelDefinitionValueDescriptions;
   value_criticality?: LabelDefinitionValueCriticality;
+  required?: boolean;
+  default_value?: string | null;
   is_builtin?: boolean;
 }
 
@@ -2763,6 +2825,24 @@ export interface PendingApplicationOut {
 export interface PermissionsDefaultInheritOut {
   /** When true, new grants default to inheriting down the hierarchy */
   enabled: boolean;
+}
+
+/**
+ * Imported rules to look up against the registry before a batch import.
+ */
+export interface PreviewBatchImportRegistryRulesIn {
+  /**
+     * @minItems 1
+     * @maxItems 500
+     */
+  rules: CreateRegistryRuleIn[];
+  /** Same meaning as on the batch import. */
+  generalize_slots?: boolean;
+}
+
+export interface PreviewBatchImportRegistryRulesOut {
+  /** Only inputs that have an identical or similar rule */
+  matches?: BatchImportRuleMatch[];
 }
 
 export interface PrewarmIn {
@@ -9525,8 +9605,10 @@ export function useGetLabelDefinitionsSuspense<TData = Awaited<ReturnType<typeof
  * state, not the client payload — a caller can't strip the flag off a
  * reserved key by omitting/flipping it in the request. ``dimension`` and
  * ``severity`` additionally always save with ``allow_custom_values=False``
- * regardless of what the client sends — their value set is fixed/admin-
- * curated, never author-extensible.
+ * and ``required=False`` regardless of what the client sends — their value
+ * set is fixed/admin-curated, never author-extensible, and they are
+ * submit-gated by their own form fields. ``default_value`` is dropped when it
+ * is not one of the definition's (cleaned) values.
  * @summary Save Label Definitions
  */
 export const saveLabelDefinitions = (
@@ -9604,8 +9686,10 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  * state, not the client payload — a caller can't strip the flag off a
  * reserved key by omitting/flipping it in the request. ``dimension`` and
  * ``severity`` additionally always save with ``allow_custom_values=False``
- * regardless of what the client sends — their value set is fixed/admin-
- * curated, never author-extensible.
+ * and ``required=False`` regardless of what the client sends — their value
+ * set is fixed/admin-curated, never author-extensible, and they are
+ * submit-gated by their own form fields. ``default_value`` is dropped when it
+ * is not one of the definition's (cleaned) values.
  * @summary Save Label Definitions
  */
 export const useSaveLabelDefinitions = <TError = AxiosError<HTTPValidationError>,
@@ -19399,6 +19483,94 @@ export function useGetRegistryRuleSnapshotSuspense<TData = Awaited<ReturnType<ty
 
 
 /**
+ * Report, per imported rule, the identical rule a batch import would reuse or similar existing rules.
+ *
+ * "Similar" rules run the same check on the same slots but with different
+ * parameters (e.g. ``trim_strings``); the importer decides whether to reuse
+ * one by passing it in ``reuse_rule_ids`` (input index -> rule id) on the batch import.
+ * @summary Preview Batch Import Registry Rules
+ */
+export const previewBatchImportRegistryRules = (
+    previewBatchImportRegistryRulesIn: PreviewBatchImportRegistryRulesIn, options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<PreviewBatchImportRegistryRulesOut>> => {
+
+
+    return axios.post(
+      `/api/v1/registry-rules/batch-import/preview`,
+      previewBatchImportRegistryRulesIn,options
+    );
+  }
+
+export const getPreviewBatchImportRegistryRulesUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/registry-rules/batch-import/preview`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getPreviewBatchImportRegistryRulesMutationKey = () => ['previewBatchImportRegistryRules'] as const;
+
+export const getPreviewBatchImportRegistryRulesMutationOptions = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewBatchImportRegistryRules>>, TError,PreviewBatchImportRegistryRulesMutationVariables, TContext>, axios?: AxiosRequestConfig}
+): UseMutationOptions<Awaited<ReturnType<typeof previewBatchImportRegistryRules>>, TError,PreviewBatchImportRegistryRulesMutationVariables, TContext> => {
+
+const mutationKey = getPreviewBatchImportRegistryRulesMutationKey();
+const {mutation: mutationOptions, axios: axiosOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, axios: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof previewBatchImportRegistryRules>>, PreviewBatchImportRegistryRulesMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  previewBatchImportRegistryRules(data,axiosOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PreviewBatchImportRegistryRulesMutationResult = NonNullable<Awaited<ReturnType<typeof previewBatchImportRegistryRules>>>
+    export type PreviewBatchImportRegistryRulesMutationBody = PreviewBatchImportRegistryRulesIn
+    export type PreviewBatchImportRegistryRulesMutationError = AxiosError<HTTPValidationError>
+    export type PreviewBatchImportRegistryRulesMutationVariables = {data: PreviewBatchImportRegistryRulesIn}
+
+    /**
+ * Report, per imported rule, the identical rule a batch import would reuse or similar existing rules.
+ *
+ * "Similar" rules run the same check on the same slots but with different
+ * parameters (e.g. ``trim_strings``); the importer decides whether to reuse
+ * one by passing it in ``reuse_rule_ids`` (input index -> rule id) on the batch import.
+ * @summary Preview Batch Import Registry Rules
+ */
+export const usePreviewBatchImportRegistryRules = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewBatchImportRegistryRules>>, TError,PreviewBatchImportRegistryRulesMutationVariables, TContext>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof previewBatchImportRegistryRules>>,
+        TError,
+        PreviewBatchImportRegistryRulesMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPreviewBatchImportRegistryRulesMutationOptions(options), queryClient);
+    }
+
+/**
  * Bulk-create registry drafts from imported checks in a single request.
  *
  * Avoids N sequential round-trips (each of which re-resolves Databricks
@@ -19414,6 +19586,13 @@ export function useGetRegistryRuleSnapshotSuspense<TData = Awaited<ReturnType<ty
  * Imported ``dimension``/``severity`` tags are folded onto the configured
  * label vocabulary first (an ODCS contract spells them lowercase), so they
  * match the values the rest of the app filters and colours by.
+ *
+ * When the workspace has a configured severity vocabulary, every imported
+ * rule must carry a ``severity`` tag that maps onto that vocabulary —
+ * missing or unknown values fail that row (Marketplace and direct API
+ * callers included). Custom tags beyond the reserved keys are dropped from
+ * the registry rule; callers that apply the rule should pass them as
+ * applied-rule ``tags``.
  * @summary Batch Import Registry Rules
  */
 export const batchImportRegistryRules = (
@@ -19493,6 +19672,13 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  * Imported ``dimension``/``severity`` tags are folded onto the configured
  * label vocabulary first (an ODCS contract spells them lowercase), so they
  * match the values the rest of the app filters and colours by.
+ *
+ * When the workspace has a configured severity vocabulary, every imported
+ * rule must carry a ``severity`` tag that maps onto that vocabulary —
+ * missing or unknown values fail that row (Marketplace and direct API
+ * callers included). Custom tags beyond the reserved keys are dropped from
+ * the registry rule; callers that apply the rule should pass them as
+ * applied-rule ``tags``.
  * @summary Batch Import Registry Rules
  */
 export const useBatchImportRegistryRules = <TError = AxiosError<HTTPValidationError>,
