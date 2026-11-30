@@ -105,7 +105,7 @@ if [ -n "${DQX_MCP_COVERAGE_DIR:-}" ]; then
   echo "built $(basename "${DQX_WHEEL}")"
   # Fail loudly on drift: the bundle names this file in a job dependency list, and a missing wheel
   # surfaces as an opaque pip error inside the job rather than a deploy failure.
-  EXPECTED_DQX_WHEEL="$(databricks bundle validate -t "${BUNDLE_TARGET}" "${PROFILE_ARG[@]+${PROFILE_ARG[@]}}" -o json 2>/dev/null \
+  EXPECTED_DQX_WHEEL="$(databricks bundle validate -t "${BUNDLE_TARGET}" ${PROFILE_ARG[@]+"${PROFILE_ARG[@]}"} -o json 2>/dev/null \
     | python3 -c 'import sys,json; print(json.load(sys.stdin)["variables"]["dqx_wheel_filename"]["value"])' 2>/dev/null || echo "")"
   if [ -n "${EXPECTED_DQX_WHEEL}" ] && [ "$(basename "${DQX_WHEEL}")" != "${EXPECTED_DQX_WHEEL}" ]; then
     echo "ERROR: built $(basename "${DQX_WHEEL}") but the bundle expects ${EXPECTED_DQX_WHEEL}." >&2
