@@ -92,6 +92,14 @@ export type BreakdownRow = {
    *  frozen threshold. Surfaced only in the breach icon's tooltip, so it costs
    *  no row height until someone asks why the ⚠ is there. */
   pass_threshold?: number | null;
+  /** Tree mode (see the *tree* prop): the row's nesting level, 0 at the root. */
+  depth?: number;
+  /** Tree mode: a heading row (no numbers, not a filter); clicking it expands or collapses. */
+  heading?: boolean;
+  /** Tree mode: the row's expand/collapse control, shown before its label. */
+  toggle?: { expanded: boolean; onToggle: () => void; label: string };
+  /** Renders the row greyed, as *mutedLabels* does; wins over it. */
+  muted?: boolean;
 };
 
 export type SortKey =
@@ -129,6 +137,52 @@ export function compareRows(a: BreakdownRow, b: BreakdownRow, key: SortKey, dir:
   return dir === "asc" ? c : -c;
 }
 
+/** Tree mode's label cell: indent by depth, the expand/collapse control, then the label. */
+function TreeLabel({
+  row,
+  colorMap,
+  breachEnabled,
+}: {
+  row: BreakdownRow;
+  colorMap?: Record<string, string>;
+  breachEnabled: boolean;
+}) {
+  const depth = row.depth ?? 0;
+  return (
+    <span className="flex min-w-0 items-center gap-1.5" style={{ paddingLeft: `${depth * 16}px` }}>
+      {row.toggle ? (
+        <button
+          type="button"
+          aria-expanded={row.toggle.expanded}
+          aria-label={row.toggle.label}
+          onClick={(e) => {
+            e.stopPropagation();
+            row.toggle?.onToggle();
+          }}
+          className="shrink-0 rounded text-muted-foreground hover:text-foreground"
+        >
+          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${row.toggle.expanded ? "" : "-rotate-90"}`} />
+        </button>
+      ) : (
+        <span className="inline-block w-3.5 shrink-0" aria-hidden />
+      )}
+      {row.label != null && colorMap?.[row.label] && (
+        <span className="inline-block h-2.5 w-2.5 rounded-full shrink-0" style={{ backgroundColor: colorMap[row.label] }} />
+      )}
+      {row.heading ? (
+        <span className="truncate text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+          {row.label}
+        </span>
+      ) : (
+        <TruncatedText text={row.label ?? "—"} className="min-w-0 font-mono" />
+      )}
+      {!row.heading && breachEnabled && row.breached && (
+        <BreachIcon criticality={row.breach_criticality} threshold={row.pass_threshold} />
+      )}
+    </span>
+  );
+}
+
 /**
  * Presentational breakdown table: one row per group, showing pass rate,
  * failed count, distinct rules and total checks. Headers cycle a tri-state
@@ -155,6 +209,7 @@ export function DimensionBreakdown({
   rowLink,
   renderLabel,
   breachEnabled = true,
+  tree = false,
 }: {
   title: string;
   rows: Array<BreakdownRow>;
@@ -210,6 +265,9 @@ export function DimensionBreakdown({
   /** When false, breach warning icons are hidden (pass-threshold feature is
    *  disabled globally). Defaults to true (fail-open). */
   breachEnabled?: boolean;
+  /** Rows are a flattened tree (each row's *depth*, *heading* and *toggle*), in
+   *  the caller's order: the headers don't sort and the table doesn't page. */
+  tree?: boolean;
 }) {
   const { t } = useTranslation();
   const [sort, setSort] = useState<SortState>(null);
@@ -232,14 +290,14 @@ export function DimensionBreakdown({
 
   // The user's explicit click wins; otherwise fall back to the caller's
   // defaultSort; otherwise incoming (API) order.
-  const effectiveSort = sort ?? defaultSort ?? null;
+  const effectiveSort = tree ? null : (sort ?? defaultSort ?? null);
   const sortedRows = effectiveSort
     ? [...displayRows].sort((a, b) => compareRows(a, b, effectiveSort.key, effectiveSort.dir))
     : displayRows;
 
   // Slice the current page out of the full sorted set; the clamp keeps the
   // page in range when a refetch/search shrinks the rows.
-  const { pageRows, safePage, totalPages } = paginateRows(sortedRows, page, pageSize);
+  const { pageRows, safePage, totalPages } = paginateRows(sortedRows, page, tree ? undefined : pageSize);
 
   const selectedSet = new Set(selected ?? []);
 
@@ -256,6 +314,9 @@ export function DimensionBreakdown({
     <th
       className={`${align === "left" ? "text-left truncate max-w-0" : "text-right whitespace-nowrap"} px-3 py-2 uppercase tracking-wide text-[10px] text-muted-foreground`}
     >
+      {tree ? (
+        <span className={align === "left" ? "truncate" : "whitespace-nowrap"}>{text}</span>
+      ) : (
       <button
         type="button"
         onClick={() => cycle(key)}
@@ -266,6 +327,7 @@ export function DimensionBreakdown({
         </span>
         {sortIcon(key)}
       </button>
+      )}
     </th>
   );
 
@@ -339,7 +401,7 @@ export function DimensionBreakdown({
                 // A muted row ("All" mode: a base row excluded by the active
                 // facet filter): render it dimmed + thinner so it reads as
                 // out-of-scope, not a live result.
-                const isMuted = r.label != null && mutedSet.has(r.label);
+                const isMuted = r.muted ?? (r.label != null && mutedSet.has(r.label));
                 const tests = combineTestCounts({
                   failedTests: r.failed_tests,
                   totalTests: r.total_tests,
@@ -350,20 +412,24 @@ export function DimensionBreakdown({
                   <tr
                     key={i}
                     className={`border-b last:border-b-0${
-                      onSelect ? " cursor-pointer hover:bg-muted/40" : ""
+                      onSelect || r.heading ? " cursor-pointer hover:bg-muted/40" : ""
                     }${isSelected ? " bg-muted/60" : ""}${
                       isMuted ? " text-muted-foreground opacity-60 font-light" : ""
                     }`}
-                    {...(onSelect
-                      ? {
-                          role: "button",
-                          "aria-pressed": isSelected,
-                          onClick: () => facetValue != null && onSelect(facetValue),
-                        }
-                      : {})}
+                    {...(r.heading
+                      ? { onClick: r.toggle?.onToggle }
+                      : onSelect
+                        ? {
+                            role: "button",
+                            "aria-pressed": isSelected,
+                            onClick: () => facetValue != null && onSelect(facetValue),
+                          }
+                        : {})}
                   >
                     <td className="px-3 py-2 max-w-0">
-                      {r.label == null ? (
+                      {tree ? (
+                        <TreeLabel row={r} colorMap={colorMap} breachEnabled={breachEnabled} />
+                      ) : r.label == null ? (
                         <span className="text-muted-foreground">—</span>
                       ) : (
                         <div className="min-w-0">
@@ -388,6 +454,10 @@ export function DimensionBreakdown({
                         </div>
                       )}
                     </td>
+                    {r.heading ? (
+                      <td colSpan={4} />
+                    ) : (
+                    <>
                     <td className="px-3 py-2 text-right tabular-nums">
                       {countMode === "checks"
                         ? (r.check_count == null ? "—" : r.check_count)
@@ -404,6 +474,8 @@ export function DimensionBreakdown({
                         ? "—"
                         : `${(r.pass_rate * 100).toFixed(1)}%`}
                     </td>
+                    </>
+                    )}
                   </tr>
                 );
               })}

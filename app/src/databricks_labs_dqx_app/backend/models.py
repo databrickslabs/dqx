@@ -2349,7 +2349,8 @@ class GroupRowOut(BaseModel):
     renames; None for legacy/untagged name-keyed groups and on every
     other axis). *tag_key* is filled on the by_tag axis only — the tag key
     the group belongs to; *label* is then the tag value (None = the checks
-    without that key).
+    without that key), except on the key's total row (*tag_any_value* True,
+    *label* None), which holds every check carrying the key.
 
     *pass_threshold* is the frozen per-run pass threshold (%) in effect for
     the group — the value stamped on the NEWEST run pooled into the group
@@ -2362,6 +2363,7 @@ class GroupRowOut(BaseModel):
     binding_id: str | None = None
     rule_id: str | None = None
     tag_key: str | None = None
+    tag_any_value: bool | None = None
     pass_rate: float | None = None
     failed_tests: int | None = Field(default=None, description="Failed row-level tests")
     rule_count: int | None = None

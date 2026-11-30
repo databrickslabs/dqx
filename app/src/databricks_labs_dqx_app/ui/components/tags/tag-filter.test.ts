@@ -62,9 +62,9 @@ describe("tagsMatchSelection", () => {
     expect(tagsMatchSelection(finance, sel([["rule:domain", [null, "finance"]]]))).toBe(true);
   });
 
-  test("different tag ids are ANDed, also across sources", () => {
-    expect(tagsMatchSelection(finance, sel([["rule:domain", ["finance"]], ["table:tier", ["gold"]]]))).toBe(true);
-    expect(tagsMatchSelection(finance, sel([["rule:domain", ["finance"]], ["table:tier", ["bronze"]]]))).toBe(false);
+  test("an item matching any pick matches, also across sources", () => {
+    expect(tagsMatchSelection(finance, sel([["rule:domain", ["customer"]], ["table:tier", ["gold"]]]))).toBe(true);
+    expect(tagsMatchSelection(finance, sel([["rule:domain", ["customer"]], ["table:tier", ["bronze"]]]))).toBe(false);
   });
 
   test("a multi-valued item matches when any of its values is selected", () => {

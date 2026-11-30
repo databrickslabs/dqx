@@ -6,9 +6,9 @@
 // multi-select. Clicking a key row opens its values; ticking its checkbox
 // selects any value of it. A row with nothing below it (a value, or a
 // key-only tag) toggles on click. Keys are grouped under a heading per source
-// (rule, column, table, schema, catalog), and the trigger names the source of
-// the pick, so it is always clear where a tag comes from. Selection
-// semantics live in ./tag-filter.ts.
+// (Rules, Columns, Tables, Schemas, Catalogs), and the trigger names the
+// source of the pick ("Table tag · layer: gold"), so it is always clear where
+// a tag comes from. Selection semantics live in ./tag-filter.ts.
 
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -44,6 +44,7 @@ import {
   type TagOption,
   type TagSelection,
   type TagSource,
+  type TagSourceNames,
 } from "./tag-filter";
 
 /** Display names per source ("Table tag"), for triggers, chips and chart labels. */
@@ -58,6 +59,18 @@ export function useTagLabels(): TagLabels {
       schema: t("tagFilter.sourceNameSchema"),
       catalog: t("tagFilter.sourceNameCatalog"),
     },
+  };
+}
+
+/** Short source names ("Table"), for labels that already say they are tags. */
+export function useShortTagSourceNames(): TagSourceNames {
+  const { t } = useTranslation();
+  return {
+    rule: t("tagFilter.sourceShortRule"),
+    column: t("tagFilter.sourceShortColumn"),
+    table: t("tagFilter.sourceShortTable"),
+    schema: t("tagFilter.sourceShortSchema"),
+    catalog: t("tagFilter.sourceShortCatalog"),
   };
 }
 
@@ -199,7 +212,7 @@ export function TagFilter({ options, selected, onChange, className }: TagFilterP
                   className={cn("text-xs", checked && "bg-primary/10")}
                 >
                   <Checkbox checked={checked} className="shrink-0 pointer-events-none" />
-                  <span className={cn("min-w-0 flex-1 truncate", value === null ? "italic" : "font-mono")}>
+                  <span className="min-w-0 flex-1 truncate font-mono">
                     {valueLabel(value)}
                   </span>
                 </CommandItem>

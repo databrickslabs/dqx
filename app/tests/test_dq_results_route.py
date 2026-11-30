@@ -53,6 +53,7 @@ from databricks_labs_dqx_app.backend.services.entitlement_service import Entitle
 from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
 from databricks_labs_dqx_app.backend.services.scheduler_wake import SchedulerWakeMarker
 from databricks_labs_dqx_app.backend.services.run_sets import RunSetService
+from databricks_labs_dqx_app.backend.tag_ids import CurrentTableTags
 from databricks_labs_dqx_app.backend.services.monitored_table_service import (
     MonitoredTableDetail,
     MonitoredTableService,
@@ -173,8 +174,8 @@ USER_EMAIL = "viewer@example.com"
 
 
 @pytest.fixture
-def uc_tags() -> dict[str, dict[str, str]]:
-    """Unity Catalog tags by table FQN, as the Global Results dependency returns them; none by default."""
+def uc_tags() -> dict[str, CurrentTableTags]:
+    """Current Unity Catalog tags by table FQN, as the Results dependency returns them; none by default."""
     return {}
 
 
@@ -457,7 +458,8 @@ class TestTableResults:
         assert shaping
         assert all("evaluated_row_count" in stmt for stmt in shaping)
 
-    def test_table_results_ignore_unity_catalog_tag_picks_but_apply_rule_tags(self, client, sql_mock):
+    def test_table_results_match_any_tag_pick_including_the_tables_own_tags(self, client, sql_mock, uc_tags):
+        uc_tags[FQN] = CurrentTableTags(object_tags={"table:tier": "gold"})
         sql_dispatch(
             sql_mock,
             check_rows=[
@@ -466,18 +468,18 @@ class TestTableResults:
             ],
         )
         url = f"/api/v1/dq-results/table/{FQN}"
-        uc_only = client.get(url, params={"tag": ["table:tier=gold"]}).json()
-        assert {g["label"] for g in uc_only["by_rule"]} == {"fin", "plain"}
-        mixed = client.get(url, params={"tag": ["table:tier=gold", "rule:domain=finance"]}).json()
-        assert [g["label"] for g in mixed["by_rule"]] == ["fin"]
+        # The table carries the picked table tag, so every check matches.
+        on_table = client.get(url, params={"tag": ["table:tier=gold", "rule:domain=finance"]}).json()
+        assert {g["label"] for g in on_table["by_rule"]} == {"fin", "plain"}
+        # Otherwise only the checks matching another pick do.
+        elsewhere = client.get(url, params={"tag": ["table:tier=silver", "rule:domain=finance"]}).json()
+        assert [g["label"] for g in elsewhere["by_rule"]] == ["fin"]
 
-    def test_table_results_filter_by_the_column_tags_rules_map(self, client, sql_mock, registry_mock):
-        registry_mock.get_rules_many.return_value = {
-            "r-loc": MagicMock(user_metadata={"slot_tags": {"country": ["class.location"]}}),
-        }
+    def test_table_results_filter_by_the_tags_of_the_checked_columns(self, client, sql_mock, uc_tags):
+        uc_tags[FQN] = CurrentTableTags(column_tags={"country": {"column:class.location": ""}})
         sql_dispatch(
             sql_mock,
-            check_rows=[check_row("loc", rule_id="r-loc"), check_row("plain", rule_id="r-plain")],
+            check_rows=[check_row("loc", columns=["country"]), check_row("plain", columns=["id"])],
         )
         body = client.get(f"/api/v1/dq-results/table/{FQN}", params={"tag": ["column:class.location"]}).json()
         assert [g["label"] for g in body["by_rule"]] == ["loc"]
@@ -977,33 +979,48 @@ class TestGlobalResults:
     def test_global_returns_by_tag_rows_and_reads_the_tags_column(self, client, sql_mock):
         sql_dispatch(sql_mock, check_rows=[check_row("fin", errors=10, total=100, tags={"domain": "finance"})])
         body = client.get("/api/v1/dq-results/global").json()
-        assert {(g["tag_key"], g["label"]) for g in body["by_tag"]} == {("rule:domain", "finance")}
+        assert [(g["tag_key"], g["label"], g["tag_any_value"]) for g in body["by_tag"]] == [
+            ("rule:domain", None, True),
+            ("rule:domain", "finance", None),
+        ]
         stmt = sql_mock.query_dicts.call_args_list[0][0][0]
         assert "to_json(tags) AS tags_json" in stmt
 
-    def test_global_filters_and_groups_by_the_column_tags_rules_map(self, client, sql_mock, registry_mock):
-        registry_mock.get_rules_many.return_value = {
-            "r-loc": MagicMock(user_metadata={"slot_tags": {"country": ["class.location"]}}),
-        }
+    def test_global_filters_and_groups_by_the_tags_of_the_checked_columns(self, client, sql_mock, uc_tags):
+        uc_tags[FQN] = CurrentTableTags(
+            column_tags={"name": {"column:pii": "name"}, "phone": {"column:pii": "phone"}},
+        )
         sql_dispatch(
             sql_mock,
             check_rows=[
-                check_row("loc", errors=10, total=100, rule_id="r-loc"),
-                check_row("plain", errors=0, total=100, rule_id="r-plain"),
+                check_row("both", errors=10, total=100, columns=["name", "phone"]),
+                check_row("plain", errors=0, total=100, columns=["id"]),
             ],
         )
-        body = client.get("/api/v1/dq-results/global", params={"tag": ["column:class.location"]}).json()
-        assert [g["label"] for g in body["by_rule"]] == ["loc"]
-        assert ("column:class.location", "") in {(g["tag_key"], g["label"]) for g in body["by_tag"]}
+        body = client.get("/api/v1/dq-results/global", params={"tag": ["column:pii=phone"]}).json()
+        assert [g["label"] for g in body["by_rule"]] == ["both"]
+        # A check over two columns with different values counts under each value.
+        everything = client.get("/api/v1/dq-results/global").json()
+        assert {(g["label"], g["check_count"]) for g in everything["by_tag"] if not g["tag_any_value"]} == {
+            ("name", 1),
+            ("phone", 1),
+            (None, 1),
+        }
 
     def test_global_filters_and_groups_by_unity_catalog_tags(self, client, sql_mock, uc_tags):
         gold, plain = f"{FQN}_gold", f"{FQN}_plain"
-        uc_tags.update({gold: {"table:tier": "gold", "catalog:pii": ""}, plain: {}})
+        uc_tags.update(
+            {
+                gold: CurrentTableTags(object_tags={"table:tier": "gold", "catalog:pii": ""}),
+                plain: CurrentTableTags(),
+            }
+        )
         sql_dispatch(
             sql_mock,
             check_rows=[
-                check_row("g", errors=10, total=100, fqn=gold, tags={"domain": "finance"}),
-                check_row("p", errors=0, total=100, fqn=plain),
+                check_row("g", errors=10, total=100, fqn=gold),
+                check_row("p", errors=0, total=100, fqn=plain, tags={"domain": "finance"}),
+                check_row("q", errors=0, total=100, fqn=plain),
             ],
         )
         body = client.get("/api/v1/dq-results/global", params={"tag": ["table:tier=gold"]}).json()
@@ -1011,6 +1028,9 @@ class TestGlobalResults:
         # A key-only Unity Catalog tag is selected by an empty value.
         key_only = client.get("/api/v1/dq-results/global", params={"tag": ["catalog:pii="]}).json()
         assert [g["label"] for g in key_only["by_rule"]] == ["g"]
+        # Picks at different levels match a check meeting any of them.
+        either = client.get("/api/v1/dq-results/global", params={"tag": ["table:tier=gold", "rule:domain"]}).json()
+        assert {g["label"] for g in either["by_rule"]} == {"g", "p"}
         everything = client.get("/api/v1/dq-results/global").json()
         assert {(g["tag_key"], g["label"]) for g in everything["by_tag"]} >= {
             ("table:tier", "gold"),
@@ -1665,22 +1685,36 @@ class TestFailedRowsShapeAndFilters:
         assert "user_metadata.mapped_columns" in stmt
         assert "array('amount')" in stmt
 
-    def test_tag_filter_pushes_key_value_and_missing_predicates(self, client, sql_mock):
+    def test_tag_filter_pushes_rule_picks_as_one_or_group(self, client, sql_mock):
         client.get(FAILED_ROWS_URL, params={"tag": ["rule:domain=finance", "!rule:domain", "rule:pii"]})
         stmt = _quarantine_stmt(sql_mock)
-        assert "IS NOT NULL" in stmt
-        assert (
-            "element_at(from_json(to_json(variant_get(f, '$.user_metadata')), 'map<string,string>'), 'domain')" in stmt
-        )
-        assert "IN ('finance')" in stmt
-        assert "IS NULL" in stmt
-        assert "'pii'" in stmt
+        domain = "element_at(from_json(to_json(variant_get(f, '$.user_metadata')), 'map<string,string>'), 'domain')"
+        pii = "element_at(from_json(to_json(variant_get(f, '$.user_metadata')), 'map<string,string>'), 'pii')"
+        assert f"({domain} = 'finance' OR {domain} IS NULL OR {pii} IS NOT NULL)" in stmt
         assert "cast(errors as array<variant>)" in stmt
         assert "cast(warnings as array<variant>)" in stmt
 
-    def test_unity_catalog_tags_are_not_pushed_to_failed_rows(self, client, sql_mock):
-        client.get(FAILED_ROWS_URL, params={"tag": ["table:tier=gold"]})
+    def test_a_table_tag_the_table_carries_matches_every_failed_row(self, client, sql_mock, uc_tags):
+        uc_tags[FQN] = CurrentTableTags(object_tags={"table:tier": "gold"})
+        client.get(FAILED_ROWS_URL, params={"tag": ["table:tier=gold", "rule:domain=finance"]})
         assert "element_at(" not in _quarantine_stmt(sql_mock)
+
+    def test_a_table_tag_the_table_lacks_matches_no_failed_row_by_itself(self, client, sql_mock):
+        client.get(FAILED_ROWS_URL, params={"tag": ["table:tier=gold"]})
+        stmt = _quarantine_stmt(sql_mock)
+        assert "element_at(" not in stmt
+        assert "(false OR false)" in stmt
+
+    def test_column_tag_picks_push_the_tagged_columns(self, client, sql_mock, uc_tags):
+        uc_tags[FQN] = CurrentTableTags(
+            column_tags={"name": {"column:pii": "name"}, "phone": {"column:pii": "phone"}},
+        )
+        client.get(FAILED_ROWS_URL, params={"tag": ["column:pii=phone", "!column:pii"]})
+        stmt = _quarantine_stmt(sql_mock)
+        assert "arrays_overlap(coalesce(cast(variant_get(f, '$.columns') as array<string>)" in stmt
+        assert "array('phone'))" in stmt
+        assert "NOT arrays_overlap(" in stmt
+        assert "array('name', 'phone'))" in stmt
 
     def test_tag_key_and_value_are_sql_escaped(self, client, sql_mock):
         client.get(FAILED_ROWS_URL, params={"tag": ["rule:owner's=a'b"]})

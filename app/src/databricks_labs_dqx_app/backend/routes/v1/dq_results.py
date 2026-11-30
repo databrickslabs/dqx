@@ -26,7 +26,6 @@ Permission model (unchanged from Phase 1):
 """
 
 import logging
-from collections import defaultdict
 from collections.abc import Callable, Iterable
 from typing import Annotated, Literal
 
@@ -58,7 +57,6 @@ from databricks_labs_dqx_app.backend.metrics_utils import catalog_of, safe_float
 from databricks_labs_dqx_app.backend.registry_models import (
     AppliedRule,
     get_applied_column_pass_thresholds,
-    get_slot_tags,
     get_rule_pass_threshold,
     resolve_pass_threshold,
 )
@@ -86,7 +84,7 @@ from databricks_labs_dqx_app.backend.services.dq_results_service import (
     breach_criticality_by_run,
     compute_entity_results,
     parse_check_rows,
-    rule_column_tags,
+    tags_match_facet,
     with_current_tags,
 )
 from databricks_labs_dqx_app.backend.services.entitlement_service import EntitlementService
@@ -115,7 +113,14 @@ from databricks_labs_dqx_app.backend.sql_utils import (
     validate_fqn,
     validate_run_id,
 )
-from databricks_labs_dqx_app.backend.tag_ids import COLUMN_TAG_SOURCE, RULE_TAG_SOURCE, split_tag_id
+from databricks_labs_dqx_app.backend.tag_ids import (
+    COLUMN_TAG_SOURCE,
+    RULE_TAG_SOURCE,
+    UC_OBJECT_TAG_SOURCES,
+    CurrentTableTags,
+    split_tag_id,
+    tag_id,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -348,7 +353,64 @@ def _fetch_failed_records_by_run(
     return out
 
 
-def _facet_pushdown_predicate(facets: ResultFacets) -> str:
+def _tag_pushdown(col: str, facets: ResultFacets, table_tags: CurrentTableTags) -> str | None:
+    """SQL predicate for the tag facet over one failures column, or None when it does not narrow.
+
+    The picks are ORed (see :class:`ResultFacets`). A Unity Catalog catalog,
+    schema or table pick is about the table itself, so when the table meets one
+    every failing row matches and None is returned. Otherwise a failing row
+    matches when its check carries a picked rule tag (a plain user_metadata
+    key), or checks a column with a picked column tag; ``"false"`` when no pick
+    can match.
+    """
+    if not facets.tags and not facets.tags_any:
+        return None
+    picks: list[tuple[str, str, str | None, bool]] = [
+        (*parsed, value, False) for tag, value in facets.tags if (parsed := split_tag_id(tag)) is not None
+    ] + [(*parsed, None, True) for tag in facets.tags_any if (parsed := split_tag_id(tag)) is not None]
+    object_tags = {tag: (value,) for tag, value in table_tags.object_tags.items()}
+    object_picks = [(tag_id(source, key), value) for source, key, value, any_value in picks if not any_value]
+    object_any = tuple(tag_id(source, key) for source, key, _value, any_value in picks if any_value)
+    on_table = {(source, key) for source, key, _value, _any in picks if source in UC_OBJECT_TAG_SOURCES}
+    if on_table and tags_match_facet(
+        object_tags,
+        tuple((tag, value) for tag, value in object_picks if split_tag_id(tag) in on_table),
+        tuple(tag for tag in object_any if split_tag_id(tag) in on_table),
+    ):
+        return None
+    metadata = "from_json(to_json(variant_get(f, '$.user_metadata')), 'map<string,string>')"
+    columns = (
+        "coalesce(cast(variant_get(f, '$.columns') as array<string>), "
+        "cast(from_json(variant_get(f, '$.user_metadata.mapped_columns', 'string'), "
+        "'array<string>') as array<string>))"
+    )
+    conditions: list[str] = []
+    for source, key, value, any_value in picks:
+        if source == RULE_TAG_SOURCE:
+            actual = f"element_at({metadata}, '{escape_sql_string_strict(key)}')"
+            if any_value:
+                conditions.append(f"{actual} IS NOT NULL")
+            elif value is None:
+                conditions.append(f"{actual} IS NULL")
+            else:
+                conditions.append(f"{actual} = '{escape_sql_string_strict(value)}'")
+        elif source == COLUMN_TAG_SOURCE:
+            tag = tag_id(source, key)
+            tagged = sorted(column for column, tags in table_tags.column_tags.items() if tag in tags)
+            if value is None and not any_value:
+                conditions.append(
+                    f"NOT arrays_overlap({columns}, array({sql_string_in_list(tagged)}))" if tagged else "true"
+                )
+                continue
+            matching = [column for column in tagged if any_value or table_tags.column_tags[column][tag] == value]
+            if matching:
+                conditions.append(f"arrays_overlap({columns}, array({sql_string_in_list(matching)}))")
+    if not conditions:
+        return "false"
+    return f"exists(cast({col} as array<variant>), f -> ({' OR '.join(conditions)}))"
+
+
+def _facet_pushdown_predicate(facets: ResultFacets, table_tags: CurrentTableTags | None = None) -> str:
     """SQL predicate matching a quarantine row against the active facets.
 
     Mirrors :meth:`QuarantineSampleService.row_matches_filters` exactly, but
@@ -371,6 +433,9 @@ def _facet_pushdown_predicate(facets: ResultFacets) -> str:
     matched here — they carry no ``user_metadata`` and were an explicit
     non-goal for the pushdown. Every interpolated value is strict-escaped
     (``sql_string_in_list``) because facet values are user-supplied.
+
+    * The tag facet (see :func:`_tag_pushdown`) needs the table's current
+      Unity Catalog tags, *table_tags*.
 
     Returns ``"true"`` when no facet is active (caller does not use it then).
     """
@@ -402,29 +467,8 @@ def _facet_pushdown_predicate(facets: ResultFacets) -> str:
                 f"cast(from_json(variant_get(f, '$.user_metadata.mapped_columns', 'string'), "
                 f"'array<string>') as array<string>)), array({sql_string_in_list(facets.columns)})))"
             )
-        # Rule tags live on the failing rows' checks as plain user_metadata keys
-        # (the route drops Unity Catalog picks, see _rule_tag_param).
-        selected: dict[str, set[str | None]] = defaultdict(set)
-        any_value: set[str] = set()
-        for tag, value in facets.tags:
-            if (parsed := split_tag_id(tag)) is not None and parsed[0] == RULE_TAG_SOURCE:
-                selected[parsed[1]].add(value)
-        for tag in facets.tags_any:
-            if (parsed := split_tag_id(tag)) is not None and parsed[0] == RULE_TAG_SOURCE:
-                any_value.add(parsed[1])
-        for key in sorted(set(selected) | any_value):
-            metadata = "from_json(to_json(variant_get(f, '$.user_metadata')), 'map<string,string>')"
-            actual = f"element_at({metadata}, '{escape_sql_string_strict(key)}')"
-            values = selected.get(key, set())
-            matches = []
-            if key in any_value:
-                matches.append(f"{actual} IS NOT NULL")
-            present = sorted(value for value in values if value is not None)
-            if present:
-                matches.append(f"{actual} IN ({sql_string_in_list(present)})")
-            if None in values:
-                matches.append(f"{actual} IS NULL")
-            parts.append(f"exists(cast({col} as array<variant>), f -> ({' OR '.join(matches)}))")
+        if (tag_part := _tag_pushdown(col, facets, table_tags or CurrentTableTags())) is not None:
+            parts.append(tag_part)
         return parts
 
     err = _exists("errors")
@@ -485,35 +529,6 @@ def _parse_tag_facet(tag: list[str] | None) -> tuple[tuple[tuple[str, str | None
         else:
             any_value.append(tag_key)
     return tuple(pairs), tuple(any_value)
-
-
-def _check_tag_param(tag: list[str] | None, sources: frozenset[str]) -> list[str] | None:
-    """Keep only the picks of a single-table request's *tag* param whose source is in *sources*.
-
-    The caller has already scoped the request to a table inside the filtered
-    universe, so the Unity Catalog picks are met by the table itself and are
-    dropped rather than matching nothing.
-    """
-    if not tag:
-        return tag
-    return [
-        raw
-        for raw in tag
-        if (parsed := split_tag_id(raw.removeprefix("!").partition("=")[0])) is not None and parsed[0] in sources
-    ]
-
-
-# Tags a single table's checks carry: frozen rule tags, plus (table results)
-# the column tags their rules map. Failing rows can only be matched on rule tags.
-_TABLE_CHECK_TAG_SOURCES = frozenset({RULE_TAG_SOURCE, COLUMN_TAG_SOURCE})
-_FAILED_ROW_TAG_SOURCES = frozenset({RULE_TAG_SOURCE})
-
-
-def _has_column_tag_pick(tag: list[str] | None) -> bool:
-    return any(
-        (parsed := split_tag_id(raw.removeprefix("!").partition("=")[0])) is not None and parsed[0] == COLUMN_TAG_SOURCE
-        for raw in tag or ()
-    )
 
 
 ScoreBucket = Literal["75-100", "50-75", "25-50", "0-25", "none"]
@@ -643,23 +658,6 @@ def _registry_defaults(registry: RegistryService, rule_ids: set[str]) -> dict[st
         logger.warning("Failed to load registry rules for threshold resolution", exc_info=True)
         return {}
     return {rid: get_rule_pass_threshold(rule.user_metadata) for rid, rule in rules.items()}
-
-
-def _rule_column_tags(registry: RegistryService, rule_ids: set[str]) -> dict[str, dict[str, str]]:
-    """rule_id -> the column tags the rule currently maps (see rule_column_tags), best-effort.
-
-    A registry-lookup hiccup degrades to no column tags, never a 500 on the
-    results path. Rules without slot tags are omitted.
-    """
-    if not rule_ids:
-        return {}
-    try:
-        rules = registry.get_rules_many(rule_ids)
-    except Exception:
-        logger.warning("Failed to load registry rules for column tags", exc_info=True)
-        return {}
-    by_rule = {rid: rule_column_tags(get_slot_tags(rule.user_metadata)) for rid, rule in rules.items()}
-    return {rid: tags for rid, tags in by_rule.items() if tags}
 
 
 def _build_threshold_resolver(
@@ -1039,7 +1037,7 @@ def get_global_results(
     registry: Annotated[RegistryService, Depends(get_registry_service)],
     data_products: Annotated[DataProductService, Depends(get_data_product_service)],
     wake: Annotated[SchedulerWakeMarker, Depends(get_scheduler_wake_marker)],
-    uc_tags: Annotated[dict[str, dict[str, str]], Depends(get_monitored_table_uc_tags)],
+    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1069,8 +1067,8 @@ def get_global_results(
 
     *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
     tags frozen with each run, every check carries its table's CURRENT Unity
-    Catalog catalog, schema and table tags and the column tags its rule
-    currently maps, so those filter and group history by today's tags.
+    Catalog catalog, schema and table tags and the current tags of the columns
+    it checks, so those filter and group history by today's tags.
 
     *collection* (data-product ids), *owner* (owner_display_name -> owner ->
     created_by) and *score_bucket* (cached DQ score) narrow the TABLE
@@ -1099,8 +1097,7 @@ def get_global_results(
             for row in _fetch_check_rows(sql, app_conf, None, run_id, include_drafts, allowed_catalogs=user_catalogs)
             if visible(row.table_fqn)
         ]
-        column_tags = _rule_column_tags(registry, _rule_ids_of(rows))
-        rows = with_current_tags(rows, uc_tags, column_tags)
+        rows = with_current_tags(rows, uc_tags)
         accessible_fqns = sorted({row.table_fqn for row in rows})
         failed_records = _fetch_failed_records_by_run(sql, app_conf, accessible_fqns)
         run_set_by_run_id = _run_set_map(run_sets, [row.run_id for row in rows if row.run_id])
@@ -1116,9 +1113,7 @@ def get_global_results(
                 )
                 if visible(row.table_fqn)
             ]
-            missing = _rule_ids_of(asof_rows) - column_tags.keys()
-            column_tags = {**column_tags, **_rule_column_tags(registry, missing)}
-            asof_rows = with_current_tags(asof_rows, uc_tags, column_tags)
+            asof_rows = with_current_tags(asof_rows, uc_tags)
     except Exception as exc:
         logger.exception("Failed to compute global results")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -1175,6 +1170,7 @@ def get_rule_results(
     run_sets: Annotated[RunSetService, Depends(get_run_set_service)],
     app_settings: Annotated[AppSettingsService, Depends(get_app_settings_service)],
     registry: Annotated[RegistryService, Depends(get_registry_service)],
+    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1227,18 +1223,21 @@ def get_rule_results(
             table_fqns.append(fqn)
             binding_id_by_fqn[fqn] = binding_id
         all_rows = _fetch_check_rows(sql, app_conf, table_fqns, run_id, include_drafts)
-        rows: list[CheckResultRow] = [row for row in all_rows if row.rule_id == rule_id]
+        rows = with_current_tags([row for row in all_rows if row.rule_id == rule_id], uc_tags)
         run_set_by_run_id = _run_set_map(run_sets, [row.run_id for row in rows if row.run_id])
         # Rule scoping applies to the as-of expansion the same way: the
         # carried run stays each table's latest run (the expansion's
         # choice), and only its rows attributed to this rule count.
         asof_rows = None
         if _wants_trends(axes):
-            asof_rows = [
-                row
-                for row in _fetch_asof_check_rows(sql, app_conf, table_fqns, run_id, include_drafts)
-                if row.rule_id == rule_id
-            ]
+            asof_rows = with_current_tags(
+                [
+                    row
+                    for row in _fetch_asof_check_rows(sql, app_conf, table_fqns, run_id, include_drafts)
+                    if row.rule_id == rule_id
+                ],
+                uc_tags,
+            )
     except Exception as exc:
         logger.exception(f"Failed to compute results for rule {rule_id}")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -1355,6 +1354,7 @@ def get_product_results(
     apply_rules: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     app_settings: Annotated[AppSettingsService, Depends(get_app_settings_service)],
     registry: Annotated[RegistryService, Depends(get_registry_service)],
+    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1384,9 +1384,13 @@ def get_product_results(
     _validate_table_facet(table)
     try:
         fqns, binding_ids = _accessible_member_fqns(data_products, product_id, user_catalogs)
-        rows = _fetch_check_rows(sql, app_conf, fqns, run_id, include_drafts)
+        rows = with_current_tags(_fetch_check_rows(sql, app_conf, fqns, run_id, include_drafts), uc_tags)
         failed_records = _fetch_failed_records_by_run(sql, app_conf, fqns)
-        asof_rows = _fetch_asof_check_rows(sql, app_conf, fqns, run_id, include_drafts) if _wants_trends(axes) else None
+        asof_rows = (
+            with_current_tags(_fetch_asof_check_rows(sql, app_conf, fqns, run_id, include_drafts), uc_tags)
+            if _wants_trends(axes)
+            else None
+        )
         run_set_by_run_id = _run_set_map(run_sets, [row.run_id for row in rows if row.run_id])
         # Applied rules across every accessible member binding carry the
         # per-rule + per-column overrides for this scope's resolver.
@@ -1447,6 +1451,7 @@ def get_dq_results_failed_rows(
     app_conf: Annotated[AppConfig, Depends(get_conf)],
     email: Annotated[str, Depends(get_user_email)],
     entitlements: Annotated[EntitlementService, Depends(get_entitlement_service)],
+    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1504,7 +1509,8 @@ def get_dq_results_failed_rows(
     # Best-effort (never raises) and never affects this response.
     entitlements.record_entitlement(email, table_fqn)
 
-    facets = _facets(dimension, severity, rule, column, tag=_check_tag_param(tag, _FAILED_ROW_TAG_SOURCES))
+    table_tags = uc_tags.get(table_fqn, CurrentTableTags())
+    facets = _facets(dimension, severity, rule, column, tag=tag)
     active = facets.any_active()
 
     # (4) SP-side fetch of the precomputed failing rows, with created_at
@@ -1534,7 +1540,7 @@ def get_dq_results_failed_rows(
             f"ORDER BY run_time DESC LIMIT 1) "
         )
     # All facet values are strict-escaped inside the predicate builder.
-    facet_cond = f"AND ({_facet_pushdown_predicate(facets)}) " if active else ""
+    facet_cond = f"AND ({_facet_pushdown_predicate(facets, table_tags)}) " if active else ""
     # COUNT(*) OVER() (computed before LIMIT/OFFSET) is the true filtered
     # total; only needed when filtering — the unfiltered total is the cheaper
     # authoritative dq_metrics read below. A deterministic quarantine_id
@@ -1673,6 +1679,7 @@ def get_table_results(
     apply_rules: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     app_settings: Annotated[AppSettingsService, Depends(get_app_settings_service)],
     registry: Annotated[RegistryService, Depends(get_registry_service)],
+    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1724,11 +1731,9 @@ def get_table_results(
         if app_settings.get_pass_threshold_enabled()
         else None
     )
-    if _has_column_tag_pick(tag):
-        rows = with_current_tags(rows, {}, _rule_column_tags(registry, _rule_ids_of(rows)))
     result = compute_entity_results(
-        rows,
-        _facets(dimension, severity, rule, column, tag=_check_tag_param(tag, _TABLE_CHECK_TAG_SOURCES)),
+        with_current_tags(rows, uc_tags),
+        _facets(dimension, severity, rule, column, tag=tag),
         axes=axes,
         table_axis="tables",
         failed_records_by_run=failed_records,

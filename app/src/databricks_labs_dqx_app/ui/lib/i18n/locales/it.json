@@ -1529,24 +1529,29 @@
     "allTags": "Tutti i tag",
     "searchTags": "Cerca tag…",
     "noTags": "Nessun tag trovato",
-    "untagged": "Senza tag",
-    "noValue": "Nessun valore",
+    "untagged": "<senza tag>",
+    "noValue": "<nessun valore>",
     "selectedCount_one": "{{count}} tag",
     "selectedCount_other": "{{count}} tag",
     "keyValuesCount_one": "{{key}}: {{count}} valore",
     "keyValuesCount_other": "{{key}}: {{count}} valori",
     "showValues": "Mostra i valori di {{key}}",
-    "sourceCatalog": "Tag del catalogo",
-    "sourceSchema": "Tag dello schema",
-    "sourceTable": "Tag della tabella",
-    "sourceRule": "Tag della regola",
+    "sourceCatalog": "Cataloghi",
+    "sourceSchema": "Schemi",
+    "sourceTable": "Tabelle",
+    "sourceRule": "Regole",
     "clear": "Cancella",
-    "sourceColumn": "Tag della colonna",
+    "sourceColumn": "Colonne",
     "sourceNameRule": "Tag della regola",
     "sourceNameColumn": "Tag della colonna",
     "sourceNameTable": "Tag della tabella",
     "sourceNameSchema": "Tag dello schema",
-    "sourceNameCatalog": "Tag del catalogo"
+    "sourceNameCatalog": "Tag del catalogo",
+    "sourceShortRule": "Regola",
+    "sourceShortColumn": "Colonna",
+    "sourceShortTable": "Tabella",
+    "sourceShortSchema": "Schema",
+    "sourceShortCatalog": "Catalogo"
   },
   "roleManagement": {
     "title": "Autorizzazioni",
@@ -2079,7 +2084,8 @@
     "filterDimensions": "Dimensioni",
     "filterSeverities": "Gravità",
     "filterOwners": "Proprietari",
-    "filterLabels": "Etichette"
+    "filterLabels": "Etichette",
+    "colTags": "Tag"
   },
   "monitoredTables": {
     "breadcrumb": "Tabelle",
@@ -2568,7 +2574,8 @@
     "groupBySchema": "Schema",
     "groupUnknown": "Sconosciuto",
     "filterSearch": "Ricerca",
-    "filterTags": "Tag"
+    "filterTags": "Tag",
+    "colTags": "Tag"
   },
   "dataProducts": {
     "title": "Raccolte",
@@ -3085,7 +3092,10 @@
     "byTagTitle": "Per tag",
     "editViewElements": "Elementi",
     "tagHeader": "Tag",
-    "scoreByTagPickTags": "Scegli i tag nel filtro Tag, o fai clic sulle righe di Per tag, per visualizzarli."
+    "scoreByTagPickTags": "Scegli i tag nel filtro Tag, o fai clic sulle righe di Per tag, per visualizzarli.",
+    "tagTreeExpand": "Mostra i tag di {{name}}",
+    "tagTreeCollapse": "Nascondi i tag di {{name}}",
+    "scoreByTagTitleFor": "Punteggio per tag: {{tag}}"
   },
   "genie": {
     "iconTitle": "Databricks Genie",

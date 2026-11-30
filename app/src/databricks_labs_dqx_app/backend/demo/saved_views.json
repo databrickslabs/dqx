@@ -18,6 +18,7 @@
             "version",
             "lastRun",
             "owner",
+            "tags",
             "dimension",
             "severity",
             "status"
@@ -26,7 +27,8 @@
             "appliedRules": false,
             "description": true,
             "checksCount": false,
-            "version": false
+            "version": false,
+            "tags": true
           }
         },
         "filters": {
@@ -128,6 +130,7 @@
             "createdBy",
             "mode",
             "level",
+            "tags",
             "actions"
           ],
           "visibility": {
@@ -135,7 +138,8 @@
             "severity": true,
             "createdBy": false,
             "source": false,
-            "mode": false
+            "mode": false,
+            "tags": true
           }
         },
         "filters": {

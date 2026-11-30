@@ -771,6 +771,7 @@ function MonitoredTablesPage() {
           sortDir={sortDir}
           onHeaderClick={handleHeaderClick}
           labelDefinitions={labelDefinitions}
+          tagsByBinding={tagsByBinding}
           onRowClick={(summary) =>
             navigate({ to: "/monitored-tables/$bindingId", params: { bindingId: summary.table.binding_id } })
           }

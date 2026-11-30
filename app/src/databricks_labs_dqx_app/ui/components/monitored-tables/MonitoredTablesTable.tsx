@@ -44,6 +44,10 @@ import {
 import type { SortColumnConfig, SortDirection, SortValue } from "@/components/data-table/sort";
 import type { MonitoredTableSummaryOut } from "@/lib/api";
 import { TableAppliedRulesPanel } from "./ImplementedRulesExplorer";
+import { useTagLabels } from "@/components/tags/TagFilter";
+import { splitTagId, TAG_SOURCES, tagTokenLabel, type ItemTags } from "@/components/tags/tag-filter";
+
+const NO_TAGS: ReadonlyMap<string, ItemTags> = new Map();
 
 /** Effective owner for display/filter/sort — the owner's resolved display
  *  name wins, then the raw owner identity, then the creator. */
@@ -67,8 +71,8 @@ export type MonitoredTablesSortKey =
   | "severity"
   | "status";
 
-/** Every column key: the sortable ones plus the "All rules" row expander. */
-export type MonitoredTablesColumnKey = MonitoredTablesSortKey | "appliedRules";
+/** Every column key: the sortable ones, the "All rules" row expander and the tags. */
+export type MonitoredTablesColumnKey = MonitoredTablesSortKey | "appliedRules" | "tags";
 type ColumnKey = MonitoredTablesColumnKey;
 
 interface ColumnDef {
@@ -91,6 +95,8 @@ interface ColumnDef {
 
 interface MonitoredTablesRenderContext {
   labelDefinitions: LabelColorDefinition[];
+  /** The tags the tag filter matches each table on, by binding id. */
+  tagsByBinding: ReadonlyMap<string, ItemTags>;
   isExpanded: (bindingId: string) => boolean;
   onToggleExpanded: (bindingId: string) => void;
 }
@@ -218,6 +224,43 @@ function SeverityBadges({
         />
       ))}
     </span>
+  );
+}
+
+/**
+ * A table's tags as compact badges ("layer: gold"), rule tags first, then
+ * table, schema and catalog tags. Hovering shows each tag with its source
+ * ("Table tag · layer: gold").
+ */
+function TagsCell({ tags }: { tags: ItemTags | undefined }) {
+  const labels = useTagLabels();
+  const tokens = [...(tags ?? new Map<string, ReadonlySet<string>>())]
+    .flatMap(([id, values]) => [...values].map((value) => ({ id, value, parsed: splitTagId(id) })))
+    .filter((tag): tag is typeof tag & { parsed: NonNullable<typeof tag.parsed> } => tag.parsed !== null)
+    .sort(
+      (a, b) =>
+        TAG_SOURCES.indexOf(a.parsed.source) - TAG_SOURCES.indexOf(b.parsed.source) ||
+        a.parsed.key.localeCompare(b.parsed.key) ||
+        a.value.localeCompare(b.value),
+    );
+  if (tokens.length === 0) return <span className="text-muted-foreground">—</span>;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="flex items-center gap-1 overflow-hidden whitespace-nowrap">
+          {tokens.map(({ id, value, parsed }) => (
+            <Badge key={`${id}=${value}`} variant="outline" className="shrink-0 text-[10px] font-normal">
+              {value === "" ? parsed.key : `${parsed.key}: ${value}`}
+            </Badge>
+          ))}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-md text-left">
+        {tokens.map(({ id, value }) => (
+          <div key={`${id}=${value}`}>{tagTokenLabel(`${id}=${value}`, labels)}</div>
+        ))}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -391,6 +434,17 @@ const COLUMNS: Record<ColumnKey, ColumnDef> = {
       <SeverityBadges labels={r.severities ?? []} labelDefinitions={ctx.labelDefinitions} />
     ),
   },
+  tags: {
+    // The tags the tag filter matches on: the table's Unity Catalog catalog,
+    // schema and table tags and its applied rules' tags. Hidden by default.
+    labelKey: "monitoredTables.colTags",
+    toggleable: true,
+    defaultVisible: false,
+    defaultWidth: 240,
+    sortable: false,
+    renderHeader: (label) => label,
+    renderCell: (r, ctx) => <TagsCell tags={ctx.tagsByBinding.get(r.table.binding_id)} />,
+  },
   status: {
     labelKey: "monitoredTables.colStatus",
     toggleable: true,
@@ -422,6 +476,7 @@ const DEFAULT_ORDER: ColumnKey[] = [
   "version",
   "lastRun",
   "owner",
+  "tags",
   "dimension",
   "severity",
   "status",
@@ -528,6 +583,8 @@ export interface MonitoredTablesTableProps<F extends string = string> {
   selection?: MonitoredTablesTableSelection;
   /** Label-definition colors for dimension / severity badge cells. */
   labelDefinitions?: LabelColorDefinition[];
+  /** Each table's tags (by binding id), for the Tags column. */
+  tagsByBinding?: ReadonlyMap<string, ItemTags>;
   /** Column order/visibility/widths — the saved view's column layout (see `useSavedViews`). */
   columnLayout: SavedViewsColumnLayout<MonitoredTablesColumnKey>;
   /** Filters view of the Edit View menu. */
@@ -559,6 +616,7 @@ export function MonitoredTablesTable<F extends string = string>({
   emptyState,
   selection,
   labelDefinitions = [],
+  tagsByBinding = NO_TAGS,
   columnLayout,
   filterLayout,
   savedViews,
@@ -573,6 +631,7 @@ export function MonitoredTablesTable<F extends string = string>({
   const ctx = useMemo<MonitoredTablesRenderContext>(
     () => ({
       labelDefinitions,
+      tagsByBinding,
       isExpanded: (bindingId) => expandedBindingIds.has(bindingId),
       onToggleExpanded: (bindingId) =>
         setExpandedBindingIds((prev) => {
@@ -582,7 +641,7 @@ export function MonitoredTablesTable<F extends string = string>({
           return next;
         }),
     }),
-    [labelDefinitions, expandedBindingIds],
+    [labelDefinitions, tagsByBinding, expandedBindingIds],
   );
   const showSelection = !!selection;
   const selectableCount = selection?.selectableIds.size ?? 0;
@@ -597,7 +656,7 @@ export function MonitoredTablesTable<F extends string = string>({
   const showAppliedRules = visibleKeys.includes("appliedRules");
 
   function handleHeaderClick(key: ColumnKey) {
-    if (key === "appliedRules" || !COLUMNS[key].sortable) return;
+    if (key === "appliedRules" || key === "tags" || !COLUMNS[key].sortable) return;
     onHeaderClick(key);
   }
 

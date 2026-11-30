@@ -233,6 +233,27 @@ class ObjectTagSpec:
     column: str = ""
 
 
+@dataclass(frozen=True)
+class TagDefinitionSpec:
+    """An admin-managed label definition the demo rules' tags use.
+
+    The rule editor shows a definition as a dropdown (*values* non-empty), a
+    free-text box (*allow_custom_values*), or a true/false toggle (both empty
+    and off, stored as the string ``"true"`` or ``"false"``).
+
+    Args:
+        key: the label key, the same as the rule tag key.
+        description: one-line description shown in the label editor.
+        values: the catalog values rule authors pick from; empty for a boolean tag.
+        allow_custom_values: whether authors may type a value outside *values*.
+    """
+
+    key: str
+    description: str
+    values: tuple[str, ...] = ()
+    allow_custom_values: bool = False
+
+
 # --------------------------------------------------------------------------- #
 # Source tables (columns must match what datagen creates).
 # --------------------------------------------------------------------------- #
@@ -330,7 +351,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("number", "numeric"),),
         author_kind="human",
         polarity="pass",
-        tags={"domain": "finance"},
+        tags={"domain": "finance", "pii": "false"},
     ),
     RuleSpec(
         key="pct_range",
@@ -350,7 +371,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("pct", "numeric"),),
         author_kind="ai_assisted",
         polarity="pass",
-        tags={"domain": "finance"},
+        tags={"domain": "finance", "pii": "false"},
     ),
     RuleSpec(
         key="country_set",
@@ -370,7 +391,7 @@ RULES: tuple[RuleSpec, ...] = (
         ),
         author_kind="ai_generated",
         slot_tags={"country": ("class.location",)},
-        tags={"domain": "customer"},
+        tags={"domain": "customer", "pii": "false"},
     ),
     RuleSpec(
         key="tier_set",
@@ -383,7 +404,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("tier", "text", arg_key="column"),),
         parameters=(ParamSpec("allowed", "list", ["'Free'", "'Pro'", "'Enterprise'"]),),
         author_kind="ai_generated",
-        tags={"domain": "customer"},
+        tags={"domain": "customer", "pii": "false"},
     ),
     RuleSpec(
         key="status_set",
@@ -409,7 +430,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("status", "text"),),
         author_kind="ai_assisted",
         polarity="pass",
-        tags={"domain": "fulfillment"},
+        tags={"domain": "fulfillment", "pii": "false"},
     ),
     RuleSpec(
         key="method_set",
@@ -422,7 +443,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("method", "text", arg_key="column"),),
         parameters=(ParamSpec("allowed", "list", ["'card'", "'paypal'", "'transfer'"]),),
         author_kind="ai_generated",
-        tags={"domain": "finance"},
+        tags={"domain": "finance", "pii": "false"},
     ),
     RuleSpec(
         key="category_set",
@@ -448,7 +469,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("category", "text"),),
         author_kind="ai_assisted",
         polarity="pass",
-        tags={"domain": "fulfillment"},
+        tags={"domain": "fulfillment", "pii": "false"},
     ),
     RuleSpec(
         key="not_future",
@@ -513,7 +534,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("text", "text"),),
         author_kind="human",
         polarity="pass",
-        tags={"domain": "fulfillment"},
+        tags={"domain": "fulfillment", "pii": "false"},
     ),
     RuleSpec(
         key="end_after_start",
@@ -526,7 +547,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("start_ts", "temporal"), SlotSpec("end_ts", "temporal")),
         author_kind="ai_generated",
         polarity="pass",
-        tags={"domain": "fulfillment"},
+        tags={"domain": "fulfillment", "pii": "false"},
     ),
     RuleSpec(
         key="card_when_card",
@@ -554,7 +575,7 @@ RULES: tuple[RuleSpec, ...] = (
         slots=(SlotSpec("amount", "numeric"), SlotSpec("discount_pct", "numeric")),
         author_kind="ai_assisted",
         polarity="pass",
-        tags={"domain": "finance"},
+        tags={"domain": "finance", "pii": "false"},
     ),
     # ----------------------------------------------------------------------- #
     # Governed-tag SHOWCASE rules — carry a class.* slot tag but are NOT
@@ -577,7 +598,7 @@ RULES: tuple[RuleSpec, ...] = (
         parameters=(ParamSpec("regex", "regex", "^[A-Z]{2}$"),),
         author_kind="ai_generated",
         slot_tags={"country": ("class.location",)},
-        tags={"domain": "customer"},
+        tags={"domain": "customer", "pii": "false"},
     ),
     RuleSpec(
         key="card_not_null",
@@ -764,6 +785,35 @@ OBJECT_TAGS: tuple[ObjectTagSpec, ...] = (
     ObjectTagSpec(level="column", table="customers", column="first_name", key="personal_data", value="name"),
     ObjectTagSpec(level="column", table="customers", column="last_name", key="personal_data", value="name"),
     ObjectTagSpec(level="column", table="customers", column="phone", key="personal_data", value="phone"),
+    # Databricks' system certification tag: the three tables the business
+    # relies on are certified; shipments and products stay uncertified so the
+    # tag filters show both states.
+    ObjectTagSpec(level="table", table="customers", key="system.certification_status", value="certified"),
+    ObjectTagSpec(level="table", table="orders", key="system.certification_status", value="certified"),
+    ObjectTagSpec(level="table", table="payments", key="system.certification_status", value="certified"),
+    # The business domain of each table. Results' Score by tag chart shows one
+    # line per value of the table tag "domain" until other tags are picked.
+    ObjectTagSpec(level="table", table="customers", key="domain", value="sales"),
+    ObjectTagSpec(level="table", table="orders", key="domain", value="sales"),
+    ObjectTagSpec(level="table", table="payments", key="domain", value="finance"),
+    ObjectTagSpec(level="table", table="shipments", key="domain", value="supply_chain"),
+    ObjectTagSpec(level="table", table="products", key="domain", value="operations"),
+)
+
+# Label definitions for the demo rule tags (`domain`, `pii`). Seeded into the
+# admin-managed label catalog so the rule editor offers a dropdown for `domain`
+# and a true/false toggle for `pii`, instead of free text. Existing admin
+# definitions with the same key are left as they are.
+TAG_DEFINITIONS: tuple[TagDefinitionSpec, ...] = (
+    TagDefinitionSpec(
+        key="domain",
+        description="Business domain the rule belongs to.",
+        values=("customer", "finance", "fulfillment"),
+    ),
+    TagDefinitionSpec(
+        key="pii",
+        description="Whether the rule checks personal data.",
+    ),
 )
 
 

@@ -33,6 +33,7 @@ from .services.app_settings_service import AppSettingsService
 from .services.contract_rules_service import ContractRulesService
 from .services.database_reset_service import DatabaseResetService
 from .services.discovery import DiscoveryService
+from .tag_ids import CurrentTableTags
 from .services.reset_status import ResetStatusStore
 from .services.draft_run_gate_service import DraftRunGateService
 from .services.job_service import JobService
@@ -649,14 +650,14 @@ async def get_discovery_service(
 async def get_monitored_table_uc_tags(
     discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
     monitored_tables: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
-) -> dict[str, dict[str, str]]:
-    """Unity Catalog catalog, schema and table tags of every monitored table, keyed by table FQN.
+) -> dict[str, CurrentTableTags]:
+    """Unity Catalog catalog, schema, table and column tags of every monitored table, keyed by table FQN.
 
-    Each value maps a tag id (``catalog:<key>``, ``schema:<key>``, ``table:<key>``)
-    to its value. Read on-behalf-of the caller, so only objects they can see
-    have tags, and cached per user for a few minutes. Best-effort: a failure
-    yields an empty map, so the tag filters show no Unity Catalog tags rather
-    than breaking the page.
+    Tag ids are ``catalog:<key>``, ``schema:<key>``, ``table:<key>`` and
+    ``column:<key>`` (see :class:`.tag_ids.CurrentTableTags`). Read on-behalf-of the
+    caller, so only objects they can see have tags, and cached per user for a
+    few minutes. Best-effort: a failure yields an empty map, so the tag filters
+    show no Unity Catalog tags rather than breaking the page.
     """
     try:
         universe = await asyncio.to_thread(monitored_tables.list_table_universe)
@@ -1258,6 +1259,7 @@ async def get_demo_seed_service(
             obo_ws=sp_ws, sp_ws=sp_ws, job_id=str(_require_resolved_job_id()), warehouse_id=warehouse_id or ""
         ),
         saved_views=saved_views,
+        app_settings=app_settings,
         catalog=resources.volume.catalog,
         schema=resources.demo_schema,
     )

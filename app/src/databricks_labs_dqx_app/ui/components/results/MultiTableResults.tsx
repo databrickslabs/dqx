@@ -66,19 +66,16 @@ import {
   topFilterParams,
   viewValueChanges,
   ALL_RESULTS_ELEMENTS,
+  OVER_TIME_ELEMENTS,
   GLOBAL_RESULTS_FILTERS,
   type GlobalResultsFilterKey,
   type GlobalResultsFilterOptionValues,
   type ResultsElementKey,
 } from "@/components/results/global-results-view";
-import {
-  shownTagGroups,
-  shownTagTrend,
-  tagOptionsFromHistory,
-  tagSeriesSelected,
-  toggleTagSeries,
-} from "@/components/results/tag-results";
-import { TagFilter, useTagLabels } from "@/components/tags/TagFilter";
+import { narrowToTag, shownTagTrend, tagChartLabels, tagOptionsFromHistory } from "@/components/results/tag-results";
+import { TagBreakdown } from "@/components/results/TagBreakdown";
+import { PairGrid } from "@/components/results/PairGrid";
+import { TagFilter, useShortTagSourceNames, useTagLabels } from "@/components/tags/TagFilter";
 import { cn } from "@/lib/utils";
 import {
   selectionFromTokens,
@@ -454,25 +451,16 @@ export function baseFilterOptionValues(
   };
 }
 
-/** The elements of the Over time section (it hides when none of them shows). */
-const OVER_TIME_ELEMENTS: readonly ResultsElementKey[] = [
-  "scoreTrend",
-  "scoreByDimension",
-  "scoreBySeverity",
-  "scoreByTag",
-  "appliedCounts",
-  "failedCounts",
-];
-
-/** Two side-by-side elements; when one is hidden the other takes the full width. */
-function PairGrid({ items }: { items: React.ReactNode[] }) {
-  const shown = items.filter(Boolean);
-  if (shown.length === 0) return null;
-  return <div className={cn("grid gap-6", shown.length > 1 && "md:grid-cols-2")}>{shown}</div>;
-}
-
 /** Bubbles shown when the caller passes no layout (the shipped defaults). */
-const DEFAULT_TOP_FILTERS: readonly GlobalResultsFilterKey[] = ["catalog", "schema", "dqScore", "table", "rule", "outcome"];
+const DEFAULT_TOP_FILTERS: readonly GlobalResultsFilterKey[] = [
+  "catalog",
+  "schema",
+  "dqScore",
+  "table",
+  "rule",
+  "outcome",
+  "tag",
+];
 
 /** Static i18n keys per multi-select bubble (so the extractor sees them). */
 const TOP_FILTER_COPY: Record<
@@ -907,32 +895,20 @@ export function MultiTableResultsSection({
   // set is remapped the same way to stay matched.
   const tableFacet = buildFacet(results?.by_table, baseResults?.by_table);
 
-  // Tags: the top tag filter drives the Score by tag chart and the By tag
-  // box. With no tag picked they show every tag value; otherwise the picked
-  // values (a ticked key shows all of its values, "Untagged" the checks
-  // without the tag). Rows and series are keyed by their filter token, so
-  // clicking one toggles that tag value in the filter.
+  // Tags: the By tag box shows every tag in scope as a tree; the Score by tag
+  // chart shows the values picked in the top tag filter, or the default tag's
+  // values (see shownTagTrend). Clicking a row or series narrows the tag filter
+  // to it.
   const tagSelection = selectionFromTokens(filters.tag);
   const tagLabels = useTagLabels();
-  const tagFacetRows = buildFacet(
-    shownTagGroups(results?.by_tag, tagSelection),
-    shownTagGroups(baseResults?.by_tag, tagSelection),
+  const tagTrend = shownTagTrend(trends?.trend_by_tag, tagSelection, baseResults?.tag_options);
+  const tagChart = tagChartLabels(
+    [...new Set(tagTrend.map((p) => p.series ?? ""))],
+    tagLabels,
+    useShortTagSourceNames(),
   );
-  const tagFacet = {
-    mutedLabels: tagFacetRows.mutedLabels.map((token) => tagTokenLabel(token, tagLabels)),
-    rows: tagFacetRows.rows.map((r) => ({
-      ...r,
-      label: r.label === null ? null : tagTokenLabel(r.label, tagLabels),
-      value: r.label,
-    })),
-  };
-  const tagRowSelected = tagFacet.rows
-    .map((r) => r.value)
-    .filter((token): token is string => token !== null && tagSeriesSelected(tagSelection, token));
-  const tagTrend = shownTagTrend(trends?.trend_by_tag, tagSelection);
   const hasTags = Object.keys(baseResults?.tag_options ?? {}).length > 0;
-  const onTagToggle = (token: string) =>
-    onFacetFilterChange("tag", toggleTagSeries(tagSelection, baseResults?.tag_options, token));
+  const onTagNarrow = (token: string) => onFacetFilterChange("tag", narrowToTag(tagSelection, token));
 
   // Rule name → breach criticality for the failing-records cell hover's ⚠.
   // Keyed by the by_rule row label (what failures carry as rule_name); only
@@ -973,7 +949,8 @@ export function MultiTableResultsSection({
   ).flatMap((facet) =>
     filters[facet].map((value) => ({
       key: `${facet}:${value}`,
-      label: t(CHIP_LABEL_KEYS[facet], { value: chipDisplay(facet, value) }),
+      // A tag chip's label already says it is a tag ("Table tag · layer: gold").
+      label: facet === "tag" ? chipDisplay(facet, value) : t(CHIP_LABEL_KEYS[facet], { value: chipDisplay(facet, value) }),
     })),
   );
 
@@ -1316,17 +1293,21 @@ export function MultiTableResultsSection({
               ),
             ]}
           />
-          {/* Score by tag: one series per tag value the top tag filter shows
-              (every value when no tag is picked). Only when some check in
-              scope carries a tag. */}
+          {/* Score by tag: one series per tag value picked in the top tag
+              filter, or per value of the default tag (a domain tag) when none
+              is picked. Only when some check in scope carries a tag. */}
           {shows("scoreByTag") && hasTags && (
             <div data-testid="trend-by-tag">
               <ChartFrame>
                 <ScoreTrendChart
                   data={toTrendSeries(tagTrend)}
-                  title={t("resultsUi.scoreByTagTitle")}
-                  onSeriesClick={onTagToggle}
-                  seriesLabel={(token) => tagTokenLabel(token, tagLabels)}
+                  title={
+                    tagChart.heading
+                      ? t("resultsUi.scoreByTagTitleFor", { tag: tagChart.heading })
+                      : t("resultsUi.scoreByTagTitle")
+                  }
+                  onSeriesClick={onTagNarrow}
+                  seriesLabel={tagChart.seriesLabel}
                   legend
                   emptyText={t("resultsUi.scoreByTagPickTags")}
                 />
@@ -1419,14 +1400,12 @@ export function MultiTableResultsSection({
             )}
             {shows("byTag") && hasTags && (
               <div className="md:col-span-2" data-testid="breakdown-by-tag">
-                <DimensionBreakdown
-                  title={t("resultsUi.byTagTitle")}
-                  valueHeader={t("resultsUi.tagHeader")}
-                  rows={tagFacet.rows}
-                  mutedLabels={tagFacet.mutedLabels}
+                <TagBreakdown
+                  rows={results?.by_tag}
+                  baseRows={applicableOnly || !hasActiveFilter ? undefined : baseResults?.by_tag}
+                  selection={tagSelection}
+                  onSelect={onTagNarrow}
                   loading={breakdownRefetching}
-                  selected={tagRowSelected}
-                  onSelect={onTagToggle}
                   breachEnabled={thresholdEnabled}
                 />
               </div>

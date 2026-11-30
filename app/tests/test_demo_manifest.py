@@ -201,3 +201,65 @@ def test_active_mapping_honours_lifecycle_windows():
     start, end = m.RULE_LIFECYCLE[("shipments", "min_len")]
     assert "min_len" not in m.active_mapping(ship, start - 1)
     assert "min_len" in m.active_mapping(ship, start)
+
+
+def test_tag_definitions_cover_every_demo_rule_tag_key():
+    # Each tag a demo rule carries has an admin label definition, so the rule
+    # editor shows a dropdown or toggle for it instead of free text.
+    defined = {d.key: d for d in m.TAG_DEFINITIONS}
+    used = {key for r in m.RULES for key in r.tags}
+    assert used, "expected demo rules with tags"
+    assert used <= set(defined), f"tag keys without a label definition: {used - set(defined)}"
+
+
+def test_domain_definition_is_a_closed_dropdown_covering_every_demo_domain():
+    domain = next(d for d in m.TAG_DEFINITIONS if d.key == "domain")
+    assert domain.description.endswith(".")
+    assert set(domain.values) == {"customer", "finance", "fulfillment"}
+    assert domain.allow_custom_values is False
+    for r in m.RULES:
+        if "domain" in r.tags:
+            assert r.tags["domain"] in domain.values, f"{r.key}: domain {r.tags['domain']!r} not in dropdown"
+
+
+def test_pii_definition_is_a_boolean_toggle_matching_the_stored_value():
+    # A definition with no values and no custom values is the editor's
+    # true/false toggle, which writes the string "true" or "false".
+    pii = next(d for d in m.TAG_DEFINITIONS if d.key == "pii")
+    assert pii.values == ()
+    assert pii.allow_custom_values is False
+    # Both values occur, so a chart of pii has a line for each.
+    pii_values = {r.tags["pii"] for r in m.RULES if "pii" in r.tags}
+    assert pii_values == {"true", "false"}
+    # Every rule with a domain says whether it checks personal data.
+    assert all("pii" in r.tags for r in m.RULES if "domain" in r.tags)
+
+
+def test_tag_definition_keys_are_unique():
+    keys = [d.key for d in m.TAG_DEFINITIONS]
+    assert len(keys) == len(set(keys))
+
+
+def test_demo_tables_carry_the_certification_tag_and_a_domain():
+    system_tags = [tag for tag in m.OBJECT_TAGS if tag.key.startswith("system.")]
+    assert all(tag.level == "table" for tag in system_tags)
+    certified = {tag.table for tag in system_tags if tag.key == "system.certification_status"}
+    assert certified == {"customers", "orders", "payments"}
+    assert {tag.value for tag in system_tags if tag.key == "system.certification_status"} == {"certified"}
+
+    domains = {tag.table: tag.value for tag in m.OBJECT_TAGS if tag.level == "table" and tag.key == "domain"}
+    assert domains == {
+        "customers": "sales",
+        "orders": "sales",
+        "payments": "finance",
+        "shipments": "supply_chain",
+        "products": "operations",
+    }
+
+
+def test_plain_object_tags_are_kept_alongside_the_governed_system_tags():
+    plain = {(tag.level, tag.table, tag.column, tag.key) for tag in m.OBJECT_TAGS if not tag.key.startswith("system.")}
+    assert ("catalog", "", "", "environment") in plain
+    assert ("schema", "", "", "owner_team") in plain
+    assert ("table", "customers", "", "layer") in plain
+    assert ("column", "customers", "phone", "personal_data") in plain

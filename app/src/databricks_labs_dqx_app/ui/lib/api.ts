@@ -2088,6 +2088,8 @@ export type GroupRowOutRuleId = string | null;
 
 export type GroupRowOutTagKey = string | null;
 
+export type GroupRowOutTagAnyValue = boolean | null;
+
 export type GroupRowOutPassRate = number | null;
 
 /**
@@ -2133,7 +2135,8 @@ is keyed on, so the UI can facet-filter by rule IDENTITY across
 renames; None for legacy/untagged name-keyed groups and on every
 other axis). *tag_key* is filled on the by_tag axis only — the tag key
 the group belongs to; *label* is then the tag value (None = the checks
-without that key).
+without that key), except on the key's total row (*tag_any_value* True,
+*label* None), which holds every check carrying the key.
 
 *pass_threshold* is the frozen per-run pass threshold (%) in effect for
 the group — the value stamped on the NEWEST run pooled into the group
@@ -2146,6 +2149,7 @@ export interface GroupRowOut {
   binding_id?: GroupRowOutBindingId;
   rule_id?: GroupRowOutRuleId;
   tag_key?: GroupRowOutTagKey;
+  tag_any_value?: GroupRowOutTagAnyValue;
   pass_rate?: GroupRowOutPassRate;
   /** Failed row-level tests */
   failed_tests?: GroupRowOutFailedTests;
@@ -4628,6 +4632,9 @@ export const SavedViewPage = {
   collections: 'collections',
   schedules: 'schedules',
   global_results: 'global_results',
+  rule_results: 'rule_results',
+  table_results: 'table_results',
+  collection_results: 'collection_results',
 } as const;
 
 export type SavedViewPayloadColumns = SavedViewLayout | null;
@@ -25437,8 +25444,8 @@ catalog-gated, so an inaccessible value simply matches nothing).
 
 *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
 tags frozen with each run, every check carries its table's CURRENT Unity
-Catalog catalog, schema and table tags and the column tags its rule
-currently maps, so those filter and group history by today's tags.
+Catalog catalog, schema and table tags and the current tags of the columns
+it checks, so those filter and group history by today's tags.
 
 *collection* (data-product ids), *owner* (owner_display_name -> owner ->
 created_by) and *score_bucket* (cached DQ score) narrow the TABLE

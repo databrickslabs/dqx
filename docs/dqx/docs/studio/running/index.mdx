@@ -34,24 +34,31 @@ raw pass rate.
 
 The **Tags** filter on the Results, Tables, Collections and Rules pages lists
 the tags that apply there: rule tags, and the Unity Catalog tags of your
-catalogs, schemas and tables, grouped by where each tag comes from. Click a
-tag key to see its values, or tick its checkbox to match any of them. Values
-of one key match if any of them does; picks under different keys must all
-match. A picked filter names its source, such as **Table tag · layer: gold**. On Results, **Untagged** matches
-checks without the tag. Results also lists **column tags**: the Unity Catalog
-tags a rule ties to the columns it checks, not the columns' own tags.
+catalogs, schemas and tables, grouped under **Rules**, **Tables**, **Schemas**
+and **Catalogs**. Click a tag key to see its values, or tick its checkbox to
+match any of them. An item matches when it matches any pick. A picked filter
+names its source, such as **Table tag · layer: gold**. On the Rules and Tables pages,
+turn on the **Tags** column under **Edit View** to see each item's tags. On Results,
+`<untagged>` matches checks without the tag, and **Columns** lists the
+Unity Catalog tags of the columns each check runs on.
 
-On Results, the **By tag** breakdown shows every tag value, or only the values
-picked in the Tags filter. The **Score by tag** chart draws a line, with a
-legend, for each picked value. Click a row or line to add or remove it from
-the filter. Rule tags are saved with each run, so editing a rule's tags later
-does not change earlier scores. Unity Catalog and column tags are read as they
-are today, so past runs are grouped by the current tags. A check counts toward every tag it
-carries, so totals across tags overlap.
+On Results, the **By tag** breakdown nests every tag in scope: a heading per
+source, each tag key with its totals, and the key's values under it. Use the
+arrow next to a name to expand or collapse it. Click a key or value to narrow
+the Tags filter to it, and click it again to clear the filter. The **Score by
+tag** chart draws a line, with a legend, for each value picked in the Tags
+filter. With nothing picked, it shows one line per value of a `domain` tag,
+looking first at table tags, then schema, catalog and rule tags.
 
-The Tags filter and the tag charts are hidden by default. Use **Edit View** to
-show them, or to hide any chart or breakdown on the Results page, and save the
-layout as a view.
+Rule tags are saved with each run, so editing a rule's tags later does not
+change earlier scores. Unity Catalog tags, including column tags, are read as
+they are today, so past runs are grouped by the current tags. A check counts
+toward every tag it carries, so totals across tags overlap.
+
+Use **Edit View** to hide the Tags filter, the tag charts or any other chart or
+breakdown, and save the layout as a view.
+The Results page and the **Results** tab of each rule, table and collection
+each have their own views.
 
 ## Investigate and act on a failure {#investigate-and-act-on-a-failure}
 

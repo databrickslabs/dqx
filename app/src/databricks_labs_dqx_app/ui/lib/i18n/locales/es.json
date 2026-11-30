@@ -1529,24 +1529,29 @@
     "allTags": "Todas las etiquetas",
     "searchTags": "Buscar etiquetas…",
     "noTags": "No se encontraron etiquetas",
-    "untagged": "Sin etiqueta",
-    "noValue": "Sin valor",
+    "untagged": "<sin etiqueta>",
+    "noValue": "<sin valor>",
     "selectedCount_one": "{{count}} etiqueta",
     "selectedCount_other": "{{count}} etiquetas",
     "keyValuesCount_one": "{{key}}: {{count}} valor",
     "keyValuesCount_other": "{{key}}: {{count}} valores",
     "showValues": "Mostrar valores de {{key}}",
-    "sourceCatalog": "Etiquetas de catálogo",
-    "sourceSchema": "Etiquetas de esquema",
-    "sourceTable": "Etiquetas de tabla",
-    "sourceRule": "Etiquetas de regla",
+    "sourceCatalog": "Catálogos",
+    "sourceSchema": "Esquemas",
+    "sourceTable": "Tablas",
+    "sourceRule": "Reglas",
     "clear": "Limpiar",
-    "sourceColumn": "Etiquetas de columna",
+    "sourceColumn": "Columnas",
     "sourceNameRule": "Etiqueta de regla",
     "sourceNameColumn": "Etiqueta de columna",
     "sourceNameTable": "Etiqueta de tabla",
     "sourceNameSchema": "Etiqueta de esquema",
-    "sourceNameCatalog": "Etiqueta de catálogo"
+    "sourceNameCatalog": "Etiqueta de catálogo",
+    "sourceShortRule": "Regla",
+    "sourceShortColumn": "Columna",
+    "sourceShortTable": "Tabla",
+    "sourceShortSchema": "Esquema",
+    "sourceShortCatalog": "Catálogo"
   },
   "roleManagement": {
     "title": "Autorizaciones",
@@ -2079,7 +2084,8 @@
     "filterDimensions": "Dimensiones",
     "filterSeverities": "Severidades",
     "filterOwners": "Propietarios",
-    "filterLabels": "Etiquetas"
+    "filterLabels": "Etiquetas",
+    "colTags": "Etiquetas"
   },
   "monitoredTables": {
     "breadcrumb": "Tablas",
@@ -2568,7 +2574,8 @@
     "groupBySchema": "Esquema",
     "groupUnknown": "Desconocido",
     "filterSearch": "Búsqueda",
-    "filterTags": "Etiquetas"
+    "filterTags": "Etiquetas",
+    "colTags": "Etiquetas"
   },
   "dataProducts": {
     "title": "Colecciones",
@@ -3085,7 +3092,10 @@
     "byTagTitle": "Por etiqueta",
     "editViewElements": "Elementos",
     "tagHeader": "Etiqueta",
-    "scoreByTagPickTags": "Elija etiquetas en el filtro Etiqueta, o haga clic en filas de Por etiqueta, para graficarlas."
+    "scoreByTagPickTags": "Elija etiquetas en el filtro Etiqueta, o haga clic en filas de Por etiqueta, para graficarlas.",
+    "tagTreeExpand": "Mostrar etiquetas de {{name}}",
+    "tagTreeCollapse": "Ocultar etiquetas de {{name}}",
+    "scoreByTagTitleFor": "Puntuación por etiqueta: {{tag}}"
   },
   "genie": {
     "iconTitle": "Databricks Genie",

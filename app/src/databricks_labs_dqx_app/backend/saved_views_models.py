@@ -19,6 +19,9 @@ class SavedViewPage(str, Enum):
     COLLECTIONS = "collections"
     SCHEDULES = "schedules"
     GLOBAL_RESULTS = "global_results"
+    RULE_RESULTS = "rule_results"
+    TABLE_RESULTS = "table_results"
+    COLLECTION_RESULTS = "collection_results"
 
 
 class SavedViewScope(str, Enum):

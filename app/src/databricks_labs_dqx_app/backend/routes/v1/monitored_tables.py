@@ -44,6 +44,7 @@ from databricks_labs_dqx_app.backend.dependencies import (
     get_tag_suggestion_service,
     require_role,
 )
+from databricks_labs_dqx_app.backend.tag_ids import CurrentTableTags
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.draft_run_gate_service import (
     DraftRunGateService,
@@ -256,7 +257,7 @@ def _apply_snapshot_check_counts(
     dependencies=[require_role(*_ALL_ROLES)],
 )
 def list_monitored_table_uc_tags(
-    tags_by_table: Annotated[dict[str, dict[str, str]], Depends(get_monitored_table_uc_tags)],
+    tags_by_table: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
 ) -> MonitoredTableUcTagsOut:
     """Unity Catalog catalog, schema and table tags of every monitored table.
 
@@ -264,7 +265,7 @@ def list_monitored_table_uc_tags(
     caller, so tags on objects they cannot see are absent. Best-effort: a read
     failure returns no tags rather than an error.
     """
-    return MonitoredTableUcTagsOut(tags_by_table=tags_by_table)
+    return MonitoredTableUcTagsOut(tags_by_table={fqn: tags.object_tags for fqn, tags in tags_by_table.items()})
 
 
 @router.get(

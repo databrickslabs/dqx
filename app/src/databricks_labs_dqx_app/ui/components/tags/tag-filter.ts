@@ -2,15 +2,15 @@
 // Results pages.
 //
 // A tag id is `<source>:<key>` (mirrors backend/tag_ids.py). The source says
-// where the tag lives: a rule (Studio tags), a Unity Catalog catalog, schema
-// or table, or a column. A column's tags are the Unity Catalog tags its rule
-// ties to the column it checks, never the column's own Unity Catalog tags.
+// where the tag lives: a rule (Studio tags), or a Unity Catalog catalog,
+// schema, table or column. On Results a check's column tags are the Unity
+// Catalog tags of the columns it checks.
 //
 // A selection maps each tag id to the values picked under it. An empty set
 // means "any value of this tag" (what ticking the key does); `null` selects
-// the items WITHOUT the tag (Results' "Untagged"). Selections of the same tag
-// id are ORed and different tag ids are ANDed: domain = finance or customer,
-// and pii = true.
+// the items WITHOUT the tag (Results' "untagged"). An item matches when it
+// matches ANY pick, like the other multi-select filters: domain = finance, or
+// layer = gold.
 
 export type TagSource = "catalog" | "schema" | "table" | "column" | "rule";
 
@@ -54,18 +54,18 @@ export function itemTags(pairs: Iterable<readonly [string, string]>): ItemTags {
   return out;
 }
 
-/** True when *tags* satisfies every selected tag id (see the module comment). */
+/** True when nothing is selected or *tags* matches any pick (see the module comment). */
 export function tagsMatchSelection(tags: ItemTags, selection: TagSelection): boolean {
+  if (selection.size === 0) return true;
   for (const [id, wanted] of selection) {
     const have = tags.get(id);
     if (wanted.size === 0) {
-      if (!have) return false;
+      if (have) return true;
       continue;
     }
-    const ok = [...wanted].some((value) => (value === null ? !have : (have?.has(value) ?? false)));
-    if (!ok) return false;
+    if ([...wanted].some((value) => (value === null ? !have : (have?.has(value) ?? false)))) return true;
   }
-  return true;
+  return false;
 }
 
 // ── Token form ─────────────────────────────────────────────────────────────
@@ -155,7 +155,7 @@ export interface TagLabels {
 
 /**
  * Display form of a filter or series token: "Table tag · layer: gold",
- * "Rule tag · domain: Untagged", or "Column tag · class.location" for a
+ * "Rule tag · domain: <untagged>", or "Column tag · class.location" for a
  * whole-key ("any value") token or a key-only tag.
  */
 export function tagTokenLabel(token: string, labels: TagLabels): string {

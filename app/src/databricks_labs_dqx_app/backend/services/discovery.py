@@ -9,6 +9,7 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.catalog import CatalogInfo, SchemaInfo, TableInfo
 
 from ..cache import app_cache
+from ..tag_ids import CurrentTableTags
 
 if TYPE_CHECKING:
     from ..sql_executor import SqlExecutor
@@ -93,13 +94,14 @@ def read_column_tags(sql: "SqlExecutor", table_fqn: str) -> dict[str, list[str]]
     return tags
 
 
-def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, dict[str, str]]:
-    """Return ``table_fqn -> {tag id: value}`` for the catalog, schema and table tags of each table.
+def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, CurrentTableTags]:
+    """Return ``table_fqn -> CurrentTableTags``: the catalog, schema, table and column tags of each table.
 
-    Tag ids are ``catalog:<key>``, ``schema:<key>`` and ``table:<key>`` (see
-    :mod:`..tag_ids`); a key-only tag has the value ``""``. Reads
-    ``<catalog>.information_schema.{catalog,schema,table}_tags`` with one query
-    per catalog, so it only sees objects the executor's identity can see.
+    Tag ids are ``catalog:<key>``, ``schema:<key>``, ``table:<key>`` and
+    ``column:<key>`` (see :mod:`..tag_ids`); a key-only tag has the value ``""``.
+    Reads ``<catalog>.information_schema.{catalog,schema,table,column}_tags``
+    with one query per catalog, so it only sees objects the executor's identity
+    can see.
 
     Best-effort per catalog: invalid FQNs are skipped, and a catalog whose query
     is unsafe or fails contributes no tags, so a tag-read failure never aborts
@@ -109,7 +111,7 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, dic
     from databricks.labs.dqx.utils import is_sql_query_safe
 
     from ..sql_utils import escape_sql_string, quote_ident, sql_string_in_list, validate_fqn
-    from ..tag_ids import UC_TAG_SOURCES, tag_id
+    from ..tag_ids import COLUMN_TAG_SOURCE, UC_TAG_SOURCES, tag_id
 
     tables_by_catalog: dict[str, set[tuple[str, str]]] = {}
     for fqn in table_fqns:
@@ -120,20 +122,23 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, dic
         catalog, schema, table = fqn.split(".")
         tables_by_catalog.setdefault(catalog, set()).add((schema, table))
 
-    out: dict[str, dict[str, str]] = {
+    object_tags: dict[str, dict[str, str]] = {
         f"{catalog}.{schema}.{table}": {} for catalog, tables in tables_by_catalog.items() for schema, table in tables
     }
+    column_tags: dict[str, dict[str, dict[str, str]]] = {fqn: {} for fqn in object_tags}
     for catalog, tables in sorted(tables_by_catalog.items()):
         info = f"{quote_ident(catalog)}.information_schema"
         schemas = sql_string_in_list(sorted({schema for schema, _ in tables}))
         names = sql_string_in_list(sorted({table for _, table in tables}))
         query = (
-            "SELECT 'catalog', CAST(NULL AS STRING), CAST(NULL AS STRING), tag_name, tag_value "
+            "SELECT 'catalog', CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING), tag_name, tag_value "
             f"FROM {info}.catalog_tags WHERE catalog_name = '{escape_sql_string(catalog)}' "
-            "UNION ALL SELECT 'schema', schema_name, CAST(NULL AS STRING), tag_name, tag_value "
+            "UNION ALL SELECT 'schema', schema_name, CAST(NULL AS STRING), CAST(NULL AS STRING), tag_name, tag_value "
             f"FROM {info}.schema_tags WHERE schema_name IN ({schemas}) "
-            "UNION ALL SELECT 'table', schema_name, table_name, tag_name, tag_value "
-            f"FROM {info}.table_tags WHERE schema_name IN ({schemas}) AND table_name IN ({names})"
+            "UNION ALL SELECT 'table', schema_name, table_name, CAST(NULL AS STRING), tag_name, tag_value "
+            f"FROM {info}.table_tags WHERE schema_name IN ({schemas}) AND table_name IN ({names}) "
+            "UNION ALL SELECT 'column', schema_name, table_name, column_name, tag_name, tag_value "
+            f"FROM {info}.column_tags WHERE schema_name IN ({schemas}) AND table_name IN ({names})"
         )
         try:
             if not is_sql_query_safe(query):
@@ -144,16 +149,21 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, dic
             logger.warning("Failed to read Unity Catalog tags for one catalog", exc_info=True)
             continue
         for row in rows:
-            level, schema, table, key, value = (list(row) + [None] * 5)[:5]
+            level, schema, table, column, key, value = (list(row) + [None] * 6)[:6]
             if not isinstance(level, str) or level not in UC_TAG_SOURCES or not isinstance(key, str) or not key:
                 continue
             tag_value = value if isinstance(value, str) else ""
+            if level == COLUMN_TAG_SOURCE:
+                fqn = f"{catalog}.{schema}.{table}"
+                if (schema, table) in tables and isinstance(column, str) and column:
+                    column_tags[fqn].setdefault(column, {})[tag_id(level, key)] = tag_value
+                continue
             matching = [
                 (s, t) for s, t in tables if level == "catalog" or (s == schema and (level == "schema" or t == table))
             ]
             for s, t in matching:
-                out[f"{catalog}.{s}.{t}"][tag_id(level, key)] = tag_value
-    return out
+                object_tags[f"{catalog}.{s}.{t}"][tag_id(level, key)] = tag_value
+    return {fqn: CurrentTableTags(object_tags=tags, column_tags=column_tags[fqn]) for fqn, tags in object_tags.items()}
 
 
 class DiscoveryService:
@@ -346,8 +356,8 @@ class DiscoveryService:
 
         return [by_tag[tag] for tag in sorted(by_tag)]
 
-    def list_object_tags(self, table_fqns: tuple[str, ...]) -> dict[str, dict[str, str]]:
-        """Catalog, schema and table tags of *table_fqns* the caller can see (see :func:`read_object_tags`)."""
+    def list_object_tags(self, table_fqns: tuple[str, ...]) -> dict[str, CurrentTableTags]:
+        """Catalog, schema, table and column tags of *table_fqns* the caller can see (see :func:`read_object_tags`)."""
         if self._sql is None:
             logger.warning("Unity Catalog tag read skipped: no SQL executor available")
             return {}
@@ -380,7 +390,7 @@ class DiscoveryService:
         return await asyncio.to_thread(self.get_table_schema_ddl, table_fqn)
 
     @app_cache.cached("discovery:{_user}:object_tags:{table_fqns}", ttl=_TAGS_TTL)
-    async def list_object_tags_async(self, table_fqns: tuple[str, ...]) -> dict[str, dict[str, str]]:
+    async def list_object_tags_async(self, table_fqns: tuple[str, ...]) -> dict[str, CurrentTableTags]:
         return await asyncio.to_thread(self.list_object_tags, table_fqns)
 
     @app_cache.cached("discovery:{_user}:governed_tags", ttl=_TAGS_TTL)

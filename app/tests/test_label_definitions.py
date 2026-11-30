@@ -452,3 +452,104 @@ class TestSaveLabelDefinitionsReservedGuard:
         result = save_label_definitions(body, svc, "admin@example.com")
         sev = next(d for d in result.definitions if d.key == "severity")
         assert sev.value_criticality == {"Low": "warn", "High": "error"}
+
+
+# ---------------------------------------------------------------------------
+# add_label_definitions_if_absent — generic, non-destructive seeding
+# ---------------------------------------------------------------------------
+
+
+class TestAddLabelDefinitionsIfAbsent:
+    @pytest.fixture
+    def svc(self, sql_executor_mock):
+        from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+
+        return AppSettingsService(sql_executor_mock), sql_executor_mock
+
+    @staticmethod
+    def _saved_definitions(sql) -> dict[str, dict]:
+        kwargs = sql.upsert.call_args.kwargs
+        payload = (
+            kwargs["value_cols"]["setting_value"]
+            if "value_cols" in kwargs
+            else sql.upsert.call_args.args[2]["setting_value"]
+        )
+        return {d["key"]: d for d in json.loads(payload)}
+
+    @staticmethod
+    def _domain_definition() -> dict[str, object]:
+        return {
+            "key": "domain",
+            "description": "Business domain the rule belongs to.",
+            "values": ["customer", "finance", "fulfillment"],
+            "allow_custom_values": False,
+        }
+
+    @staticmethod
+    def _pii_definition() -> dict[str, object]:
+        return {
+            "key": "pii",
+            "description": "Whether the rule checks personal data.",
+            "values": [],
+            "allow_custom_values": False,
+        }
+
+    def test_adds_absent_definitions_and_returns_their_keys(self, svc):
+        s, sql = svc
+        sql.query.return_value = []
+
+        added = s.add_label_definitions_if_absent([self._domain_definition(), self._pii_definition()])
+
+        assert added == ["domain", "pii"]
+        saved = self._saved_definitions(sql)
+        assert saved["domain"]["values"] == ["customer", "finance", "fulfillment"]
+        assert saved["domain"]["allow_custom_values"] is False
+        assert saved["pii"]["values"] == []
+
+    def test_never_overwrites_an_existing_admin_definition(self, svc):
+        s, sql = svc
+        admin_domain = {"key": "domain", "values": ["Sales only"], "allow_custom_values": True, "is_builtin": False}
+        sql.query.return_value = [(json.dumps([admin_domain]),)]
+
+        added = s.add_label_definitions_if_absent([self._domain_definition(), self._pii_definition()])
+
+        assert added == ["pii"]
+        saved = self._saved_definitions(sql)
+        assert saved["domain"] == admin_domain
+        assert saved["pii"]["key"] == "pii"
+
+    def test_writes_nothing_when_every_key_is_present(self, svc):
+        s, sql = svc
+        existing = [self._domain_definition(), self._pii_definition()]
+        sql.query.return_value = [(json.dumps(existing),)]
+
+        assert s.add_label_definitions_if_absent(existing) == []
+        assert not sql.upsert.called
+
+    def test_idempotent_across_two_calls(self, svc):
+        s, sql = svc
+        sql.query.return_value = []
+        definitions = [self._domain_definition(), self._pii_definition()]
+        s.add_label_definitions_if_absent(definitions)
+        first_payload = self._saved_definitions(sql)
+        sql.query.return_value = [(json.dumps(list(first_payload.values())),)]
+        sql.upsert.reset_mock()
+
+        assert s.add_label_definitions_if_absent(definitions) == []
+        assert not sql.upsert.called
+
+    def test_adds_a_key_once_when_the_input_repeats_it(self, svc):
+        s, sql = svc
+        sql.query.return_value = []
+
+        added = s.add_label_definitions_if_absent([self._pii_definition(), self._pii_definition()])
+
+        assert added == ["pii"]
+        assert list(self._saved_definitions(sql)) == ["pii"]
+
+    def test_keeps_the_reserved_seed_path_returning_a_bool(self, svc):
+        s, sql = svc
+        sql.query.return_value = []
+
+        assert s.seed_reserved_label_definitions_if_absent() is True
+        assert {d["key"] for d in self._saved_definitions(sql).values()} == {"dimension", "severity"}

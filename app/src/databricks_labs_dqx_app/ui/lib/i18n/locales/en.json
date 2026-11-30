@@ -1529,24 +1529,29 @@
     "allTags": "All tags",
     "searchTags": "Search tags…",
     "noTags": "No tags found",
-    "untagged": "Untagged",
-    "noValue": "No value",
+    "untagged": "<untagged>",
+    "noValue": "<no value>",
     "selectedCount_one": "{{count}} tag",
     "selectedCount_other": "{{count}} tags",
     "keyValuesCount_one": "{{key}}: {{count}} value",
     "keyValuesCount_other": "{{key}}: {{count}} values",
     "showValues": "Show values of {{key}}",
-    "sourceCatalog": "Catalog tags",
-    "sourceSchema": "Schema tags",
-    "sourceTable": "Table tags",
-    "sourceRule": "Rule tags",
+    "sourceCatalog": "Catalogs",
+    "sourceSchema": "Schemas",
+    "sourceTable": "Tables",
+    "sourceRule": "Rules",
     "clear": "Clear",
-    "sourceColumn": "Column tags",
+    "sourceColumn": "Columns",
     "sourceNameRule": "Rule tag",
     "sourceNameColumn": "Column tag",
     "sourceNameTable": "Table tag",
     "sourceNameSchema": "Schema tag",
-    "sourceNameCatalog": "Catalog tag"
+    "sourceNameCatalog": "Catalog tag",
+    "sourceShortRule": "Rule",
+    "sourceShortColumn": "Column",
+    "sourceShortTable": "Table",
+    "sourceShortSchema": "Schema",
+    "sourceShortCatalog": "Catalog"
   },
   "roleManagement": {
     "title": "Entitlements",
@@ -2079,7 +2084,8 @@
     "filterDimensions": "Dimensions",
     "filterSeverities": "Severities",
     "filterOwners": "Owners",
-    "filterLabels": "Tags"
+    "filterLabels": "Tags",
+    "colTags": "Tags"
   },
   "monitoredTables": {
     "breadcrumb": "Tables",
@@ -2568,7 +2574,8 @@
     "groupBySchema": "Schema",
     "groupUnknown": "Unknown",
     "filterSearch": "Search",
-    "filterTags": "Tags"
+    "filterTags": "Tags",
+    "colTags": "Tags"
   },
   "dataProducts": {
     "title": "Collections",
@@ -3085,7 +3092,10 @@
     "byTagTitle": "By tag",
     "editViewElements": "Elements",
     "tagHeader": "Tag",
-    "scoreByTagPickTags": "Pick tags in the Tag filter, or click rows in By tag, to chart them."
+    "scoreByTagPickTags": "Pick tags in the Tag filter, or click rows in By tag, to chart them.",
+    "tagTreeExpand": "Show tags under {{name}}",
+    "tagTreeCollapse": "Hide tags under {{name}}",
+    "scoreByTagTitleFor": "Score By Tag: {{tag}}"
   },
   "genie": {
     "iconTitle": "Databricks Genie",

@@ -16,14 +16,10 @@ import {
   type EntityResultsOut,
 } from "@/lib/api";
 import { RESULTS_QUERY_OPTIONS } from "@/lib/results-invalidation";
-import { EditColumnsDropdown } from "@/components/data-table/EditColumnsDropdown";
-import { filterLayoutMenuConfig } from "@/components/data-table/filter-layout";
-import { useSavedViews } from "@/components/data-table/useSavedViews";
+import { useResultsView } from "@/components/results/useResultsView";
 import { EMPTY_FILTERS } from "@/components/monitored-tables/BindingResultsTab";
 import { monitoredTableOwner } from "@/components/monitored-tables/MonitoredTablesTable";
 import {
-  GLOBAL_RESULTS_FILTERS,
-  RESULTS_ELEMENT_LABEL_KEYS,
   buildGlobalResultsViewDefs,
 } from "@/components/results/global-results-view";
 import { AskGenieButton } from "@/components/results/AskGenieButton";
@@ -147,9 +143,7 @@ function GlobalResultsContent() {
       ),
     [baseResults, owners, products, topFilterOptions],
   );
-  const views = useSavedViews(SavedViewPage.global_results, viewDefs);
-  const elements = views.columnLayout;
-  const visibleElements = useMemo(() => (elements ? new Set(elements.visibleKeys) : undefined), [elements]);
+  const { views, visibleElements, editViewSlot } = useResultsView(SavedViewPage.global_results, viewDefs);
   return (
     <FadeIn>
       <div className="space-y-6">
@@ -183,23 +177,7 @@ function GlobalResultsContent() {
             onTopFilterChange={views.setValue}
             topFilterOptions={topFilterOptions}
             visibleElements={visibleElements}
-            editViewSlot={
-              elements && (
-                <EditColumnsDropdown
-                  columnsLabel={t("resultsUi.editViewElements")}
-                  order={elements.colOrder}
-                  labelOf={(key) => t(RESULTS_ELEMENT_LABEL_KEYS[key])}
-                  toggleableOf={() => true}
-                  pinnedOf={() => true}
-                  isChecked={(key) => elements.visibleKeys.includes(key)}
-                  onToggle={elements.toggleColumn}
-                  onDragEnd={elements.handleDragEnd}
-                  sensors={elements.sensors}
-                  filters={filterLayoutMenuConfig(views.filterLayout, (key) => t(GLOBAL_RESULTS_FILTERS[key].labelKey))}
-                  savedViews={views.menuConfig}
-                />
-              )
-            }
+            editViewSlot={editViewSlot}
             onBaseByTable={preverifyByTable}
             // No runPickerSlot: the picker is omitted (see the module
             // comment); the Average line is the server's as-of series over
