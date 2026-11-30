@@ -39,9 +39,7 @@ def managed_job(job_id: int) -> Job:
     """Build the minimal Jobs API response for a Studio-managed job."""
     return Job(
         job_id=job_id,
-        settings=JobSettings(
-            tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_studio_component": "task_runner"}
-        ),
+        settings=JobSettings(tags={"app": "dqx-studio"}),
     )
 
 
@@ -107,11 +105,7 @@ def test_resolve_creates_tagged_job_with_setup_admin_access(manager: TaskRunnerJ
 
     created = manager.workspace.jobs.create.call_args.kwargs
     assert created["timeout_seconds"] == 4 * 60 * 60
-    assert created["tags"] == {
-        "app": "dqx-studio",
-        "dqx_studio_managed": "true",
-        "dqx_studio_component": "task_runner",
-    }
+    assert created["tags"] == {"app": "dqx-studio"}
     assert created["access_control_list"][0].user_name == "admin@example.com"
 
 
@@ -125,7 +119,8 @@ def test_resolve_creates_a_job_older_releases_cannot_discover(manager: TaskRunne
     manager.resolve(None)
 
     tags = manager.workspace.jobs.create.call_args.kwargs["tags"]
-    assert not (tags.get("dqx_studio_managed") == "true" and tags.get("dqx_component") == "task_runner")
+    assert "dqx_studio_managed" not in tags
+    assert "dqx_component" not in tags
 
 
 def test_resolve_creates_the_job_with_only_the_setup_admin_access(manager: TaskRunnerJobManager) -> None:
@@ -273,14 +268,13 @@ def test_configure_preserves_external_job_tags(manager: TaskRunnerJobManager) ->
         "owner": "data-platform",
         "cost_center": "finance",
         "governance": "regulated",
+        "dqx_studio_managed": "false",
         "app": "dqx-studio",
-        "dqx_studio_managed": "true",
-        "dqx_studio_component": "task_runner",
     }
 
 
-def test_configure_removes_the_tag_older_releases_discover_jobs_by(manager: TaskRunnerJobManager) -> None:
-    """A job created before the tag rename loses dqx_component=task_runner, so 0.1.2 installs can't adopt it."""
+def test_configure_removes_the_tags_older_releases_discover_jobs_by(manager: TaskRunnerJobManager) -> None:
+    """A job created by an earlier build loses both discovery tags, so 0.1.2 installs can't adopt it."""
     manager.workspace.jobs.get.return_value = Job(
         settings=JobSettings(
             tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner", "owner": "dp"}
@@ -290,18 +284,20 @@ def test_configure_removes_the_tag_older_releases_discover_jobs_by(manager: Task
     manager.configure(42, ["/Volumes/c/s/v/runner.whl"])
 
     tags = manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags
-    assert "dqx_component" not in tags
-    assert tags["dqx_studio_component"] == "task_runner"
-    assert tags["owner"] == "dp"
+    assert tags == {"app": "dqx-studio", "owner": "dp"}
 
 
-def test_configure_keeps_a_dqx_component_tag_studio_did_not_set(manager: TaskRunnerJobManager) -> None:
-    """Only the legacy runner value is removed; a customer's own dqx_component value stays."""
-    manager.workspace.jobs.get.return_value = Job(settings=JobSettings(tags={"dqx_component": "ingest"}))
+def test_configure_keeps_discovery_tag_keys_with_values_studio_did_not_set(manager: TaskRunnerJobManager) -> None:
+    """Only the legacy Studio values are removed; a customer's own values for those keys stay."""
+    manager.workspace.jobs.get.return_value = Job(
+        settings=JobSettings(tags={"dqx_component": "ingest", "dqx_studio_managed": "false"})
+    )
 
     manager.configure(42, [])
 
-    assert manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags["dqx_component"] == "ingest"
+    tags = manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags
+    assert tags["dqx_component"] == "ingest"
+    assert tags["dqx_studio_managed"] == "false"
 
 
 @pytest.mark.parametrize(

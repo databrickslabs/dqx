@@ -33,14 +33,13 @@ from databricks_labs_dqx_app.backend.setup.models import (
 
 logger = logging.getLogger(__name__)
 
-# Labels only: Studio finds its job by saved ID, never by tag, since Studio users can see every
-# Studio runner job. The component key is deliberately not *dqx_component*: Studio 0.1.2 and
-# earlier adopt the first job they can see tagged dqx_studio_managed=true and
-# dqx_component=task_runner, so a job carrying both would be taken over by an older install
-# sharing the workspace.
-_MANAGED_TAGS = {"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_studio_component": "task_runner"}
-# Tag key older releases discovered their job by; reconciliation removes it from Studio's own job.
-_LEGACY_COMPONENT_TAG = "dqx_component"
+# Label only: Studio finds its job by saved ID, never by tag. *app* is the cost-attribution tag
+# every Studio resource carries.
+_MANAGED_TAGS = {"app": "dqx-studio"}
+# Tags Studio 0.1.2 and earlier find their job by: they adopt the first job they can see that
+# carries both. Studio's job must never carry them, or an older install sharing the workspace
+# takes it over, so reconciliation removes them (only with these values) from Studio's own job.
+_LEGACY_DISCOVERY_TAGS = {"dqx_studio_managed": "true", "dqx_component": "task_runner"}
 _JOB_NAME = "dqx-studio-task-runner"
 _TASK_KEY = "run_task"
 _ENVIRONMENT_KEY = "default"
@@ -269,7 +268,7 @@ class TaskRunnerJobManager:
         self.workspace.jobs.update(
             job_id=job_id,
             new_settings=JobSettings(
-                tags={**_without_legacy_component_tag(existing_tags), **_MANAGED_TAGS},
+                tags={**_without_legacy_discovery_tags(existing_tags), **_MANAGED_TAGS},
                 timeout_seconds=_TASK_RUNNER_TIMEOUT_SECONDS,
                 tasks=[_task_runner_task()],
                 parameters=_task_runner_parameters(),
@@ -375,9 +374,9 @@ def _group_view_access(group_name: str) -> JobAccessControlRequest:
     return JobAccessControlRequest(group_name=group_name, permission_level=JobPermissionLevel.CAN_VIEW)
 
 
-def _without_legacy_component_tag(tags: dict[str, str]) -> dict[str, str]:
-    """Drop the component tag older releases discovered their job by, so they can't adopt this job."""
-    return {key: value for key, value in tags.items() if not (key == _LEGACY_COMPONENT_TAG and value == "task_runner")}
+def _without_legacy_discovery_tags(tags: dict[str, str]) -> dict[str, str]:
+    """Drop the tags older releases discover their job by, so they can't adopt this job."""
+    return {key: value for key, value in tags.items() if _LEGACY_DISCOVERY_TAGS.get(key) != value}
 
 
 def _has_any_level(
