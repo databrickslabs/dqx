@@ -10,6 +10,7 @@ import type {
   BatchImportRegistryRulesIn,
   BatchImportRegistryRulesOut,
   CreateRegistryRuleOut,
+  RegistryRuleOut,
   RuleCatalogEntryOut,
   RunStatusOut,
 } from "./api";
@@ -897,6 +898,15 @@ export interface LabelDefinition {
    */
   value_criticality?: Record<string, string> | null;
   /**
+   * Mandatory tag: added to every new rule, cannot be removed in the rule
+   * editor, and must have a value before the rule can be submitted. Always
+   * false on the reserved ``dimension``/``severity`` keys (they have their own
+   * submit-gated fields).
+   */
+  required?: boolean;
+  /** One of ``values`` that new rules start with; ``null`` when unset. */
+  default_value?: string | null;
+  /**
    * True for reserved, pre-seeded keys (e.g. the Rules Registry
    * ``dimension``/``severity`` tags). Such keys cannot be deleted or
    * renamed via `saveLabelDefinitions`, though their values, colors, and
@@ -913,6 +923,9 @@ export interface LabelDefinitionsOut {
 export interface LabelDefinitionsIn {
   definitions: LabelDefinition[];
 }
+
+/** Serialize tag-settings writes so rapid edits persist in invocation order. */
+export const LABEL_DEFINITIONS_SAVE_SCOPE = { id: "label-definitions-settings" } as const;
 
 export const getLabelDefinitions = (
   options?: AxiosRequestConfig,
@@ -967,6 +980,7 @@ export const useSaveLabelDefinitions = <
 > => {
   const { mutation: mutationOptions, axios: axiosOptions } = options ?? {};
   return useMutation({
+    scope: LABEL_DEFINITIONS_SAVE_SCOPE,
     mutationFn: ({ data }: { data: LabelDefinitionsIn }) => saveLabelDefinitions(data, axiosOptions),
     ...mutationOptions,
   });
@@ -1326,6 +1340,10 @@ export interface RecordPendingApplicationIn {
   /** One slot-name -> column-name group per materialized check; empty for
    *  whole-table rules (no slots). */
   column_mapping: Array<Record<string, string>>;
+  /** Imported filter applied when the pending rule is approved. */
+  row_filter?: string | null;
+  /** Custom tags carried to the applied rule on approval. */
+  tags?: Record<string, string>;
 }
 
 export interface BatchRecordPendingApplicationsIn {
@@ -1397,6 +1415,8 @@ export const getListPendingApplicationsQueryKey = (bindingId: string) =>
 export interface BatchImportRegistryRulesDedupIn extends BatchImportRegistryRulesIn {
   /** Reuse an existing active rule by fingerprint instead of creating a copy. */
   skip_duplicates?: boolean;
+  generalize_slots?: boolean;
+  reuse_rule_ids?: Record<number, string>;
 }
 
 export interface BatchImportRegistryRulesDedupOut extends BatchImportRegistryRulesOut {
@@ -1409,6 +1429,28 @@ export const batchImportRegistryRulesWithDedup = (
   options?: AxiosRequestConfig,
 ): Promise<AxiosResponse<BatchImportRegistryRulesDedupOut>> => {
   return axios.post(`/api/v1/registry-rules/batch-import`, body, options);
+};
+
+export interface PreviewBatchImportRegistryRulesIn {
+  rules: BatchImportRegistryRulesIn["rules"];
+  generalize_slots?: boolean;
+}
+
+export interface BatchImportRuleMatch {
+  index: number;
+  exact?: RegistryRuleOut | null;
+  similar?: RegistryRuleOut[];
+}
+
+export interface PreviewBatchImportRegistryRulesOut {
+  matches?: BatchImportRuleMatch[];
+}
+
+export const previewBatchImportRegistryRules = (
+  body: PreviewBatchImportRegistryRulesIn,
+  options?: AxiosRequestConfig,
+): Promise<AxiosResponse<PreviewBatchImportRegistryRulesOut>> => {
+  return axios.post(`/api/v1/registry-rules/batch-import/preview`, body, options);
 };
 
 export const useListPendingApplications = <
