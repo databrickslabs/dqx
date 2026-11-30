@@ -52,17 +52,17 @@ Label issues (and related pull requests) so Core and Studio work stays easy to f
 - **Sign your commits** with GPG (`git commit -S`). Pull requests with unsigned commits can't be merged.
   See the [Git setup notes](https://databrickslabs.github.io/dqx/docs/dev/contributing/#first-contribution).
 - **Open a draft pull request** if the work isn't ready for review yet. Integration and end-to-end tests only run once
-  the pull request is marked as ready for review.
+  the pull request is marked as ready for review. For pull requests from forks, a maintainer runs them for you.
 
-Release pull requests, dependency updates from Dependabot and maintainers' `fork-test/*` pull requests are exempt from the
-linked-issue and title rules.
+Release pull requests and dependency updates from Dependabot are exempt from the linked-issue and title rules.
 
 ### Automated pull request check
 
-A GitHub Action checks new and edited pull requests from outside contributors. It never closes a pull request. If the pull
-request has no linked issue, or links an issue that is unassigned or assigned to someone else, it leaves a comment and adds
-the `needs-issue` label. If the title has no component prefix, it mentions this in the same comment. Once you fix the
-pull request (e.g. edit the description to link your assigned issue), the comment and label are removed automatically.
+A GitHub Action checks pull requests into `main` from outside contributors. It never closes a pull request. If the pull
+request has no linked issue, or links an issue that is closed, unassigned or assigned to someone else, it leaves a comment
+and adds the `needs-issue` label. If the pull request closes more than one issue, or the title has no component prefix,
+it mentions this in the same comment. The check runs again when you edit the pull request, push new commits, or the
+linked issue is assigned, and removes the comment and label once everything is fixed.
 
 ## Definition of Done
 

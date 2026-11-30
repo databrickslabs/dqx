@@ -6,21 +6,28 @@ name: PR contribution check
 # pull_request_target is needed so the token can comment on and label pull requests from forks.
 # It is safe here because PR code is never checked out or run: only the base branch's
 # .github/scripts is checked out, and the script reads PR data through the GitHub API.
+# Issue (un)assignment re-checks the open pull requests that close the issue.
 on:
   pull_request_target:
     types: [opened, edited, reopened, synchronize]
+  issues:
+    types: [assigned, unassigned]
 
 permissions:
   contents: read
 
+# Queue runs for the same pull request / issue instead of cancelling them, so two runs never
+# post the comment at the same time.
 concurrency:
-  group: pr-contribution-check-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: pr-contribution-check-${{ github.event.pull_request.number || format('issue-{0}', github.event.issue.number) }}
+  cancel-in-progress: false
 
 jobs:
   check-contribution:
     name: Check contribution process
-    if: github.event.pull_request.user.type != 'Bot'
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.pull_request.user.type != 'Bot')
+      || (github.event_name == 'issues' && !github.event.issue.pull_request)
     runs-on:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest
@@ -29,16 +36,25 @@ jobs:
       issues: read
       pull-requests: write
     steps:
-      # For pull_request_target the default ref is the base branch, never the PR head.
+      # For pull_request_target and issues events the default ref is the default branch, never the PR head.
       - name: Checkout scripts from the base branch
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
 
-      - name: Check linked issue and title
+      - name: Check the pull request
+        if: github.event_name == 'pull_request_target'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: bash .github/scripts/check-pr-contribution.sh "$PR_NUMBER"
+
+      - name: Re-check pull requests that close the issue
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: bash .github/scripts/check-pr-contribution.sh --issue "$ISSUE_NUMBER"
