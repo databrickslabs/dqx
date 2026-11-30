@@ -38,6 +38,7 @@ from databricks.labs.dqx.anomaly.single_model_scorer import (
     score_with_sklearn_model_local,
 )
 from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.utils import quote_column_name
 
 
 logger = logging.getLogger(__name__)
@@ -216,7 +217,7 @@ def score_global_model(
     else:
         internal_to_remove.append(config.score_col)
         columns_to_keep = [col for col in scored_df.columns if col not in internal_to_remove]
-    scored_df = scored_df.select(*columns_to_keep)
+    scored_df = scored_df.select(*[F.col(quote_column_name(col)) for col in columns_to_keep])
 
     if config.row_filter:
         scored_df = join_filtered_results_back(df, scored_df, config.merge_columns, config.score_col, config.info_col)
@@ -422,7 +423,7 @@ def score_segmented(
     if config.enable_ai_explanation:
         internal_to_remove.append(config.ai_explanation_col)
     columns_to_keep = [c for c in result.columns if c not in internal_to_remove]
-    result = result.select(*columns_to_keep)
+    result = result.select(*[F.col(quote_column_name(c)) for c in columns_to_keep])
 
     df_to_join = df if config.row_filter else df_to_score
     result = join_filtered_results_back(df_to_join, result, config.merge_columns, config.score_col, config.info_col)
