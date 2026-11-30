@@ -11,10 +11,6 @@ propagates everywhere. Idempotent: re-running with an unchanged version rewrites
 import re
 from pathlib import Path
 
-# Repository paths whose docs links always point at main instead of the release tag: DQX Studio ships
-# separately from Core, and the contribution process applies to new pull requests. Directories end with "/".
-MAIN_ONLY_PATHS = ("app/", "CONTRIBUTING.md")
-
 
 def get_dqx_version(version_path: Path) -> str:
     """Extract the version string from the __version__.py file."""
@@ -26,18 +22,15 @@ def get_dqx_version(version_path: Path) -> str:
 
 
 def update_mdx_files(mdx_dir: Path, version: str) -> None:
-    """Pin Core source URLs to its version and keep URLs of MAIN_ONLY_PATHS on main."""
+    """Pin Core source URLs to its version and keep Studio app and CONTRIBUTING.md URLs on main."""
     mdx_files = list(mdx_dir.rglob("*.mdx"))  # Recursive search
 
     if not mdx_files:
         return
 
-    # A file entry must end there (e.g. CONTRIBUTING.md, not CONTRIBUTING.md.bak); a directory entry is a prefix.
-    main_only = "|".join(
-        re.escape(path) if path.endswith("/") else rf"{re.escape(path)}(?![\w.-])" for path in MAIN_ONLY_PATHS
-    )
+    # The contribution process in CONTRIBUTING.md applies to new pull requests, so it always links to main.
     pattern = re.compile(
-        rf"(https://github.com/databrickslabs/dqx/blob/)(?:main|v\d+\.\d+\.\d+)/(?P<main_path>{main_only})?"
+        r"(https://github.com/databrickslabs/dqx/blob/)(?:main|v\d+\.\d+\.\d+)/(?P<main_path>app/|CONTRIBUTING\.md)?"
     )
 
     def replace_source_ref(match: re.Match[str]) -> str:
