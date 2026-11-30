@@ -3872,15 +3872,15 @@ def compare_datasets(
 
         # in a full outer join, rows may be missing from either side, we take the first non-null value
         coalesced_pk_columns = [
-            F.coalesce(F.col(f"df.{quote_column_name(col)}"), F.col(f"ref_df.{quote_column_name(ref_col)}")).alias(col)
+            F.coalesce(F.col(f"df.{col}"), F.col(f"ref_df.{ref_col}")).alias(col)
             for col, ref_col in zip(pk_column_names, ref_pk_column_names)
         ]
 
-        # make sure original columns + condition column are present in the output; quote the names so a dot in a
-        # name (e.g. in an excluded column) is not read as a field path
+        # make sure original columns + condition column are present in the output; skipped (e.g. excluded) columns
+        # are never compared, so quote them to keep a dot in their name from breaking the check
         return results.select(
             *coalesced_pk_columns,
-            *[F.col(f"df.{quote_column_name(col)}").alias(col) for col in compare_columns],
+            *[F.col(f"df.{col}").alias(col) for col in compare_columns],
             *[F.col(f"df.{quote_column_name(col)}").alias(col) for col in skipped_columns],
             F.col(condition_col),
         )
