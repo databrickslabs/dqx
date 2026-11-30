@@ -56,12 +56,12 @@ Label issues (and related pull requests) so Core, Studio and MCP work stays easy
 - **Open a draft pull request** if the work isn't ready for review yet. Integration and end-to-end tests only run once
   the pull request is marked as ready for review. For pull requests from forks, a maintainer runs them for you.
 
-Release pull requests (opened by maintainers) and dependency updates from Dependabot are exempt from the linked-issue and
-title rules.
+Release pull requests and dependency updates from Dependabot are exempt from the linked-issue and title rules.
 
 ### Automated pull request check
 
-A GitHub Action checks pull requests into `main` from outside contributors. It never closes a pull request. If the pull
+A GitHub Action checks every pull request into `main` (except Dependabot's), including maintainers' pull requests.
+It only comments and labels; it never closes a pull request, so maintainers can ignore it on release pull requests. If the pull
 request has no linked issue, or links an issue that is closed, unassigned or assigned to someone else, it leaves a comment
 and adds the `needs-issue` label. If the pull request closes more than one issue, or the title has no component prefix,
 it mentions this in the same comment. The check runs again when you edit the pull request, or when the linked issue is

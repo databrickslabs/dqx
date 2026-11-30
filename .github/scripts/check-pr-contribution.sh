@@ -8,9 +8,9 @@
 # also add the "needs-issue" label. The script never closes a pull request, and problems
 # don't fail the job.
 #
-# Skipped (and any earlier comment and label removed) for bots, maintainers, fork-test/*
-# branches and pull requests that don't target the default branch (GitHub only links issues
-# for those). Run by .github/workflows/pr-contribution-check.yml.
+# It applies to everyone, maintainers included (it only comments). Skipped (and any earlier
+# comment and label removed) for bots, fork-test/* branches and pull requests that don't target
+# the default branch (GitHub only links issues for those). Run by .github/workflows/pr-contribution-check.yml.
 #
 # Usage:
 #   .github/scripts/check-pr-contribution.sh <PR_NUMBER>
@@ -43,7 +43,6 @@ query($owner: String!, $name: String!, $number: Int!) {
       state
       baseRefName
       headRefName
-      authorAssociation
       author { login __typename }
       labels(first: 50) { nodes { name } }
       closingIssuesReferences(first: 10) {
@@ -133,7 +132,7 @@ issues_from_body() {
 
 check_pr() {
   local pr_number="$1"
-  local pr_json skip_reason author permission has_label
+  local pr_json skip_reason has_label
 
   pr_json=$(gh api graphql -f query="$PR_QUERY" -F owner="$OWNER" -F name="$NAME" -F number="$pr_number" \
     --jq '.data.repository | .pullRequest + {defaultBranch: .defaultBranchRef.name}')
@@ -145,21 +144,7 @@ check_pr() {
     elif .author.__typename == "Bot" then "author is a bot"
     elif .baseRefName != .defaultBranch then "does not target \(.defaultBranch), so GitHub does not link issues"
     elif (.headRefName | startswith("fork-test/")) then "fork-test branch"
-    elif (.authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR")) then "author is a maintainer (\(.authorAssociation))"
     else empty end' <<<"$pr_json")
-
-  if [ -z "$skip_reason" ]; then
-    # authorAssociation can show private org members as CONTRIBUTOR, so also check write access.
-    # The REST "permission" field reports the maintain role as "write".
-    author=$(jq -r '.author.login' <<<"$pr_json")
-    if ! permission=$(gh api "repos/${REPO}/collaborators/${author}/permission" --jq '.permission' 2>&1); then
-      echo "::warning::Could not read the repository permission of ${author}, using the author association only: ${permission}"
-      permission="unknown"
-    fi
-    case "$permission" in
-      admin | write) skip_reason="author is a maintainer (${permission} access)" ;;
-    esac
-  fi
 
   if [ -n "$skip_reason" ]; then
     echo "PR #${pr_number}: skipped (${skip_reason})"
