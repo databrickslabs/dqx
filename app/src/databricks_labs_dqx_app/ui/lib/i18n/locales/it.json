@@ -72,6 +72,11 @@
           "unknown": "Impossibile eseguire questi comandi. Copiali ed eseguili nel SQL Editor (nella barra laterale di Databricks), oppure inviali al proprietario del catalogo o dello schema."
         }
       }
+    },
+    "approvalNotice": {
+      "title": "Non verrà eseguita finché non viene approvata",
+      "descriptionTable": "Le esecuzioni pianificate usano le ultime regole approvate e questa tabella non ne ha ancora. Puoi salvare la pianificazione ora; inizierà a essere eseguita quando la tabella sarà approvata.",
+      "descriptionCollection": "Le esecuzioni pianificate usano l'ultima versione approvata e questa raccolta non ne ha ancora. Puoi salvare la pianificazione ora; inizierà a essere eseguita quando la raccolta sarà approvata."
     }
   },
   "lifecycle": {
@@ -343,14 +348,14 @@
     "addLabelDefinition": "Add new key",
     "definitionsActive_one": "{{count}} definizione attiva",
     "definitionsActive_other": "{{count}} definizioni attive",
-    "labelKeyInvalid": "La chiave \"{{key}}\" deve iniziare con una lettera e contenere solo lettere, cifre e underscore.",
+    "labelKeyInvalid": "La chiave \"{{key}}\" deve iniziare con una lettera o una cifra e contenere solo lettere, cifre, spazi, punti, underscore, trattini e barre.",
     "labelKeyDuplicate": "Chiave duplicata \"{{key}}\".",
     "clearedLabels": "Etichette regole cancellate.",
     "savedLabels_one": "Salvata {{count}} etichetta regola.",
     "savedLabels_other": "Salvate {{count}} etichette regole.",
     "failedSaveLabels": "Impossibile salvare le definizioni delle etichette",
     "key": "Chiave",
-    "keyHint": "Lettere, cifre, underscore. Deve iniziare con una lettera.",
+    "keyHint": "Inizia con una lettera o una cifra. Poi usa lettere, cifre, spazi, punti, underscore, trattini o barre.",
     "weightHint": "Controlla il selettore di peso nelle pagine di creazione regole.",
     "builtinKeyLockedTooltip": "Chiave predefinita — il nome e la descrizione non possono essere modificati.",
     "builtinCannotDelete": "Le chiavi predefinite non possono essere eliminate.",
@@ -539,7 +544,15 @@
     "governedKeyEmpty": "Nessuna chiave di tag governata disponibile.",
     "governedKeyValueCount_one": "{{count}} valore",
     "governedKeyValueCount_other": "{{count}} valori",
-    "demoDeployShort": "Distribuisci"
+    "demoDeployShort": "Distribuisci",
+    "tagOptions": "Opzioni",
+    "mandatoryTag": "Obbligatorio",
+    "mandatoryTagHint": "Ogni regola riceve questo tag e deve avere un valore prima di poter essere inviata.",
+    "mandatoryTagBuiltinHint": "Sempre obbligatorio prima che una regola possa essere inviata.",
+    "allowCustomValuesHint": "Gli autori delle regole possono inserire un valore non presente nell'elenco.",
+    "defaultValueLabel": "Predefinito",
+    "defaultValueBadge": "Predefinito",
+    "defaultValueHint": "Compila questo valore nelle nuove regole. Un solo valore predefinito per tag."
   },
   "discovery": {
     "breadcrumb": "Esplorazione",
@@ -918,12 +931,15 @@
       "previewFailed": "Impossibile creare il piano di importazione.",
       "generateFailedFor": "Impossibile generare regole da {{filename}}",
       "batchFailed": "Un batch di regole non è stato importato.",
+      "submitFailed_one": "{{count}} regola è rimasta bozza perché l'invio non è riuscito",
+      "submitFailed_other": "{{count}} regole sono rimaste bozze perché l'invio non è riuscito",
       "ruleCreateFailed_one": "{{count}} regola non creata",
       "ruleCreateFailed_other": "{{count}} regole non create",
       "ruleCreateFailedNamed": "{{name}}: {{error}}",
       "ruleCreateFailedDetail": "{{error}}",
       "applyFailed": "Impossibile applicare una regola a {{fqn}}",
-      "executeFailed": "L'importazione non è stata completata."
+      "executeFailed": "L'importazione non è stata completata.",
+      "conflictingApplication": "Filtro o tag in conflitto per \"{{name}}\" su {{fqn}}: un'applicazione per tabella e regola."
     },
     "results": {
       "title": "Risultati dell'importazione",
@@ -935,6 +951,7 @@
       "applied": "applicate",
       "pending": "in attesa di approvazione",
       "needsMapping": "richiedono mappatura",
+      "submitFailed": "invio non riuscito",
       "failed": "non riuscite",
       "errors": "Errori",
       "attention": "Tabelle che richiedono follow-up",
@@ -1025,7 +1042,23 @@
     "dryRunTooltip": "L'esecuzione di prova valida solo le prime 1–10.000 righe della tabella di destinazione — è un'anteprima rapida, non una validazione completa. Per eseguire le regole importate su ogni riga dopo l'approvazione, vai a Esegui Regole e seleziona \"Tutte le righe\".",
     "exampleFile": "File di esempio",
     "downloadExample": "Scarica esempio",
-    "functionsNotLoaded": "Le funzioni delle regole sono ancora in caricamento. Riprova tra un momento."
+    "functionsNotLoaded": "Le funzioni delle regole sono ancora in caricamento. Riprova tra un momento.",
+    "unnamedRule": "Regola senza nome",
+    "missingRequiredFields": "{{name}} manca dei campi obbligatori: {{fields}}",
+    "customTagsDeferred": "Tag personalizzati non salvati: {{tags}}. Aggiungili quando applichi la regola a una tabella."
+  },
+  "similarRules": {
+    "title_one": "{{count}} regola importata corrisponde a una regola esistente",
+    "title_other": "{{count}} regole importate corrispondono a regole esistenti",
+    "description": "Queste regole eseguono lo stesso controllo con impostazioni diverse. Riutilizza la regola esistente oppure creane una nuova.",
+    "reuse": "Riutilizza {{name}}",
+    "ruleState": "(v{{version}}, {{status}})",
+    "settings": "Esistente: {{existing}}. Importata: {{imported}}.",
+    "defaultSettings": "impostazioni predefinite",
+    "willReuse_one": "Riutilizzerà questa regola per {{count}} controllo importato.",
+    "willReuse_other": "Riutilizzerà questa regola per {{count}} controlli importati.",
+    "willCreate_one": "Creerà una nuova regola per {{count}} controllo importato.",
+    "willCreate_other": "Creerà nuove regole per {{count}} controlli importati."
   },
   "rulesCreateSql": {
     "breadcrumb": "Regole tra tabelle",
@@ -1523,7 +1556,8 @@
     "customKeyPlaceholder": "chiave personalizzata…",
     "set": "Imposta",
     "currentNotInCatalog": "Il valore corrente {{value}} non è nel catalogo.",
-    "clickToToggle": "clicca per alternare"
+    "clickToToggle": "clicca per alternare",
+    "requiredTag": "Obbligatorio"
   },
   "labelFilter": {
     "allLabels": "Tutte le Etichette",
@@ -1621,6 +1655,7 @@
     "filtersTitle": "Filtri",
     "filtersDescription": "Filtra il registro per stato, tassonomia o responsabile.",
     "searchPlaceholder": "Cerca regole…",
+    "allStatuses": "Tutti gli stati",
     "allDimensions": "Tutte le dimensioni",
     "allSeverities": "Tutte le gravità",
     "allStewards": "Tutti i responsabili",
@@ -1632,6 +1667,7 @@
     "statusApproved": "Approvata",
     "statusRejected": "Rifiutata",
     "statusDeprecated": "Deprecata",
+    "statusModified": "Modificata",
     "decisionPointPlaceholder": "Scegli una verifica",
     "decisionPointExamplePrefix": "es.",
     "polarityGatedTooltip": "Devi prima applicare la logica della condizione",
@@ -1800,6 +1836,7 @@
     "toastUpdated": "Regola aggiornata.",
     "saveFailed": "Impossibile salvare la regola.",
     "toastSavedSubmitFailed": "La regola è stata salvata, ma non è stato possibile inviarla in revisione: {{error}}",
+    "toastSavedApproveFailed": "La regola è stata salvata, ma non è stato possibile approvarla: {{error}}",
     "submitNoRevisionTooltip": "Nulla da revisionare: questa modifica ha effetto appena la salvi. Solo le modifiche alla logica o ai metadati della regola creano una nuova versione da approvare.",
     "dialogSrDescription": "Crea o modifica una regola di qualità dei dati riutilizzabile.",
     "createTitle": "Nuova regola del registro",
@@ -1925,6 +1962,8 @@
     "lowcodeTypePlaceholder": "tipo",
     "lowcodeChipPlaceholder": "valori separati da virgole",
     "lowcodeValueColumnsHeader": "Colonne",
+    "lowcodeValueParametersHeader": "Parametri",
+    "lowcodeValueColumnsAndParameters": "Colonne e parametri",
     "lowcodeValueClearColumn": "Usa un valore letterale",
     "lowcodeValueNoColumns": "Nessuna colonna compatibile",
     "lowcodeQuantileTitle": "Quantile (0–1)",
@@ -2016,11 +2055,37 @@
     "slotsPanelNameLabel": "Nome variabile",
     "slotsPanelFamilyLabel": "Tipo di dato",
     "slotsPanelRemove": "Rimuovi",
+    "parametersPanelTitle": "Parametri variabili",
+    "parametersPanelTooltip": "I parametri sono valori singoli compilati quando la regola viene applicata. Ad esempio, \"Età massima del conto di <x> anni\".",
+    "parametersPanelAddButton": "+ Aggiungi parametro",
+    "parametersPanelEmpty": "Aggiungi parametri che cambiano ogni volta che un controllo viene applicato, come un limite o una data",
+    "parametersPanelDefaultLabel": "Predefinito =",
+    "parametersPanelDefaultPlaceholder": "Nessuno",
+    "parametersPanelListPlaceholder": "valore, valore",
+    "parametersPanelLockedTooltip": "I parametri non possono essere modificati per le regole integrate",
+    "parametersPanelCanOverrideTooltip": "Può essere sovrascritto in fase di applicazione ai dati",
+    "parametersPanelCannotOverrideTooltip": "Non può essere sovrascritto in fase di applicazione ai dati",
+    "swapColumnToParameter": "Trasforma questa colonna variabile in un parametro",
+    "swapParameterToColumn": "Trasforma questo parametro variabile in una colonna",
+    "parametersPanelNameLabel": "Nome del parametro",
+    "parametersPanelTypeLabel": "Tipo di valore",
+    "parametersPanelRemove": "Rimuovi",
+    "parameterNameCollision": "Nome/i parametro già usati da una colonna o riservati: {{names}}",
+    "unusedParametersError": "Parametro/i dichiarato/i non usato/i: {{names}}. Referenziali nel corpo della regola, o rimuovili.",
     "slotFamilyNumeric": "Numerico",
     "slotFamilyText": "Testo",
     "slotFamilyTemporal": "Data / ora",
     "slotFamilyBoolean": "Booleano",
     "slotFamilyAny": "Qualsiasi",
+    "parameterType_number": "Numero",
+    "parameterType_integer": "Intero",
+    "parameterType_decimal": "Decimale",
+    "parameterType_date": "Data",
+    "parameterType_string": "Stringa",
+    "parameterType_list": "Elenco",
+    "parameterType_boolean": "Booleano",
+    "parameterType_ref_table": "Tabella di riferimento",
+    "parameterType_ref_column": "Colonna di riferimento",
     "slotFamilyLockedTooltip": "Questo controllo funziona solo su un tipo di colonna, quindi la sua famiglia è fissa.",
     "tabPermissions": "Autorizzazioni",
     "tabResults": "Risultati",
@@ -2035,6 +2100,7 @@
     "joinPickSchemaPlaceholder": "Seleziona schema…",
     "joinPickTablePlaceholder": "Seleziona tabella…",
     "sourceMarketplace": "Marketplace",
+    "requiredTagsMissing": "Valori dei tag obbligatori ({{tags}})",
     "groupUncategorized": "Senza categoria",
     "groupUnowned": "Senza responsabile",
     "columnTypeGroup": {
@@ -2053,6 +2119,7 @@
     "appliedTablesRestricted_other": "{{count}} tabelle aggiuntive sono nascoste dalle autorizzazioni di Unity Catalog.",
     "groupByNone": "Nessuno",
     "groupByColumnType": "Tipo di colonna",
+    "groupByStatus": "Stato",
     "groupByDimension": "Dimensione",
     "groupBySeverity": "Gravità",
     "groupByRuleType": "Tipo di regola",
@@ -2062,10 +2129,12 @@
     "expandAppliedTablesAria": "Mostra le tabelle a cui è applicata {{name}}",
     "collapseAppliedTablesAria": "Nascondi le tabelle a cui è applicata {{name}}",
     "filterSearch": "Ricerca",
+    "filterStatuses": "Stati",
     "filterDimensions": "Dimensioni",
     "filterSeverities": "Gravità",
     "filterOwners": "Proprietari",
-    "filterLabels": "Etichette"
+    "filterLabels": "Etichette",
+    "actionEditAndApprove": "Modifica e approva"
   },
   "monitoredTables": {
     "breadcrumb": "Tabelle",
@@ -2139,6 +2208,8 @@
     "saveAndPublishButton": "Salva e pubblica",
     "submitting": "Invio in corso…",
     "submitDisabledNoChangesHint": "Nessuna modifica da inviare — i controlli di questa tabella sono già approvati.",
+    "submitDisabledNeedsAttentionHint_one": "Correggi la {{count}} regola che richiede attenzione in Applica regole prima di inviare.",
+    "submitDisabledNeedsAttentionHint_other": "Correggi le {{count}} regole che richiedono attenzione in Applica regole prima di inviare.",
     "submitDisabledNeedsDraftRunHint": "È necessaria un'esecuzione in bozza prima di inviare per la revisione",
     "submitDisabledStaleDraftRunHint": "Non puoi inviare per l'approvazione senza prima eseguire la tua bozza",
     "toastPublished": "Tabella pubblicata.",
@@ -2238,6 +2309,8 @@
     "appliedRuleCount_other": "{{count}} regole applicate",
     "emptyAppliedRules": "Nessuna regola applicata a questa tabella ancora.",
     "emptyAppliedRulesCta": "Ancora nessuna regola applicata",
+    "applyRowFilterLabel": "Filtro",
+    "applyRowFilterPlaceholder": "Filtro facoltativo, ad esempio \"{{region}}='EU'\"",
     "pendingApplications": {
       "title_one": "{{count}} regola in attesa di approvazione",
       "title_other": "{{count}} regole in attesa di approvazione",
@@ -2885,6 +2958,9 @@
     "manualQueryResultNote": "Questa regola viene eseguita come query sulle griglie sopra, quindi i risultati appaiono in una griglia a sé: le righe restituite dalla tua query, ognuna contrassegnata come superata o non superata in base alla sua colonna condition. Una regola a livello di tabella restituisce una sola riga: un verdetto per l'intera griglia.",
     "pickTable": "Scegli tabella",
     "mapColumns": "Mappa colonne",
+    "mapParameters": "Parametri",
+    "dataLabel": "Dati",
+    "unboundParameters": "Inserisci un valore per ogni parametro prima di eseguire il test.",
     "crossTableResultNote": "Questa regola viene eseguita come query, quindi i risultati mostrano le righe restituite dalla tua query, ognuna contrassegnata come superata o non superata in base alla sua colonna condition.",
     "manualTest": "Test manuale",
     "tableTest": "Test su tabella",
@@ -3417,7 +3493,9 @@
     "pickCollectionTitle": "Aggiungi raccolta",
     "pickCollectionDescription": "Scegli la raccolta eseguita da questa pianificazione. Tutte le sue tabelle vengono eseguite secondo la pianificazione.",
     "pickCollectionSearch": "Cerca raccolte",
-    "pickCollectionEmpty": "Nessuna raccolta corrisponde."
+    "pickCollectionEmpty": "Nessuna raccolta corrisponde.",
+    "awaitingApproval": "In attesa di approvazione",
+    "awaitingApprovalHint": "Questa pianificazione inizierà a essere eseguita quando avrà una versione approvata."
   },
   "tableChanges": {
     "pendingTitle": "Modifiche in sospeso",
@@ -3518,6 +3596,5 @@
       "share": "Impossibile condividere la vista",
       "shareDuplicate": "Esiste già una vista dell'organizzazione con questo nome. Rinominala prima.",
       "payloadTooLarge": "Questa vista è troppo grande per essere salvata. Rimuovi alcuni valori dei filtri e riprova."
-    }
-  }
+    }  }
 }
