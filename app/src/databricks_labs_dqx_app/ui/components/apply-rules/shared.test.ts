@@ -8,6 +8,7 @@ import {
   getRuleIdsForColumn,
   isRuleCompatibleWithColumn,
   mergeColumnThresholds,
+  mergeParameterValues,
   newStagedRow,
   pickSlotForColumn,
   completesExistingSet,
@@ -96,6 +97,68 @@ describe("mergeColumnThresholds", () => {
 // ---------------------------------------------------------------------------
 // buildDesiredApplications — column_pass_thresholds round-trip
 // ---------------------------------------------------------------------------
+
+describe("buildDesiredApplications row_filter", () => {
+  test("carries a per-table population override", () => {
+    const rows: AppliedRuleOut[] = [
+      {
+        id: "row1",
+        binding_id: "b1",
+        rule_id: "r1",
+        pinned_version: null,
+        severity_override: null,
+        pass_threshold: null,
+        row_filter: "region = 'EU'",
+        column_mapping: [{ col: "email" }],
+        user_metadata: {},
+      } as unknown as AppliedRuleOut,
+    ];
+    expect(buildDesiredApplications(rows)[0]?.row_filter).toBe("region = 'EU'");
+  });
+
+  test("blank row_filter is sent as null (inherit rule default)", () => {
+    const rows: AppliedRuleOut[] = [
+      {
+        id: "row1",
+        binding_id: "b1",
+        rule_id: "r1",
+        row_filter: "  ",
+        column_mapping: [{ col: "email" }],
+      } as unknown as AppliedRuleOut,
+    ];
+    expect(buildDesiredApplications(rows)[0]?.row_filter).toBeNull();
+  });
+
+  test("carries per-mapping-group parameter_values", () => {
+    const rows: AppliedRuleOut[] = [
+      {
+        id: "row1",
+        binding_id: "b1",
+        rule_id: "r1",
+        column_mapping: [{ column: "email" }],
+        parameter_values: { '{"column":"email"}': { limit: 40 } },
+      } as unknown as AppliedRuleOut,
+    ];
+    expect(buildDesiredApplications(rows)[0]?.parameter_values).toEqual({
+      '{"column":"email"}': { limit: 40 },
+    });
+  });
+});
+
+describe("mergeParameterValues", () => {
+  test("merges keys across split staged rows", () => {
+    const a = {
+      parameter_values: { '{"column":"a"}': { limit: 1 } },
+    } as unknown as AppliedRuleOut;
+    const b = {
+      parameter_values: { '{"column":"b"}': { limit: 2 } },
+    } as unknown as AppliedRuleOut;
+    expect(mergeParameterValues([a, b])).toEqual({
+      '{"column":"a"}': { limit: 1 },
+      '{"column":"b"}': { limit: 2 },
+    });
+  });
+});
 
 describe("buildDesiredApplications column_pass_thresholds", () => {
   test("carries column_pass_thresholds into the payload", () => {

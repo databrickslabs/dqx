@@ -72,7 +72,7 @@ The wheels volume always lives in the main schema. The Lakebase Postgres schema 
 | `_demo` schema | Owner (Marketplace); explicit list incl. `MANAGE` (DAB) | None | `USE SCHEMA`, `SELECT` | Same as audience |
 | SQL warehouse | `CAN_MANAGE` | Not needed | `CAN_USE` | `CAN_USE` |
 | App | Runtime identity | None | `CAN_USE` | `CAN_USE` |
-| Task-runner job | `CAN_MANAGE` | Configured `run_as` | `CAN_VIEW` (all workspace users) | Managed via setup |
+| Task-runner job | `CAN_MANAGE` | Configured `run_as` | `CAN_VIEW` | `CAN_VIEW` |
 | Genie space (if configured) | Manage | None | `CAN_RUN` | `CAN_RUN` |
 | Lakebase app schema | Owner, migrations, CRUD | None | None | None |
 | User source data | Authorized scheduled workloads only | Run-specific verified access | Caller's own OBO access | Caller's own OBO access |
@@ -98,7 +98,7 @@ Setup first tries effective UC grant inspection with app credentials. If unavail
 
 Checks include inherited permissions and ownership; table-specific output grants alone do not satisfy the main-schema requirement, and schema ownership alone does not establish `SELECT` or `MODIFY` on its tables. Because the grant covers every table in the main schema, keep unrelated data out of the Studio schema. Verification is never cached across startups and setup never changes `run_as`.
 
-**Task-runner job visibility.** Every workspace user gets `CAN_VIEW` on the task-runner job (named `dqx-studio-task-runner`), so anyone can open its runs and see why a run failed. Viewers cannot run, edit, or manage the job. Setup adds it on every startup with an additive permission update, for both bundle and Marketplace installs; existing grants are kept. If the app service principal can't update the job's permissions, setup logs a warning and carries on. A viewer can also see each run's parameters, including the requesting user, the rule configuration JSON, and the view name. Do not put secrets in rule configuration. Source-data access remains run-specific. Runner Lakebase roles and privileges are outside setup verification (see [Task-runner Lakebase access](#task-runner-lakebase-access)). Successful metadata-dimension refreshes retry the two explicit metadata-table `SELECT` grants.
+**Task-runner job visibility.** The Studio audience group (and a custom administrator group, if set) gets `CAN_VIEW` on the task-runner job (named `dqx-studio-task-runner`), so Studio users can open its runs and see why a run failed. Workspace users outside the audience are not granted access; in broad audience mode (`users`) every workspace user is. Viewers cannot run, edit, or manage the job. Setup adds it on every startup with an additive permission update, for both bundle and Marketplace installs; existing grants are kept. The job is tagged `app=dqx-studio` only. Setup removes `dqx_studio_managed=true` and `dqx_component=task_runner` from the job: Studio 0.1.2 and earlier adopt the first job they can see that carries both, so a job tagged that way could be taken over by an older install in the same workspace. If the app service principal can't update the job's permissions, setup logs a warning and carries on. A viewer can also see each run's parameters, including the requesting user, the rule configuration JSON, and the view name. Do not put secrets in rule configuration. Source-data access remains run-specific. Runner Lakebase roles and privileges are outside setup verification (see [Task-runner Lakebase access](#task-runner-lakebase-access)). Successful metadata-dimension refreshes retry the two explicit metadata-table `SELECT` grants.
 
 ## App sharing
 
@@ -162,7 +162,7 @@ Before you start, confirm you have **all** of the items below. The single most c
 - **Databricks CLI** v1.4.0+ installed and authenticated against your workspace (`databricks auth login -p <profile>`). `make app-deploy` enforces this via a preflight `app-check-cli` step (`databricks --version`) and aborts before building if the CLI is older. v1.4.0 is required because the `postgres_projects` / `postgres_roles` resources (used to provision Lakebase and the app SP's Postgres role) are only accepted by CLI ≥ 1.4.0; `lifecycle.prevent_destroy` itself needs only v0.268+.
 - **Git** to check out a Studio release tag. The prebuilt DAB release target needs no local `make`, uv, Node.js, yarn, or bun.
 
-Building from source requires **`make`** on macOS/Linux or the experimental PowerShell helper on Windows, plus **uv**, **Node.js 18+**, **yarn**, and **bun**. See [DEVELOPMENT.md → Prerequisites](DEVELOPMENT.md#prerequisites).
+Building from source requires **`make`** on macOS/Linux or the experimental PowerShell helper on Windows, plus **uv**, **Node.js 22.18+**, **yarn**, and **bun**. See [DEVELOPMENT.md → Prerequisites](DEVELOPMENT.md#prerequisites).
 
 ### Required permissions
 
@@ -389,7 +389,7 @@ On Windows, run the experimental PowerShell helper from the repository root:
 .\make.ps1 app-deploy -Profile <your-profile> -Target <your-target>
 ```
 
-The script requires `uv`, Node.js 18+, yarn classic v1, and Databricks CLI v1.4.0+ on `PATH`. It builds the app, deploys the bundle, and starts it. Pass `-Force` to overwrite remote bundle edits, `-AppName` to set the bundle's `app_name` variable (the deployed app name), or `-BundleVars 'catalog_name=foo','other_name=value'` to forward bundle variables. The `bundle run` resource key remains `dqx-studio`.
+The script requires `uv`, Node.js 22.18+, yarn classic v1, and Databricks CLI v1.4.0+ on `PATH`. It builds the app, deploys the bundle, and starts it. Pass `-Force` to overwrite remote bundle edits, `-AppName` to set the bundle's `app_name` variable (the deployed app name), or `-BundleVars 'catalog_name=foo','other_name=value'` to forward bundle variables. The `bundle run` resource key remains `dqx-studio`.
 
 `make app-deploy` runs the following steps automatically:
 1. `make app-build` — builds the frontend and wheels.
