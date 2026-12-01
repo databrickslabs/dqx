@@ -5911,10 +5911,7 @@ def get_limit_expr(
             return F.expr(limit)
 
         try:
-            clean_limit = limit
-            if clean_limit.endswith(("Z", "z")):
-                clean_limit = clean_limit[:-1] + "+00:00"
-
+            clean_limit = limit[:-1] + "+00:00" if limit.endswith(("Z", "z")) else limit
             parsed_dt = datetime.datetime.fromisoformat(clean_limit)
 
             # Check if the string contains time component
