@@ -1,0 +1,1 @@
+import{gs as o,j as e,aG as r}from"./index-DNMYSK6K.js";import{u as a}from"./use-permissions-DrC5CmW3.js";function n(){const{canCreateRules:s}=a(),{from:t}=o.useSearch();return s?e.jsx(r,{to:"/registry-rules/import",search:{from:t},replace:!0}):e.jsx(r,{to:"/registry-rules",replace:!0})}export{n as component};
