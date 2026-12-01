@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from databricks.sdk import WorkspaceClient
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
 
 if TYPE_CHECKING:
     from databricks.labs.dqx.profiler.profiler import DQProfile
@@ -335,7 +335,7 @@ def list_available_checks(spark: SparkSession, ws: WorkspaceClient, params: dict
     return {"checks": checks, "count": len(checks)}
 
 
-def _count_entries_per_rule(invalid_df, col_name: str) -> list[RuleCount]:
+def _count_entries_per_rule(invalid_df: DataFrame, col_name: str) -> list[RuleCount]:
     """Count the result entries in one result column per rule (fingerprint + name)."""
     import pyspark.sql.functions as F
 
@@ -351,7 +351,7 @@ def _count_entries_per_rule(invalid_df, col_name: str) -> list[RuleCount]:
     ]
 
 
-def _compute_rule_summary(invalid_df) -> list:
+def _compute_rule_summary(invalid_df: DataFrame) -> list[dict[str, str | int]]:
     """Aggregate error/warning counts per rule, keyed by rule fingerprint (see rule_summary)."""
     return summarize_rule_counts(
         error_counts=_count_entries_per_rule(invalid_df, "_errors"),

@@ -9,7 +9,7 @@ in particular that rules sharing a name are kept apart by fingerprint.
 from dqx_mcp_runner.rule_summary import RuleCount, summarize_rule_counts
 
 
-def _entry(name: str, fingerprint: str | None, errors: int = 0, warnings: int = 0) -> dict:
+def _entry(name: str, fingerprint: str, errors: int = 0, warnings: int = 0) -> dict[str, str | int]:
     return {"rule_name": name, "rule_fingerprint": fingerprint, "error_count": errors, "warning_count": warnings}
 
 

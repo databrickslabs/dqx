@@ -37,10 +37,9 @@ def summarize_rule_counts(
 ) -> list[dict[str, str | int]]:
     """Build one summary entry per rule from grouped error and warning counts.
 
-    Entries are keyed by *rule_fingerprint*, so rules that share a name stay separate. DQX gives
-    every result entry a fingerprint and a name, so no fallback is needed. The result is sorted by
-    rule name, then fingerprint, so the output is deterministic regardless of the order Spark returns
-    groups in.
+    Entries are keyed by *rule_fingerprint*, so rules that share a name stay separate, and each
+    entry keeps the rule's *rule_name* for display. The result is sorted by rule name, then
+    fingerprint, so the output is deterministic regardless of the order Spark returns groups in.
 
     Args:
         error_counts: Per-rule entry counts from the *_errors* column.

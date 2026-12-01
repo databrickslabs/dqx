@@ -411,6 +411,13 @@ def _assert_rule_summary_keeps_same_named_rules_apart(client: McpClient, table: 
     # customer_id NULL on 1 row (error), age out of range on 2 rows (warning); see the sample-table note above.
     counts = sorted((e["error_count"], e["warning_count"]) for e in entries)
     assert counts == [(0, 2), (1, 0)], entries
+    # The summary's fingerprints are the ones on the result rows, so entries can be joined back to them.
+    row_fingerprints = {
+        item["rule_fingerprint"]
+        for row in result["error_sample"]
+        for item in (row.get("_errors") or []) + (row.get("_warnings") or [])
+    }
+    assert {e["rule_fingerprint"] for e in entries} <= row_fingerprints, (entries, row_fingerprints)
 
 
 def _assert_failed_run_surfaces_error(client: McpClient) -> None:
