@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from databricks.labs.dqx.errors import InvalidParameterError
@@ -32,14 +33,16 @@ from databricks_labs_dqx_app.backend.setup.models import (
 
 logger = logging.getLogger(__name__)
 
-# Labels only: Studio finds its job by saved ID, never by tag, since every workspace
-# principal can see every Studio runner job.
-_MANAGED_TAGS = {"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner"}
+# Label only: Studio finds its job by saved ID, never by tag. *app* is the cost-attribution tag
+# every Studio resource carries.
+_MANAGED_TAGS = {"app": "dqx-studio"}
+# Tags Studio 0.1.2 and earlier find their job by: they adopt the first job they can see that
+# carries both. Studio's job must never carry them, or an older install sharing the workspace
+# takes it over, so reconciliation removes them (only with these values) from Studio's own job.
+_LEGACY_DISCOVERY_TAGS = {"dqx_studio_managed": "true", "dqx_component": "task_runner"}
 _JOB_NAME = "dqx-studio-task-runner"
 _TASK_KEY = "run_task"
 _ENVIRONMENT_KEY = "default"
-# Every workspace user gets view access (runs, output and errors), never run or manage access.
-_WORKSPACE_USERS_GROUP = "users"
 _VIEW_LEVELS = frozenset(
     {
         JobPermissionLevel.CAN_VIEW,
@@ -95,13 +98,14 @@ class TaskRunnerJobManager:
     def resolve(self, configured_job_id: str | None) -> ResolvedJob:
         """Return the configured task-runner job, or create one when there is none.
 
-        Existing jobs are never looked up by name or tag: every workspace principal can view
-        every Studio runner job, so a lookup could pick up another installation's job. An
+        Existing jobs are never looked up by name or tag: other installations' runner jobs can be
+        visible (in broad audience mode, or through grants made outside Studio), so a lookup could
+        pick up another installation's job. An
         installation from a release that found its job by tag, and never finished setup, so
         never saved the job's ID, therefore gets a new job and the old one is left unused.
 
-        The job is created with only the setup administrator's access. Workspace users' view
-        access is added afterwards by *grant_workspace_view*, which may fail without blocking.
+        The job is created with only the setup administrator's access. The Studio audience's view
+        access is added afterwards by *grant_audience_view*, which may fail without blocking.
         """
         if configured_job_id:
             return ResolvedJob(job_id=_parse_job_id(configured_job_id), created=False)
@@ -131,19 +135,42 @@ class TaskRunnerJobManager:
             access_control_list=[_setup_admin_access(user_name)],
         )
 
-    def grant_workspace_view(self, job_id: int) -> None:
-        """Let every workspace user view task-runner job *job_id* and its runs, without changing other grants.
+    def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None:
+        """Let the Studio audience *groups* view task-runner job *job_id* and its runs, without changing other grants.
 
-        Existing grants are preserved (the update is additive), and nothing is written when the
-        workspace users group already has a view level on the job.
+        Only the audience is granted, not every workspace user, so the job and its run parameters
+        stay within Studio's users (broad audience mode is the exception: there the audience is
+        *users*). Existing grants are preserved (the update is additive, so no grant is ever
+        removed), and nothing is written when every group already has a view level on the job.
+
+        Args:
+            job_id: Task-runner job to share.
+            groups: Workspace groups that use Studio (the audience and any custom administrator group).
         """
+        if not groups:
+            return
         permissions = self.workspace.jobs.get_permissions(str(job_id))
-        if _has_any_level(permissions, _WORKSPACE_USERS_GROUP, _VIEW_LEVELS, is_group=True):
+        absent = [group for group in groups if not _has_any_level(permissions, group, _VIEW_LEVELS, is_group=True)]
+        if not absent:
             return
         self.workspace.jobs.update_permissions(
             str(job_id),
-            access_control_list=[_workspace_users_view_access()],
+            access_control_list=[_group_view_access(group) for group in absent],
         )
+
+    def remove_legacy_discovery_tags(self, job_id: int) -> None:
+        """Remove the tags Studio 0.1.2 and earlier find their job by from task-runner job *job_id*.
+
+        Those releases adopt the first job they can see carrying both tags, so Studio's own job must
+        never keep them. Only the tags with Studio's legacy values are removed; nothing is written
+        when the job carries neither.
+        """
+        job = self.workspace.jobs.get(job_id)
+        tags = getattr(getattr(job, "settings", None), "tags", None) or {}
+        kept = _without_legacy_discovery_tags(tags)
+        if kept == tags:
+            return
+        self.workspace.jobs.update(job_id=job_id, new_settings=JobSettings(tags=kept))
 
     def exists(self, job_id: int) -> bool:
         """Return whether task-runner job *job_id* still exists; other lookup errors propagate."""
@@ -252,7 +279,7 @@ class TaskRunnerJobManager:
         self.workspace.jobs.update(
             job_id=job_id,
             new_settings=JobSettings(
-                tags={**existing_tags, **_MANAGED_TAGS},
+                tags={**_without_legacy_discovery_tags(existing_tags), **_MANAGED_TAGS},
                 timeout_seconds=_TASK_RUNNER_TIMEOUT_SECONDS,
                 tasks=[_task_runner_task()],
                 parameters=_task_runner_parameters(),
@@ -354,8 +381,13 @@ def _setup_admin_access(user_name: str) -> JobAccessControlRequest:
     return JobAccessControlRequest(user_name=user_name, permission_level=JobPermissionLevel.CAN_MANAGE)
 
 
-def _workspace_users_view_access() -> JobAccessControlRequest:
-    return JobAccessControlRequest(group_name=_WORKSPACE_USERS_GROUP, permission_level=JobPermissionLevel.CAN_VIEW)
+def _group_view_access(group_name: str) -> JobAccessControlRequest:
+    return JobAccessControlRequest(group_name=group_name, permission_level=JobPermissionLevel.CAN_VIEW)
+
+
+def _without_legacy_discovery_tags(tags: dict[str, str]) -> dict[str, str]:
+    """Drop the tags older releases discover their job by, so they can't adopt this job."""
+    return {key: value for key, value in tags.items() if _LEGACY_DISCOVERY_TAGS.get(key) != value}
 
 
 def _has_any_level(
