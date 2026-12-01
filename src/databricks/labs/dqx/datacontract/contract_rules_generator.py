@@ -8,6 +8,7 @@ See: https://learn.microsoft.com/en-gb/azure/databricks/sql/language-manual/sql-
 """
 
 import datetime
+import decimal
 import json
 import logging
 import math
@@ -36,7 +37,7 @@ from pydantic import ValidationError  # type: ignore
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.labs.dqx.base import DQEngineBase
-from databricks.labs.dqx.datacontract.library_metrics import LibraryMetricRulesBuilder, is_library_entry
+from databricks.labs.dqx.datacontract.library_metrics import LibraryMetricRulesBuilder, is_library_entry, sql_literal
 from databricks.labs.dqx.datacontract.skip_reason import SkipReason
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
@@ -58,9 +59,21 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _TEXT_PHYSICAL_TYPE = re.compile(r"^\s*(STRING|VARCHAR|CHAR)\b", re.IGNORECASE)
-_NUMERIC_PHYSICAL_TYPE = re.compile(r"^\s*(TINYINT|SMALLINT|INT|BIGINT|FLOAT|DOUBLE|DECIMAL)\b", re.IGNORECASE)
-_TEMPORAL_PHYSICAL_TYPE = re.compile(r"^\s*(DATE|TIMESTAMP|TIMESTAMP_NTZ)\b", re.IGNORECASE)
-_TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*(TIMESTAMP|TIMESTAMP_NTZ)\b", re.IGNORECASE)
+# Numeric and timestamp types, with their Databricks aliases (LONG, INTEGER, SHORT, BYTE, REAL, DEC, NUMERIC).
+_NUMERIC_PHYSICAL_TYPE = re.compile(
+    r"^\s*(TINYINT|BYTE|SMALLINT|SHORT|INT|INTEGER|BIGINT|LONG|FLOAT|REAL|DOUBLE|DECIMAL|DEC|NUMERIC)\b", re.IGNORECASE
+)
+_DECIMAL_PHYSICAL_TYPE = re.compile(r"^\s*(DECIMAL|DEC|NUMERIC)\b", re.IGNORECASE)
+_TEMPORAL_PHYSICAL_TYPE = re.compile(r"^\s*(DATE|TIMESTAMP|TIMESTAMP_NTZ|TIMESTAMP_LTZ)\b", re.IGNORECASE)
+_TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*(TIMESTAMP|TIMESTAMP_NTZ|TIMESTAMP_LTZ)\b", re.IGNORECASE)
+# A text timestamp ending in an offset after its time, e.g. '2024-01-01 10:00+05:00' or '...Z' (not a date like
+# '2024-01-05', whose '-05' isn't an offset). Character classes rather than backslashes, as it goes into SQL text.
+_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)$"
+# Datetime pattern letters for an offset or zone, and quoted literal text, which can hold any letter.
+_OFFSET_PATTERN_LETTER = re.compile(r"[XxZOVz]")
+_QUOTED_PATTERN_TEXT = re.compile(r"'[^']*'")
+# Decimal literals Spark takes: up to 38 digits.
+_MAX_DECIMAL_DIGITS = 38
 _NTZ_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP_NTZ\b", re.IGNORECASE)
 # Physical types Spark can't compare with a number, date or timestamp. Only these are skipped: physicalType can name
 # another platform's type (e.g. INTEGER or NUMBER(10,2)) when schema validation is off, and its bounds still work.
@@ -163,15 +176,20 @@ def _range_bound(
     return None
 
 
-def _expected_bound_kind(logical_type: str | None, physical_type: str | None) -> str | None:
-    """Return the kind of bound a field takes: by logical type, else by physical type, else None (either kind)."""
-    if logical_type:
-        return _BOUND_KIND_BY_LOGICAL_TYPE.get(logical_type)
+def _physical_bound_kind(physical_type: str | None) -> str | None:
+    """Return the kind of bound a physical type holds, or None when it doesn't say (text, or another platform's type)."""
     if physical_type and _NUMERIC_PHYSICAL_TYPE.match(physical_type):
         return _NUMBER_BOUND
     if physical_type and _TEMPORAL_PHYSICAL_TYPE.match(physical_type):
         return _TEMPORAL_BOUND
     return None
+
+
+def _expected_bound_kind(logical_type: str | None, physical_type: str | None) -> str | None:
+    """Return the kind of bound a field takes: by logical type, else by physical type, else None (either kind)."""
+    if logical_type:
+        return _BOUND_KIND_BY_LOGICAL_TYPE.get(logical_type)
+    return _physical_bound_kind(physical_type)
 
 
 def _has_time(value: _BoundValue) -> bool:
@@ -188,7 +206,7 @@ def _as_datetime(value: _BoundValue) -> datetime.datetime:
     return datetime.datetime.fromisoformat(str(value))
 
 
-def _with_offset(value: _BoundValue, zone: zoneinfo.ZoneInfo) -> _BoundValue:
+def _with_offset(value: _BoundValue, zone: datetime.tzinfo) -> _BoundValue:
     """Return a timestamp bound with an explicit UTC offset, reading one without an offset in *zone*.
 
     A date becomes midnight in *zone*. The offset is the one *zone* has at that instant, so it follows daylight
@@ -206,14 +224,19 @@ def _is_timestamp_field(logical_type: str | None, physical_type: str | None, bou
     """Return whether a field's date or timestamp bounds compare as timestamps rather than dates."""
     if logical_type in {"timestamp", "datetime"}:
         return True
-    if not logical_type and physical_type and _TIMESTAMP_PHYSICAL_TYPE.match(physical_type):
+    if physical_type and _TIMESTAMP_PHYSICAL_TYPE.match(physical_type):  # e.g. a date field stored as a timestamp
         return True
     return any(_has_time(bound.value) for bound in bounds)
 
 
-def _default_zone(column_path: str, opts: dict) -> zoneinfo.ZoneInfo | None:
-    """Return the time zone ODCS reads a field's timestamps without an offset in, or None (with a warning) if unknown."""
-    zone_name = str(opts.get("defaultTimezone") or _DEFAULT_TIMEZONE)
+def _default_zone(column_path: str, opts: dict) -> datetime.tzinfo | None:
+    """Return the time zone ODCS reads a field's timestamps without an offset in, or None (with a warning) if unknown.
+
+    The default, UTC, needs no time zone database, which a host without tzdata lacks.
+    """
+    if not opts.get("defaultTimezone"):
+        return datetime.timezone.utc
+    zone_name = str(opts["defaultTimezone"])
     try:
         return zoneinfo.ZoneInfo(zone_name)
     except (zoneinfo.ZoneInfoNotFoundError, ValueError):
@@ -255,7 +278,7 @@ def _compares_wall_clock(
     return wall_clock_column and _is_timestamp_field(logical_type, physical_type, bounds)
 
 
-def _as_wall_clock(value: _BoundValue, zone: zoneinfo.ZoneInfo) -> datetime.datetime:
+def _as_wall_clock(value: _BoundValue, zone: datetime.tzinfo) -> datetime.datetime:
     """Return a timestamp bound as its wall-clock time in *zone*.
 
     A bound without an offset is already a wall-clock time in defaultTimezone, so it is kept as written, even one that
@@ -316,6 +339,10 @@ def _unsupported_range_reason(
         return f"ODCS defines no range bounds for logical type '{logical_type}'"
     if physical_type and _NON_ORDERABLE_PHYSICAL_TYPE.match(physical_type):
         return f"physical type '{physical_type}' can't be compared with a range"
+    physical_kind = _physical_bound_kind(physical_type)
+    if expected_kind and physical_kind and physical_kind != expected_kind:
+        held = "numbers" if physical_kind == _NUMBER_BOUND else "dates or timestamps"
+        return f"logical type '{logical_type}' takes {expected_kind} bounds, but physical type '{physical_type}' holds {held}"
     return None
 
 
@@ -363,13 +390,66 @@ def _text_cast_type(
         return None
     if logical_type:
         cast_type = _TEXT_CAST_TYPE_BY_LOGICAL_TYPE.get(logical_type)
-    elif bounds[0].kind == _NUMBER_BOUND:
-        cast_type = "DOUBLE"
+    elif bounds[0].kind == _NUMBER_BOUND:  # exact for integers, as for the integer logical type
+        cast_type = "DECIMAL(38, 0)" if all(isinstance(bound.value, int) for bound in bounds) else "DOUBLE"
     else:
         cast_type = "TIMESTAMP_LTZ" if any(_has_time(bound.value) for bound in bounds) else "DATE"
     if cast_type == "TIMESTAMP_LTZ" and opts.get("timezone") is False:
         return "TIMESTAMP_NTZ"
     return cast_type
+
+
+def _datetime_format(logical_type: str | None, opts: dict) -> str | None:
+    """Return the Spark datetime pattern a date or timestamp field's text is written in, or None to read ISO text."""
+    pattern = opts.get("format")
+    if logical_type not in {"date", "timestamp", "datetime"} or not isinstance(pattern, str) or not pattern:
+        return None
+    return None if "%" in pattern else pattern  # a strftime pattern gets no format rule either
+
+
+def _pattern_has_offset(pattern: str) -> bool:
+    """Return whether a datetime pattern parses an offset or zone, outside its quoted literal text."""
+    return bool(_OFFSET_PATTERN_LETTER.search(_QUOTED_PATTERN_TEXT.sub("", pattern)))
+
+
+def _text_column_expr(column: str, cast_type: str, logical_type: str | None, opts: dict) -> str:
+    """Return the SQL expression that reads a text column as *cast_type* for a range check.
+
+    Malformed text becomes NULL, which passes the range check (a format or pattern rule is the one that flags it). Text
+    in the field's format is parsed with it. Timestamps follow ODCS: a value with an offset keeps it, and one without
+    is a wall-clock time in defaultTimezone (UTC by default). So unless the contract says every value has an offset
+    (timezone: true), each value is read one way or the other. With timezone: false, values are wall-clock times,
+    compared as such. The format and zone are rendered as SQL literals, so no contract value becomes SQL.
+    """
+    pattern = _datetime_format(logical_type, opts)
+    parsed = f"try_to_timestamp({column}, {sql_literal(pattern)})" if pattern else None
+    if cast_type in {"DATE", "TIMESTAMP_NTZ"}:
+        return f"CAST({parsed} AS {cast_type})" if parsed else f"try_cast({column} AS {cast_type})"
+    if cast_type != "TIMESTAMP_LTZ":
+        return f"try_cast({column} AS {cast_type})"
+    if opts.get("timezone") is True:  # every value has an offset
+        return parsed or f"try_cast({column} AS TIMESTAMP_LTZ)"
+    zone = sql_literal(str(opts.get("defaultTimezone") or "UTC"))
+    if parsed:
+        if pattern and _pattern_has_offset(pattern):
+            return parsed
+        return f"convert_timezone({zone}, current_timezone(), CAST({parsed} AS TIMESTAMP_NTZ))"
+    return (
+        f"CASE WHEN {column} RLIKE '{_TEXT_TIMESTAMP_WITH_OFFSET}' THEN try_cast({column} AS TIMESTAMP_LTZ) "
+        f"ELSE convert_timezone({zone}, current_timezone(), try_cast({column} AS TIMESTAMP_NTZ)) END"
+    )
+
+
+def _as_decimal_literal(value: _BoundValue) -> _BoundValue:
+    """Return a float bound for a DECIMAL column as decimal text, which the range check reads as an exact literal.
+
+    Spark compares a DECIMAL column with a float limit as two doubles, so 0.100000000000000001 would equal 0.1. The
+    text is rendered from the parsed number, never from contract text, so no contract value becomes SQL.
+    """
+    if not isinstance(value, float):
+        return value
+    text = format(decimal.Decimal(repr(value)), "f")
+    return text if len(text.replace("-", "").replace(".", "")) <= _MAX_DECIMAL_DIGITS else value
 
 
 class _FormatCheck(NamedTuple):
@@ -1204,8 +1284,11 @@ class DataContractRulesGenerator(DQEngineBase):
                 bound._replace(value=_as_ntz_literal(_as_datetime(bound.value))) for bound in comparable_bounds
             ]
 
+        if physical_type and _DECIMAL_PHYSICAL_TYPE.match(physical_type):
+            comparable_bounds = [bound._replace(value=_as_decimal_literal(bound.value)) for bound in comparable_bounds]
+
         function, name_suffix, limits = _range_check(comparable_bounds)
-        check_column = f"try_cast({column} AS {cast_type})" if cast_type else column
+        check_column = _text_column_expr(column, cast_type, logical_type, opts) if cast_type else column
         return [
             {
                 "check": {"function": function, "arguments": {"column": check_column, **limits}},
