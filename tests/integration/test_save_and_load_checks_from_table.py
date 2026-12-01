@@ -9,7 +9,7 @@ from pyspark.sql import Column, DataFrame
 from pyspark.testing.utils import assertDataFrameEqual
 
 from databricks.labs.dqx.check_funcs import make_condition
-from databricks.labs.dqx.checks_serializer import serialize_checks
+from databricks.labs.dqx.checks_serializer import ChecksNormalizer, serialize_checks
 from databricks.labs.dqx.checks_storage import DataFrameConverter
 from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 from databricks.labs.dqx.config import (
@@ -950,7 +950,10 @@ def test_save_and_load_checks_from_table_with_variables(ws, make_schema, make_ra
 
 
 def _expected_expanded_rule_fingerprints(checks: list[dict]) -> list[list[str]]:
-    return [DataFrameConverter.resolve_expanded_rule_fingerprints(check) for check in checks]
+    return [
+        DataFrameConverter.resolve_stored_fingerprints(check, normalized)[2]
+        for check, normalized in zip(checks, ChecksNormalizer.normalize(checks))
+    ]
 
 
 def test_save_checks_stores_expanded_rule_fingerprints(ws, make_schema, make_random, spark):

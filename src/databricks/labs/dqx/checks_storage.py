@@ -19,6 +19,7 @@ from sqlalchemy import (
     MetaData,
     Table,
     Column,
+    bindparam,
     String,
     Text,
     insert,
@@ -35,6 +36,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DatabaseError, ProgrammingError, OperationalError, IntegrityError
 
 import yaml
+from pyspark.errors import PySparkException
 from pyspark.sql import DataFrame, Row, SparkSession, functions as F
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service.workspace import ImportFormat
@@ -68,7 +70,7 @@ from databricks.labs.dqx.checks_serializer import (
 from databricks.labs.dqx.checks_validator import ChecksValidator
 from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 from databricks.labs.dqx.rule import compute_rule_fingerprint
-from databricks.labs.dqx.utils import get_file_extension, safe_json_load
+from databricks.labs.dqx.utils import get_file_extension, is_sql_query_safe, safe_json_load
 from databricks.labs.dqx.config_serializer import ConfigSerializer
 from databricks.labs.dqx.installer.mixins import InstallationMixin
 from databricks.labs.dqx.telemetry import telemetry_logger
@@ -105,14 +107,19 @@ CHECKS_TABLE_SCHEMA = (
 
 
 def _quote_table_name(location: str) -> str:
-    """Quote each part of a table name with backticks for use in a Spark SQL statement.
+    """Validate a table name and quote each part with backticks for use in a Spark SQL statement.
 
     Args:
         location: Full table name (e.g., "catalog.schema.table" or "`schema`.`table`").
 
     Returns:
         The table name with each part quoted, e.g. "`catalog`.`schema`.`table`".
+
+    Raises:
+        UnsafeSqlQueryError: If the table name contains unsafe SQL (e.g. DML/DDL keywords).
     """
+    if not is_sql_query_safe(location):
+        raise UnsafeSqlQueryError(f"Table name must not contain unsafe SQL; got '{location}'.")
     return ".".join(f"`{part}`" for part in location.replace("`", "").split("."))
 
 
@@ -282,11 +289,8 @@ class DataFrameConverter:
                 "arguments": json_arguments,
             }
 
-            name, rule_fingerprint = DataFrameConverter.resolve_name_and_fingerprint(
+            name, rule_fingerprint, expanded_rule_fingerprints = DataFrameConverter.resolve_stored_fingerprints(
                 original_check, check, custom_checks
-            )
-            expanded_rule_fingerprints = DataFrameConverter.resolve_expanded_rule_fingerprints(
-                original_check, custom_checks
             )
 
             # Values are already normalized by ChecksNormalizer.normalize; json.dumps for MAP<STRING, STRING>,
@@ -339,25 +343,34 @@ class DataFrameConverter:
         return rule.name, rule.rule_fingerprint
 
     @staticmethod
-    def resolve_expanded_rule_fingerprints(
-        original_check: dict, custom_checks: dict[str, Callable] | None = None
-    ) -> list[str]:
-        """Resolve the fingerprints of the rules a stored check expands into at apply time.
+    def resolve_stored_fingerprints(
+        original_check: dict, normalized_check: dict, custom_checks: dict[str, Callable] | None = None
+    ) -> tuple[str | None, str, list[str]]:
+        """Resolve the stored name, rule_fingerprint and expanded_rule_fingerprints of a check.
 
+        The name and *rule_fingerprint* are the same as returned by *resolve_name_and_fingerprint*.
         A *for_each_column* check is stored as one compact row but expands into one rule per column when
         applied, and each expanded rule carries its own *rule_fingerprint* in *_errors* / *_warnings* and
         the summary metrics. Storing the expanded fingerprints lets results be joined back to the compact row.
         The check is expanded with the same deserialization the engine uses, so the fingerprints match exactly
         (a check filter pushed down as *row_filter*, for example, is part of each expanded rule's hash).
+        The check is deserialized once for all three values.
 
         Args:
             original_check: The check dictionary as provided by the caller (pre-normalization).
+            normalized_check: The normalized form of the same check, used for the compact for_each_column path.
             custom_checks: Optional dictionary with custom check functions (e.g., *globals()* of the calling module).
 
         Returns:
-            The expanded rule fingerprints in *for_each_column* order; a single-element list for other checks.
+            Tuple of (name, rule_fingerprint, expanded_rule_fingerprints) to store for the check. The expanded
+            fingerprints are in *for_each_column* order; a check without *for_each_column* has a single element.
         """
-        return [rule.rule_fingerprint for rule in deserialize_checks([original_check], custom_checks)]
+        rules = deserialize_checks([original_check], custom_checks)
+        expanded_rule_fingerprints = [rule.rule_fingerprint for rule in rules]
+        check_inner = normalized_check.get("check") or {}
+        if check_inner.get("for_each_column"):
+            return normalized_check.get("name"), compute_rule_fingerprint(normalized_check), expanded_rule_fingerprints
+        return rules[0].name, rules[0].rule_fingerprint, expanded_rule_fingerprints
 
 
 class ChecksStorageHandler(ABC, Generic[T]):
@@ -461,8 +474,11 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
             - **append**: If the fingerprint differs, appends the new checks as additional rows for this
               run_config_name (multiple versions accumulate). If the fingerprint matches, no write is performed.
 
-            Backfill: If the rule set is already stored but some of its rows predate the
-            *expanded_rule_fingerprints* column, that column alone is filled in for those rows.
+            Backfill: If the rule set is already stored for this run_config_name but some of its rows predate
+            the *expanded_rule_fingerprints* column, that column alone is filled in for those rows. Other rule
+            sets (e.g. older versions kept in append mode) are not touched. The backfill is best-effort: if it
+            fails (e.g. no MODIFY permission or a concurrent write), a warning is logged and the save is still
+            skipped as before.
 
             Concurrency: The idempotency check is not atomic for Delta tables. The check-then-write sequence
             (read fingerprint → skip if found → write) is not wrapped in a transaction, so two concurrent
@@ -529,6 +545,8 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
         Only rows with a NULL *expanded_rule_fingerprints* are updated, matched on
         (*run_config_name*, *rule_set_fingerprint*, *rule_fingerprint*). Rows whose stored *rule_fingerprint*
         does not match the recomputed one stay NULL. Nothing is written when every row is already populated.
+        The backfill is best-effort: a Spark error (e.g. missing MODIFY permission or a concurrent write
+        conflict) is logged as a warning instead of failing a save that would otherwise be a no-op.
 
         Args:
             config: configuration for saving checks, including the table location and run configuration name.
@@ -541,23 +559,32 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
             & (F.col("rule_set_fingerprint") == rule_set_fingerprint)
             & F.col("expanded_rule_fingerprints").isNull()
         )
-        if missing.isEmpty():
-            return
-
+        target = _quote_table_name(config.location)
         source_view = f"dqx_expanded_rule_fingerprints_{uuid.uuid4().hex}"
         keys = ["run_config_name", "rule_set_fingerprint", "rule_fingerprint"]
-        rules_df.select(*keys, "expanded_rule_fingerprints").dropDuplicates(keys).createOrReplaceTempView(source_view)
         try:
-            self.spark.sql(
-                f"MERGE INTO {_quote_table_name(config.location)} AS target USING {source_view} AS source"
-                " ON target.run_config_name = source.run_config_name"
-                " AND target.rule_set_fingerprint = source.rule_set_fingerprint"
-                " AND target.rule_fingerprint = source.rule_fingerprint"
-                " WHEN MATCHED AND target.expanded_rule_fingerprints IS NULL"
-                " THEN UPDATE SET target.expanded_rule_fingerprints = source.expanded_rule_fingerprints"
+            if missing.isEmpty():
+                return
+            rules_df.select(*keys, "expanded_rule_fingerprints").dropDuplicates(keys).createOrReplaceTempView(
+                source_view
             )
-        finally:
-            self.spark.sql(f"DROP VIEW IF EXISTS {source_view}")
+            try:
+                self.spark.sql(
+                    f"MERGE INTO {target} AS target USING {source_view} AS source"
+                    " ON target.run_config_name = source.run_config_name"
+                    " AND target.rule_set_fingerprint = source.rule_set_fingerprint"
+                    " AND target.rule_fingerprint = source.rule_fingerprint"
+                    " WHEN MATCHED AND target.expanded_rule_fingerprints IS NULL"
+                    " THEN UPDATE SET target.expanded_rule_fingerprints = source.expanded_rule_fingerprints"
+                )
+            finally:
+                self.spark.sql(f"DROP VIEW IF EXISTS {source_view}")
+        except PySparkException as e:
+            logger.warning(
+                f"Could not backfill expanded_rule_fingerprints for rule_set_fingerprint '{rule_set_fingerprint}'; "
+                f"the stored rule set is unchanged: {type(e).__name__}"
+            )
+            return
         logger.info(f"Backfilled expanded_rule_fingerprints for rule_set_fingerprint '{rule_set_fingerprint}'.")
 
     def _table_exists(self, location: str) -> bool:
@@ -767,11 +794,8 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
 
         normalized_checks = []
         for original_check, check in zip(checks, normalized_for_serialization):
-            name, rule_fingerprint = DataFrameConverter.resolve_name_and_fingerprint(
+            name, rule_fingerprint, expanded_rule_fingerprints = DataFrameConverter.resolve_stored_fingerprints(
                 original_check, check, custom_check_functions
-            )
-            expanded_rule_fingerprints = DataFrameConverter.resolve_expanded_rule_fingerprints(
-                original_check, custom_check_functions
             )
             user_metadata = check.get("user_metadata")
             normalized_check = {
@@ -909,12 +933,15 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
 
         Runs independently of the versioning-column check: a table that already has the versioning
         columns but predates *message_expr* would otherwise never get the column, causing an
-        UndefinedColumn error on write. The ALTER is idempotent (ADD COLUMN IF NOT EXISTS).
+        UndefinedColumn error on write. Skips DDL if the column already exists, so saving does not
+        require table ownership once the column is in place.
 
         Args:
             engine: SQLAlchemy engine for the Lakebase instance.
             config: Configuration for saving and loading checks to Lakebase.
         """
+        if LakebaseChecksStorageHandler._column_exists(engine, config.schema_name, config.table_name, "message_expr"):
+            return
         tbl = f'"{config.schema_name}"."{config.table_name}"'
         with engine.begin() as conn:
             conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS message_expr TEXT"))
@@ -924,12 +951,17 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
         """Add the *expanded_rule_fingerprints* column to an existing Lakebase table when missing.
 
         Kept out of the versioning-column check so that a table or view lacking it is not treated as a
-        legacy (unversioned) table on load. The ALTER is idempotent (ADD COLUMN IF NOT EXISTS).
+        legacy (unversioned) table on load. Skips DDL if the column already exists, so saving does not
+        require table ownership once the column is in place.
 
         Args:
             engine: SQLAlchemy engine for the Lakebase instance.
             config: Configuration for saving and loading checks to Lakebase.
         """
+        if LakebaseChecksStorageHandler._column_exists(
+            engine, config.schema_name, config.table_name, "expanded_rule_fingerprints"
+        ):
+            return
         tbl = f'"{config.schema_name}"."{config.table_name}"'
         with engine.begin() as conn:
             conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS expanded_rule_fingerprints JSONB"))
@@ -940,28 +972,47 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
 
         Only rows with a NULL *expanded_rule_fingerprints* are updated, matched on
         (*run_config_name*, *rule_set_fingerprint*, *rule_fingerprint*). Rows whose stored *rule_fingerprint*
-        does not match the recomputed one stay NULL.
+        does not match the recomputed one stay NULL. Nothing is written when every row is already populated;
+        otherwise all rows are updated with one batched statement. The backfill runs in a savepoint and is
+        best-effort: a database error (e.g. missing UPDATE privilege) is logged as a warning instead of
+        failing a save that would otherwise be a no-op.
 
         Args:
             conn: Open connection inside the save transaction.
             table: SQLAlchemy table definition of the checks table.
-            normalized_checks: The checks being saved, as built by *_normalize_checks*.
+            normalized_checks: The checks being saved, as built by *_normalize_checks* (one rule set).
         """
-        updated = 0
-        for check in normalized_checks:
-            stmt = (
-                update(table)
-                .where(
-                    table.c.run_config_name == check["run_config_name"],
-                    table.c.rule_set_fingerprint == check["rule_set_fingerprint"],
-                    table.c.rule_fingerprint == check["rule_fingerprint"],
-                    table.c.expanded_rule_fingerprints.is_(None),
-                )
-                .values(expanded_rule_fingerprints=check["expanded_rule_fingerprints"])
+        run_config_name = normalized_checks[0]["run_config_name"]
+        rule_set_fingerprint = normalized_checks[0]["rule_set_fingerprint"]
+        rule_set_filter = (
+            table.c.run_config_name == run_config_name,
+            table.c.rule_set_fingerprint == rule_set_fingerprint,
+            table.c.expanded_rule_fingerprints.is_(None),
+        )
+        stmt = (
+            update(table)
+            .where(*rule_set_filter, table.c.rule_fingerprint == bindparam("b_rule_fingerprint"))
+            .values(expanded_rule_fingerprints=bindparam("b_expanded_rule_fingerprints", type_=JSONB))
+        )
+        params = [
+            {
+                "b_rule_fingerprint": check["rule_fingerprint"],
+                "b_expanded_rule_fingerprints": check["expanded_rule_fingerprints"],
+            }
+            for check in normalized_checks
+        ]
+        try:
+            with conn.begin_nested():
+                if conn.execute(select(table.c.rule_fingerprint).where(*rule_set_filter).limit(1)).first() is None:
+                    return
+                conn.execute(stmt, params)
+        except DatabaseError as e:
+            logger.warning(
+                f"Could not backfill expanded_rule_fingerprints for rule_set_fingerprint '{rule_set_fingerprint}'; "
+                f"the stored rule set is unchanged: {type(e).__name__}"
             )
-            updated += conn.execute(stmt).rowcount
-        if updated:
-            logger.info(f"Backfilled expanded_rule_fingerprints for {updated} existing checks.")
+            return
+        logger.info(f"Backfilled expanded_rule_fingerprints for rule_set_fingerprint '{rule_set_fingerprint}'.")
 
     def _load_checks_from_lakebase(self, config: LakebaseChecksStorageConfig, engine: Engine) -> list[dict]:
         """

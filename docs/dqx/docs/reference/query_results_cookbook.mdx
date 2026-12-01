@@ -241,7 +241,9 @@ Start by getting a `run_id` from the summary table. Every recipe that takes a `r
 **Returns**: One row per error, each with its check function, arguments, filter, and criticality from the checks table.
 
 <Admonition type="note" title="for_each_column rules">
-A rule defined with `for_each_column` is stored as a single row in the checks table but expands into one result per column at runtime, each with its own `rule_fingerprint`. The joins below match those results through the stored row's `expanded_rule_fingerprints` column. Rule sets saved by an older DQX version get this column filled in the next time they are saved with `DQEngine.save_checks`.
+A rule defined with `for_each_column` is stored as a single row in the checks table but expands into one result per column at runtime, each with its own `rule_fingerprint`. The joins below match those results through the stored row's `expanded_rule_fingerprints` column, and fall back to `rule_fingerprint` for rows where that column is NULL.
+
+Rows saved by an older DQX version have a NULL `expanded_rule_fingerprints`. `DQEngine.save_checks` fills it in only when the same rule set is saved again for the same `run_config_name`. Older versions kept in `append` mode, and rule sets that are never saved again, stay NULL. The fallback still matches their rules without `for_each_column`, but their `for_each_column` results do not join (a `LEFT JOIN` returns `null` check columns and an `INNER JOIN` drops them). To find the originating rule for those, list all active rules for the run with [Recipe 6](#6-which-rules-were-applied-in-a-run), look for the ones where `check.for_each_column IS NOT NULL`, and match them by `check.function` and column membership.
 </Admonition>
 
 <Tabs>
@@ -260,8 +262,14 @@ A rule defined with `for_each_column` is stored as a single row in the checks ta
       FROM catalog.schema.quarantine_table t
       LATERAL VIEW explode(t._errors) AS errors
     ) e
-    INNER JOIN catalog.schema.checks_table c
-      ON array_contains(coalesce(c.expanded_rule_fingerprints, array(c.rule_fingerprint)), e.rule_fingerprint)
+    INNER JOIN (
+      -- one row per expanded rule, so results of for_each_column rules match their stored row
+      -- (rows without expanded_rule_fingerprints fall back to rule_fingerprint)
+      SELECT checks.*, expanded_rule_fingerprint
+      FROM catalog.schema.checks_table checks
+      LATERAL VIEW explode(coalesce(checks.expanded_rule_fingerprints, array(checks.rule_fingerprint))) AS expanded_rule_fingerprint
+    ) c
+      ON e.rule_fingerprint = c.expanded_rule_fingerprint
       AND e.rule_set_fingerprint = c.rule_set_fingerprint;
     ```
   </TabItem>
@@ -276,7 +284,7 @@ A rule defined with `for_each_column` is stored as a single row in the checks ta
     )
 
     # one row per expanded rule, so results of for_each_column rules match their stored row
-    # (rows saved before expanded_rule_fingerprints existed fall back to rule_fingerprint)
+    # (rows without expanded_rule_fingerprints fall back to rule_fingerprint)
     checks_df = spark.table("catalog.schema.checks_table").withColumn(
       "rule_fingerprint",
       F.explode(F.coalesce("expanded_rule_fingerprints", F.array("rule_fingerprint"))),
@@ -423,7 +431,7 @@ If you also need the full check definition (function, arguments, filter), join t
 
 ### With Check Definitions
 
-**Returns**: One row per distinct failing check, with its function, arguments, and filter. Results of `for_each_column` rules match their stored row through `expanded_rule_fingerprints` (see the note in [Recipe 3](#3-row-details)).
+**Returns**: One row per distinct failing check, with its function, arguments, and filter. Results of `for_each_column` rules match their stored row through `expanded_rule_fingerprints`, except for rows saved by an older DQX version that were not backfilled (see the note in [Recipe 3](#3-row-details)).
 
 <Tabs>
   <TabItem value="SQL" label="SQL" default>
@@ -440,8 +448,14 @@ If you also need the full check definition (function, arguments, filter), join t
       LATERAL VIEW explode(t._errors) AS errors
       WHERE errors.run_id = '<run_id>'
     ) e
-    LEFT JOIN catalog.schema.checks_table c
-      ON array_contains(coalesce(c.expanded_rule_fingerprints, array(c.rule_fingerprint)), e.rule_fingerprint)
+    LEFT JOIN (
+      -- one row per expanded rule, so results of for_each_column rules match their stored row
+      -- (rows without expanded_rule_fingerprints fall back to rule_fingerprint)
+      SELECT checks.*, expanded_rule_fingerprint
+      FROM catalog.schema.checks_table checks
+      LATERAL VIEW explode(coalesce(checks.expanded_rule_fingerprints, array(checks.rule_fingerprint))) AS expanded_rule_fingerprint
+    ) c
+      ON e.rule_fingerprint = c.expanded_rule_fingerprint
       AND e.rule_set_fingerprint = c.rule_set_fingerprint;
     ```
   </TabItem>
@@ -457,7 +471,7 @@ If you also need the full check definition (function, arguments, filter), join t
     )
 
     # one row per expanded rule, so results of for_each_column rules match their stored row
-    # (rows saved before expanded_rule_fingerprints existed fall back to rule_fingerprint)
+    # (rows without expanded_rule_fingerprints fall back to rule_fingerprint)
     checks_df = spark.table("catalog.schema.checks_table").withColumn(
       "rule_fingerprint",
       F.explode(F.coalesce("expanded_rule_fingerprints", F.array("rule_fingerprint"))),

@@ -2,6 +2,7 @@ from collections.abc import Callable
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
+from pyspark.errors import AnalysisException
 from pyspark.sql import Column, DataFrame, Row, SparkSession
 from pyspark.sql.functions import col, lit
 from databricks.sdk import WorkspaceClient
@@ -321,7 +322,7 @@ def test_save_skips_write_when_only_user_metadata_differs():
     spark.createDataFrame.return_value.write.saveAsTable.assert_not_called()
 
 
-def _make_handler_with_stored_rule_set(has_null_expanded_fingerprints: bool):
+def _make_handler_with_stored_rule_set(has_null_expanded_fingerprints: bool, location: str = "catalog.schema.table"):
     """Build a handler whose existing table already holds the rule set being saved."""
     spark = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
@@ -331,7 +332,7 @@ def _make_handler_with_stored_rule_set(has_null_expanded_fingerprints: bool):
     # First isEmpty() → the rule set is already stored; second → whether any row lacks expanded fingerprints
     spark.read.table.return_value.filter.return_value.isEmpty.side_effect = [False, not has_null_expanded_fingerprints]
     handler = TableChecksStorageHandler(ws, spark)
-    config = TableChecksStorageConfig(location="catalog.schema.table", run_config_name="default", mode="append")
+    config = TableChecksStorageConfig(location=location, run_config_name="default", mode="append")
     return handler, config, spark
 
 
@@ -361,18 +362,54 @@ def test_save_skips_backfill_when_expanded_fingerprints_present():
     spark.createDataFrame.return_value.write.saveAsTable.assert_not_called()
 
 
-def test_resolve_expanded_rule_fingerprints_for_plain_check():
+def test_save_skips_rule_set_when_backfill_fails():
+    """A failing backfill (e.g. a concurrent write or missing MODIFY permission) does not fail the no-op save."""
+    handler, config, spark = _make_handler_with_stored_rule_set(has_null_expanded_fingerprints=True)
+
+    def fail_merge(statement: str) -> None:
+        if statement.startswith("MERGE INTO"):
+            raise AnalysisException(message="DELTA_CONCURRENT_APPEND")
+
+    spark.sql.side_effect = fail_merge
+
+    handler.save(_SIMPLE_CHECK, config)
+
+    spark.createDataFrame.return_value.write.saveAsTable.assert_not_called()
+    statements = [call.args[0] for call in spark.sql.call_args_list]
+    assert any(stmt.startswith("DROP VIEW IF EXISTS dqx_expanded_rule_fingerprints_") for stmt in statements)
+
+
+def test_save_backfill_rejects_unsafe_location():
+    """The table location is validated before it is embedded in the backfill MERGE statement."""
+    handler, config, spark = _make_handler_with_stored_rule_set(
+        has_null_expanded_fingerprints=True, location="catalog.schema.table; DROP TABLE other"
+    )
+
+    with pytest.raises(UnsafeSqlQueryError):
+        handler.save(_SIMPLE_CHECK, config)
+
+    spark.sql.assert_not_called()
+
+
+def _resolve_stored_fingerprints(check: dict, custom_checks: dict[str, Callable] | None = None):
+    return DataFrameConverter.resolve_stored_fingerprints(check, ChecksNormalizer.normalize([check])[0], custom_checks)
+
+
+def test_resolve_stored_fingerprints_for_plain_check():
     """A check without for_each_column expands to a single fingerprint equal to the applied rule's."""
     check = {"criticality": "error", "check": {"function": "is_not_null", "arguments": {"column": "id"}}}
 
-    expanded = DataFrameConverter.resolve_expanded_rule_fingerprints(check)
+    name, rule_fingerprint, expanded = _resolve_stored_fingerprints(check)
 
-    assert expanded == [deserialize_checks([check])[0].rule_fingerprint]
-    _, rule_fingerprint = DataFrameConverter.resolve_name_and_fingerprint(check, ChecksNormalizer.normalize([check])[0])
-    assert expanded == [rule_fingerprint]
+    applied = deserialize_checks([check])[0]
+    assert expanded == [applied.rule_fingerprint]
+    assert (name, rule_fingerprint) == (applied.name, applied.rule_fingerprint)
+    assert (name, rule_fingerprint) == DataFrameConverter.resolve_name_and_fingerprint(
+        check, ChecksNormalizer.normalize([check])[0]
+    )
 
 
-def test_resolve_expanded_rule_fingerprints_for_for_each_column_check_with_filter():
+def test_resolve_stored_fingerprints_for_for_each_column_check_with_filter():
     """A for_each_column check expands to the applied per-column fingerprints, in column order."""
     check = {
         "criticality": "warn",
@@ -380,13 +417,13 @@ def test_resolve_expanded_rule_fingerprints_for_for_each_column_check_with_filte
         "check": {"function": "is_not_null", "for_each_column": ["c", "a", "b"]},
     }
 
-    expanded = DataFrameConverter.resolve_expanded_rule_fingerprints(check)
+    name, compact_fingerprint, expanded = _resolve_stored_fingerprints(check)
 
     applied = deserialize_checks([check])
     assert expanded == [rule.rule_fingerprint for rule in applied]
     assert [rule.column for rule in applied] == ["c", "a", "b"]
     assert len(set(expanded)) == 3
-    _, compact_fingerprint = DataFrameConverter.resolve_name_and_fingerprint(
+    assert (name, compact_fingerprint) == DataFrameConverter.resolve_name_and_fingerprint(
         check, ChecksNormalizer.normalize([check])[0]
     )
     assert compact_fingerprint not in expanded
@@ -396,7 +433,7 @@ def _custom_not_negative(column: str) -> Column:
     return make_condition(col(column) < 0, "negative", f"{column}_negative")
 
 
-def test_resolve_expanded_rule_fingerprints_for_custom_check():
+def test_resolve_stored_fingerprints_for_custom_check():
     """Custom check functions are resolved through the provided mapping."""
     check = {
         "criticality": "error",
@@ -404,7 +441,7 @@ def test_resolve_expanded_rule_fingerprints_for_custom_check():
     }
     custom_checks = {"_custom_not_negative": _custom_not_negative}
 
-    expanded = DataFrameConverter.resolve_expanded_rule_fingerprints(check, custom_checks)
+    _, _, expanded = _resolve_stored_fingerprints(check, custom_checks)
 
     assert expanded == [rule.rule_fingerprint for rule in deserialize_checks([check], custom_checks)]
     assert len(expanded) == 2
