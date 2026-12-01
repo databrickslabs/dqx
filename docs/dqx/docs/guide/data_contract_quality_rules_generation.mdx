@@ -1325,5 +1325,5 @@ pip install 'databricks-labs-dqx[datacontract]'
 
 A bound with decimals, such as `0.1`, is passed as a double, so Spark compares a `DECIMAL` column with it as two doubles. A double holds about 15 significant digits, so on a column with more, such as `DECIMAL(20,18)`, `maximum: 0.1` lets `0.100000000000000001` through ([#1745](https://github.com/databrickslabs/dqx/issues/1745)). The same goes for `exclusiveMinimum` and `exclusiveMaximum`.
 
-Integer text is compared as `DECIMAL(38, 0)`, so a value with a fraction is rounded (`10.4` is 10), and text longer than 38 digits doesn't count as a number and passes. Use `pattern` or `format` to flag such values.
+Integer text is compared as `DECIMAL(38, 0)`, so a value with a fraction is rounded to the nearest integer (`10.4` is 10, `9.6` is 10), and text longer than 38 digits doesn't count as a number and passes. The range check is applied to the rounded value, so `9.6` fails `exclusiveMaximum: 10` and `10.4` passes `maximum: 10`. Use `pattern` or `format` to flag values with a fraction.
 </details>
