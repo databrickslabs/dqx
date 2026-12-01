@@ -2524,7 +2524,7 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
                 "order.gross margin_above_maximum",
                 {
                     "function": "is_not_greater_than",
-                    "arguments": {"column": "try_cast(order.`gross margin` AS DOUBLE)", "limit": 1.0},
+                    "arguments": {"column": "try_cast(`order`.`gross margin` AS DOUBLE)", "limit": 1.0},
                 },
                 "order.gross margin",
             )
@@ -2885,7 +2885,7 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
                 "integer",
                 "STRING",
                 {"minimum": 0},
-                "try_cast(value AS DECIMAL(38, 0))",
+                "try_cast(value AS DECIMAL(38, 6))",
                 "is_not_less_than",
                 {"limit": 0},
             ),
@@ -2921,7 +2921,7 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
                 None,
                 "STRING",
                 {"minimum": 0},
-                "try_cast(value AS DECIMAL(38, 0))",
+                "try_cast(value AS DECIMAL(38, 6))",
                 "is_not_less_than",
                 {"limit": 0},
             ),
@@ -2958,7 +2958,7 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
                 "integer",
                 "STRING",
                 {"minimum": 0},
-                "try_cast(`amount (usd)` AS DECIMAL(38, 0))",
+                "try_cast(`amount (usd)` AS DECIMAL(38, 6))",
                 "is_not_less_than",
                 {"limit": 0},
             ),
@@ -2967,7 +2967,7 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
                 "integer",
                 "STRING",
                 {"minimum": 0},
-                "try_cast(`v - (SELECT 1000)` AS DECIMAL(38, 0))",
+                "try_cast(`v - (SELECT 1000)` AS DECIMAL(38, 6))",
                 "is_not_less_than",
                 {"limit": 0},
             ),
@@ -3321,12 +3321,12 @@ class TestDataContractGeneratorRangeBoundValues(DataContractGeneratorTestBase):
         "physical_type, logical_type, options, column, limits",
         [
             ("BIGINT", "integer", {"maximum": 9007199254740993}, "value", {"limit": 9007199254740993}),
-            # Integer text is compared as DECIMAL(38, 0), exact past 2^53, unlike DOUBLE
+            # Integer text is compared as DECIMAL(38, 6), exact past 2^53, unlike DOUBLE
             (
                 "STRING",
                 "integer",
                 {"maximum": 9007199254740992},
-                "try_cast(value AS DECIMAL(38, 0))",
+                "try_cast(value AS DECIMAL(38, 6))",
                 {"limit": 9007199254740992},
             ),
             (
@@ -3610,6 +3610,14 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
                 "try_to_timestamp(value, 'yyyy-MM-dd HH:mm')",
             ),
             ("date", {"format": "%d/%m/%Y"}, "try_cast(value AS DATE)"),
+            *[
+                (
+                    "timestamp",
+                    {"format": f"yyyy-MM-dd HH:mm {letter}"},
+                    f"try_to_timestamp(value, 'yyyy-MM-dd HH:mm {letter}')",
+                )
+                for letter in ("X", "x", "Z", "O", "VV", "z")
+            ],
         ],
     )
     def test_text_dates_and_timestamps_are_parsed_with_their_format(self, generator, logical_type, options, column):
@@ -3645,6 +3653,23 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
                 {"minimum": "2020-01-01"},
                 "Skipping range bounds on 'value': logical type 'date' takes date or timestamp bounds, "
                 "but physical type 'INT' holds numbers.",
+            ),
+            *[
+                (
+                    "date",
+                    physical_type,
+                    {"minimum": "2020-01-01"},
+                    "Skipping range bounds on 'value': logical type 'date' takes date or timestamp bounds, "
+                    f"but physical type '{physical_type}' holds numbers.",
+                )
+                for physical_type in ("NUMERIC(10,2)", "DEC(10,2)", "LONG")
+            ],
+            (
+                "integer",
+                "TIMESTAMP_LTZ",
+                {"minimum": 0},
+                "Skipping range bounds on 'value': logical type 'integer' takes number bounds, "
+                "but physical type 'TIMESTAMP_LTZ' holds dates or timestamps.",
             ),
         ],
     )
@@ -3726,6 +3751,10 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
             ("DECIMAL(20,10)", {"maximum": 1e-07}, {"limit": "0.0000001"}),
             ("DECIMAL(10,0)", {"minimum": 5}, {"limit": 5}),
             ("DECIMAL(38,0)", {"maximum": 1e40}, {"limit": 1e40}),
+            # Beyond 38 digits with the column's own, Spark would round the literal, so it stays a float
+            ("DECIMAL(10,2)", {"minimum": 1e-35}, {"limit": 1e-35}),
+            ("DECIMAL(38,37)", {"maximum": 1e-37}, {"limit": "0.0000000000000000000000000000000000001"}),
+            ("DECIMAL(38,38)", {"maximum": 1e-38}, {"limit": 1e-38}),
             ("DOUBLE", {"maximum": 0.1}, {"limit": 0.1}),
         ],
     )
@@ -3740,6 +3769,42 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
         rules = self._generate_range_rules(generator, prop)
 
         assert [rule["check"]["arguments"] for rule in rules] == [{"column": "value", **limits}]
+
+    @pytest.mark.parametrize("zone", ["America", "utc", "Factory", "posix/Europe/London", "A" * 5000])
+    def test_default_timezone_must_be_an_exact_zone_name(self, generator, caplog, zone):
+        """Test that a defaultTimezone Spark wouldn't accept is skipped with one warning instead of failing.
+
+        A directory of the time zone database (America), a name a case-insensitive file system accepts (utc), or a
+        very long name must not stop rule generation, and the rules mustn't depend on the host's file system.
+        """
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {"minimum": "2024-01-01T00:00:00", "defaultTimezone": zone},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        shown = zone if len(zone) <= 60 else f"{zone[:57]}..."
+        assert f"Skipping range bounds on 'value': unknown defaultTimezone '{shown}'." in caplog.messages
+
+    def test_reserved_word_column_is_back_quoted(self, generator):
+        """Test that a column named like a SQL keyword is back-quoted, so the text cast parses."""
+        prop = {
+            "name": "order",
+            "physicalType": "STRING",
+            "logicalType": "integer",
+            "logicalTypeOptions": {"minimum": 0},
+        }
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [(rule["name"], rule["check"]["arguments"]["column"]) for rule in rules] == [
+            ("order_below_minimum", "try_cast(`order` AS DECIMAL(38, 6))")
+        ]
 
     def test_utc_default_needs_no_time_zone_database(self, generator, caplog, monkeypatch):
         """Test that timestamp bounds without defaultTimezone work on a host without a time zone database (tzdata)."""

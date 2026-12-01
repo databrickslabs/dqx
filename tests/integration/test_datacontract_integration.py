@@ -914,7 +914,8 @@ class TestDataContractRangeRulesIntegration:
     def test_integer_text_bounds_compare_exactly(self, ws, spark, set_utc_timezone):
         """Bounds on integers stored as text flag a value just past them.
 
-        As doubles, 9007199254740993 equals 2^53, so a DOUBLE cast would let it through; DECIMAL(38, 0) doesn't.
+        As doubles, 9007199254740993 equals 2^53, so a DOUBLE cast would let it through; DECIMAL(38, 6) doesn't, and it
+        keeps a fraction, so '-0.4' isn't rounded up to the minimum of 0.
         """
         contract = {
             "kind": "DataContract",
@@ -943,13 +944,15 @@ class TestDataContractRangeRulesIntegration:
         )
         test_df = spark.sql(
             "SELECT * FROM VALUES "
-            "(1, '9007199254740992'), (2, '9007199254740993'), (3, 'not a number') AS sample(row_id, text_count)"
+            "(1, '9007199254740992'), (2, '9007199254740993'), (3, 'not a number'), (4, '-0.4') "
+            "AS sample(row_id, text_count)"
         )
 
         assert _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) == {
             1: set(),
             2: {"text_count_out_of_range"},
             3: set(),
+            4: {"text_count_out_of_range"},
         }
 
     def test_range_rules_on_names_needing_escaping_compare_the_named_column(self, ws, spark, set_utc_timezone):

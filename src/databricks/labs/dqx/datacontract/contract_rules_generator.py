@@ -44,6 +44,7 @@ from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractErr
 from databricks.labs.dqx.telemetry import telemetry_logger
 from databricks.labs.dqx.package_utils import missing_required_packages
 from databricks.labs.dqx.utils import (
+    ANSI_RESERVED_KEYWORDS,
     VALID_UNQUOTED_IDENTIFIER_PATTERN,
     quote_column_name,
     sanitize_for_logging,
@@ -89,8 +90,9 @@ _FRACTIONAL_SECONDS = re.compile(r"\.\d{1,6}")
 # Range checks pass integer bounds to Spark as 64-bit literals.
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
-# ODCS reads a timestamp without an offset in logicalTypeOptions.defaultTimezone, which defaults to UTC.
-_DEFAULT_TIMEZONE = "Etc/UTC"
+# Time zone database names Spark's time zone ids don't include.
+_NON_SPARK_ZONE_NAMES = frozenset({"Factory", "localtime"})
+_NON_SPARK_ZONE_PREFIXES = ("posix/", "right/")
 _NUMBER_BOUND = "number"
 _TEMPORAL_BOUND = "date or timestamp"
 # Kind of range bound DQX takes, by logical type (datetime is accepted as timestamp, as for format). A field without
@@ -110,7 +112,9 @@ _TEXT_CAST_TYPE_BY_LOGICAL_TYPE = {
     "date": "DATE",
     "timestamp": "TIMESTAMP_LTZ",
     "datetime": "TIMESTAMP_LTZ",
-    "integer": "DECIMAL(38, 0)",  # exact for integers up to 38 digits, unlike DOUBLE beyond 2^53
+    # Exact for integers of up to 32 digits (bounds have at most 19), unlike DOUBLE beyond 2^53, and keeps a fraction,
+    # so '12.4' is above a maximum of 12 rather than rounded to it.
+    "integer": "DECIMAL(38, 6)",
     "number": "DOUBLE",
 }
 
@@ -154,6 +158,11 @@ def _parse_range_bound(value: object) -> tuple[str, _BoundValue] | None:
     return _TEMPORAL_BOUND, text
 
 
+def _shortened(text: str, limit: int = 60) -> str:
+    """Return *text*, cut to *limit* characters for a warning."""
+    return text if len(text) <= limit else f"{text[: limit - 3]}..."
+
+
 def _range_bound(
     column_path: str, option: str, value: object, expected_kind: str | None, *, lower: bool
 ) -> _RangeBound | None:
@@ -170,6 +179,7 @@ def _range_bound(
         reason = "is outside the 64-bit integer range"
     else:
         reason = f"is not a {expected_kind or 'number, date or timestamp'}"
+        shown = _shortened(shown)
     logger.warning(
         f"Skipping {option} on '{sanitize_for_logging(column_path)}': '{sanitize_for_logging(shown)}' {reason}."
     )
@@ -177,7 +187,7 @@ def _range_bound(
 
 
 def _physical_bound_kind(physical_type: str | None) -> str | None:
-    """Return the kind of bound a physical type holds, or None when it doesn't say (text, or another platform's type)."""
+    """Return the kind of bound a physical type holds, or None if it doesn't say (text, or another platform's type)."""
     if physical_type and _NUMERIC_PHYSICAL_TYPE.match(physical_type):
         return _NUMBER_BOUND
     if physical_type and _TEMPORAL_PHYSICAL_TYPE.match(physical_type):
@@ -232,19 +242,26 @@ def _is_timestamp_field(logical_type: str | None, physical_type: str | None, bou
 def _default_zone(column_path: str, opts: dict) -> datetime.tzinfo | None:
     """Return the time zone ODCS reads a field's timestamps without an offset in, or None (with a warning) if unknown.
 
-    The default, UTC, needs no time zone database, which a host without tzdata lacks.
+    The default, UTC, needs no time zone database, which a host without tzdata lacks. Another zone must be an exact
+    IANA name that Spark knows too: a file system that ignores case would otherwise accept 'utc', which Spark rejects.
     """
     if not opts.get("defaultTimezone"):
         return datetime.timezone.utc
     zone_name = str(opts["defaultTimezone"])
-    try:
-        return zoneinfo.ZoneInfo(zone_name)
-    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
-        logger.warning(
-            f"Skipping range bounds on '{sanitize_for_logging(column_path)}': "
-            f"unknown defaultTimezone '{sanitize_for_logging(zone_name)}'."
-        )
-        return None
+    if (
+        zone_name in zoneinfo.available_timezones()
+        and zone_name not in _NON_SPARK_ZONE_NAMES
+        and not zone_name.startswith(_NON_SPARK_ZONE_PREFIXES)
+    ):
+        try:
+            return zoneinfo.ZoneInfo(zone_name)
+        except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+            pass
+    logger.warning(
+        f"Skipping range bounds on '{sanitize_for_logging(column_path)}': "
+        f"unknown defaultTimezone '{sanitize_for_logging(_shortened(zone_name))}'."
+    )
+    return None
 
 
 def _timestamp_bounds_with_offsets(
@@ -342,7 +359,10 @@ def _unsupported_range_reason(
     physical_kind = _physical_bound_kind(physical_type)
     if expected_kind and physical_kind and physical_kind != expected_kind:
         held = "numbers" if physical_kind == _NUMBER_BOUND else "dates or timestamps"
-        return f"logical type '{logical_type}' takes {expected_kind} bounds, but physical type '{physical_type}' holds {held}"
+        return (
+            f"logical type '{logical_type}' takes {expected_kind} bounds, "
+            f"but physical type '{physical_type}' holds {held}"
+        )
     return None
 
 
@@ -382,16 +402,16 @@ def _text_cast_type(
 
     Under ANSI mode, comparing a text column with a number or date casts every value, so one malformed value would
     fail the whole run. *try_cast* turns it into NULL instead, which passes the range check (a format or pattern
-    rule is the one that flags it). Without a logical type, the type follows the bounds. Timestamps are cast to
-    TIMESTAMP_LTZ, which reads an offset in the value, unless the contract says they have no time zone
-    (timezone: false): then they are wall-clock times in defaultTimezone, cast to TIMESTAMP_NTZ.
+    rule is the one that flags it). Without a logical type, the type follows the bounds. Timestamps are read as
+    TIMESTAMP_LTZ (see _text_column_expr for values without an offset), unless the contract says they have no time
+    zone (timezone: false): then they are wall-clock times in defaultTimezone, read as TIMESTAMP_NTZ.
     """
     if not physical_type or not _TEXT_PHYSICAL_TYPE.match(physical_type):
         return None
     if logical_type:
         cast_type = _TEXT_CAST_TYPE_BY_LOGICAL_TYPE.get(logical_type)
     elif bounds[0].kind == _NUMBER_BOUND:  # exact for integers, as for the integer logical type
-        cast_type = "DECIMAL(38, 0)" if all(isinstance(bound.value, int) for bound in bounds) else "DOUBLE"
+        cast_type = "DECIMAL(38, 6)" if all(isinstance(bound.value, int) for bound in bounds) else "DOUBLE"
     else:
         cast_type = "TIMESTAMP_LTZ" if any(_has_time(bound.value) for bound in bounds) else "DATE"
     if cast_type == "TIMESTAMP_LTZ" and opts.get("timezone") is False:
@@ -440,7 +460,18 @@ def _text_column_expr(column: str, cast_type: str, logical_type: str | None, opt
     )
 
 
-def _as_decimal_literal(value: _BoundValue) -> _BoundValue:
+_DECIMAL_TYPE_PARAMETERS = re.compile(r"\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)")
+
+
+def _decimal_column_digits(physical_type: str) -> tuple[int, int]:
+    """Return the precision and scale of a DECIMAL physical type (DECIMAL(10, 0) when it gives none)."""
+    match = _DECIMAL_TYPE_PARAMETERS.search(physical_type)
+    if not match:
+        return 10, 0
+    return int(match.group(1)), int(match.group(2) or 0)
+
+
+def _as_decimal_literal(value: _BoundValue, physical_type: str) -> _BoundValue:
     """Return a float bound for a DECIMAL column as decimal text, which the range check reads as an exact literal.
 
     Spark compares a DECIMAL column with a float limit as two doubles, so 0.100000000000000001 would equal 0.1. The
@@ -449,7 +480,13 @@ def _as_decimal_literal(value: _BoundValue) -> _BoundValue:
     if not isinstance(value, float):
         return value
     text = format(decimal.Decimal(repr(value)), "f")
-    return text if len(text.replace("-", "").replace(".", "")) <= _MAX_DECIMAL_DIGITS else value
+    integer_part, _, fraction = text.lstrip("-").partition(".")
+    precision, scale = _decimal_column_digits(physical_type)
+    # Spark compares the column and the literal in a decimal type that holds both; beyond 38 digits it rounds, so the
+    # bound stays a float there (compared as a double, as before).
+    if max(scale, len(fraction)) + max(precision - scale, len(integer_part)) > _MAX_DECIMAL_DIGITS:
+        return value
+    return text
 
 
 class _FormatCheck(NamedTuple):
@@ -1104,7 +1141,11 @@ class DataContractRulesGenerator(DQEngineBase):
         property_path = (*parent_path, prop.name)
         # Keep literal dots in property names distinct from struct path separators.
         column = ".".join(
-            name if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) else quote_column_name(name)
+            (
+                name
+                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
+                else quote_column_name(name)
+            )
             for name in property_path
         )
         field_metadata = {**contract_metadata, "field": ".".join(property_path)}
@@ -1285,7 +1326,9 @@ class DataContractRulesGenerator(DQEngineBase):
             ]
 
         if physical_type and _DECIMAL_PHYSICAL_TYPE.match(physical_type):
-            comparable_bounds = [bound._replace(value=_as_decimal_literal(bound.value)) for bound in comparable_bounds]
+            comparable_bounds = [
+                bound._replace(value=_as_decimal_literal(bound.value, physical_type)) for bound in comparable_bounds
+            ]
 
         function, name_suffix, limits = _range_check(comparable_bounds)
         check_column = _text_column_expr(column, cast_type, logical_type, opts) if cast_type else column
