@@ -212,18 +212,6 @@ def set_utc_timezone():
 
 
 @pytest.fixture
-def set_spark_utc_timezone(spark):
-    """Set the SparkSession timezone to UTC for the duration of the test."""
-    original = spark.conf.get("spark.sql.session.timeZone")
-    assert original is not None
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
-    try:
-        yield
-    finally:
-        spark.conf.set("spark.sql.session.timeZone", original)
-
-
-@pytest.fixture
 def skip_if_classic_compute(debug_env):
     """
     Skips the test if the cluster is a classic compute cluster.

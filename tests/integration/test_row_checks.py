@@ -5577,7 +5577,7 @@ def test_col_is_in_list_bare_string_resolves_as_column(spark):
     assertDataFrameEqual(actual, expected)
 
 
-def test_col_is_greater_than_temporal_string_limits(spark, set_utc_timezone, set_spark_utc_timezone):
+def test_col_is_greater_than_temporal_string_limits(spark, set_utc_timezone):
     """Test is_greater_than check function respecting ISO timestamp strings and hour-only limit strings."""
     schema = "d: timestamp"
     test_df = spark.createDataFrame(
