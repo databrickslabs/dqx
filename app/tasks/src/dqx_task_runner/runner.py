@@ -11,6 +11,7 @@ Parameters are received as command-line arguments (``--key value``).
 """
 
 import argparse
+import base64
 import json
 import logging
 import sys
@@ -184,14 +185,20 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 def _jsonable(c: Column, t: DataType) -> Column:
     """Convert *c* of type *t* into a value that *to_json* can serialise; used for sample and quarantine rows.
 
-    GEOMETRY and GEOGRAPHY values become hex-encoded EWKB / WKB and TIME values become strings. Arrays,
-    maps and structs are converted element by element, so nested values are covered too. Everything else
-    is left to *to_json*, which already formats dates, timestamps and decimals.
+    GEOMETRY and GEOGRAPHY values become hex-encoded EWKB / WKB, BINARY values become base64 strings
+    (matching Spark *to_json* and other DQX paths), and TIME values become strings. Arrays, maps and
+    structs are converted element by element, so nested values are covered too. Everything else is
+    left to *to_json*, which already formats dates, timestamps and decimals.
     """
     if t.typeName() == "geometry":
         return F.hex(F.call_function("st_asewkb", c))
     if t.typeName() == "geography":
         return F.hex(F.call_function("st_asbinary", c))
+    if t.typeName() == "binary":
+        # Spark *to_json* is documented to emit BINARY as base64, but Databricks / Spark Connect
+        # still surface Python *bytes* on some paths (collect, Arrow). Convert explicitly with
+        # *base64()* so the JSON payload matches those other DQX paths.
+        return F.base64(c)
     if t.typeName() == "time":
         return c.cast("string")
     if isinstance(t, ArrayType):
@@ -234,7 +241,12 @@ def _sample_rows(df: DataFrame, limit: int = 10) -> list[dict[str, Any]]:
 
 
 class DateTimeEncoder(json.JSONEncoder):
-    """Custom JSON encoder that handles datetime objects."""
+    """JSON encoder for Spark-collected values the stdlib *json* module cannot serialise.
+
+    Dates, timestamps and decimals are converted for any Python-side dump (metrics, sample
+    payloads). Bytes-like values (Spark BINARY / *bytearray*) become base64 strings, matching
+    the Spark-side *base64()* conversion used for quarantine *row_data*.
+    """
 
     def default(self, o: Any) -> Any:
         if isinstance(o, datetime):
@@ -243,11 +255,13 @@ class DateTimeEncoder(json.JSONEncoder):
             return o.isoformat()
         if isinstance(o, Decimal):
             return float(o)
+        if isinstance(o, (bytes, bytearray, memoryview)):
+            return base64.b64encode(bytes(o)).decode("ascii")
         return super().default(o)
 
 
 def _json_dumps(obj: Any) -> str:
-    """Serialize object to JSON, handling datetime objects."""
+    """Serialize object to JSON, including datetime, Decimal, and bytes-like values."""
     return json.dumps(obj, cls=DateTimeEncoder)
 
 
@@ -749,9 +763,7 @@ def _run_dryrun_sql_check(
     result_catalog: str,
     result_schema: str,
     run_type: str = "dryrun",
-    custom_metrics: (
-        list[str] | None
-    ) = None,  # noqa: ARG001 — accepted for API symmetry; SQL checks bypass the observer.
+    custom_metrics: (list[str] | None) = None,  # noqa: ARG001 — accepted for API symmetry; SQL checks bypass the observer.
     job_run_id: int | None = None,
 ) -> None:
     """Run a cross-table SQL check dry run.
