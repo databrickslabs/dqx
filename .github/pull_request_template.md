@@ -15,11 +15,12 @@ Resolves #..
 ### Tests
 <!-- How is this tested? Please see the checklist below and also describe any other relevant tests -->
 
-- [ ] manually tested
+- [ ] manually tested (for Studio changes: by a person in the UI, with a screenshot or short recording below)
 - [ ] added unit tests
 - [ ] added integration tests
 - [ ] added end-to-end tests
 - [ ] added performance tests
+- [ ] (Studio) Any Lakebase/Delta schema change is needed (explained above) and adds a new migration step; existing migrations are unchanged
 
 ### Documentation and Demos
 <!-- Any user facing changes require documentation and demos update -->

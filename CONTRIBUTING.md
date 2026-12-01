@@ -23,32 +23,25 @@ makes sure the change fits the project's goals and roadmap, and makes reviews fa
 4. **Address review feedback.** Reviewers are assigned automatically. Once approved, a maintainer merges the pull request
    and the change ships in the next release.
 
-## Labels
-
-Label issues (and related pull requests) so Core, Studio and MCP work stays easy to find:
-
-| Label            | Use for                                                                                                  |
-|------------------|----------------------------------------------------------------------------------------------------------|
-| **`DQX Core`**   | Python library, CLI, workflows, Core docs under `docs/dqx/docs/guide/` / `reference/`                    |
-| **`DQX Studio`** | DQX Studio (code under `app/`, user docs under `docs/dqx/docs/studio/`)                                  |
-| **`MCP`**        | MCP server (code under `mcp-server/`)                                                                    |
-
 ## Pull requests
 
-- **Link exactly one issue** using a closing keyword in the description, e.g. `Resolves #123`.
-  Reference any related issues without a closing keyword. If you split work across several pull requests, give each its own issue.
+- **Link exactly one issue**, with a closing keyword in the description (e.g. `Resolves #123`) or from the pull request's
+  *Development* sidebar. Reference any related issues without a closing keyword. If you split work across several pull
+  requests, give each its own issue.
 - **Be assigned to that issue** (see [Contribution process](#contribution-process)).
 - **Fill in every section of the [pull request template](.github/pull_request_template.md)**: changes, linked issue, tests,
   and documentation/demos.
-- **Start the title with the component** it changes, followed by an imperative summary. Titles appear in the release notes.
+- **Start the title with the component** it changes, followed by an imperative summary. Titles appear in the release notes,
+  and the component's label is added to the pull request automatically. Issues use the same labels (maintainers add them
+  when triaging).
 
-  | Prefix       | Use for                                                     |
-  |--------------|-------------------------------------------------------------|
-  | `[CORE]:`    | Python library under `src/`, CLI, workflows                 |
-  | `[STUDIO]:`  | DQX Studio under `app/`                                     |
-  | `[MCP]:`     | MCP server under `mcp-server/`                              |
-  | `[DOCS]:`    | Documentation-only changes                                  |
-  | `[CI]:`      | GitHub workflows, build and release tooling                 |
+  | Title prefix | Label            | Use for                                                                            |
+  |--------------|------------------|------------------------------------------------------------------------------------|
+  | `[CORE]:`    | `DQX Core`       | Python library under `src/`, CLI, workflows, Core docs                             |
+  | `[STUDIO]:`  | `DQX Studio`     | DQX Studio under `app/`, user docs under `docs/dqx/docs/studio/`                   |
+  | `[MCP]:`     | `MCP`            | MCP server under `mcp-server/`                                                     |
+  | `[DOCS]:`    | `documentation`  | Documentation-only changes                                                         |
+  | `[CI]:`      | `github_actions` | GitHub workflows, build and release tooling                                        |
 
   For example: `[CORE]: Add is_valid_email check function`.
 - **Sign your commits** with GPG (`git commit -S`). Pull requests with unsigned commits can't be merged.
@@ -61,9 +54,10 @@ Release pull requests don't need an issue.
 ### Automated pull request check
 
 A GitHub Action checks each pull request into `main` (bots excluded) against these rules and leaves one comment listing
-anything to fix; issue problems also add the `needs-issue` label. It re-checks when you edit the pull request or the linked
-issue is assigned, closed or reopened, removes the comment and label once everything is fixed, and never closes a pull
-request. On release pull requests, ignore it.
+anything to fix; issue problems also add the `needs-issue` label. It re-checks when you edit the pull request or the
+linked issue is assigned, closed or reopened, and removes the comment and `needs-issue` once everything is fixed. It also
+adds the component label from the title prefix (and never removes it). It never closes a pull request. On release pull
+requests, ignore it.
 
 ## Definition of Done
 

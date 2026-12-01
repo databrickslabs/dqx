@@ -15,6 +15,14 @@ body:
       options:
       - label: I have searched the existing issues
         required: true
+  - type: checkboxes
+    id: latest-release
+    attributes:
+      label: Latest release
+      description: Optional. Please check whether the bug still happens on the latest DQX release.
+      options:
+      - label: I reproduced this on the latest DQX release
+        required: false
   - type: textarea
     attributes:
       label: Current Behavior
