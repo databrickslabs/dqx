@@ -2833,6 +2833,15 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
             (None, {"minimum": 5, "exclusiveMaximum": "2024-01-01"}, "the bounds mix numbers with dates or timestamps"),
             ("integer", {"minimum": 10, "exclusiveMaximum": 5}, "no value is at least 10 and less than 5"),
             ("integer", {"exclusiveMinimum": 5, "exclusiveMaximum": 5}, "no value is greater than 5 and less than 5"),
+            # Strict bounds can leave no whole value between them on integer and date fields
+            ("integer", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6"),
+            ("integer", {"exclusiveMinimum": 5, "maximum": 5.5}, "no integer is greater than 5 and at most 5.5"),
+            ("integer", {"minimum": 5.2, "maximum": 5.8}, "no integer is at least 5.2 and at most 5.8"),
+            (
+                "date",
+                {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"},
+                "no date is greater than 2024-01-01 and less than 2024-01-02",
+            ),
             (
                 "integer",
                 {"minimum": 5, "maximum": 5, "exclusiveMinimum": True},
@@ -2871,6 +2880,52 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
 
         assert not rules
         assert f"Skipping range bounds on 'value': {reason}." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "physical_type, options, reason",
+        [
+            ("INT", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6"),
+            (
+                "DATE",
+                {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"},
+                "no date is greater than 2024-01-01 and less than 2024-01-02",
+            ),
+        ],
+    )
+    def test_range_with_no_whole_value_is_skipped_by_physical_type(
+        self, generator, caplog, physical_type, options, reason
+    ):
+        """Test that a field without a logical type holds whole values by its physical type."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop, api_version="v3.1.0")
+
+        assert not rules
+        assert f"Skipping range bounds on 'value': {reason}." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            ("integer", "INT", {"exclusiveMinimum": 5, "exclusiveMaximum": 7}),
+            ("integer", "INT", {"minimum": 5.5, "maximum": 6}),
+            ("number", "DOUBLE", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}),
+            ("date", "DATE", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-03"}),
+            ("timestamp", "TIMESTAMP", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"}),
+            (None, "DOUBLE", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}),
+        ],
+    )
+    def test_range_with_room_for_a_value_generates_rules(self, generator, caplog, logical_type, physical_type, options):
+        """Test that bounds with a whole value between them, or on fields holding fractions or times, are kept."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop, api_version="v3.1.0")
+
+        assert rules
+        assert not [message for message in caplog.messages if message.startswith("Skipping range bounds")]
 
     @pytest.mark.parametrize("api_version", ["v3.0.2", "v3.1.0", "v3.2.0"])
     def test_range_bounds_are_the_same_in_every_odcs_version(self, generator, api_version):

@@ -62,6 +62,8 @@ _NUMERIC_PHYSICAL_TYPE = re.compile(r"^\s*(TINYINT|SMALLINT|INT|BIGINT|FLOAT|DOU
 _TEMPORAL_PHYSICAL_TYPE = re.compile(r"^\s*(DATE|TIMESTAMP|TIMESTAMP_NTZ)\b", re.IGNORECASE)
 _TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*(TIMESTAMP|TIMESTAMP_NTZ)\b", re.IGNORECASE)
 _NTZ_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP_NTZ\b", re.IGNORECASE)
+_INTEGER_PHYSICAL_TYPE = re.compile(r"^\s*(TINYINT|SMALLINT|INT|BIGINT)\b", re.IGNORECASE)
+_DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\b", re.IGNORECASE)
 # Physical types Spark can't compare with a number, date or timestamp. Only these are skipped: physicalType can name
 # another platform's type (e.g. INTEGER or NUMBER(10,2)) when schema validation is off, and its bounds still work.
 _NON_ORDERABLE_PHYSICAL_TYPE = re.compile(
@@ -361,8 +363,45 @@ def _describe_bound(bound: _RangeBound) -> str:
     return f"{comparison} {bound.value}"
 
 
-def _empty_range_reason(bounds: list[_RangeBound]) -> str | None:
-    """Return why no value can satisfy every bound, or None if some value can."""
+def _whole_value_kind(logical_type: str | None, physical_type: str | None) -> str | None:
+    """Return 'integer' or 'date' when a field holds only whole numbers or whole days, else None.
+
+    By logical type, else by physical type. Integer text counts too: the range check rounds it to an integer.
+    """
+    if logical_type:
+        return logical_type if logical_type in {"integer", "date"} else None
+    if physical_type and _INTEGER_PHYSICAL_TYPE.match(physical_type):
+        return "integer"
+    if physical_type and _DATE_PHYSICAL_TYPE.match(physical_type):
+        return "date"
+    return None
+
+
+def _no_whole_value_between(low: _RangeBound, high: _RangeBound, whole_value_kind: str | None) -> bool:
+    """Return whether no integer or date lies between two bounds that some real value or timestamp lies between.
+
+    Strict bounds can leave a gap no whole value fits in, e.g. no integer is greater than 5 and less than 6, and no
+    date is after 2024-01-01 and before 2024-01-02. Bounds with a time of day are left to the timestamp comparison.
+    """
+    if whole_value_kind == "integer" and low.kind == _NUMBER_BOUND:
+        low_number, high_number = cast(int | float, low.value), cast(int | float, high.value)
+        smallest = math.floor(low_number) + 1 if low.strict else math.ceil(low_number)
+        largest = math.ceil(high_number) - 1 if high.strict else math.floor(high_number)
+        return smallest > largest
+    if whole_value_kind == "date" and low.kind == _TEMPORAL_BOUND:
+        if _has_time(low.value) or _has_time(high.value):
+            return False
+        days_between = (_as_datetime(high.value).date() - _as_datetime(low.value).date()).days
+        return days_between < int(low.strict) + int(high.strict)
+    return False
+
+
+def _empty_range_reason(bounds: list[_RangeBound], whole_value_kind: str | None = None) -> str | None:
+    """Return why no value can satisfy every bound, or None if some value can.
+
+    *whole_value_kind* is 'integer' or 'date' for a field that holds only whole numbers or whole days (see
+    *_whole_value_kind*), so strict bounds with no such value between them count as empty too.
+    """
     for low in (bound for bound in bounds if bound.lower):
         for high in (bound for bound in bounds if not bound.lower):
             strict = low.strict or high.strict
@@ -374,6 +413,8 @@ def _empty_range_reason(bounds: list[_RangeBound]) -> str | None:
                 empty = low_time > high_time or (strict and low_time == high_time)
             if empty:
                 return f"no value is {_describe_bound(low)} and {_describe_bound(high)}"
+            if _no_whole_value_between(low, high, whole_value_kind):
+                return f"no {whole_value_kind} is {_describe_bound(low)} and {_describe_bound(high)}"
     return None
 
 
@@ -1262,7 +1303,7 @@ class DataContractRulesGenerator(DQEngineBase):
         )
         if comparable_bounds is None:
             return []
-        empty_reason = _empty_range_reason(comparable_bounds)
+        empty_reason = _empty_range_reason(comparable_bounds, _whole_value_kind(logical_type, physical_type))
         if empty_reason:
             logger.warning(
                 f"Skipping range bounds on '{sanitize_for_logging(column_path)}': {sanitize_for_logging(empty_reason)}."

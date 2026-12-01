@@ -215,7 +215,7 @@ These are skipped with a warning, so a contract value is never evaluated as a SQ
 - bounds on a field whose `defaultTimezone` isn't a known time zone;
 - timestamp bounds outside the range of timestamps once read in UTC, such as `minimum: 0001-01-01` in a time zone east of UTC;
 - bounds that mix a number with a date or timestamp, such as `minimum: 1` with `maximum: "2024-01-01"` on a field without a logical type;
-- bounds that no value could satisfy, such as a `minimum` greater than its `maximum`, `exclusiveMinimum: 5` with `exclusiveMaximum: 5`, or wall-clock times that a daylight saving change puts in reverse order.
+- bounds that no value could satisfy, such as a `minimum` greater than its `maximum`, `exclusiveMinimum: 5` with `exclusiveMaximum: 5`, strict bounds with no whole value between them on an integer or date field (`exclusiveMinimum: 5` with `exclusiveMaximum: 6`), or wall-clock times that a daylight saving change puts in reverse order.
 
 A column stored as text (`STRING`, `VARCHAR`, `CHAR`) is compared through `try_cast` to its logical type: `DATE` for `date`, `TIMESTAMP_LTZ` for `timestamp` (`TIMESTAMP_NTZ` with `timezone: false`), `DECIMAL(38, 0)` for `integer`, exact for integers of up to 38 digits, and `DOUBLE` for `number` (exact for integers up to 2<sup>53</sup>). Without a logical type, it follows the bounds. A malformed value then doesn't fail the run under ANSI mode. The range check passes it, so use `format` or `pattern` to flag it.
 
