@@ -2139,9 +2139,9 @@ class TestRenderAppliedChecks:
         assert materializer.render_applied_checks("cat.schema.t", [idless]) == []
         registry.get_rules_many.assert_not_called()
 
-    def test_own_table_only_leaves_out_cross_table_checks(self, materializer, registry):
-        """A cross-table rule's check is stored under ``__sql_check__/<name>``, not
-        on the table, so a table's frozen version never holds it."""
+    def test_check_rows_name_the_table_each_check_is_stored_under(self, materializer, registry):
+        """A cross-table rule's check is stored under ``__sql_check__/<name>``, not on
+        the table, so callers can tell it apart from the table's own checks."""
         column_rule = AppliedRule(
             id="ar1", binding_id="b1", rule_id="r1", column_mapping=[{"column": "customer_id"}], mapping_hash="h"
         )
@@ -2169,11 +2169,14 @@ class TestRenderAppliedChecks:
         }
         rules = [column_rule, cross_table_rule]
 
-        every_check = materializer.render_applied_checks("cat.schema.customers", rules)
-        own_checks = materializer.render_applied_checks("cat.schema.customers", rules, own_table_only=True)
+        rows = materializer.render_applied_check_rows("cat.schema.customers", rules)
 
-        assert {c["check"]["function"] for c in every_check} == {"is_not_null", "sql_query"}
-        assert [c["check"]["function"] for c in own_checks] == ["is_not_null"]
+        assert [(row_id, fqn, check["check"]["function"]) for row_id, fqn, check in rows] == [
+            ("ar1-0", "cat.schema.customers", "is_not_null"),
+            ("ar2-0", "__sql_check__/orders_count", "sql_query"),
+        ]
+        # The plain variant returns the same checks, without the row details.
+        assert materializer.render_applied_checks("cat.schema.customers", rules) == [check for _, _, check in rows]
 
     def test_unresolvable_ref_contributes_nothing(self, materializer, registry):
         applied = AppliedRule(

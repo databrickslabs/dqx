@@ -1155,11 +1155,13 @@ class MonitoredTableService:
     def rollup_status(self, binding_id: str, user_email: str) -> MonitoredTable | None:
         """Roll a binding's own status up from its materialized checks' statuses.
 
-        Mirrors the submit/approve/reject route orchestration's
-        ``_rollup_binding_status`` (``routes/v1/monitored_tables.py``): any
-        check still ``pending_approval`` keeps the binding
-        ``pending_approval``; otherwise if any check is ``approved`` the
-        binding is ``approved``; with neither it falls back to ``draft``.
+        Uses the same rule as the route helper ``_rollup_binding_status``
+        (``routes/v1/monitored_tables.py``): any check still
+        ``pending_approval`` makes the binding ``pending_approval``; otherwise
+        if any check is ``approved`` the binding is ``approved``; with neither
+        it falls back to ``draft``. Unlike that helper (which the submit and
+        approve routes call while they decide the review themselves), this
+        method never lowers a binding that is already in review — see below.
 
         Exposed as a service method (not just a route helper) because a
         registry-rule REPUBLISH re-materializes a follower binding's checks

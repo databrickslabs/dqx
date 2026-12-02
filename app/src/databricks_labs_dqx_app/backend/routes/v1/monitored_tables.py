@@ -1612,9 +1612,14 @@ def _approve_binding_checks(
         to_status="approved",
         user_email=approver,
     )
+    status = _rollup_binding_status(monitored_tables_svc, binding_id)
+    if status == "draft" and not monitored_tables_svc.list_materialized_rule_statuses(binding_id):
+        # Approving a review that removed every rule approves the now-empty
+        # version frozen below; the roll-up alone reads "no checks" as draft.
+        status = "approved"
     table = monitored_tables_svc.set_status(
         binding_id,
-        _rollup_binding_status(monitored_tables_svc, binding_id),
+        status,
         approver,
         rationale=rationale,
         set_rationale=True,

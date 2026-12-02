@@ -544,21 +544,42 @@ class TestChangedSinceVersion:
 
     def test_an_added_rule_that_renders_a_check_is_a_change(self, service, sql, monitored_tables, materializer):
         added = _applied("ar3")
-        materializer.render_applied_checks.return_value = [_check("ar3", "ar3")]
+        materializer.render_applied_check_rows.return_value = [("ar3-0", "cat.schema.customers", _check("ar3", "ar3"))]
         assert self._compare(service, sql, monitored_tables, [*self.FROZEN, added])
-        # Only checks on the table itself count: a cross-table rule is never frozen.
-        materializer.render_applied_checks.assert_called_once_with("cat.schema.customers", [added], own_table_only=True)
+        materializer.render_applied_check_rows.assert_called_once_with("cat.schema.customers", [added])
+
+    @pytest.mark.parametrize(
+        ("materialized", "changed"),
+        [
+            # Added and saved, not submitted: saving doesn't materialize, so no row yet.
+            ([], True),
+            ([("ar3-0", "pending_approval")], True),
+            ([("ar3-0", "draft")], True),
+            # Approved with the table: never frozen (it runs on its own), so it must
+            # not keep the table reading as edited.
+            ([("ar3-0", "approved")], False),
+        ],
+    )
+    def test_a_cross_table_rule_is_a_change_until_its_check_is_approved(
+        self, service, sql, monitored_tables, materializer, materialized, changed
+    ):
+        materializer.render_applied_check_rows.return_value = [
+            ("ar3-0", "__sql_check__/orders-count", _check("ar3", "ar3"))
+        ]
+        monitored_tables.list_materialized_rule_statuses.return_value = materialized
+        added = _applied("ar3", column_mapping=[{}])
+        assert self._compare(service, sql, monitored_tables, [*self.FROZEN, added]) is changed
 
     def test_an_applied_rule_that_renders_no_check_is_not_a_change(self, service, sql, monitored_tables, materializer):
         """A version freezes only the rules that produced approved checks. A rule that
         renders none (unpublished or missing registry rule, no column mapping) is in no
         version, so it must not keep the table reading as edited."""
-        materializer.render_applied_checks.return_value = []
+        materializer.render_applied_check_rows.return_value = []
         assert not self._compare(service, sql, monitored_tables, [*self.FROZEN, _applied("ar3", column_mapping=[])])
 
     def test_nothing_is_rendered_when_every_applied_rule_is_frozen(self, service, sql, monitored_tables, materializer):
         assert not self._compare(service, sql, monitored_tables, list(self.FROZEN))
-        materializer.render_applied_checks.assert_not_called()
+        materializer.render_applied_check_rows.assert_not_called()
 
     @pytest.mark.parametrize("entries", ["rule_refs", "applied_rules"])
     @pytest.mark.parametrize(

@@ -409,13 +409,15 @@ class MonitoredTableVersionService:
         * a frozen rule whose rule, column mapping, severity override, pass
           threshold, tags or version pin differs is a change (a field a legacy
           snapshot didn't record isn't compared);
-        * an applied rule that isn't frozen is a change only if it renders a
-          check on the table itself. A version freezes only the rules that
-          produced approved checks there, so a rule that renders none (its
-          registry rule is missing or unpublished, or it has no column
-          mapping), or only a cross-table check (run on its own, under a
-          ``__sql_check__/`` name), is in no version and must not read as a
-          pending edit forever.
+        * an applied rule that isn't frozen is a change if it renders a check
+          on the table itself. A version freezes only the rules that produced
+          approved checks there, so a rule that renders none (its registry
+          rule is missing or unpublished, or it has no column mapping) is in
+          no version and must not read as a pending edit forever;
+        * a cross-table rule's checks (run on their own, under a
+          ``__sql_check__/`` name) are never frozen either, so such a rule is
+          a change only while one of its checks isn't approved yet (a newly
+          added one has no materialized row until it is submitted).
 
         A snapshot whose entries can't be matched to applied rules (an entry
         without an id, or a repeated id) counts as changed: approving the table
@@ -455,10 +457,16 @@ class MonitoredTableVersionService:
         not_frozen = [applied for applied_id, applied in live.items() if applied_id not in frozen]
         if not not_frozen:
             return False
-        # A version freezes only the checks on the table itself, so a
-        # cross-table rule (run on its own) is never in one and must not read
-        # as a pending edit forever.
-        return bool(self._materializer.render_applied_checks(detail.table.table_fqn, not_frozen, own_table_only=True))
+        rows = self._materializer.render_applied_check_rows(detail.table.table_fqn, not_frozen)
+        if not rows:
+            return False
+        if any(row_fqn == detail.table.table_fqn for _row_id, row_fqn, _check in rows):
+            return True
+        # Only cross-table checks are left. A version never freezes them (they
+        # run on their own), so they count only until they are approved:
+        # saving a rule doesn't materialize it, so a new one has no row yet.
+        statuses = dict(self._monitored_tables.list_materialized_rule_statuses(binding_id))
+        return any(statuses.get(row_id) != "approved" for row_id, _row_fqn, _check in rows)
 
     def current_checks(self, binding_id: str) -> list[dict[str, Any]]:
         """The table's proposed rules: its current applied rules, rendered the way a run would render them."""

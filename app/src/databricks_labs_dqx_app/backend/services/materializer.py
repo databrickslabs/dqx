@@ -987,9 +987,7 @@ class Materializer:
             checks.extend(check for _row_id, _row_fqn, check in rendered)
         return checks
 
-    def render_applied_checks(
-        self, table_fqn: str, applied_rules: list[AppliedRule], *, own_table_only: bool = False
-    ) -> list[dict[str, Any]]:
+    def render_applied_checks(self, table_fqn: str, applied_rules: list[AppliedRule]) -> list[dict[str, Any]]:
         """Render a GIVEN list of applied-rule references to runner-shaped check dicts.
 
         The reference-resolution counterpart of :meth:`render_binding_checks`:
@@ -1014,10 +1012,19 @@ class Materializer:
         Registry rows for every reference are resolved in two grouped queries
         (``get_rules_many`` + ``get_versions_many``) and shared across the
         per-reference renders — no per-reference round-trip.
+        """
+        return [check for _row_id, _row_fqn, check in self.render_applied_check_rows(table_fqn, applied_rules)]
 
-        With *own_table_only*, a cross-table rule's checks (stored under the
-        synthetic ``__sql_check__/<name>`` table, not *table_fqn*) are left
-        out: they run on their own, not in this table's frozen version.
+    def render_applied_check_rows(
+        self, table_fqn: str, applied_rules: list[AppliedRule]
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        """Like :meth:`render_applied_checks`, but each check with the row it materializes to.
+
+        Returns ``(row_id, row_table_fqn, check)`` per rendered check. *row_id*
+        is the ``dq_resolved_rules.rule_id`` the materializer writes, and
+        *row_table_fqn* is *table_fqn*, or ``__sql_check__/<name>`` for a
+        cross-table rule's check (which runs on its own, not in the table's
+        frozen version).
         """
         resolvable = [a for a in applied_rules if a.id]
         if not resolvable:
@@ -1031,13 +1038,12 @@ class Materializer:
                 version_pairs.add((applied.rule_id, version_number))
         versions = self._registry.get_versions_many(version_pairs)
 
-        checks: list[dict[str, Any]] = []
+        rows: list[tuple[str, str, dict[str, Any]]] = []
         for applied in resolvable:
             rendered = self._iter_rendered_checks(table_fqn, applied, rules=rules, versions=versions)
-            if rendered is None:
-                continue
-            checks.extend(check for _row_id, row_fqn, check in rendered if not own_table_only or row_fqn == table_fqn)
-        return checks
+            if rendered is not None:
+                rows.extend(rendered)
+        return rows
 
     def render_binding_checks_counts_many(self, bindings: list[tuple[str, str]]) -> dict[str, int]:
         """Batched draft-render CHECK COUNT for many *(binding_id, table_fqn)* pairs.

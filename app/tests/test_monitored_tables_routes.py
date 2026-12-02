@@ -1824,6 +1824,28 @@ class TestApproveMonitoredTable:
         assert result.new_version == 4
         svc.set_status.assert_called_once_with("b1", "approved", "alice@x", rationale=None, set_rationale=True)
 
+    def test_approving_a_review_that_removed_every_rule_approves_the_table(self):
+        """With no checks left, the roll-up alone says draft — but approval froze the
+        next (empty) version and history records approved, so the table is approved."""
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="pending_approval"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = []
+        svc.set_status.return_value = _table(status="approved")
+        version_svc = MagicMock()
+        version_svc.freeze_new_version.return_value = 4
+        history = MagicMock()
+        result = approve_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=MagicMock(),
+            version_svc=version_svc,
+            obo_ws=_mock_obo_ws(),
+            history=history,
+        )
+        assert result.new_version == 4
+        svc.set_status.assert_called_once_with("b1", "approved", "alice@x", rationale=None, set_rationale=True)
+        assert history.record.call_args.kwargs["new_status"] == "approved"
+
     def test_approve_freezes_a_new_version_and_returns_it(self):
         """Table approval bumps + freezes the version; the response carries it."""
         svc = MagicMock()
