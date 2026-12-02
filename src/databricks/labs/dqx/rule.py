@@ -144,8 +144,9 @@ def register_for_column_name_resolution() -> Callable:
     (see *normalize_column_expr*). Some column names cannot be told apart from an expression or a nested path, for
     example "amount (usd)" or a top-level column literally named "a.b", and are skipped as invalid columns. For a
     check function marked with this decorator, such a name is passed as a column reference instead, provided it
-    otherwise does not resolve and it exactly matches one top-level column of the checked DataFrame. Columns
-    supplied positionally via *check_func_args* are handled the same way.
+    otherwise does not resolve and it names one top-level column of the checked DataFrame (compared with the case
+    sensitivity of the Spark session, as for any other column name). Columns supplied positionally via
+    *check_func_args* are handled the same way.
 
     Check functions that are not marked, including custom checks, always receive the *column* / *columns*
     arguments exactly as defined in the check. Only mark a check function that accepts both string and Column

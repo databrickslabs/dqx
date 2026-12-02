@@ -1,6 +1,6 @@
 """Integration tests for checks on columns whose names Spark SQL parses as an expression, e.g. "amount (usd)" or "a.b".
 
-Built-in checks registered for column name resolution fall back to the exact top-level column name when the name is
+Built-in checks registered for column name resolution fall back to the top-level column with that name when the name is
 not valid as an expression. Names that already resolve keep their existing behaviour.
 """
 
@@ -120,6 +120,44 @@ def test_apply_checks_nested_field_takes_precedence_over_top_level_dotted_column
 
     assert rows[1]["_errors"] is None
     assert _results(rows[2], "_errors") == [("a_b_is_null", "Column 'a.b' value is null", ["a.b"], None)]
+
+
+def test_apply_checks_matches_column_names_parsed_as_expressions_case_insensitively(ws, spark):
+    """The column is found by name with Spark's case rules (case-insensitive by default), as for any other column."""
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    test_df = spark.createDataFrame([[1, 10, "x"], [2, None, None]], "id int, `Amount (USD)` int, `A.B` string")
+
+    checks = [
+        DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="amount (usd)"),
+        DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="a.b"),
+    ]
+
+    rows = {row["id"]: row for row in dq_engine.apply_checks(test_df, checks).collect()}
+
+    assert rows[1]["_errors"] is None
+    assert _results(rows[2], "_errors") == [
+        ("a_b_is_null", "Column '`a.b`' value is null", ["a.b"], None),
+        ("amount_usd_is_null", "Column 'amount (usd)' value is null", ["amount (usd)"], None),
+    ]
+
+
+def test_apply_checks_skips_column_name_parsed_as_expression_that_is_ambiguous_ignoring_case(ws, spark):
+    """If two columns have names that differ only in case, the name is ambiguous, so the check is skipped as before."""
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    test_df = spark.createDataFrame([[1, None, 1]], "id int, `Amount (USD)` int, `amount (usd)` int")
+
+    checks = [DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="amount (usd)")]
+
+    row = dq_engine.apply_checks(test_df, checks).collect()[0]
+
+    assert _results(row, "_errors") == [
+        (
+            "amount_usd_is_null",
+            "Check evaluation skipped due to invalid check columns: ['`amount (usd)`']",
+            ["amount (usd)"],
+            True,
+        )
+    ]
 
 
 def test_apply_checks_on_column_names_parsed_as_expressions_still_skips_unresolved_columns(ws, spark):

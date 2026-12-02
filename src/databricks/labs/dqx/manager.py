@@ -313,7 +313,7 @@ class DQRuleManager:
 
         These are the *column* or *columns* field of the check. For check functions registered with
         *register_for_column_name_resolution*, a *column* / *columns* argument supplied positionally via
-        *check_func_args* is included too, so the exact column name fallback applies to it (see *execution_check*).
+        *check_func_args* is included too, so the column name fallback applies to it (see *execution_check*).
         """
         if self.check.column is not None:
             return CheckColumnArguments(columns=[self.check.column], is_list=False)
@@ -329,8 +329,8 @@ class DQRuleManager:
         Returns the check to execute.
 
         For check functions registered with *register_for_column_name_resolution*, a check column that does not
-        resolve as defined but exactly matches one top-level column name (e.g. "amount (usd)", or a column
-        literally named "a.b") is replaced with a reference to that column (see *_name_resolved_check*).
+        resolve as defined but names a top-level column (e.g. "amount (usd)", or a column literally named "a.b") is
+        replaced with a reference to that column (see *_name_resolved_check*).
         Otherwise, and for all other check functions (including custom checks), this is *check* itself.
 
         The returned check is only used to compute the check condition. Reported check details and fingerprints
@@ -341,9 +341,9 @@ class DQRuleManager:
     @cached_property
     def _name_resolved_check(self) -> DQRule | None:
         """
-        Returns the check with each check column that resolves only by its exact name replaced with a reference to
-        that column. Returns None if no check column is resolved by name, or if the resulting check cannot be
-        resolved.
+        Returns the check with each check column that resolves only by its name replaced with a reference to that
+        column. Returns None if no check column is resolved by name, or if the resulting check cannot be resolved
+        (e.g. there is no column with that name, or the name is ambiguous).
 
         Without name resolution such a check is skipped due to its invalid column (or, if the column is supplied
         positionally, fails), so its other arguments, e.g. limits or reference columns, are never evaluated. If one
@@ -414,8 +414,8 @@ class DQRuleManager:
     @cached_property
     def _name_resolution_candidates(self) -> list[str | Column | None]:
         """
-        Returns each check column unchanged if it resolves as defined, a reference to the column it exactly names
-        otherwise (see *_resolve_check_column*), or None if it cannot be resolved.
+        Returns each check column unchanged if it resolves as defined, a reference to the column it names otherwise
+        (see *_resolve_check_column*), or None if it cannot be resolved.
         """
         arguments = self.check_column_arguments
         if arguments is None:
@@ -425,8 +425,8 @@ class DQRuleManager:
     def _resolve_check_column(self, column: str | Column) -> str | Column | None:
         """
         Returns the check column unchanged if it resolves in the input DataFrame. Otherwise, for check functions
-        registered with *register_for_column_name_resolution*, returns a reference to the top-level column whose
-        name the string exactly matches (see *_get_exact_column_reference*). Returns None if it cannot be resolved.
+        registered with *register_for_column_name_resolution*, returns a reference to the top-level column with that
+        name (see *_get_column_name_reference*). Returns None if it cannot be resolved.
 
         Plain identifiers (e.g. "order") are not looked up by name: they are resolved by Spark only, as before.
         """
@@ -437,20 +437,21 @@ class DQRuleManager:
             and isinstance(column, str)
             and not VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(column)
         ):
-            return self._get_exact_column_reference(column)
+            return self._get_column_name_reference(column)
         return None
 
-    def _get_exact_column_reference(self, name: str) -> Column | None:
+    @staticmethod
+    def _get_column_name_reference(name: str) -> Column:
         """
-        Returns a reference to the top-level input column named exactly *name*, or None if there is no such column
-        or the match is ambiguous (several columns with this name, also when compared case-insensitively).
+        Returns a reference to the top-level column named *name*, which Spark resolves with the case sensitivity of
+        the session (*spark.sql.caseSensitive*), as it does for any other column name.
 
-        This uses the cached column names of the input, without a schema analysis. The name is back-quoted when it
-        contains a dot or a backtick, which Spark would otherwise read as a nested field or a quote.
+        Whether such a column exists, and is the only one with that name, is decided when the check with the
+        reference is resolved (see *_name_resolved_check*): a missing or ambiguous column (e.g. two columns whose
+        names differ only in case) makes the check unresolvable, and it is skipped as without name resolution. The
+        name is back-quoted when it contains a dot or a backtick, which Spark would otherwise read as a nested field
+        or a quote.
         """
-        columns = self._check_input_column_names
-        if columns.count(name) != 1 or sum(column.casefold() == name.casefold() for column in columns) != 1:
-            return None
         if "." in name or "`" in name:
             return F.col(quote_column_name(name))
         return F.col(name)

@@ -641,7 +641,7 @@ def _make_manager_for_check(
         ("x`y", "`x``y`"),  # a backtick would otherwise be read as a quote
     ],
 )
-def test_rule_manager_executes_unresolvable_exact_column_name_as_column_reference(column_name, expected_reference):
+def test_rule_manager_executes_unresolvable_column_name_as_column_reference(column_name, expected_reference):
     check = DQRowRule(check_func=check_funcs.is_not_null, column=column_name)
     manager = _make_manager_for_check(check, [column_name, "other"], resolves=False)
 
@@ -696,21 +696,25 @@ def test_rule_manager_keeps_column_that_resolves_as_defined():
     assert manager.execution_check is check
 
 
-@pytest.mark.parametrize(
-    "columns, column_name",
-    [
-        (["amount"], "amount (usd)"),  # no such column
-        (["amount (usd)", "amount (usd)"], "amount (usd)"),  # duplicate names
-        (["amount (usd)", "Amount (USD)"], "amount (usd)"),  # ambiguous when compared case-insensitively
-        (["Amount (USD)"], "amount (usd)"),  # only a case-insensitive match
-    ],
-)
-def test_rule_manager_skips_unresolvable_column_without_unique_exact_match(columns, column_name):
-    check = DQRowRule(check_func=check_funcs.is_not_null, column=column_name)
-    manager = _make_manager_for_check(check, columns, resolves=False)
+def test_rule_manager_skips_column_name_that_spark_cannot_resolve():
+    """If Spark cannot resolve the column by name either (no such column, or an ambiguous name, e.g. two columns whose
+    names differ only in case), the check is skipped with the same message as without name resolution."""
+    check = DQRowRule(check_func=check_funcs.is_not_null, column="amount (usd)")
+    manager = _make_manager_for_check(check, ["amount"], resolves=False, condition_resolves=False)
 
+    assert manager.execution_check is check
     assert manager.is_skipped is True
     assert manager.invalid_columns == ["`amount (usd)`"]
+
+
+def test_rule_manager_leaves_case_matching_of_column_name_to_spark():
+    """The name is not matched against the input column names by DQX: Spark resolves the reference with the case
+    sensitivity of the session, as for any other column name."""
+    check = DQRowRule(check_func=check_funcs.is_not_null, column="amount (usd)")
+    manager = _make_manager_for_check(check, ["Amount (USD)"], resolves=False, condition_resolves=True)
+
+    assert manager.is_skipped is False
+    assert str(manager.execution_check.column) == str(F.col("amount (usd)"))
 
 
 def test_rule_manager_keeps_columns_for_custom_check_not_registered_for_column_name_resolution():
@@ -746,7 +750,7 @@ def test_rule_manager_resolves_column_supplied_positionally(column_name):
 def test_rule_manager_executes_unresolvable_column_supplied_positionally_unchanged():
     """A positional column that cannot be resolved is not skipped: the check is executed with it, as before."""
     check = DQRowRule(check_func=check_funcs.is_not_null, check_func_args=["missing (col)"])
-    manager = _make_manager_for_check(check, ["amount (usd)"], resolves=False)
+    manager = _make_manager_for_check(check, ["amount (usd)"], resolves=False, condition_resolves=False)
 
     assert manager.is_skipped is False
     assert manager.invalid_columns == []
