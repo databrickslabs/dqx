@@ -21,12 +21,15 @@ from databricks_labs_dqx_app.backend.models import (
     ApplyRuleIn,
     BulkRegisterMonitoredTablesIn,
     DesiredAppliedRuleIn,
+    LifecycleRationaleIn,
     RegisterMonitoredTableIn,
     SaveAppliedRulesIn,
     SetAppliedRulePinIn,
     SetAppliedRuleSeverityOverrideIn,
 )
 from databricks_labs_dqx_app.backend.common.authorization import UserRole
+from databricks_labs_dqx_app.backend.common.permissions import Privilege
+from databricks_labs_dqx_app.backend.services.lifecycle_history import HistoryEvent, LifecycleHistoryService
 from databricks_labs_dqx_app.backend.registry_models import (
     AppliedRule,
     MonitoredTable,
@@ -37,13 +40,16 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks_labs_dqx_app.backend.services.pending_application_service import PendingApplication
 from databricks_labs_dqx_app.backend.services.permissions_service import PermissionsService
 from databricks_labs_dqx_app.backend.routes.v1 import monitored_tables as mt_routes
+from databricks_labs_dqx_app.backend.services.monitored_table_versions import RuleChange
 from databricks_labs_dqx_app.backend.routes.v1.monitored_tables import (
     apply_rule_to_table,
     approve_monitored_table,
     bulk_register_monitored_tables,
     delete_monitored_table,
     get_monitored_table,
+    get_monitored_table_changes,
     get_monitored_table_profile,
+    list_monitored_table_history,
     list_monitored_table_versions,
     list_implemented_rules,
     list_monitored_tables,
@@ -121,6 +127,7 @@ def _submit_mt_extra() -> dict:
     app_settings.get_approvals_mode.return_value = "enabled"
     return {
         "version_svc": MagicMock(),
+        "history": MagicMock(),
         "app_settings": app_settings,
         "draft_run_gate": MagicMock(),
         "perms": MagicMock(),
@@ -345,6 +352,7 @@ class TestRegister:
             obo_ws=_mock_obo_ws(),
             discovery=discovery,
             tag_suggestions=_tag_suggestions_mock(),
+            history=MagicMock(),
         )
         assert result.table.table_fqn == "cat.schema.tbl"
         assert result.applied_rule_count == 0
@@ -369,6 +377,7 @@ class TestRegister:
             obo_ws=_mock_obo_ws(),
             discovery=_mock_discovery(),
             tag_suggestions=_tag_suggestions_mock(),
+            history=MagicMock(),
         )
         svc.register.assert_called_once()
 
@@ -383,6 +392,7 @@ class TestRegister:
             obo_ws=_mock_obo_ws(),
             discovery=discovery,
             tag_suggestions=_tag_suggestions_mock(),
+            history=MagicMock(),
         )
         discovery.get_table_owner.assert_called_once_with("cat.schema.tbl")
         svc.register.assert_called_once_with("cat.schema.tbl", "alice@x", owner="owner@x", owner_display_name=None)
@@ -400,6 +410,7 @@ class TestRegister:
             obo_ws=_mock_obo_ws(),
             discovery=discovery,
             tag_suggestions=_tag_suggestions_mock(),
+            history=MagicMock(),
         )
         svc.register.assert_called_once_with("cat.schema.tbl", "alice@x", owner=None, owner_display_name=None)
 
@@ -414,6 +425,7 @@ class TestRegister:
                 obo_ws=_mock_obo_ws(),
                 discovery=_mock_discovery(),
                 tag_suggestions=_tag_suggestions_mock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 409
 
@@ -428,6 +440,7 @@ class TestRegister:
                 obo_ws=_mock_obo_ws(),
                 discovery=_mock_discovery(),
                 tag_suggestions=_tag_suggestions_mock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 400
 
@@ -443,6 +456,7 @@ class TestRegister:
             obo_ws=_mock_obo_ws(),
             discovery=_mock_discovery(),
             tag_suggestions=tag_suggestions,
+            history=MagicMock(),
         )
         tag_suggestions.apply_matches.assert_called_once_with("b1", "alice@x")
 
@@ -459,6 +473,7 @@ class TestRegister:
             obo_ws=_mock_obo_ws(),
             discovery=_mock_discovery(),
             tag_suggestions=tag_suggestions,
+            history=MagicMock(),
         )
         assert result.table.table_fqn == "cat.schema.tbl"
 
@@ -477,7 +492,7 @@ class TestBulkRegister:
             owner="bob@x",
         )
         result = bulk_register_monitored_tables(
-            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock()
+            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock(), history=MagicMock()
         )
         assert result.registered == ["cat.schema.a", "cat.schema.b"]
         assert result.skipped_existing == ["cat.schema.existing"]
@@ -491,7 +506,7 @@ class TestBulkRegister:
         svc.bulk_register.return_value = BulkRegisterResult()
         body = BulkRegisterMonitoredTablesIn(table_fqns=[])
         result = bulk_register_monitored_tables(
-            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock()
+            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock(), history=MagicMock()
         )
         assert result.registered == []
         assert result.skipped_existing == []
@@ -503,7 +518,7 @@ class TestBulkRegister:
         body = BulkRegisterMonitoredTablesIn(table_fqns=["cat.schema.a"])
         with pytest.raises(HTTPException) as excinfo:
             bulk_register_monitored_tables(
-                body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock()
+                body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock(), history=MagicMock()
             )
         assert excinfo.value.status_code == 500
 
@@ -521,7 +536,9 @@ class TestBulkRegister:
         )
         tag_suggestions = _tag_suggestions_mock()
         body = BulkRegisterMonitoredTablesIn(table_fqns=["cat.schema.t1", "cat.schema.t2", "cat.schema.existing"])
-        bulk_register_monitored_tables(body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions)
+        bulk_register_monitored_tables(
+            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions, history=MagicMock()
+        )
         assert tag_suggestions.apply_matches.call_count == 2
         tag_suggestions.apply_matches.assert_any_call("bid-t1", "alice@x")
         tag_suggestions.apply_matches.assert_any_call("bid-t2", "alice@x")
@@ -538,7 +555,9 @@ class TestBulkRegister:
         )
         tag_suggestions = _tag_suggestions_mock()
         body = BulkRegisterMonitoredTablesIn(table_fqns=["cat.schema.t1"])
-        bulk_register_monitored_tables(body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions)
+        bulk_register_monitored_tables(
+            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions, history=MagicMock()
+        )
         tag_suggestions.apply_matches.assert_called_once_with("b1", "alice@x")
 
     def test_bulk_register_apply_matches_failure_is_non_fatal(self):
@@ -555,7 +574,7 @@ class TestBulkRegister:
         tag_suggestions.apply_matches.side_effect = RuntimeError("boom")
         body = BulkRegisterMonitoredTablesIn(table_fqns=["cat.schema.t1"])
         result = bulk_register_monitored_tables(
-            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions
+            body=body, svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions, history=MagicMock()
         )
         assert result.registered == ["cat.schema.t1"]
 
@@ -575,7 +594,9 @@ class TestBulkRegister:
             table_fqns=["cat.schema.ok", "cat.schema.missing", "cat.schema.hidden", "bad-fqn"]
         )
         with pytest.raises(HTTPException) as excinfo:
-            bulk_register_monitored_tables(body=body, svc=svc, obo_ws=obo, tag_suggestions=_tag_suggestions_mock())
+            bulk_register_monitored_tables(
+                body=body, svc=svc, obo_ws=obo, tag_suggestions=_tag_suggestions_mock(), history=MagicMock()
+            )
         assert excinfo.value.status_code == 422
         assert excinfo.value.detail["code"] == "import_tables_unavailable"
         assert sorted(excinfo.value.detail["tables"]) == ["cat.schema.hidden", "cat.schema.missing"]
@@ -587,7 +608,9 @@ class TestBulkRegister:
         obo.tables.get.side_effect = RuntimeError("UC down")
         body = BulkRegisterMonitoredTablesIn(table_fqns=["cat.schema.a"])
         with pytest.raises(HTTPException) as excinfo:
-            bulk_register_monitored_tables(body=body, svc=svc, obo_ws=obo, tag_suggestions=_tag_suggestions_mock())
+            bulk_register_monitored_tables(
+                body=body, svc=svc, obo_ws=obo, tag_suggestions=_tag_suggestions_mock(), history=MagicMock()
+            )
         assert excinfo.value.status_code == 502
         svc.bulk_register.assert_not_called()
 
@@ -695,7 +718,13 @@ class TestDelete:
     def test_delete_success(self):
         svc = MagicMock()
         result = delete_monitored_table(
-            "b1", svc=svc, obo_ws=_mock_obo_ws(), role=UserRole.ADMIN, principal_ids=frozenset(), perms=MagicMock()
+            "b1",
+            svc=svc,
+            obo_ws=_mock_obo_ws(),
+            role=UserRole.ADMIN,
+            principal_ids=frozenset(),
+            perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result == {"status": "deleted", "binding_id": "b1"}
         svc.delete.assert_called_once_with("b1", "alice@x")
@@ -705,7 +734,13 @@ class TestDelete:
         svc.delete.side_effect = RuntimeError("Monitored table not found: b1")
         with pytest.raises(HTTPException) as excinfo:
             delete_monitored_table(
-                "b1", svc=svc, obo_ws=_mock_obo_ws(), role=UserRole.ADMIN, principal_ids=frozenset(), perms=MagicMock()
+                "b1",
+                svc=svc,
+                obo_ws=_mock_obo_ws(),
+                role=UserRole.ADMIN,
+                principal_ids=frozenset(),
+                perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -725,6 +760,7 @@ class TestUpdateOwner:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result.owner == "bob@x"
         svc.update_owner.assert_called_once_with("b1", "bob@x", "alice@x")
@@ -742,6 +778,7 @@ class TestUpdateOwner:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -758,6 +795,7 @@ class TestUpdateOwner:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 400
 
@@ -935,6 +973,7 @@ class TestApplyRuleToTable:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result.id == "ar1"
         svc.apply_rule.assert_called_once_with(
@@ -962,6 +1001,7 @@ class TestApplyRuleToTable:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 422
 
@@ -978,6 +1018,7 @@ class TestApplyRuleToTable:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 409
 
@@ -994,6 +1035,7 @@ class TestApplyRuleToTable:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -1013,6 +1055,7 @@ class TestSaveAppliedRules:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert [r.id for r in result] == ["ar1"]
         (called_binding_id, called_desired, called_user_email), _kwargs = svc.save_applied_rules.call_args
@@ -1038,6 +1081,7 @@ class TestSaveAppliedRules:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result[0].rule_name == "Not Null Check"
         assert result[0].rule_dimension == "Completeness"
@@ -1057,6 +1101,7 @@ class TestSaveAppliedRules:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result == []
         svc.save_applied_rules.assert_called_once_with("b1", [], "alice@x")
@@ -1074,6 +1119,7 @@ class TestSaveAppliedRules:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 422
 
@@ -1090,6 +1136,7 @@ class TestSaveAppliedRules:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 409
 
@@ -1106,6 +1153,7 @@ class TestSaveAppliedRules:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -1134,6 +1182,7 @@ class TestSaveAppliedRules:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         (_binding_id, called_desired, _user_email), _kwargs = svc.save_applied_rules.call_args
         assert called_desired[0].tags[RESERVED_COLUMN_PASS_THRESHOLDS_KEY] == {"email": 90}
@@ -1167,6 +1216,7 @@ class TestSaveAppliedRules:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
             (_binding_id, called_desired, _user_email), _kwargs = svc.save_applied_rules.call_args
             assert (
@@ -1205,6 +1255,7 @@ class TestSaveAppliedRules:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         (_binding_id, called_desired, _user_email), _kwargs = svc.save_applied_rules.call_args
         assert (
@@ -1225,6 +1276,7 @@ class TestRemoveAppliedRule:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result == {"status": "removed", "binding_id": "b1", "applied_rule_id": "ar1"}
         svc.remove_applied.assert_called_once_with("ar1", "alice@x")
@@ -1241,6 +1293,7 @@ class TestRemoveAppliedRule:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -1258,6 +1311,7 @@ class TestSetAppliedRulePin:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result.pinned_version == 2
         svc.set_pin.assert_called_once_with("ar1", 2)
@@ -1275,6 +1329,7 @@ class TestSetAppliedRulePin:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -1294,6 +1349,7 @@ class TestSetAppliedRuleSeverityOverride:
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
             perms=MagicMock(),
+            history=MagicMock(),
         )
         assert result.severity_override == "Critical"
         svc.set_severity_override.assert_called_once_with("ar1", "Critical")
@@ -1311,6 +1367,7 @@ class TestSetAppliedRuleSeverityOverride:
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
 
@@ -1435,6 +1492,31 @@ class TestSubmitMonitoredTable:
         assert route_warnings() == [
             "Couldn't compare monitored table b1 with its approved version; sending it to review"
         ]
+
+    @pytest.mark.parametrize("prior_status", ["rejected", "draft"])
+    def test_removal_only_resubmit_after_review_exit_returns_to_review(self, prior_status):
+        """Rejection and withdrawal must not turn into approval when only approved checks remain."""
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(
+            table=MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status=prior_status, version=3),
+            applied_rules=[],
+        )
+        svc.list_materialized_rule_statuses.return_value = [("r1", "approved")]
+        svc.set_status.return_value = _table(status="pending_approval")
+        extra = _submit_mt_extra()
+        extra["version_svc"].changed_since_version.return_value = True
+
+        result = submit_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            materializer=MagicMock(),
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            **extra,
+        )
+
+        assert result.table.status == "pending_approval"
+        svc.set_status.assert_called_once_with("b1", "pending_approval", "alice@x", rationale=None, set_rationale=True)
 
     def test_the_comparison_uses_the_table_as_materialized(self):
         """An edit saved after the submit first read the table is materialized with it,
@@ -1657,6 +1739,7 @@ class TestSubmitApproveSameCheckDifferentFilter:
             rules_catalog=rules_catalog,
             version_svc=version_svc,
             obo_ws=_mock_obo_ws("bob@x"),
+            history=MagicMock(),
         )
         assert approved.affected_check_count == 2
         assert approved.new_version == 1
@@ -1706,7 +1789,12 @@ class TestApproveMonitoredTable:
         version_svc = MagicMock()
         version_svc.freeze_new_version.return_value = 1
         result = approve_monitored_table(
-            "b1", monitored_tables_svc=svc, rules_catalog=rules_catalog, version_svc=version_svc, obo_ws=_mock_obo_ws()
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=rules_catalog,
+            version_svc=version_svc,
+            obo_ws=_mock_obo_ws(),
+            history=MagicMock(),
         )
         assert result.table.status == "approved"
         assert result.affected_check_count == 2
@@ -1723,7 +1811,12 @@ class TestApproveMonitoredTable:
         version_svc = MagicMock()
         version_svc.freeze_new_version.return_value = 4
         result = approve_monitored_table(
-            "b1", monitored_tables_svc=svc, rules_catalog=MagicMock(), version_svc=version_svc, obo_ws=_mock_obo_ws()
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=MagicMock(),
+            version_svc=version_svc,
+            obo_ws=_mock_obo_ws(),
+            history=MagicMock(),
         )
         assert result.affected_check_count == 0
         assert result.new_version == 4
@@ -1741,7 +1834,12 @@ class TestApproveMonitoredTable:
         version_svc = MagicMock()
         version_svc.freeze_new_version.return_value = 2  # 1 -> 2 bump
         result = approve_monitored_table(
-            "b1", monitored_tables_svc=svc, rules_catalog=MagicMock(), version_svc=version_svc, obo_ws=_mock_obo_ws()
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=MagicMock(),
+            version_svc=version_svc,
+            obo_ws=_mock_obo_ws(),
+            history=MagicMock(),
         )
         version_svc.freeze_new_version.assert_called_once_with("b1", "alice@x")
         assert result.new_version == 2
@@ -1761,6 +1859,7 @@ class TestApproveMonitoredTable:
                 rules_catalog=rules_catalog,
                 version_svc=version_svc,
                 obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 409
         assert "r2" in excinfo.value.detail
@@ -1779,6 +1878,7 @@ class TestApproveMonitoredTable:
                 rules_catalog=MagicMock(),
                 version_svc=version_svc,
                 obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
         svc.set_status.assert_not_called()
@@ -1796,6 +1896,7 @@ class TestApproveMonitoredTable:
                 rules_catalog=rules_catalog,
                 version_svc=version_svc,
                 obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
             )
         assert excinfo.value.status_code == 409
         # Neither the checks, the binding's own status, nor the version should be touched.
@@ -1812,7 +1913,11 @@ class TestRejectMonitoredTable:
         svc.set_status.return_value = _table(status="rejected")
         rules_catalog = MagicMock()
         result = reject_monitored_table(
-            "b1", monitored_tables_svc=svc, rules_catalog=rules_catalog, obo_ws=_mock_obo_ws()
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=rules_catalog,
+            obo_ws=_mock_obo_ws(),
+            history=MagicMock(),
         )
         assert result.table.status == "rejected"
         assert result.affected_check_count == 1
@@ -1823,7 +1928,13 @@ class TestRejectMonitoredTable:
         svc = MagicMock()
         svc.get.return_value = None
         with pytest.raises(HTTPException) as excinfo:
-            reject_monitored_table("b1", monitored_tables_svc=svc, rules_catalog=MagicMock(), obo_ws=_mock_obo_ws())
+            reject_monitored_table(
+                "b1",
+                monitored_tables_svc=svc,
+                rules_catalog=MagicMock(),
+                obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
+            )
         assert excinfo.value.status_code == 404
         svc.set_status.assert_not_called()
 
@@ -1836,7 +1947,13 @@ class TestRejectMonitoredTable:
         svc.get.return_value = MonitoredTableDetail(table=_table(status="approved"), applied_rules=[])
         rules_catalog = MagicMock()
         with pytest.raises(HTTPException) as excinfo:
-            reject_monitored_table("b1", monitored_tables_svc=svc, rules_catalog=rules_catalog, obo_ws=_mock_obo_ws())
+            reject_monitored_table(
+                "b1",
+                monitored_tables_svc=svc,
+                rules_catalog=rules_catalog,
+                obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
+            )
         assert excinfo.value.status_code == 409
         # Neither the materialized checks nor the binding's own status should be touched.
         rules_catalog.set_status.assert_not_called()
@@ -1851,7 +1968,11 @@ class TestRevertMonitoredTable:
         svc.set_status.return_value = _table(status="draft")
         rules_catalog = MagicMock()
         result = revert_monitored_table(
-            "b1", monitored_tables_svc=svc, rules_catalog=rules_catalog, obo_ws=_mock_obo_ws()
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=rules_catalog,
+            obo_ws=_mock_obo_ws(),
+            history=MagicMock(),
         )
         assert result.table.status == "draft"
         assert result.affected_check_count == 1
@@ -1862,7 +1983,13 @@ class TestRevertMonitoredTable:
         svc = MagicMock()
         svc.get.return_value = None
         with pytest.raises(HTTPException) as excinfo:
-            revert_monitored_table("b1", monitored_tables_svc=svc, rules_catalog=MagicMock(), obo_ws=_mock_obo_ws())
+            revert_monitored_table(
+                "b1",
+                monitored_tables_svc=svc,
+                rules_catalog=MagicMock(),
+                obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
+            )
         assert excinfo.value.status_code == 404
         svc.set_status.assert_not_called()
 
@@ -1871,7 +1998,13 @@ class TestRevertMonitoredTable:
         svc.get.return_value = MonitoredTableDetail(table=_table(status="approved"), applied_rules=[])
         rules_catalog = MagicMock()
         with pytest.raises(HTTPException) as excinfo:
-            revert_monitored_table("b1", monitored_tables_svc=svc, rules_catalog=rules_catalog, obo_ws=_mock_obo_ws())
+            revert_monitored_table(
+                "b1",
+                monitored_tables_svc=svc,
+                rules_catalog=rules_catalog,
+                obo_ws=_mock_obo_ws(),
+                history=MagicMock(),
+            )
         assert excinfo.value.status_code == 409
         rules_catalog.set_status.assert_not_called()
         svc.set_status.assert_not_called()
@@ -2133,7 +2266,6 @@ class TestRunMonitoredTable:
         call_kwargs = perms.require_object.call_args
         assert call_kwargs.args[0] == "monitored_table"
         assert call_kwargs.args[1] == "b1"
-        from databricks_labs_dqx_app.backend.common.permissions import Privilege
 
         assert call_kwargs.args[2] == Privilege.EXECUTE
 
@@ -2279,44 +2411,6 @@ class TestRunMonitoredTableInSamplingKnob:
 
 
 # ---------------------------------------------------------------------------
-# getMonitoredTableVersionChecks — change-diff backing
-# ---------------------------------------------------------------------------
-
-
-class TestVersionChecks:
-    def test_returns_frozen_checks(self):
-        version_svc = MagicMock()
-        version_svc.get_checks.return_value = [{"check": {"function": "is_not_null"}}]
-        out = mt_routes.get_monitored_table_version_checks("b1", 2, version_svc, **_read_perm_deps())
-        assert out.binding_id == "b1"
-        assert out.version == 2
-        assert out.checks == [{"check": {"function": "is_not_null"}}]
-        version_svc.get_checks.assert_called_once_with("b1", 2)
-
-    def test_missing_snapshot_returns_empty(self):
-        version_svc = MagicMock()
-        version_svc.get_checks.side_effect = LookupError("no snapshot")
-        out = mt_routes.get_monitored_table_version_checks("b1", 9, version_svc, **_read_perm_deps())
-        assert out.checks == []
-
-    def test_unexpected_error_maps_to_500(self):
-        version_svc = MagicMock()
-        version_svc.get_checks.side_effect = RuntimeError("boom")
-        with pytest.raises(HTTPException) as exc:
-            mt_routes.get_monitored_table_version_checks("b1", 1, version_svc, **_read_perm_deps())
-        assert exc.value.status_code == 500
-
-    def test_select_denied_raises_403(self):
-        version_svc = MagicMock()
-        perms = create_autospec(PermissionsService, instance=True)
-        perms.require_object.side_effect = HTTPException(status_code=403, detail="Denied")
-        with pytest.raises(HTTPException) as exc:
-            mt_routes.get_monitored_table_version_checks("b1", 1, version_svc, **_read_perm_deps(perms=perms))
-        assert exc.value.status_code == 403
-        version_svc.get_checks.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
 # listPendingApplications — read side of the Bulk Contract Import staging store
 # ---------------------------------------------------------------------------
 
@@ -2382,3 +2476,336 @@ class TestListPendingApplications:
             list_pending_applications("b1", pending=pending, registry=registry, **_read_perm_deps(perms=perms))
         assert exc.value.status_code == 403
         pending.list_for_binding.assert_not_called()
+
+
+class TestGetMonitoredTableChanges:
+    """View changes: the default sides and explicit version comparisons."""
+
+    @staticmethod
+    def _call(table: MonitoredTable, *, changed: bool = False, **params):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=table, applied_rules=[])
+        version_svc = MagicMock()
+        version_svc.changed_since_version.return_value = changed
+        version_svc.compare.return_value = []
+        result = get_monitored_table_changes(
+            "b1", svc=svc, version_svc=version_svc, history=MagicMock(), **_read_perm_deps(), **params
+        )
+        return result, version_svc
+
+    def test_unapproved_changes_compare_the_approved_version_with_the_proposed_rules(self):
+        result, version_svc = self._call(_approved_table(version=10), changed=True)
+        version_svc.compare.assert_called_once_with("b1", 10, None)
+        assert result.has_pending_changes and result.target_version is None and result.approved_version == 10
+
+    def test_a_draft_or_review_compares_with_the_proposed_rules(self):
+        table = MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status="pending_approval", version=4)
+        _, version_svc = self._call(table)
+        version_svc.compare.assert_called_once_with("b1", 4, None)
+
+    def test_no_pending_changes_compare_the_last_two_versions(self):
+        result, version_svc = self._call(_approved_table(version=10))
+        version_svc.compare.assert_called_once_with("b1", 9, 10)
+        assert not result.has_pending_changes
+
+    def test_a_never_approved_table_compares_nothing_with_the_proposed_rules(self):
+        _, version_svc = self._call(_table(status="draft"))
+        version_svc.compare.assert_called_once_with("b1", 0, None)
+
+    def test_any_two_versions_can_be_compared(self):
+        _, version_svc = self._call(_approved_table(version=10), base=6, target=9)
+        version_svc.compare.assert_called_once_with("b1", 6, 9)
+
+    def test_a_target_alone_compares_with_the_version_before_it(self):
+        _, version_svc = self._call(_approved_table(version=10), target=7)
+        version_svc.compare.assert_called_once_with("b1", 6, 7)
+
+    def test_a_version_that_does_not_exist_is_rejected(self):
+        with pytest.raises(HTTPException) as exc:
+            self._call(_approved_table(version=3), target=5)
+        assert exc.value.status_code == 400
+
+    def test_counts_cover_every_status(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_approved_table(version=2), applied_rules=[])
+        version_svc = MagicMock()
+        version_svc.changed_since_version.return_value = True
+        version_svc.compare.return_value = [
+            RuleChange("a1", "One", "removed"),
+            RuleChange("a2", "Two", "removed"),
+            RuleChange("a3", "Three", "unchanged"),
+        ]
+        result = get_monitored_table_changes(
+            "b1", svc=svc, version_svc=version_svc, history=MagicMock(), **_read_perm_deps()
+        )
+        assert result.counts == {"added": 0, "removed": 2, "modified": 0, "unchanged": 1}
+        assert [c.status for c in result.changes] == ["removed", "removed", "unchanged"]
+
+
+class TestLifecycleHistory:
+    """Each review step on a table is recorded, so its History tab can show who did what and why."""
+
+    @staticmethod
+    def _history() -> MagicMock:
+        return create_autospec(LifecycleHistoryService, instance=True)
+
+    def test_a_submit_that_enters_review_is_recorded(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="draft"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = [("r1", "pending_approval")]
+        svc.set_status.return_value = _table(status="pending_approval")
+        extra = _submit_mt_extra()
+        extra["history"] = history = self._history()
+        submit_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            materializer=MagicMock(),
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            body=LifecycleRationaleIn(rationale="new key check"),
+            **extra,
+        )
+        history.record.assert_called_once_with(
+            "monitored_table",
+            "b1",
+            "submit",
+            "alice@x",
+            prev_status="draft",
+            new_status="pending_approval",
+            rationale="new key check",
+        )
+
+    def test_a_submit_with_nothing_to_review_records_nothing(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="draft"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = []
+        svc.set_status.return_value = _table(status="draft")
+        extra = _submit_mt_extra()
+        extra["history"] = history = self._history()
+        submit_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            materializer=MagicMock(),
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            **extra,
+        )
+        history.record.assert_not_called()
+
+    def test_an_auto_approved_submit_records_the_approval_and_its_version(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="draft"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = [("r1", "pending_approval")]
+        svc.set_status.return_value = _table(status="approved")
+        extra = _submit_mt_extra()
+        extra["app_settings"].get_approvals_mode.return_value = "disabled"
+        extra["version_svc"].freeze_new_version.return_value = 2
+        extra["history"] = history = self._history()
+        submit_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            materializer=MagicMock(),
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            **extra,
+        )
+        (object_type, object_id, action, actor), kwargs = history.record.call_args
+        assert (object_type, object_id, action) == ("monitored_table", "b1", "approve")
+        assert actor.startswith("alice@x") and actor != "alice@x"
+        assert kwargs == {"prev_status": "pending_approval", "new_status": "approved", "version": 2, "rationale": None}
+
+    def test_approve_records_the_approver_note_and_version(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="pending_approval"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = [("r1", "approved")]
+        svc.set_status.return_value = _table(status="approved")
+        version_svc = MagicMock()
+        version_svc.freeze_new_version.return_value = 5
+        history = self._history()
+        approve_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=MagicMock(),
+            version_svc=version_svc,
+            obo_ws=_mock_obo_ws(),
+            history=history,
+            body=LifecycleRationaleIn(rationale="ok"),
+        )
+        history.record.assert_called_once_with(
+            "monitored_table",
+            "b1",
+            "approve",
+            "alice@x",
+            prev_status="pending_approval",
+            new_status="approved",
+            version=5,
+            rationale="ok",
+        )
+
+    def test_reject_records_the_note(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="pending_approval"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = [("r1", "pending_approval")]
+        svc.set_status.return_value = _table(status="rejected")
+        history = self._history()
+        reject_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            history=history,
+            body=LifecycleRationaleIn(rationale="too broad"),
+        )
+        history.record.assert_called_once_with(
+            "monitored_table",
+            "b1",
+            "reject",
+            "alice@x",
+            prev_status="pending_approval",
+            new_status="rejected",
+            rationale="too broad",
+        )
+
+    def test_withdraw_is_recorded(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="pending_approval"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = [("r1", "pending_approval")]
+        svc.set_status.return_value = _table(status="draft")
+        history = self._history()
+        revert_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            history=history,
+        )
+        history.record.assert_called_once_with(
+            "monitored_table", "b1", "withdraw", "alice@x", prev_status="pending_approval", new_status="draft"
+        )
+
+    def test_registering_a_table_records_its_creation(self):
+        svc = MagicMock()
+        svc.register.return_value = _table()
+        history = self._history()
+        register_monitored_table(
+            body=RegisterMonitoredTableIn(table_fqn="cat.schema.tbl", owner="bob@x"),
+            svc=svc,
+            obo_ws=_mock_obo_ws(),
+            discovery=_mock_discovery(owner="owner@x"),
+            tag_suggestions=_tag_suggestions_mock(),
+            history=history,
+        )
+        history.record.assert_called_once_with(
+            "monitored_table", "b1", "create", "alice@x", new_status="draft", details={"table_fqn": "cat.schema.tbl"}
+        )
+
+    def test_saving_applied_rules_records_an_edit_with_the_rules(self):
+        svc = MagicMock()
+        svc.save_applied_rules.return_value = [
+            AppliedRule(id="ar1", binding_id="b1", rule_id="r1", column_mapping=[{"column": "id"}])
+        ]
+        svc.rule_display_tags.return_value = (None, None, None, None)
+        history = self._history()
+        save_applied_rules(
+            "b1",
+            body=SaveAppliedRulesIn(
+                applications=[DesiredAppliedRuleIn(rule_id="r1", column_mapping=[{"column": "id"}])]
+            ),
+            svc=svc,
+            obo_ws=_mock_obo_ws(),
+            role=UserRole.ADMIN,
+            principal_ids=frozenset(),
+            perms=MagicMock(),
+            history=history,
+        )
+        history.record.assert_called_once_with(
+            "monitored_table", "b1", "update", "alice@x", details={"applied_rules": ["r1"]}
+        )
+
+    def test_resubmitting_a_table_already_in_review_without_a_note_records_nothing(self):
+        svc = MagicMock()
+        svc.get.return_value = MonitoredTableDetail(table=_table(status="pending_approval"), applied_rules=[])
+        svc.list_materialized_rule_statuses.return_value = [("r1", "pending_approval")]
+        svc.set_status.return_value = _table(status="pending_approval")
+        extra = _submit_mt_extra()
+        extra["history"] = history = self._history()
+        submit_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            materializer=MagicMock(),
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            **extra,
+        )
+        history.record.assert_not_called()
+
+    def test_the_trail_is_listed_for_readers(self):
+        history = self._history()
+        history.list_events.return_value = [
+            HistoryEvent(action="approved", actor="bob@x", created_at="2026-10-02", rationale="ok", version=3),
+        ]
+        perms = MagicMock()
+        out = list_monitored_table_history(
+            "b1",
+            history=history,
+            obo_ws=_mock_obo_ws(),
+            role=UserRole.VIEWER,
+            principal_ids=frozenset(),
+            perms=perms,
+        )
+        history.list_events.assert_called_once_with("monitored_table", "b1")
+        assert [(e.action, e.actor, e.version, e.rationale) for e in out] == [("approved", "bob@x", 3, "ok")]
+        assert perms.require_object.call_args.args[2] == Privilege.SELECT
+
+
+class TestChangesWithSteps:
+    @staticmethod
+    def _check(rule_id: str, criticality: str) -> dict:
+        return {"criticality": criticality, "user_metadata": {"applied_rule_id": rule_id, "name": rule_id}}
+
+    def _call(self, history, version_svc, **params):
+        svc = MagicMock()
+        svc.get.return_value = MagicMock(table=MagicMock(version=4, status="approved"))
+        version_svc.changed_since_version.return_value = False
+        return get_monitored_table_changes(
+            "b1",
+            svc=svc,
+            version_svc=version_svc,
+            obo_ws=_mock_obo_ws(),
+            role=UserRole.VIEWER,
+            principal_ids=frozenset(),
+            perms=MagicMock(),
+            history=history,
+            **params,
+        )
+
+    def test_a_saved_draft_is_compared_with_a_version(self):
+        history = create_autospec(LifecycleHistoryService, instance=True)
+        history.get_snapshot.return_value = (True, [self._check("a1", "error"), self._check("a2", "warn")])
+        version_svc = MagicMock()
+        version_svc.checks_or_empty.return_value = [self._check("a1", "warn")]
+        out = self._call(history, version_svc, base=4, target_step=7)
+        history.get_snapshot.assert_called_once_with("monitored_table", "b1", 7)
+        version_svc.checks_or_empty.assert_called_once_with("b1", 4)
+        assert (out.base_version, out.target_step) == (4, 7)
+        assert {c.key: c.status for c in out.changes} == {"a1": "modified", "a2": "added"}
+
+    def test_a_step_is_compared_with_the_proposed_rules(self):
+        history = create_autospec(LifecycleHistoryService, instance=True)
+        history.get_snapshot.return_value = (True, [self._check("a1", "warn")])
+        version_svc = MagicMock()
+        version_svc.current_checks.return_value = [self._check("a1", "warn")]
+        out = self._call(history, version_svc, base_step=7)
+        assert [c.status for c in out.changes] == ["unchanged"]
+
+    def test_a_version_and_a_step_on_one_side_is_400(self):
+        with pytest.raises(HTTPException) as exc:
+            self._call(create_autospec(LifecycleHistoryService, instance=True), MagicMock(), base=3, base_step=7)
+        assert exc.value.status_code == 400
+
+    def test_an_unknown_step_is_404(self):
+        history = create_autospec(LifecycleHistoryService, instance=True)
+        history.get_snapshot.return_value = (False, None)
+        with pytest.raises(HTTPException) as exc:
+            self._call(history, MagicMock(), base=4, target_step=99)
+        assert exc.value.status_code == 404

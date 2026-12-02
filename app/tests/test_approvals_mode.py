@@ -394,6 +394,7 @@ class TestMonitoredTableSubmitWiring:
             role=UserRole.RULE_APPROVER,
             principal_ids=frozenset({"me"}),
             obo_ws=_mock_obo_ws("alice@x"),
+            history=MagicMock(),
         )
         return version_svc, rules_catalog
 
@@ -447,6 +448,7 @@ class TestMonitoredTableRemovalOnlyAutoApprove:
             role=UserRole.RULE_APPROVER,
             principal_ids=frozenset({"me"}),
             obo_ws=_mock_obo_ws("alice@x"),
+            history=MagicMock(),
         )
         return mt_svc, version_svc
 
@@ -516,6 +518,7 @@ class TestDataProductSubmitWiring:
             role=UserRole.RULE_APPROVER,
             principal_ids=frozenset({"me"}),
             obo_ws=_mock_obo_ws("alice@x"),
+            history=MagicMock(),
         )
         return svc
 

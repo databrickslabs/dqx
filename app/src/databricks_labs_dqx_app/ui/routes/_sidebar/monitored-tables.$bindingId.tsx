@@ -1,4 +1,9 @@
 import { createFileRoute, Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import {
+  TableChangesDialog,
+  TableChangesPanel,
+  type TableChangesTarget,
+} from "@/components/monitored-tables/TableChangesDialog";
 import { startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
@@ -152,13 +157,16 @@ import { AI_BUTTON_BG, AI_BANNER_BG, AI_BANNER_BORDER, AI_GRADIENT_URL } from "@
 import { AddRulesDialog } from "@/components/apply-rules/AddRulesDialog";
 import { AiSuggestionDialog, type SuggestRulesState } from "@/components/apply-rules/AiSuggestionDialog";
 import { suggestionKey } from "@/components/apply-rules/ai-suggestion-utils";
-import { RuleConfigCard, computeStatus, statusNeedsAttention } from "@/components/apply-rules/RuleConfigCard";
-import { RulesByColumn, type ColumnRef } from "@/components/apply-rules/RulesByColumn";
 import {
-  MonitoredTableDiffDialog,
-  type MonitoredTableDiffTarget,
-} from "@/components/drafts/ChangeDiffDialog";
-import { slotTagsFromUserMetadata } from "@/lib/registry-rule-conversion";
+  RuleConfigCard,
+  computeStatus,
+  statusBlocksSubmit,
+  statusNeedsAttention,
+  type RuleStatus,
+} from "@/components/apply-rules/RuleConfigCard";
+import { RulesByColumn, type ColumnRef } from "@/components/apply-rules/RulesByColumn";
+import { overridableParametersFromUserMetadata, slotTagsFromUserMetadata } from "@/lib/registry-rule-conversion";
+import { bindsEveryParameter, mappingGroupKey } from "@/lib/apply-time-params";
 import {
   RESERVED_SEVERITY_KEY,
   buildDesiredApplications,
@@ -176,7 +184,6 @@ import { ProfileColumnList } from "@/components/bindings/ProfileColumnList";
 import { ProfileSuggestionsCard } from "@/components/bindings/ProfileSuggestionsCard";
 import { BindingResultsTab } from "@/components/monitored-tables/BindingResultsTab";
 import { MonitoredTableSchedulingTab } from "@/components/monitored-tables/MonitoredTableSchedulingTab";
-import { MonitoredTableHistoryTab } from "@/components/monitored-tables/MonitoredTableHistoryTab";
 
 // Schedule is its own tab again (P25 item 1 reverted P23 item 13's move into
 // the header ⋮ menu), matching dqlake's binding detail tab strip. Schedule
@@ -462,7 +469,7 @@ function MonitoredTableDetailPage() {
   const [exportOpen, setExportOpen] = useState(false);
   // View-changes diff dialog target — mirrors the overview row's GitCompare
   // action so the same review affordance is available on the detail banner.
-  const [diffTarget, setDiffTarget] = useState<MonitoredTableDiffTarget | null>(null);
+  const [diffTarget, setDiffTarget] = useState<TableChangesTarget | null>(null);
   const persistStagedRows = useCallback(
     () => saveMutation.mutateAsync({ bindingId, data: { applications: buildDesiredApplications(stagedRows) } }),
     [saveMutation, bindingId, stagedRows],
@@ -610,7 +617,11 @@ function MonitoredTableDetailPage() {
   // enforces the authoritative check and returns 409 either way.
   const staleDraftRun = isRunStale(table.last_run_at, table.updated_at);
   const needsDraftRun = requireDraftRun && (!table.last_run_at || staleDraftRun);
-  const submitBlocked = submitDisabledNoChanges || needsDraftRun;
+  // Rules with a half-filled mapping or missing parameter values would be rejected on
+  // save. Schema drift and rules staged to map later are allowed, so they don't block.
+  const attentionCount = useSubmitBlockingRuleCount(stagedRows, table.table_fqn);
+  const needsAttention = attentionCount > 0;
+  const submitBlocked = submitDisabledNoChanges || needsDraftRun || needsAttention;
 
   return (
     <FadeIn>
@@ -682,9 +693,11 @@ function MonitoredTableDetailPage() {
                         </Button>
                       </span>
                     </TooltipTrigger>
-                    {(needsDraftRun || submitDisabledNoChanges) && (
+                    {(needsAttention || needsDraftRun || submitDisabledNoChanges) && (
                       <TooltipContent side="bottom">
-                        {needsDraftRun
+                        {needsAttention
+                          ? t("monitoredTables.submitDisabledNeedsAttentionHint", { count: attentionCount })
+                          : needsDraftRun
                           ? staleDraftRun
                             ? t("monitoredTables.submitDisabledStaleDraftRunHint")
                             : t("monitoredTables.submitDisabledNeedsDraftRunHint")
@@ -889,7 +902,7 @@ function MonitoredTableDetailPage() {
           </AlertDialogContent>
         </AlertDialog>
 
-        <MonitoredTableDiffDialog target={diffTarget} onClose={() => setDiffTarget(null)} />
+        <TableChangesDialog target={diffTarget} onClose={() => setDiffTarget(null)} />
 
         <Tabs value={activeTab} onValueChange={handleTabChange}>
           {/* Tab order (P23 item 14): About, Permissions first (View Data
@@ -947,6 +960,7 @@ function MonitoredTableDetailPage() {
               showOwner
               canEditOwner={false}
               owner={table.owner ?? ""}
+              ownerDisplayName={table.owner_display_name ?? undefined}
             />
           </TabsContent>
 
@@ -987,7 +1001,7 @@ function MonitoredTableDetailPage() {
           </TabsContent>
 
           <TabsContent value="history">
-            <MonitoredTableHistoryTab bindingId={bindingId} />
+            <TableChangesPanel bindingId={bindingId} revision={`${table.status}:${table.version}:${table.updated_at ?? ""}`} />
           </TabsContent>
         </Tabs>
       </div>
@@ -2078,6 +2092,46 @@ function PendingApplicationsPanel({ bindingId }: { bindingId: string }) {
   );
 }
 
+/** Completeness + schema-drift status per merged rule (one card per rule_id). */
+function computeRuleStatuses(
+  mergedRules: AppliedRuleOut[],
+  ruleById: Map<string, RegistryRuleOut>,
+  columns: ColumnOut[],
+): RuleStatus[] {
+  return mergedRules.map((rule) => {
+    const registry = ruleById.get(rule.rule_id);
+    return computeStatus(
+      rule,
+      registry?.definition.slots ?? [],
+      columns,
+      registry?.definition.parameters ?? [],
+      bindsEveryParameter(registry?.mode),
+      overridableParametersFromUserMetadata(
+        registry?.user_metadata as Record<string, unknown> | undefined,
+        registry?.definition.parameters ?? [],
+      ),
+    );
+  });
+}
+
+/** How many staged rules the backend would reject (half-filled mapping or missing
+ *  parameter values) — Submit for review is blocked while it's above zero. Drift and
+ *  rules staged to map later are excluded; the Apply Rules tab's "Needs attention"
+ *  filter still lists them. Uses the tab's queries, so it adds no requests of its own. */
+function useSubmitBlockingRuleCount(stagedRows: AppliedRuleOut[], tableFqn: string): number {
+  const parts = tableFqn.split(".");
+  const columnsQuery = useGetTableColumns(parts[0] ?? "", parts[1] ?? "", parts[2] ?? "", {
+    query: { enabled: parts.length === 3 },
+  });
+  const { data: registryData } = useListRegistryRules({ status: "approved" });
+  return useMemo(() => {
+    const ruleById = new Map<string, RegistryRuleOut>();
+    for (const r of registryData?.data ?? []) ruleById.set(r.rule_id, r);
+    const mergedRules = groupAppliedRulesByRuleId(stagedRows).map(mergeRuleRowGroup);
+    return computeRuleStatuses(mergedRules, ruleById, columnsQuery.data?.data ?? []).filter(statusBlocksSubmit).length;
+  }, [stagedRows, registryData, columnsQuery.data]);
+}
+
 function ApplyRulesTab({
   bindingId,
   tableFqn,
@@ -2367,13 +2421,33 @@ function ApplyRulesTab({
   // Completeness + schema-drift status per rule group — drives the "needs
   // attention" filter and the by-rule incomplete/drift indicators.
   const statuses = useMemo(
-    () =>
-      mergedRules.map((rule) =>
-        computeStatus(rule, ruleById.get(rule.rule_id)?.definition.slots ?? [], columns),
-      ),
+    () => computeRuleStatuses(mergedRules, ruleById, columns),
     [mergedRules, ruleById, columns],
   );
   const attentionCount = statuses.filter(statusNeedsAttention).length;
+
+  // Rules shown by the "Needs attention" filter stay listed after they're
+  // fixed (until the filter is left), so a card doesn't vanish mid-edit.
+  // Once nothing needs attention the filter falls back to All: its toggle
+  // only renders while something needs attention, so it would otherwise
+  // strand the view on "No rules need attention".
+  const [attentionShown, setAttentionShown] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (filter !== "needs-attention") return;
+    setAttentionShown((prev) => {
+      const next = new Set(prev);
+      mergedRules.forEach((rule, i) => {
+        if (statusNeedsAttention(statuses[i])) next.add(rule.rule_id);
+      });
+      return next.size === prev.size ? prev : next;
+    });
+  }, [filter, mergedRules, statuses]);
+  useEffect(() => {
+    if (filter !== "needs-attention") setAttentionShown(new Set());
+  }, [filter]);
+  useEffect(() => {
+    if (filter === "needs-attention" && attentionCount === 0) setFilter("all");
+  }, [filter, attentionCount]);
   const schemaDriftMissing = statuses.reduce((n, s) => n + s.drift.missingCount, 0);
   const schemaDriftMismatch = statuses.reduce((n, s) => n + s.drift.typeMismatchCount, 0);
   const schemaDriftRuleCount = statuses.filter(
@@ -2396,7 +2470,9 @@ function ApplyRulesTab({
   const visibleMergedRules = useMemo(() => {
     let filtered = mergedRules;
     if (filter === "needs-attention") {
-      filtered = mergedRules.filter((_, i) => statusNeedsAttention(statuses[i]));
+      filtered = mergedRules.filter(
+        (rule, i) => statusNeedsAttention(statuses[i]) || attentionShown.has(rule.rule_id),
+      );
     }
     const q = search.trim().toLowerCase();
     if (q) {
@@ -2412,7 +2488,7 @@ function ApplyRulesTab({
       });
     }
     return filtered;
-  }, [mergedRules, statuses, filter, search]);
+  }, [mergedRules, statuses, filter, search, attentionShown]);
 
   // Clamp the requested page against the live list length so removing rules
   // on the last page (or a filter narrowing the set) can't strand the view
@@ -2518,8 +2594,21 @@ function ApplyRulesTab({
       const rowsForRule = prev.filter((r) => r.rule_id === ruleId);
       const target = rowsForRule[groupIdx];
       if (!target) return prev;
-      const nextGroup = { ...(target.column_mapping?.[0] ?? {}), [slotName]: colName };
-      return prev.map((r) => (r === target ? { ...r, column_mapping: [nextGroup] } : r));
+      const nextGroup = {
+        ...(target.column_mapping?.[0] ?? {}),
+        [slotName]: colName,
+      };
+      const prevGroup = target.column_mapping?.[0] ?? {};
+      const prevKey = mappingGroupKey(prevGroup);
+      const nextKey = mappingGroupKey(nextGroup);
+      const prevParams = { ...(target.parameter_values ?? {}) };
+      if (prevKey !== nextKey && prevParams[prevKey]) {
+        prevParams[nextKey] = prevParams[prevKey];
+        delete prevParams[prevKey];
+      }
+      return prev.map((r) =>
+        r === target ? { ...r, column_mapping: [nextGroup], parameter_values: prevParams } : r,
+      );
     });
   };
 
@@ -2534,7 +2623,17 @@ function ApplyRulesTab({
       const emptyRow =
         rowsForRule.length === 1 && (rowsForRule[0].column_mapping ?? []).length === 0 ? rowsForRule[0] : null;
       if (emptyRow) {
-        return prev.map((r) => (r === emptyRow ? { ...r, column_mapping: [group] } : r));
+        // Parameter values typed before any column was picked sit under the
+        // blank group's key; move them onto the new mapping.
+        const unmappedKey = mappingGroupKey({});
+        const params = { ...(emptyRow.parameter_values ?? {}) };
+        if (params[unmappedKey]) {
+          params[mappingGroupKey(group)] = params[unmappedKey];
+          delete params[unmappedKey];
+        }
+        return prev.map((r) =>
+          r === emptyRow ? { ...r, column_mapping: [group], parameter_values: params } : r,
+        );
       }
       const template = rowsForRule[0];
       if (!template) return prev;
@@ -2546,6 +2645,25 @@ function ApplyRulesTab({
         created_at: null,
       };
       return [...prev, newRow];
+    });
+  };
+
+  const handleParameterValuesChange = (
+    ruleId: string,
+    groupIdx: number,
+    values: Record<string, unknown>,
+  ) => {
+    setStagedRows((prev) => {
+      const rowsForRule = prev.filter((r) => r.rule_id === ruleId);
+      const target = rowsForRule[groupIdx];
+      if (!target) return prev;
+      const group = target.column_mapping?.[0] ?? {};
+      const key = mappingGroupKey(group);
+      return prev.map((r) =>
+        r === target
+          ? { ...r, parameter_values: { ...(r.parameter_values ?? {}), [key]: values } }
+          : r,
+      );
     });
   };
 
@@ -2570,6 +2688,11 @@ function ApplyRulesTab({
   // update every row for that rule_id. Pure local staged mutation.
   const handlePassThresholdChange = (rule: AppliedRuleOut, value: number | null) => {
     setStagedRows((prev) => prev.map((r) => (r.rule_id === rule.rule_id ? { ...r, pass_threshold: value } : r)));
+  };
+
+  const handleRowFilterChange = (rule: AppliedRuleOut, value: string) => {
+    const row_filter = value.trim() === "" ? null : value;
+    setStagedRows((prev) => prev.map((r) => (r.rule_id === rule.rule_id ? { ...r, row_filter } : r)));
   };
 
   // Per-column threshold override — update every staged row for the given
@@ -2810,6 +2933,7 @@ function ApplyRulesTab({
                 onPinChange={(v) => handlePinChange(rule, v)}
                 onSeverityChange={(v) => handleSeverityChange(rule, v)}
                 onPassThresholdChange={(v) => handlePassThresholdChange(rule, v)}
+                onRowFilterChange={(v) => handleRowFilterChange(rule, v)}
                 onColumnThresholdChange={(column, value) => handleColumnThresholdChange(rule.rule_id, column, value)}
                 resolvedDefaultThreshold={rule.rule_pass_threshold ?? adminDefaultThreshold}
                 thresholdEnabled={thresholdEnabled}
@@ -2819,6 +2943,9 @@ function ApplyRulesTab({
                   handleChangeMapping(rule.rule_id, groupIdx, slotName, colName)
                 }
                 onAddMapping={(group) => handleAddMapping(rule.rule_id, group)}
+                onParameterValuesChange={(groupIdx, values) =>
+                  handleParameterValuesChange(rule.rule_id, groupIdx, values)
+                }
                 columns={columns}
                 isOpen={openRuleId === rule.rule_id}
                 onToggle={() => setOpenRuleId((prev) => (prev === rule.rule_id ? null : rule.rule_id))}
