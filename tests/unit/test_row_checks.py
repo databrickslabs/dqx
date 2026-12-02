@@ -536,3 +536,16 @@ def test_row_check_rejects_invalid_arguments(
 def test_get_limit_expr_temporal_strings(limit: str, is_timestamp: bool, expected_value: datetime | date):
     expected_expr = F.to_timestamp(F.lit(expected_value)) if is_timestamp else F.to_date(F.lit(expected_value))
     assert str(get_limit_expr(limit)) == str(expected_expr)
+
+
+@pytest.mark.parametrize(
+    "limit",
+    ["TIMESTAMP_NTZ '2024-01-01 12:00:00'", "TIMESTAMP_NTZ '2024-01-01 12:00:00.123456'", "0.1", "-2.5", "0.0000001"],
+)
+def test_get_limit_expr_reads_sql_literal_strings_as_sql(limit: str):
+    """A string limit that isn't an ISO date or timestamp is read as SQL, e.g. a typed literal.
+
+    The ODCS contract generator relies on this: it passes TIMESTAMP_NTZ bounds and exact decimal bounds as SQL literals
+    rendered from parsed values.
+    """
+    assert str(get_limit_expr(limit)) == str(F.expr(limit))
