@@ -1,0 +1,1 @@
+import{j as e,aG as r}from"./index-D0UlkyH8.js";import{u as o}from"./use-permissions-BT-NuIm3.js";function i(){const{canCreateRules:t}=o();return t?e.jsx(r,{to:"/monitored-tables/import",replace:!0}):e.jsx(r,{to:"/registry-rules",replace:!0})}export{i as component};
