@@ -2,7 +2,7 @@
 
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import SimpleNamespace
@@ -30,6 +30,7 @@ from databricks_labs_dqx_app.backend.setup.checks import RunnerGrants
 from databricks_labs_dqx_app.backend.setup.job_manager import ResolvedJob
 from databricks_labs_dqx_app.backend.setup.models import (
     SetupActionId,
+    SetupReport,
     SetupState,
     SetupStep,
     SetupStepId,
@@ -240,11 +241,15 @@ class FakeJobs:
     resolved: ResolvedJob = ResolvedJob(job_id=27, created=False)
     run_as_result: SetupStep = field(default_factory=lambda: _passed(SetupStepId.TASK_RUNNER))
     grant_failure: Exception | None = None
+    view_failure: Exception | None = None
     run_as_failure: Exception | None = None
     job_exists: bool = True
     set_run_as_failure: Exception | None = None
     managed_by_deployment: list[bool] = field(default_factory=list)
     app_permission: str = "confirmed"
+    configure_failure: Exception | None = None
+    view_groups: list[tuple[str, ...]] = field(default_factory=list)
+    legacy_tag_failure: Exception | None = None
 
     def resolve(self, configured_job_id: str | None) -> ResolvedJob:
         self.events.append(f"resolve_job:{configured_job_id or 'discover'}")
@@ -259,6 +264,17 @@ class FakeJobs:
         if self.grant_failure is not None:
             raise self.grant_failure
 
+    def remove_legacy_discovery_tags(self, job_id: int) -> None:
+        self.events.append(f"remove_legacy_tags:{job_id}")
+        if self.legacy_tag_failure is not None:
+            raise self.legacy_tag_failure
+
+    def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None:
+        self.events.append(f"grant_view:{job_id}")
+        self.view_groups.append(tuple(groups))
+        if self.view_failure is not None:
+            raise self.view_failure
+
     def validate_run_as(self, job_id: int, app_sp_id: str, *, managed_by_deployment: bool = False) -> SetupStep:
         self.events.append(f"validate_run_as:{job_id}:{app_sp_id}")
         self.managed_by_deployment.append(managed_by_deployment)
@@ -268,6 +284,8 @@ class FakeJobs:
 
     def configure(self, job_id: int, wheel_paths: list[str]) -> None:
         self.events.append(f"configure_job:{job_id}:{len(wheel_paths)}")
+        if self.configure_failure is not None:
+            raise self.configure_failure
 
     def app_permission_on(self, application_id: str, app_application_id: str) -> TaskRunnerSpPermission:
         self.events.append(f"app_permission:{application_id}:{app_application_id}")
@@ -298,6 +316,19 @@ class FakeMigrationRunner:
 @dataclass
 class FakeAppSettings:
     events: list[str]
+    saved_job_id: int | None = None
+
+    def saved_task_runner_job_id(self) -> int | None:
+        self.events.append("read_saved_job")
+        return self.saved_job_id
+
+    def save_task_runner_job_id(self, job_id: int) -> None:
+        self.events.append(f"save_job:{job_id}")
+        self.saved_job_id = job_id
+
+    def forget_task_runner_job_id(self) -> None:
+        self.events.append("forget_job")
+        self.saved_job_id = None
 
     def record_setup_completion(self, job_id: int, completed_at: datetime, user_name: str | None) -> None:
         assert completed_at.tzinfo is not None
@@ -374,9 +405,10 @@ def _harness(
     overrides: SetupOverrides | None = None,
     ai: FakeAi | None = None,
     app_sp_id: str = "app-service-principal",
+    runtime: SetupRuntime | None = None,
 ) -> Harness:
     events = [] if events is None else events
-    runtime = SetupRuntime()
+    runtime = runtime or SetupRuntime()
     bound = FakeBound(events, results=dict(bound_results or {}))
 
     async def default_publish() -> list[str]:
@@ -637,6 +669,8 @@ async def test_full_setup_runs_steps_in_documented_order() -> None:
         "storage",
         "warehouse",
         "resolve_job:27",
+        "remove_legacy_tags:27",
+        "grant_view:27",
         "validate_run_as:27:app-service-principal",
         "runner:27",
         "publish_wheels",
@@ -649,6 +683,81 @@ async def test_full_setup_runs_steps_in_documented_order() -> None:
         "app_sharing",
         "background:ready",
     ]
+
+
+@pytest.mark.asyncio
+async def test_task_runner_job_is_shared_with_the_studio_audience_only() -> None:
+    """The view grant goes to the configured audience, never to every workspace user."""
+    harness = _harness()
+
+    await harness.orchestrator.reconcile()
+
+    assert harness.jobs.view_groups == [("data-team",)]
+
+
+@pytest.mark.asyncio
+async def test_task_runner_reconciliation_failure_logs_the_cause(caplog: pytest.LogCaptureFixture) -> None:
+    """A failed task-runner step logs why, so the generic setup error can be diagnosed from the app logs."""
+    harness = _harness()
+    harness.jobs.run_as_failure = PermissionDenied("no access")
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).code == "task_runner_reconciliation_failed"
+    assert "Studio couldn't set up its task-runner job (PermissionDenied)." in caplog.text
+    assert "no access" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_tag_removal_failure_does_not_block_setup(caplog: pytest.LogCaptureFixture) -> None:
+    """Removing the old discovery tags is best effort; a failure is logged without its details."""
+    harness = _harness()
+    harness.jobs.legacy_tag_failure = PermissionDenied("user=secret")
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).state == StepState.PASSED
+    assert "Could not remove legacy tags from the task-runner job (PermissionDenied)" in caplog.text
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_legacy_tags_are_removed_before_the_run_as_check() -> None:
+    """A job whose setup stops at the run-as check has already lost the tags older installs adopt by."""
+    harness = _harness()
+
+    await harness.orchestrator.reconcile()
+
+    events = harness.events
+    assert events.index("remove_legacy_tags:27") < events.index("validate_run_as:27:app-service-principal")
+
+
+@pytest.mark.asyncio
+async def test_task_runner_view_grant_failure_does_not_block_setup(caplog: pytest.LogCaptureFixture) -> None:
+    harness = _harness()
+    harness.jobs.view_failure = PermissionDenied("user=secret")
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.state == SetupState.READY
+    assert report.step(SetupStepId.TASK_RUNNER).state == StepState.PASSED
+    assert "Could not give Studio users view access to the task-runner job (PermissionDenied)" in caplog.text
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_task_runner_view_grant_not_found_does_not_fail_step_while_job_exists(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A NotFound from the view grant can name an unknown principal; the job still exists, so setup carries on."""
+    harness = _harness()
+    harness.jobs.view_failure = NotFound("principal does not exist")
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).state == StepState.PASSED
+    assert report.step(SetupStepId.TASK_RUNNER).code != "task_runner_reconciliation_failed"
+    assert "Could not give Studio users view access to the task-runner job (NotFound)" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1041,6 +1150,18 @@ async def test_reconcile_points_to_a_redeploy_when_the_bundle_job_is_deleted() -
 
 
 @pytest.mark.asyncio
+async def test_deleted_job_during_the_view_grant_is_reported_as_missing_not_swallowed() -> None:
+    """The view grant is best-effort, but a NotFound for a deleted job must still surface."""
+    harness = _harness()
+    harness.jobs.view_failure = NotFound("job deleted")
+    harness.jobs.job_exists = False
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).code == "task_runner_job_missing"
+
+
+@pytest.mark.asyncio
 async def test_reconcile_keeps_a_job_that_still_exists_after_an_unrelated_not_found() -> None:
     """A NotFound from the permissions update (for example an unknown principal) isn't a deleted job."""
     harness = _harness()
@@ -1141,6 +1262,56 @@ async def test_discovered_job_becomes_runtime_state_before_external_action() -> 
 
 
 @pytest.mark.asyncio
+async def test_job_created_without_a_bundle_is_saved_before_anything_else_can_fail() -> None:
+    harness = _harness(bootstrap=dataclasses.replace(BOOTSTRAP, job_id=None))
+    harness.jobs.resolved = ResolvedJob(job_id=81, created=True)
+
+    await harness.orchestrator.reconcile()
+
+    assert harness.events.index("save_job:81") == harness.events.index("resolve_job:discover") + 1
+
+
+@pytest.mark.asyncio
+async def test_restart_uses_the_saved_job_instead_of_creating_one() -> None:
+    harness = _harness(bootstrap=dataclasses.replace(BOOTSTRAP, job_id=None))
+    harness.orchestrator.app_settings.saved_job_id = 55
+    harness.jobs.resolved = ResolvedJob(job_id=55, created=False)
+
+    await harness.orchestrator.reconcile()
+
+    assert "resolve_job:55" in harness.events
+    assert "resolve_job:discover" not in harness.events
+    assert not any(event.startswith("save_job:") for event in harness.events)
+
+
+@pytest.mark.asyncio
+async def test_deleted_saved_job_is_forgotten_so_verify_creates_a_new_one() -> None:
+    harness = _harness(bootstrap=dataclasses.replace(BOOTSTRAP, job_id=None))
+    harness.orchestrator.app_settings.saved_job_id = 55
+    harness.jobs.resolved = ResolvedJob(job_id=55, created=False)
+    harness.jobs.view_failure = NotFound("job deleted")
+    harness.jobs.job_exists = False
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.TASK_RUNNER).code == "task_runner_job_missing"
+    assert harness.orchestrator.app_settings.saved_job_id is None
+
+
+@pytest.mark.asyncio
+async def test_bundle_job_ignores_the_saved_job_id() -> None:
+    harness = _harness()
+    harness.orchestrator.app_settings.saved_job_id = 55
+
+    await harness.orchestrator.reconcile()
+
+    assert "resolve_job:27" in harness.events
+    assert not any(event in harness.events for event in ("read_saved_job", "forget_job")) and not any(
+        event.startswith("save_job:") for event in harness.events
+    )
+
+
+@pytest.mark.asyncio
 async def test_later_setup_admin_can_manage_job_created_during_startup() -> None:
     harness = _harness(bootstrap=dataclasses.replace(BOOTSTRAP, job_id=None))
     harness.jobs.resolved = ResolvedJob(job_id=81, created=True)
@@ -1182,6 +1353,40 @@ async def test_wheel_publication_failure_blocks_migrations() -> None:
     assert report.step(SetupStepId.WHEELS).state == StepState.FAILED
     assert "raw storage payload" not in report.step(SetupStepId.WHEELS).summary
     assert "delta" not in harness.events
+
+
+@pytest.mark.asyncio
+async def test_wheel_publication_failure_reports_upload_code(caplog: pytest.LogCaptureFixture) -> None:
+    async def fail_publish() -> list[str]:
+        raise RuntimeError("raw storage payload")
+
+    harness = _harness(publish_wheels=fail_publish)
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.step(SetupStepId.WHEELS).code == "wheel_publication_failed"
+    assert not any(event.startswith("configure_job:") for event in harness.events)
+    assert "Wheel publication failed (RuntimeError)" in caplog.text
+    assert "raw storage payload" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_task_runner_job_update_failure_reports_its_own_code(caplog: pytest.LogCaptureFixture) -> None:
+    harness = _harness()
+    harness.jobs.configure_failure = PermissionError("raw job payload")
+
+    report = await harness.orchestrator.reconcile()
+
+    step = report.step(SetupStepId.WHEELS)
+    assert report.current_step == SetupStepId.WHEELS
+    assert step.state == StepState.FAILED
+    assert step.code == "task_runner_job_update_failed"
+    assert "task-runner job" in step.summary
+    assert "wheels volume" not in step.summary
+    assert "raw job payload" not in step.summary
+    assert "delta" not in harness.events
+    assert "Task-runner job update failed (PermissionError)" in caplog.text
+    assert "raw job payload" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1267,6 +1472,76 @@ async def test_complete_resources_activate_without_wizard() -> None:
     assert report.current_step is None
     assert harness.runtime.report() is report
     assert harness.runtime.require_job_id() == 27
+
+
+class RecordingRuntime(SetupRuntime):
+    """Keeps every published report, so a test can follow setup's progress."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.published: list[SetupReport] = []
+
+    def publish(self, report: SetupReport) -> None:
+        self.published.append(report)
+        super().publish(report)
+
+
+@pytest.mark.asyncio
+async def test_progress_names_the_step_that_runs_next_not_a_finished_one() -> None:
+    """The task runner is checked twice; progress must follow the real run order.
+
+    Before, the next step came from the step enum, so once the runner's access check passed
+    the already finished wheels step was shown in progress again.
+    """
+    runtime = RecordingRuntime()
+    harness = _harness(runtime=runtime)
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.state == SetupState.READY
+    in_progress = [
+        published.current_step for published in runtime.published if published.state == SetupState.INITIALIZING
+    ]
+    assert in_progress[:13] == [
+        SetupStepId.LAKEBASE,
+        SetupStepId.LAKEBASE,
+        SetupStepId.LAKEBASE,
+        SetupStepId.CONFIGURATION,
+        SetupStepId.UNITY_CATALOG,
+        SetupStepId.STORAGE,
+        SetupStepId.WAREHOUSE,
+        SetupStepId.TASK_RUNNER,
+        SetupStepId.WHEELS,
+        SetupStepId.MIGRATIONS,
+        SetupStepId.TASK_RUNNER,
+        SetupStepId.ACTIVATION,
+        SetupStepId.ACCESS,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ai_enabled", "expected_tail"),
+    [
+        (False, [SetupStepId.APP_SHARING, None]),
+        (True, [SetupStepId.AI, SetupStepId.APP_SHARING, None]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_progress_skips_the_ai_step_when_ai_is_off(
+    ai_enabled: bool, expected_tail: list[SetupStepId | None]
+) -> None:
+    """With AI off its check never runs, so progress must not name it while app sharing runs."""
+    runtime = RecordingRuntime()
+    events: list[str] = []
+    harness = _harness(events, runtime=runtime, ai=FakeAi(events) if ai_enabled else None)
+
+    report = await harness.orchestrator.reconcile()
+
+    assert report.state == SetupState.READY
+    in_progress = [
+        published.current_step for published in runtime.published if published.state == SetupState.INITIALIZING
+    ]
+    assert in_progress[13:] == expected_tail
 
 
 @pytest.mark.asyncio

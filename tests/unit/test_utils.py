@@ -1010,6 +1010,7 @@ def test_unquote_reverses_quote_column_name(name: str):
         ("id", "id"),
         ("col_1", "col_1"),
         ("_private", "_private"),
+        ("name\n", "`name\n`"),
         # Nested-field paths keep working; each valid segment is left alone
         ("struct_col.field1", "struct_col.field1"),
         ("a.b.c", "a.b.c"),

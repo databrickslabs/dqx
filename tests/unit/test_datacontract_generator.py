@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from pathlib import Path
 import tempfile
 from unittest.mock import Mock
 
@@ -9,6 +10,7 @@ import pyspark.sql.functions as F
 import yaml
 from datacontract.data_contract import DataContract
 from datacontract.lint.resolve import resolve_data_contract
+from open_data_contract_standard.model import OpenDataContractStandard
 
 from databricks.sdk.errors import NotFound
 import databricks.labs.dqx.profiler.generator as generator_module
@@ -175,7 +177,7 @@ class DataContractGeneratorTestBase:
             {
                 'check': {
                     'function': 'is_valid_date',
-                    'arguments': {'column': 'reading_timestamp', 'date_format': '%Y-%m-%d %H:%M:%S'},
+                    'arguments': {'column': 'reading_timestamp', 'date_format': 'yyyy-MM-dd HH:mm:ss'},
                 },
                 'name': 'reading_timestamp_valid_date_format',
                 'criticality': 'error',
@@ -206,7 +208,7 @@ class DataContractGeneratorTestBase:
             {
                 'check': {
                     'function': 'is_valid_date',
-                    'arguments': {'column': 'calibration_date', 'date_format': '%Y-%m-%d'},
+                    'arguments': {'column': 'calibration_date', 'date_format': 'yyyy-MM-dd'},
                 },
                 'name': 'calibration_date_valid_date_format',
                 'criticality': 'error',
@@ -540,7 +542,7 @@ class DataContractGeneratorTestBase:
             {
                 'check': {
                     'function': 'is_valid_timestamp',
-                    'arguments': {'column': 'reading_timestamp', 'timestamp_format': '%Y-%m-%d %H:%M:%S'},
+                    'arguments': {'column': 'reading_timestamp', 'timestamp_format': 'yyyy-MM-dd HH:mm:ss'},
                 },
                 'name': 'valid_reading_timestamp',
                 'criticality': 'error',
@@ -867,10 +869,7 @@ class TestDataContractGeneratorBasic(DataContractGeneratorTestBase):
 
     def test_requires_either_valid_contract_object(self, generator):
         """Test that either contract or contract_file must be provided."""
-        with pytest.raises(
-            ParameterError,
-            match="DataContract object must have either a file path, data_contract dict, or data_contract_str attribute",
-        ):
+        with pytest.raises(ParameterError, match="DataContract has no contract"):
             generator.generate_rules_from_contract(DataContract())
 
     def test_cannot_provide_both_contract_and_file(self, generator, sample_contract_path):
@@ -1330,6 +1329,36 @@ class TestDataContractGeneratorBasic(DataContractGeneratorTestBase):
                 None,
             )
             assert match is not None, f"No matching rule for expected {exp} in {explicit_rules}"
+
+
+class TestDataContractGeneratorContractLoading(DataContractGeneratorTestBase):
+    """Tests for loading contracts from datacontract-cli DataContract objects."""
+
+    @pytest.mark.parametrize("source", ["data_contract_str", "data_contract"])
+    def test_generate_rules_from_datacontract_object_without_path(self, generator, sample_contract_path, source):
+        """Test generating rules from a DataContract built from a YAML string or a parsed ODCS model."""
+        with open(sample_contract_path, encoding="utf-8") as f:
+            contract_str = f.read()
+        if source == "data_contract_str":
+            contract = DataContract(data_contract_str=contract_str)
+        else:
+            contract = DataContract(data_contract=OpenDataContractStandard.model_validate(yaml.safe_load(contract_str)))
+        rules = generator.generate_rules_from_contract(contract=contract, process_text_rules=False)
+        assert rules == self.get_expected_contract_rules()
+
+    def test_unsupported_datacontract_cli_version_raises_clear_error(self, generator):
+        """Test that a DataContract without the string attribute DQX reads gives a version error."""
+        contract = DataContract()
+        delattr(contract, "_data_contract_str")
+        with pytest.raises(
+            ParameterError,
+            match=r"datacontract-cli version .* does not support '_data_contract_str'. Install a datacontract-cli version >=1\.2\.0 and <2\.0",
+        ):
+            generator.generate_rules_from_contract(contract)
+
+    def test_datacontract_still_stores_the_string_input(self):
+        """Fails when a datacontract-cli upgrade renames the attribute DQX reads for string contracts."""
+        assert "_data_contract_str" in vars(DataContract(data_contract_str="kind: DataContract"))
 
 
 class TestDataContractGeneratorSchemaValidation(DataContractGeneratorTestBase):
@@ -1907,13 +1936,13 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
                     "name": "event_date",
                     "physicalType": "DATE",
                     "logicalType": "date",
-                    "logicalTypeOptions": {"format": "%Y-%m-%d"},
+                    "logicalTypeOptions": {"format": "yyyy-MM-dd"},
                 },
                 {
                     "name": "event_time",
                     "physicalType": "TIMESTAMP",
                     "logicalType": "timestamp",
-                    "logicalTypeOptions": {"format": "%Y-%m-%d %H:%M:%S"},
+                    "logicalTypeOptions": {"format": "yyyy-MM-dd HH:mm:ss"},
                 },
             ]
         )
@@ -1927,7 +1956,12 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
             timestamp_rules = [r for r in rules if r["check"]["function"] == "is_valid_timestamp"]
 
             assert len(date_rules) == 1
+            assert date_rules[0]["check"]["arguments"] == {"column": "event_date", "date_format": "yyyy-MM-dd"}
             assert len(timestamp_rules) == 1
+            assert timestamp_rules[0]["check"]["arguments"] == {
+                "column": "event_time",
+                "timestamp_format": "yyyy-MM-dd HH:mm:ss",
+            }
         finally:
             os.unlink(temp_path)
 
@@ -1972,6 +2006,15 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
                             "logicalTypeOptions": {"pattern": "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"},
                         },
                         {
+                            "name": "billing",
+                            "physicalType": "BINARY",
+                            "logicalType": "object",
+                            "required": True,
+                            "properties": [
+                                {"name": "note", "physicalType": "STRING", "logicalType": "string"},
+                            ],
+                        },
+                        {
                             "name": "address",
                             "physicalType": "BINARY",
                             "logicalType": "object",
@@ -1998,10 +2041,73 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
         finally:
             os.unlink(temp_path)
 
+    def test_predefined_rules_quote_dotted_property_names(self, generator: DQGenerator, tmp_path: Path) -> None:
+        contract = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "customer.info",
+                    "logicalType": "object",
+                    "required": True,
+                    "properties": [
+                        {
+                            "name": "note",
+                            "logicalType": "string",
+                            "logicalTypeOptions": {"minLength": 2},
+                        }
+                    ],
+                },
+                {"name": "customer.id", "logicalType": "string", "unique": True},
+            ]
+        )
+        contract_file = tmp_path / "contract.yaml"
+        contract_file.write_text(yaml.safe_dump(contract), encoding="utf-8")
+        rules = generator.generate_rules_from_contract(
+            contract_file=str(contract_file),
+            generate_schema_validation=False,
+            process_text_rules=False,
+            default_criticality="warn",
+        )
+
+        by_name = {rule["name"]: rule for rule in rules}
+        object_rule = by_name["customer.info_is_null"]
+        assert object_rule["check"] == {"function": "is_not_null", "arguments": {"column": "`customer.info`"}}
+        assert object_rule["criticality"] == "warn"
+        assert object_rule["user_metadata"] == {
+            "contract_id": "test",
+            "contract_version": "1.0.0",
+            "odcs_version": "v3.0.2",
+            "schema": "test_table",
+            "field": "customer.info",
+            "dimension": "completeness",
+            "rule_type": "predefined",
+        }
+        assert by_name["customer.info.note_too_short"]["check"] == {
+            "function": "sql_expression",
+            "arguments": {"expression": "LENGTH(`customer.info`.note) >= 2", "columns": ["`customer.info`.note"]},
+        }
+        assert by_name["customer.id_not_unique"]["check"] == {
+            "function": "is_unique",
+            "arguments": {"columns": ["`customer.id`"]},
+        }
+
     def _verify_nested_field_rules(self, generator, contract_file):
         """Helper to verify nested field rule generation."""
         rules = generator.generate_rules_from_contract(
             contract_file=contract_file, generate_predefined_rules=True, process_text_rules=False
+        )
+
+        null_columns = [
+            rule["check"]["arguments"]["column"] for rule in rules if rule["check"]["function"] == "is_not_null"
+        ]
+        assert sorted(null_columns) == sorted(
+            [
+                "customer",
+                "customer.billing",
+                "customer.name",
+                "customer.email",
+                "customer.address.street",
+                "customer.address.city",
+            ]
         )
 
         # Verify nested column paths are generated correctly
@@ -2397,8 +2503,9 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
 
             range_rule = next(r for r in rules if r["check"]["function"] == "sql_expression")
             assert range_rule["check"]["arguments"]["expression"] == "`Päivämäärä` >= 0.0 AND `Päivämäärä` <= 100.0"
-            # The columns list keeps the raw name (used for resolution / skip messaging).
-            assert range_rule["check"]["arguments"]["columns"] == ["Päivämäärä"]
+            assert range_rule["check"]["arguments"]["columns"] == ["`Päivämäärä`"]
+            assert range_rule["name"] == "Päivämäärä_out_of_range"
+            assert range_rule["user_metadata"]["field"] == "Päivämäärä"
 
         finally:
             os.unlink(temp_path)
@@ -3170,16 +3277,27 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
 
     # Additional tests for coverage improvement
 
-    def test_format_generates_timestamp_validation(self, generator):
-        """Test that format constraint on timestamp field generates is_valid_timestamp rule."""
+    @pytest.mark.parametrize(
+        "timestamp_format",
+        [
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+            "dd/MM/yy hh:mm a",
+            "dd 'de' MMMM yyyy HH:mm",
+            "hh 'o''clock' a",
+        ],
+    )
+    @pytest.mark.parametrize("logical_type", ["timestamp", "datetime"])
+    def test_format_generates_timestamp_validation(self, generator, caplog, timestamp_format, logical_type):
+        """Test that format on a timestamp (or datetime) field generates is_valid_timestamp with the format unchanged."""
         contract_dict = self.create_basic_contract(
             properties=[
                 {
                     "name": "created_at",
                     "physicalType": "TIMESTAMP",
-                    "logicalType": "timestamp",
+                    "logicalType": logical_type,
                     "required": True,
-                    "logicalTypeOptions": {"format": "yyyy-MM-dd HH:mm:ss"},
+                    "logicalTypeOptions": {"format": timestamp_format},
                 }
             ]
         )
@@ -3187,14 +3305,75 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
         temp_path = self.create_test_contract_file(custom_contract=contract_dict)
 
         try:
-            rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
-            )
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+                )
 
-            # Should generate is_valid_timestamp rule
+            # Should generate is_valid_timestamp rule with the JDK DateTimeFormatter pattern Spark expects
             timestamp_rules = [r for r in rules if "is_valid_timestamp" in r["check"]["function"]]
             assert len(timestamp_rules) == 1
-            assert timestamp_rules[0]["check"]["arguments"]["timestamp_format"] == "%Y-%m-%d %H:%M:%S"
+            assert timestamp_rules[0]["check"]["arguments"]["timestamp_format"] == timestamp_format
+            assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+        finally:
+            os.unlink(temp_path)
+
+    def test_format_generates_time_validation(self, generator):
+        """Test that format on a time field generates an is_valid_timestamp rule."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "start_time",
+                    "physicalType": "STRING",
+                    "logicalType": "time",
+                    "logicalTypeOptions": {"format": "HH:mm:ss"},
+                }
+            ]
+        )
+        contract_dict["apiVersion"] = "v3.1.0"
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            rules = generator.generate_rules_from_contract(
+                contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+            )
+
+            assert len(rules) == 1
+            assert rules[0]["check"] == {
+                "function": "is_valid_timestamp",
+                "arguments": {"column": "start_time", "timestamp_format": "HH:mm:ss"},
+            }
+        finally:
+            os.unlink(temp_path)
+
+    def test_time_bounds_are_skipped_with_warning(self, generator, caplog):
+        """Test that time bounds are skipped with a warning while the time format rule is still generated."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "start_time",
+                    "physicalType": "STRING",
+                    "logicalType": "time",
+                    "logicalTypeOptions": {"format": "HH:mm:ss", "minimum": "08:00:00", "maximum": "18:00:00"},
+                }
+            ]
+        )
+        contract_dict["apiVersion"] = "v3.1.0"
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+                )
+
+            assert len(rules) == 1
+            assert rules[0]["name"] == "start_time_valid_time_format"
+            assert rules[0]["check"] == {
+                "function": "is_valid_timestamp",
+                "arguments": {"column": "start_time", "timestamp_format": "HH:mm:ss"},
+            }
+            assert "Time bounds aren't supported yet for field 'start_time'; skipping them." in caplog.messages
         finally:
             os.unlink(temp_path)
 
@@ -3230,15 +3409,22 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
         finally:
             os.unlink(temp_path)
 
-    def test_python_format_passthrough(self, generator):
-        """Test that Python format strings (with %) are passed through as-is."""
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, format_str",
+        [("date", "DATE", "%Y-%m-%d"), ("date", "DATE", "%d/%m/%y"), ("timestamp", "TIMESTAMP", "%H:%M")],
+    )
+    def test_python_strftime_format_is_skipped_with_warning(
+        self, generator, caplog, logical_type, physical_type, format_str
+    ):
+        """Test that a Python strftime format generates no rule and logs a warning."""
         contract_dict = self.create_basic_contract(
             properties=[
                 {
-                    "name": "birth_date",
-                    "physicalType": "DATE",
-                    "logicalType": "date",
-                    "logicalTypeOptions": {"format": "%Y-%m-%d"},  # Already Python format
+                    "name": "event",
+                    "physicalType": physical_type,
+                    "logicalType": logical_type,
+                    "required": True,
+                    "logicalTypeOptions": {"format": format_str},
                 }
             ]
         )
@@ -3246,14 +3432,45 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
         temp_path = self.create_test_contract_file(custom_contract=contract_dict)
 
         try:
-            rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
-            )
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+                )
 
-            date_rules = [r for r in rules if "is_valid_date" in r["check"]["function"]]
-            assert len(date_rules) == 1
-            # Should keep Python format as-is
-            assert date_rules[0]["check"]["arguments"]["date_format"] == "%Y-%m-%d"
+            assert not [r for r in rules if r["check"]["function"] in {"is_valid_date", "is_valid_timestamp"}]
+            assert [r["check"]["function"] for r in rules if r["check"]["arguments"].get("column") == "event"] == [
+                "is_not_null"
+            ]
+            assert (
+                f"Skipping format on 'event': '{format_str}'; use a Spark datetime pattern such as 'yyyy-MM-dd'."
+                in caplog.messages
+            )
+        finally:
+            os.unlink(temp_path)
+
+    def test_non_string_format_is_not_treated_as_strftime(self, generator, caplog):
+        """Test that a non-string format is not treated as strftime."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "event",
+                    "physicalType": "DATE",
+                    "logicalType": "date",
+                    "logicalTypeOptions": {"format": ["%"]},
+                }
+            ]
+        )
+
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING, logger=contract_rules_generator_module.__name__):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+                )
+
+            assert not [r for r in rules if r["check"]["function"] in {"is_valid_date", "is_valid_timestamp"}]
+            assert not [message for message in caplog.messages if "is a Python strftime pattern" in message]
         finally:
             os.unlink(temp_path)
 
@@ -3593,6 +3810,308 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
             assert len(rules) == 0
         finally:
             os.unlink(temp_path)
+
+
+class TestDataContractGeneratorSkippedQuality(DataContractGeneratorTestBase):
+    """Test that quality entries which do not become rules are logged."""
+
+    _QTY = "property 'qty' in schema 'test_table'"
+    _SODA = {"type": "custom", "engine": "soda", "description": "soda check"}
+
+    def _qty_contract(self, quality_checks):
+        return self.create_contract_with_quality(
+            property_name="qty", logical_type="integer", quality_checks=quality_checks
+        )
+
+    def _generate(self, generator, caplog, contract_dict, **kwargs):
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+        try:
+            with caplog.at_level(logging.INFO):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_predefined_rules=False, generate_schema_validation=False, **kwargs
+                )
+        finally:
+            os.unlink(temp_path)
+        return rules
+
+    def _generate_with_warnings(self, generator, caplog, contract_dict, **kwargs):
+        rules = self._generate(generator, caplog, contract_dict, **kwargs)
+        return rules, [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+
+    @staticmethod
+    def _info_messages(caplog):
+        return [
+            rec.message for rec in caplog.records if rec.levelno == logging.INFO and "is False; skipped" in rec.message
+        ]
+
+    @pytest.mark.parametrize(
+        "quality, expected",
+        [
+            (
+                {"type": "sql", "description": "no negatives", "query": "SELECT COUNT(*) FROM {object}", "mustBe": 0},
+                f"Skipping type 'sql' quality entry on {_QTY} (description: 'no negatives'): "
+                "type: sql rules are not supported yet.",
+            ),
+            (
+                {"type": "custom", "engine": "soda", "description": "soda check"},
+                f"Skipping type 'custom' quality entry on {_QTY} (description: 'soda check'): "
+                "engine 'soda' is not supported; only engine: dqx is supported.",
+            ),
+            (
+                {"type": "custom", "description": "no engine"},
+                f"Skipping type 'custom' quality entry on {_QTY} (description: 'no engine'): "
+                "type: custom needs engine: dqx.",
+            ),
+            (
+                {"type": "custom", "engine": "dqx", "description": "no check"},
+                f"Skipping type 'custom' quality entry on {_QTY} (description: 'no check'): "
+                "engine: dqx rules need an implementation with a 'check'.",
+            ),
+            (
+                {"type": "great_expectations", "description": "unknown type"},
+                f"Skipping type 'great_expectations' quality entry on {_QTY} (description: 'unknown type'): "
+                "this quality type is not supported; use library, custom (engine: dqx) or text.",
+            ),
+            (
+                {"description": "no type or metric"},
+                f"Skipping quality entry with no type on {_QTY} (description: 'no type or metric'): "
+                "quality entries need a type (library, custom or text) or a metric.",
+            ),
+        ],
+        ids=[
+            "sql",
+            "custom_other_engine",
+            "custom_no_engine",
+            "custom_dqx_without_check",
+            "unknown_type",
+            "no_type_no_metric",
+        ],
+    )
+    def test_quality_entry_is_skipped_with_warning(self, generator, caplog, quality, expected):
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert rules == []
+        assert warnings == [expected]
+
+    def test_text_quality_entry_is_skipped_with_warning_without_llm_extras(
+        self, mock_workspace_client, mock_spark, caplog, monkeypatch
+    ):
+        monkeypatch.setattr(generator_module, "LLM_ENABLED", False)
+        generator = DQGenerator(workspace_client=mock_workspace_client, spark=mock_spark)
+
+        rules, warnings = self._generate_with_warnings(
+            generator, caplog, self._qty_contract([{"type": "text", "description": "Quantity should be positive"}])
+        )
+
+        assert rules == []
+        assert warnings == [
+            f"Skipping type 'text' quality entry on {self._QTY} (description: 'Quantity should be positive'): "
+            "text rules need an LLM engine; install the LLM extras with pip install 'databricks-labs-dqx[llm]'."
+        ]
+
+    def test_text_quality_entry_without_description_is_skipped_with_warning(self, generator, caplog):
+        generator.llm_engine = Mock()
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([{"type": "text"}]))
+
+        assert rules == []
+        assert warnings == [
+            f"Skipping type 'text' quality entry on {self._QTY} (description: ''): text rules need a description."
+        ]
+
+    def test_library_opt_out_logs_one_info_line_and_no_warning(self, generator, caplog):
+        contract_dict = self._qty_contract(
+            [{"type": "library", "metric": "nullValues", "mustBe": 0}, {"metric": "nullValues", "mustBe": 0}]
+        )
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, contract_dict, process_library_rules=False)
+
+        assert rules == []
+        assert warnings == []
+        assert self._info_messages(caplog) == ["process_library_rules is False; skipped library quality entries: 2."]
+
+    def test_text_opt_out_logs_one_info_line_and_no_warning(self, generator, caplog):
+        quality = [{"type": "text", "description": "positive"}, {"type": "text"}]
+
+        rules, warnings = self._generate_with_warnings(
+            generator, caplog, self._qty_contract(quality), process_text_rules=False
+        )
+
+        assert rules == []
+        assert warnings == []
+        assert self._info_messages(caplog) == ["process_text_rules is False; skipped text quality entries: 2."]
+
+    def test_both_opt_outs_log_one_info_line_each(self, generator, caplog):
+        contract_dict = self._qty_contract(
+            [
+                {"type": "text", "description": "positive"},
+                {"type": "library", "metric": "nullValues", "mustBe": 0},
+                {"type": "sql", "description": "no negatives", "query": "SELECT COUNT(*) FROM {object}", "mustBe": 0},
+            ]
+        )
+        contract_dict["schema"][0]["quality"] = [{"type": "text", "description": "has rows"}]
+
+        _, warnings = self._generate_with_warnings(
+            generator, caplog, contract_dict, process_text_rules=False, process_library_rules=False
+        )
+
+        assert warnings == [
+            f"Skipping type 'sql' quality entry on {self._QTY} (description: 'no negatives'): "
+            "type: sql rules are not supported yet."
+        ]
+        assert sorted(self._info_messages(caplog)) == [
+            "process_library_rules is False; skipped library quality entries: 1.",
+            "process_text_rules is False; skipped text quality entries: 2.",
+        ]
+
+    def test_malformed_library_entry_is_warned_once(self, generator, caplog):
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([{"type": "library"}]))
+
+        assert rules == []
+        assert len(warnings) == 1
+        assert "Missing 'metric' on type: library quality entry" in warnings[0]
+
+    @pytest.mark.parametrize(
+        "quality",
+        [
+            {"type": "library", "metric": "nullValues", "mustBe": 0},
+            {
+                "type": "custom",
+                "engine": "dqx",
+                "implementation": {"check": {"function": "is_not_null", "arguments": {"column": "qty"}}},
+            },
+        ],
+        ids=["library", "custom_dqx_with_check"],
+    )
+    def test_quality_entry_that_becomes_a_rule_is_not_warned(self, generator, caplog, quality):
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert len(rules) == 1
+        assert warnings == []
+
+    def test_text_quality_entry_with_llm_engine_and_description_is_not_warned(self, generator, caplog):
+        prediction = Mock()
+        prediction.quality_rules = json.dumps([{"check": {"function": "is_not_null", "arguments": {"column": "qty"}}}])
+        generator.llm_engine = Mock()
+        generator.llm_engine.detect_business_rules_with_llm.return_value = prediction
+
+        rules, warnings = self._generate_with_warnings(
+            generator, caplog, self._qty_contract([{"type": "text", "description": "Quantity should be positive"}])
+        )
+
+        assert len(rules) == 1
+        assert warnings == []
+
+    def test_schema_level_quality_entry_warning_omits_property(self, generator, caplog):
+        contract_dict = self.create_basic_contract(
+            schema_name="orders", properties=[{"name": "order_id", "physicalType": "STRING"}]
+        )
+        contract_dict["schema"][0]["quality"] = [self._SODA]
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert rules == []
+        assert warnings == [
+            "Skipping type 'custom' quality entry on schema 'orders' (description: 'soda check'): "
+            "engine 'soda' is not supported; only engine: dqx is supported."
+        ]
+
+    def test_unnamed_property_quality_entry_warning_names_unnamed_property(self, generator, caplog):
+        contract_dict = self.create_basic_contract(
+            schema_name="orders", properties=[{"physicalType": "STRING", "quality": [self._SODA]}]
+        )
+
+        _, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert warnings == [
+            "Skipping type 'custom' quality entry on an unnamed property in schema 'orders' "
+            "(description: 'soda check'): engine 'soda' is not supported; only engine: dqx is supported."
+        ]
+
+    @pytest.mark.parametrize(
+        "quality",
+        [
+            {
+                "type": "custom",
+                "engine": "dqx",
+                "implementation": {"check": {"function": "is_not_null", "arguments": {"column": "addr.zip"}}},
+            },
+            {"type": "sql", "query": "SELECT COUNT(*) FROM {object}", "mustBe": 0},
+        ],
+        ids=["custom_dqx_with_check", "sql"],
+    )
+    def test_nested_property_quality_entry_is_skipped_with_warning(self, generator, caplog, quality):
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "addr",
+                    "logicalType": "object",
+                    "physicalType": "STRUCT<zip: STRING>",
+                    "properties": [
+                        {"name": "zip", "logicalType": "string", "physicalType": "STRING", "quality": [quality]}
+                    ],
+                }
+            ]
+        )
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert rules == []
+        assert warnings == [
+            f"Skipping type '{quality['type']}' quality entry on property 'addr.zip' in schema 'test_table' "
+            "(description: ''): quality entries on nested properties are not supported yet."
+        ]
+
+    def test_each_warning_names_its_schema(self, generator, caplog):
+        contract_dict = self.create_basic_contract(
+            schema_name="orders", properties=[{"name": "order_id", "physicalType": "STRING", "quality": [self._SODA]}]
+        )
+        contract_dict["schema"].append(
+            {
+                "name": "customers",
+                "physicalType": "table",
+                "properties": [{"name": "customer_id", "physicalType": "STRING", "quality": [self._SODA]}],
+            }
+        )
+
+        _, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert [message.split(" (description")[0] for message in warnings] == [
+            "Skipping type 'custom' quality entry on property 'order_id' in schema 'orders'",
+            "Skipping type 'custom' quality entry on property 'customer_id' in schema 'customers'",
+        ]
+
+    def test_each_skipped_entry_is_warned_once(self, generator, caplog):
+        contract_dict = self._qty_contract(
+            [
+                {"type": "custom", "engine": "soda", "description": "first"},
+                {"type": "great_expectations", "description": "second"},
+            ]
+        )
+        contract_dict["schema"][0]["quality"] = [{"type": "custom", "engine": "soda", "description": "third"}]
+
+        _, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert len(warnings) == 3
+        assert all(f"'{desc}'" in message for desc, message in zip(["first", "second", "third"], warnings))
+        assert "schema 'test_table' (description" in warnings[2]
+
+    def test_description_control_characters_are_escaped_in_warning(self, generator, caplog):
+        quality = {"type": "custom", "engine": "soda", "description": "line one\nline two\r"}
+
+        _, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert len(warnings) == 1
+        assert "(description: 'line one\\nline two\\r')" in warnings[0]
+        assert "\n" not in warnings[0] and "\r" not in warnings[0]
+
+    def test_long_description_is_trimmed_in_warning(self, generator, caplog):
+        quality = {"type": "custom", "engine": "soda", "description": "x" * 200}
+
+        _, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert len(warnings) == 1
+        assert f"(description: '{'x' * 117}...')" in warnings[0]
 
 
 class TestDataContractGeneratorLibraryRules(DataContractGeneratorTestBase):

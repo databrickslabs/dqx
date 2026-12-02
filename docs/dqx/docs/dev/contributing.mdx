@@ -124,7 +124,7 @@ In all cases, the full test suite is executed on code merged into `main` branch 
 
 This section provides a step-by-step guide for setting up your local environment and dependencies for efficient development.
 
-To start with, install the required python version on your computer (see `requires-python` field in [pyproject.toml](https://github.com/databrickslabs/dqx/blob/v0.17.0/pyproject.toml)).
+To start with, install the required python version on your computer (see `requires-python` field in [pyproject.toml](https://github.com/databrickslabs/dqx/blob/v0.17.2/pyproject.toml)).
 On MacOSX, run:
 ```
 # double check the required version in pyproject.toml
@@ -176,9 +176,9 @@ Always use `make` targets instead of running `uv` commands directly. The Makefil
 
 The DQX Studio (under `app/`) is a FastAPI backend + React frontend packaged as a single Python wheel and deployed as a [Databricks App](https://docs.databricks.com/en/dev-tools/databricks-apps/index.html). It is a **separate track** from DQX Core: Studio code lives in `app/`, end-user docs in [`docs/dqx/docs/studio/`](/docs/studio/), and GitHub issues/PRs should carry the **`DQX App`** label. Agent-oriented architecture notes live in [`app/AGENTS.md`](https://github.com/databrickslabs/dqx/blob/main/app/AGENTS.md) (thin `CLAUDE.md` files under `app/` link there). See [`app/README.md`](https://github.com/databrickslabs/dqx/blob/main/app/README.md) for architecture and local development, and [DQX Studio deployment](#dqx-studio-deployment) below for the end-to-end deployment guide.
 
-The Studio's frontend tooling requires **Node.js 18+** (which provides `npm`), **yarn** (classic v1), and **bun**. Install them before running any `make app-*` target:
+The Studio's frontend tooling requires **Node.js 22.18+** (which provides `npm`), **yarn** (classic v1), and **bun**. Install them before running any `make app-*` target:
 ```shell
-brew install node                           # Node.js 18+ (provides npm); or use nvm, or https://nodejs.org/en/download
+brew install node                           # Node.js 22.18+ (provides npm); or use nvm, or https://nodejs.org/en/download
 npm install -g yarn                         # yarn classic v1 (used by make app-install / app-build)
 curl -fsSL https://bun.sh/install | bash    # bun (used by make app-check); or: brew install oven-sh/bun/bun
 ```
@@ -589,4 +589,4 @@ The following skills are provided to cover the main capabilities of DQX:
 - Keep each `SKILL.md` file short. The full file is loaded into context when a skill fires.
 - Link to existing documentation instead of duplicating content. The skill's job is to tell the assistant when and how to use an API.
 - Limit skills to use only public methods and APIs of DQX.
-- Update the [documentation](https://github.com/databrickslabs/dqx/blob/v0.17.0/docs/dqx/docs/guide/ai_tools_skills.mdx) if you change install paths, the marketplace manifest, or the public list of skills.
+- Update the [documentation](https://github.com/databrickslabs/dqx/blob/v0.17.2/docs/dqx/docs/guide/ai_tools_skills.mdx) if you change install paths, the marketplace manifest, or the public list of skills.

@@ -16,19 +16,37 @@ import logging
 import sys
 import time
 import re
+from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, cast
 
 from databricks.sdk import WorkspaceClient
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql.types import ArrayType, DataType, MapType, StructType
+
+from dqx_task_runner.evaluated_rows import (
+    EVALUATED_ROWS_METRIC,
+    EvaluatedRowsPlan,
+    prepare_evaluated_rows,
+    with_separate_evaluated_rows,
+)
+from dqx_task_runner.row_scope import TimeWindow, apply_time_window, plan_time_window
 
 logger = logging.getLogger("dqx_task_runner")
 
 # Names of the spec-defined built-in metrics produced by ``DQMetricsObserver``.
 # Anything not in this set is treated as a custom metric and persisted as-is.
 _BUILTIN_METRIC_NAMES = frozenset(
-    {"input_row_count", "error_row_count", "warning_row_count", "valid_row_count", "check_metrics"}
+    {
+        "input_row_count",
+        "error_row_count",
+        "warning_row_count",
+        "valid_row_count",
+        "check_metrics",
+        EVALUATED_ROWS_METRIC,
+    }
 )
 
 # Hard ceiling on rows persisted to ``dq_quarantine_records`` for cross-table
@@ -165,6 +183,58 @@ def _validate_run_id(run_id: str) -> str:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
+def _jsonable(c: Column, t: DataType) -> Column:
+    """Convert *c* of type *t* into a value that *to_json* can serialise; used for sample and quarantine rows.
+
+    GEOMETRY and GEOGRAPHY values become hex-encoded EWKB / WKB and TIME values become strings. Arrays,
+    maps and structs are converted element by element, so nested values are covered too. Everything else
+    is left to *to_json*, which already formats dates, timestamps and decimals.
+    """
+    if t.typeName() == "geometry":
+        return F.hex(F.call_function("st_asewkb", c))
+    if t.typeName() == "geography":
+        return F.hex(F.call_function("st_asbinary", c))
+    if t.typeName() == "time":
+        return c.cast("string")
+    if isinstance(t, ArrayType):
+        return F.transform(c, lambda x: _jsonable(x, t.elementType))
+    if isinstance(t, MapType):
+        return F.transform_values(c, lambda _, v: _jsonable(v, t.valueType))
+    if isinstance(t, StructType):
+        return F.when(c.isNotNull(), F.struct(*[_jsonable(c[f.name], f.dataType).alias(f.name) for f in t.fields]))
+    return c
+
+
+def _row_struct(df: DataFrame, columns: list[str]) -> Column:
+    """Build a struct of the top-level *columns* of *df*, converting each value with *_jsonable*.
+
+    Column names are quoted, so names containing dots or backticks resolve as one top-level column.
+    """
+    from databricks.labs.dqx.utils import quote_column_name
+
+    return F.struct(
+        *[
+            _jsonable(F.col(quote_column_name(f.name)), f.dataType).alias(f.name)
+            for f in df.schema.fields
+            if f.name in columns
+        ]
+    )
+
+
+def _row_json(df: DataFrame) -> Column:
+    """Serialise each row of *df* to a JSON object in Spark, keeping null fields."""
+    return F.to_json(_row_struct(df, df.schema.fieldNames()), {"ignoreNullFields": "false"})
+
+
+def _sample_rows(df: DataFrame, limit: int = 10) -> list[dict[str, Any]]:
+    """Collect up to *limit* rows of *df* as JSON-ready dicts.
+
+    The JSON is built in Spark rather than by converting collected Python objects, so column types the
+    Python *json* module cannot handle (GEOMETRY, GEOGRAPHY, BINARY, ...) do not fail the run.
+    """
+    return [json.loads(r[0]) for r in df.limit(limit).select(_row_json(df)).collect()]
+
+
 class DateTimeEncoder(json.JSONEncoder):
     """Custom JSON encoder that handles datetime objects."""
 
@@ -231,8 +301,6 @@ def _stamp_run_provenance(
     to the same instant — keeping both on the warehouse clock and making their
     difference exactly *duration_seconds*.
     """
-    from pyspark.sql import functions as F
-
     stamped = result_row.withColumn("updated_at", F.current_timestamp())
     if duration_seconds is not None and duration_seconds > 0:
         elapsed_ms = int(round(duration_seconds * 1000))
@@ -407,6 +475,65 @@ def _read_view_with_retry(
     raise RuntimeError(f"View {view_fqn} not accessible after {max_retries} attempts")
 
 
+def _apply_sample_scope(
+    df: DataFrame,
+    sample_size: int,
+    sample_interval_minutes: int | None,
+    sample_interval_timezone: str | None = None,
+    sample_interval_columns: Sequence[str] | None = None,
+    sample_interval_selected_column: str | None = None,
+) -> tuple[DataFrame, TimeWindow | None]:
+    """Apply the configured Row Scope: a plain LIMIT, or a time window ("latest N").
+
+    Returns the scoped DataFrame and the window applied (None when none was).
+    The window is only planned when ``sample_interval_minutes`` is set —
+    detecting and sorting by a time column isn't free. See :mod:`row_scope`
+    for how each kind of time column is read. ``sample_interval_columns``
+    overrides the default candidate names (``None`` = defaults, ``[]`` = any
+    date/time-typed column); ``sample_interval_selected_column`` pins one.
+    """
+    window = plan_time_window(
+        df,
+        sample_interval_minutes,
+        sample_interval_timezone,
+        sample_interval_columns,
+        sample_interval_selected_column,
+    )
+    if window is None:
+        return (df.limit(sample_size) if sample_size else df), None
+    return apply_time_window(df, window, sample_size), window
+
+
+def _warn_if_window_empty(window: TimeWindow | None, total_rows: int, source_table_fqn: str) -> None:
+    """Log when an applied time window matched no rows: the run then validated nothing.
+
+    Not logged when no window was applied (no time column found): that run took
+    an unordered sample instead, which :func:`plan_time_window` already logs.
+    """
+    if window is not None and total_rows == 0:
+        logger.warning(
+            "Row Scope window of the last %s minutes by '%s' matched no rows on %s — this run validated no data",
+            window.minutes,
+            window.column,
+            source_table_fqn,
+        )
+
+
+def _warn_if_window_skipped(sample_interval_minutes: int | None, source_table_fqn: str) -> None:
+    """Log that a cross-table SQL check runs on its whole result even when the run has a time window.
+
+    Its query reads whatever tables it names, not this table's rows, so there
+    is no time column to restrict.
+    """
+    if sample_interval_minutes:
+        logger.warning(
+            "Row Scope window of the last %s minutes doesn't apply to the cross-table SQL check on %s — "
+            "it checks its whole query result",
+            sample_interval_minutes,
+            source_table_fqn,
+        )
+
+
 def _run_profile(
     spark: SparkSession,
     ws: WorkspaceClient,
@@ -489,7 +616,7 @@ def _run_profile(
         ],
         schema=(
             "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
-            "view_fqn STRING, sample_limit INT, sample_kind STRING, rows_profiled INT, columns_profiled INT, "
+            "view_fqn STRING, sample_limit INT, sample_kind STRING, rows_profiled BIGINT, columns_profiled INT, "
             "duration_seconds DOUBLE, summary_json STRING, generated_rules_json STRING, "
             "status STRING, error_message STRING, "
             "rule_set_fingerprint STRING"
@@ -521,6 +648,10 @@ def _run_dryrun(
     """
     checks = config.get("checks", [])
     sample_size = config.get("sample_size", 1000)
+    sample_interval_minutes = config.get("sample_interval_minutes")
+    sample_interval_timezone = config.get("sample_interval_timezone")
+    sample_interval_columns = config.get("sample_interval_columns")
+    sample_interval_selected_column = config.get("sample_interval_selected_column")
     source_table_fqn = config.get("source_table_fqn", "")
     custom_metrics = _validate_custom_metrics(config.get("custom_metrics") or [])
     # ``run_type`` distinguishes Manual (``dryrun``) from Scheduled
@@ -534,6 +665,7 @@ def _run_dryrun(
     start = time.time()
 
     if config.get("is_sql_check"):
+        _warn_if_window_skipped(sample_interval_minutes, source_table_fqn)
         _run_dryrun_sql_check(
             spark,
             view_fqn,
@@ -556,18 +688,24 @@ def _run_dryrun(
 
     fingerprint = _compute_fingerprint(checks)
 
+    df = _read_view_with_retry(spark, view_fqn)
+    df, window = _apply_sample_scope(
+        df,
+        sample_size,
+        sample_interval_minutes,
+        sample_interval_timezone,
+        sample_interval_columns,
+        sample_interval_selected_column,
+    )
+
+    # Fails the run when a filter can't be counted (no silent fallback to the table row count).
+    evaluated_rows = prepare_evaluated_rows(df, checks)
     observer = DQMetricsObserver(
         name=_observer_run_name(run_type),
-        custom_metrics=custom_metrics or None,
+        custom_metrics=_with_observed_evaluated_rows(custom_metrics, evaluated_rows) or None,
         id_overwrite=run_id,
     )
     engine = DQEngine(workspace_client=ws, spark=spark, observer=observer)
-
-    # ``sample_size = 0`` is the UI convention for "All rows" — skip
-    # ``.limit`` for it (passing 0 would short-circuit to an empty DataFrame).
-    df = _read_view_with_retry(spark, view_fqn)
-    if sample_size:
-        df = df.limit(sample_size)
     # ``apply_checks_by_metadata_and_split`` returns ``(valid, invalid)``
     # when no observer is attached and ``(valid, invalid, observation)``
     # when one is. We always construct the engine with ``observer=...``
@@ -597,11 +735,15 @@ def _run_dryrun(
     error_rows = int(observed.get("error_row_count", 0) or 0)
     warning_rows = int(observed.get("warning_row_count", 0) or 0)
     error_summary = _check_metrics_to_error_summary(observed.get("check_metrics"))
+    _warn_if_window_empty(window, total_rows, source_table_fqn)
+    if run_type != "preview":
+        # Runs after the snapshot (its own action can't touch it) and returns a merged copy.
+        # Previews persist no metrics, so they skip the extra aggregate.
+        observed = with_separate_evaluated_rows(df, evaluated_rows, observed)
 
     sample_invalid: list[dict[str, Any]] = []
     if invalid_rows > 0:
-        sample_rows = invalid_df.limit(10).collect()
-        sample_invalid = [row.asDict(recursive=True) for row in sample_rows]
+        sample_invalid = _sample_rows(invalid_df)
 
     result_row = spark.createDataFrame(
         [
@@ -628,23 +770,12 @@ def _run_dryrun(
         schema=(
             "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
             "view_fqn STRING, checks_json STRING, sample_size INT, "
-            "total_rows INT, valid_rows INT, invalid_rows INT, error_rows INT, warning_rows INT, "
+            "total_rows BIGINT, valid_rows BIGINT, invalid_rows BIGINT, error_rows BIGINT, warning_rows BIGINT, "
             "error_summary_json STRING, sample_invalid_json STRING, "
             "status STRING, error_message STRING, "
             "run_type STRING, rule_set_fingerprint STRING"
         ),
     )
-    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
-    result_row.writeTo(result_table).append()
-    logger.info(
-        "Dry-run results written to %s (run_id=%s, run_type=%s, errors=%d, warnings=%d)",
-        result_table,
-        run_id,
-        run_type,
-        error_rows,
-        warning_rows,
-    )
-
     if run_type != "preview":
         _write_quarantine_records(
             spark, invalid_df, run_id, source_table_fqn, requesting_user, result_catalog, result_schema
@@ -663,6 +794,19 @@ def _run_dryrun(
             result_schema=result_schema,
         )
 
+    # Last: the app drops the run's tmp view once this terminal row appears,
+    # and the quarantine write above re-scans the (lazy) view.
+    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
+    result_row.writeTo(result_table).append()
+    logger.info(
+        "Dry-run results written to %s (run_id=%s, run_type=%s, errors=%d, warnings=%d)",
+        result_table,
+        run_id,
+        run_type,
+        error_rows,
+        warning_rows,
+    )
+
 
 def _run_dryrun_sql_check(
     spark: SparkSession,
@@ -676,9 +820,7 @@ def _run_dryrun_sql_check(
     result_catalog: str,
     result_schema: str,
     run_type: str = "dryrun",
-    custom_metrics: (
-        list[str] | None
-    ) = None,  # noqa: ARG001 — accepted for API symmetry; SQL checks bypass the observer.
+    custom_metrics: (list[str] | None) = None,  # noqa: ARG001 — accepted for API symmetry; SQL checks bypass the observer.
     job_run_id: int | None = None,
 ) -> None:
     """Run a cross-table SQL check dry run.
@@ -715,7 +857,7 @@ def _run_dryrun_sql_check(
 
     sample_invalid: list[dict[str, Any]] = []
     if invalid_rows > 0:
-        sample_rows = violation_df.limit(10).collect()
+        sample_rows = _sample_rows(violation_df)
         # Stamp a synthesised ``_errors`` payload that matches DQX's
         # ``dq_result_item_schema`` (list of ``{name, message, ...}``
         # structs) so the per-row Errors column renders the violation
@@ -723,7 +865,7 @@ def _run_dryrun_sql_check(
         # because the run was a preview (no quarantine written) or
         # because the caller lacks the role to read ``dq_quarantine_records``.
         err_payload = [{"name": str(check_name), "message": "SQL check violation"}]
-        sample_invalid = [{**row.asDict(recursive=True), "_errors": err_payload} for row in sample_rows]
+        sample_invalid = [{**row, "_errors": err_payload} for row in sample_rows]
 
     # SQL checks treat every violation as an error (no warning concept), so
     # ``error_rows == invalid_rows`` and ``warning_rows == 0``.
@@ -752,18 +894,12 @@ def _run_dryrun_sql_check(
         schema=(
             "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
             "view_fqn STRING, checks_json STRING, sample_size INT, "
-            "total_rows INT, valid_rows INT, invalid_rows INT, error_rows INT, warning_rows INT, "
+            "total_rows BIGINT, valid_rows BIGINT, invalid_rows BIGINT, error_rows BIGINT, warning_rows BIGINT, "
             "error_summary_json STRING, sample_invalid_json STRING, "
             "status STRING, error_message STRING, "
             "run_type STRING, rule_set_fingerprint STRING"
         ),
     )
-    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
-    result_row.writeTo(result_table).append()
-    logger.info(
-        "SQL-check %s results written to %s (run_id=%s, violations=%d)", run_type, result_table, run_id, invalid_rows
-    )
-
     if run_type != "preview":
         # Persist the full violation set (capped — see ``_SQL_QUARANTINE_MAX_ROWS``)
         # so the run-history UI can offer a true CSV/Excel export instead of
@@ -813,6 +949,14 @@ def _run_dryrun_sql_check(
             result_schema=result_schema,
         )
 
+    # Last: the app drops the run's tmp view once this terminal row appears,
+    # and the quarantine write above re-scans the (lazy) view.
+    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
+    result_row.writeTo(result_table).append()
+    logger.info(
+        "SQL-check %s results written to %s (run_id=%s, violations=%d)", run_type, result_table, run_id, invalid_rows
+    )
+
 
 def _write_quarantine_records(
     spark: SparkSession,
@@ -828,10 +972,9 @@ def _write_quarantine_records(
     ``row_data`` and ``errors`` columns are VARIANT in the baseline
     schema. We materialise them via ``parse_json(to_json(...))`` so the
     row payload becomes a typed JSON value (queryable with
-    ``variant_get``) rather than an opaque STRING.
+    ``variant_get``) rather than an opaque STRING. Row values are converted
+    with ``_jsonable``, as in the sample payload.
     """
-    from pyspark.sql import functions as F
-
     invalid_count = invalid_df.count()
     if invalid_count == 0:
         logger.info("No invalid rows to quarantine (run_id=%s)", run_id)
@@ -852,7 +995,7 @@ def _write_quarantine_records(
         .withColumn("run_id", F.lit(run_id))
         .withColumn("source_table_fqn", F.lit(source_table_fqn))
         .withColumn("requesting_user", F.lit(requesting_user))
-        .withColumn("row_data", F.parse_json(F.to_json(F.struct(*data_cols))))
+        .withColumn("row_data", F.parse_json(F.to_json(_row_struct(invalid_df, data_cols))))
         .withColumn("errors", F.parse_json(F.to_json(F.col("_errors"))))
         .withColumn("warnings", warnings_expr)
         .withColumn("created_at", F.current_timestamp())
@@ -905,8 +1048,6 @@ def _write_sql_quarantine_records(
     Returns the number of rows actually persisted (``0`` if ``invalid_count``
     is zero, ``min(invalid_count, max_rows)`` otherwise).
     """
-    from pyspark.sql import functions as F
-
     if invalid_count <= 0:
         logger.info("No SQL violations to quarantine (run_id=%s)", run_id)
         return 0
@@ -922,7 +1063,9 @@ def _write_sql_quarantine_records(
     # ``row_data``/``errors`` are VARIANT — wrap with parse_json so the
     # values land as typed JSON rather than opaque strings.
     data_cols = [c for c in capped_df.columns if c not in ("_warnings", "_errors", "_rule_name")]
-    row_data_expr = F.parse_json(F.to_json(F.struct(*data_cols))) if data_cols else F.parse_json(F.lit("{}"))
+    row_data_expr = (
+        F.parse_json(F.to_json(_row_struct(capped_df, data_cols))) if data_cols else F.parse_json(F.lit("{}"))
+    )
     # List of one struct, matching DQX's ``dq_result_item_schema`` so the
     # frontend's ``row.errors.map(formatError)`` and the Pydantic
     # ``QuarantineRecordOut.errors: list[Any]`` both work without
@@ -1059,6 +1202,13 @@ def _check_metrics_to_error_summary(check_metrics_json: Any) -> list[dict[str, A
     return rows[:20]
 
 
+def _with_observed_evaluated_rows(custom_metrics: list[str], evaluated_rows: EvaluatedRowsPlan) -> list[str]:
+    """Append the evaluated-rows observer metric, built from the checks so it bypasses ``_validate_custom_metrics``."""
+    if evaluated_rows.observed_metric is None:
+        return custom_metrics
+    return [*custom_metrics, evaluated_rows.observed_metric]
+
+
 def _persist_observed_metrics(
     *,
     spark: SparkSession,
@@ -1144,12 +1294,22 @@ def _run_scheduled(
     a Spark-local temp view is created here.
     """
     checks = config.get("checks", [])
+    sample_interval_minutes = config.get("sample_interval_minutes")
+    # Scheduled runs validate the whole table unless the schedule opted into
+    # a time-windowed Row Scope. A stored ``sample_size`` alone was ignored
+    # here historically, so honoring it would silently cut coverage on
+    # existing schedules.
+    sample_size = int(config.get("sample_size") or 0) if sample_interval_minutes else 0
+    sample_interval_timezone = config.get("sample_interval_timezone")
+    sample_interval_columns = config.get("sample_interval_columns")
+    sample_interval_selected_column = config.get("sample_interval_selected_column")
     source_table_fqn = config.get("source_table_fqn", "")
     custom_metrics = _validate_custom_metrics(config.get("custom_metrics") or [])
 
     start = time.time()
 
     if config.get("is_sql_check"):
+        _warn_if_window_skipped(sample_interval_minutes, source_table_fqn)
         sql_query = config.get("sql_query")
         if sql_query:
             from databricks.labs.dqx.utils import is_sql_query_safe
@@ -1185,14 +1345,23 @@ def _run_scheduled(
     from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 
     fingerprint = _compute_fingerprint(checks)
+    df = _read_view_with_retry(spark, view_fqn)
+    df, window = _apply_sample_scope(
+        df,
+        sample_size,
+        sample_interval_minutes,
+        sample_interval_timezone,
+        sample_interval_columns,
+        sample_interval_selected_column,
+    )
+    # Fails the run when a filter can't be counted (no silent fallback to the table row count).
+    evaluated_rows = prepare_evaluated_rows(df, checks)
     observer = DQMetricsObserver(
         name=_observer_run_name("scheduled"),
-        custom_metrics=custom_metrics or None,
+        custom_metrics=_with_observed_evaluated_rows(custom_metrics, evaluated_rows) or None,
         id_overwrite=run_id,
     )
     engine = DQEngine(workspace_client=ws, spark=spark, observer=observer)
-
-    df = _read_view_with_retry(spark, view_fqn)
     # See narrowing rationale on the dryrun call site — DQX returns the
     # 3-tuple shape iff the engine was constructed with an observer,
     # which we always do here.
@@ -1213,6 +1382,9 @@ def _run_scheduled(
     error_rows = int(observed.get("error_row_count", 0) or 0)
     warning_rows = int(observed.get("warning_row_count", 0) or 0)
     error_summary = _check_metrics_to_error_summary(observed.get("check_metrics"))
+    _warn_if_window_empty(window, total_rows, source_table_fqn)
+    # Runs after the snapshot (its own action can't touch it) and returns a merged copy.
+    observed = with_separate_evaluated_rows(df, evaluated_rows, observed)
 
     result_table = f"{result_catalog}.{result_schema}.dq_validation_runs"
     result_row = spark.createDataFrame(
@@ -1240,22 +1412,12 @@ def _run_scheduled(
         schema=(
             "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
             "view_fqn STRING, checks_json STRING, sample_size INT, "
-            "total_rows INT, valid_rows INT, invalid_rows INT, error_rows INT, warning_rows INT, "
+            "total_rows BIGINT, valid_rows BIGINT, invalid_rows BIGINT, error_rows BIGINT, warning_rows BIGINT, "
             "error_summary_json STRING, sample_invalid_json STRING, "
             "status STRING, error_message STRING, "
             "run_type STRING, rule_set_fingerprint STRING"
         ),
     )
-    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
-    result_row.writeTo(result_table).append()
-    logger.info(
-        "Scheduled run results written to %s (run_id=%s, errors=%d, warnings=%d)",
-        result_table,
-        run_id,
-        error_rows,
-        warning_rows,
-    )
-
     _write_quarantine_records(
         spark,
         invalid_df,
@@ -1277,6 +1439,18 @@ def _run_scheduled(
         user_metadata=_aggregate_rule_labels(checks) or None,
         result_catalog=result_catalog,
         result_schema=result_schema,
+    )
+
+    # Last: the app drops the run's tmp view once this terminal row appears,
+    # and the quarantine write above re-scans the (lazy) view.
+    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
+    result_row.writeTo(result_table).append()
+    logger.info(
+        "Scheduled run results written to %s (run_id=%s, errors=%d, warnings=%d)",
+        result_table,
+        run_id,
+        error_rows,
+        warning_rows,
     )
 
 
@@ -1333,7 +1507,7 @@ def _write_error(
             ],
             schema=(
                 "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
-                "view_fqn STRING, sample_limit INT, sample_kind STRING, rows_profiled INT, columns_profiled INT, "
+                "view_fqn STRING, sample_limit INT, sample_kind STRING, rows_profiled BIGINT, columns_profiled INT, "
                 "duration_seconds DOUBLE, summary_json STRING, generated_rules_json STRING, "
                 "status STRING, error_message STRING, "
                 "rule_set_fingerprint STRING"
@@ -1374,7 +1548,7 @@ def _write_error(
             schema=(
                 "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
                 "view_fqn STRING, checks_json STRING, sample_size INT, "
-                "total_rows INT, valid_rows INT, invalid_rows INT, error_rows INT, warning_rows INT, "
+                "total_rows BIGINT, valid_rows BIGINT, invalid_rows BIGINT, error_rows BIGINT, warning_rows BIGINT, "
                 "error_summary_json STRING, sample_invalid_json STRING, "
                 "status STRING, error_message STRING, "
                 "run_type STRING, rule_set_fingerprint STRING"
