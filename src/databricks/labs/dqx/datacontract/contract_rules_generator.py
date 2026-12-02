@@ -38,7 +38,13 @@ from pydantic import ValidationError  # type: ignore
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.labs.dqx.base import DQEngineBase
-from databricks.labs.dqx.datacontract.library_metrics import LibraryMetricRulesBuilder, is_library_entry, sql_literal
+from databricks.labs.dqx.datacontract.library_metrics import (
+    LibraryMetricRulesBuilder,
+    is_library_entry,
+    sql_literal,
+    with_unique_names,
+)
+from databricks.labs.dqx.datacontract.sla_rules import SlaRulesBuilder
 from databricks.labs.dqx.datacontract.skip_reason import SkipReason
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
@@ -762,6 +768,7 @@ class DataContractRulesGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
+        process_sla_rules: bool = True,
     ) -> list[dict]:
         """
         Generate DQX quality rules from an ODCS v3.x data contract.
@@ -793,6 +800,7 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation: Passed as the strict argument to has_valid_schema (default True = exact columns, order, types; False = permissive).
             default_criticality: Default criticality level for generated rules (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
+            process_sla_rules: Whether to generate rules from the contract's slaProperties (default True). Only latency becomes a rule: a dataset-level check that the newest value of its element is no older than the SLA value.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -816,6 +824,8 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation,
             default_criticality,
         )
+        if process_sla_rules:
+            dq_rules.extend(self._process_sla_rules(odcs, default_criticality, dq_rules))
         self._apply_contract_owners(dq_rules, odcs)
         valid_rules = self._validate_generated_rules(dq_rules)
 
@@ -1282,15 +1292,7 @@ class DataContractRulesGenerator(DQEngineBase):
             return []
 
         property_path = (*parent_path, prop.name)
-        # Keep literal dots in property names distinct from struct path separators.
-        column = ".".join(
-            (
-                name
-                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
-                else quote_column_name(name)
-            )
-            for name in property_path
-        )
+        column = self._column_for_path(property_path)
         field_metadata = {**contract_metadata, "field": ".".join(property_path)}
 
         rules = []
@@ -1322,6 +1324,18 @@ class DataContractRulesGenerator(DQEngineBase):
             )
 
         return rules
+
+    @staticmethod
+    def _column_for_path(property_path: tuple[str, ...]) -> str:
+        """Render a property path as a column expression, quoting names so literal dots stay distinct from struct paths."""
+        return ".".join(
+            (
+                name
+                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
+                else quote_column_name(name)
+            )
+            for name in property_path
+        )
 
     def _generate_rules_from_logical_type_options(
         self, prop: SchemaProperty, column: str, field_metadata: dict, default_criticality: str, opts: dict
@@ -2140,3 +2154,16 @@ class DataContractRulesGenerator(DQEngineBase):
         return LibraryMetricRulesBuilder(
             build_rule, lambda entry: self._is_handled_by(entry, _QualityHandler.LIBRARY)
         ).build_for_schema(schema_obj, schema_name, taken_names)
+
+    def _process_sla_rules(
+        self, odcs: OpenDataContractStandard, default_criticality: str, existing_rules: list[dict]
+    ) -> list[dict]:
+        """Generate rules from the contract's slaProperties, named so they don't repeat a name in *existing_rules*."""
+
+        def build_rule(check: dict, name: str, schema_name: str, field: str, sla_metadata: dict[str, str]) -> dict:
+            return self._build_rule_dict(
+                check, name, default_criticality, None, schema_name, field, odcs, extra_metadata=sla_metadata
+            )
+
+        rules = SlaRulesBuilder(build_rule, self._column_for_path).build(odcs)
+        return with_unique_names(rules, {rule["name"] for rule in existing_rules if rule.get("name")})

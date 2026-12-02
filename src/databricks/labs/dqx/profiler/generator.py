@@ -262,6 +262,7 @@ class DQGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
+        process_sla_rules: bool = True,
     ) -> list[dict]:
         """
         Generate DQX quality rules from a data contract specification.
@@ -285,6 +286,7 @@ class DQGenerator(DQEngineBase):
             strict_schema_validation: Passed as strict to has_valid_schema (default True = exact match; False = permissive).
             default_criticality: Default criticality for generated rules as "warn" or "error" (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
+            process_sla_rules: Whether to generate rules from the contract's slaProperties (default True). Only latency becomes a rule: a dataset-level check that the newest value of its element is no older than the SLA value.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -320,6 +322,7 @@ class DQGenerator(DQEngineBase):
             strict_schema_validation=strict_schema_validation,
             default_criticality=default_criticality,
             process_library_rules=process_library_rules,
+            process_sla_rules=process_sla_rules,
         )
         logger.info(
             f"✅ Quality rules generation from a data contract specification completed. Generated {len(dq_rules)} rules."

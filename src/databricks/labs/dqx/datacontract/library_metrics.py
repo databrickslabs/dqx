@@ -841,7 +841,7 @@ class LibraryMetricRulesBuilder:
                 rules.extend(self._build_safely(entry, MetricTarget(schema_name, prop.name)))
         for entry in schema_obj.quality or []:
             rules.extend(self._build_safely(entry, MetricTarget(schema_name, None)))
-        return _with_unique_names(rules, set() if taken_names is None else taken_names)
+        return with_unique_names(rules, set() if taken_names is None else taken_names)
 
     def _build_safely(self, entry: DataQuality, target: MetricTarget) -> list[dict]:
         if not self._is_handled(entry):
@@ -973,7 +973,7 @@ class LibraryMetricRulesBuilder:
         return metadata
 
 
-def _with_unique_names(rules: list[dict], taken_names: set[str]) -> list[dict]:
+def with_unique_names(rules: list[dict], taken_names: set[str]) -> list[dict]:
     """Suffix rule names (_2, _3, ...) that are already taken, recording every name used in *taken_names*."""
     for rule in rules:
         name = rule["name"]
