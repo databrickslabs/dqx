@@ -9,8 +9,10 @@ needs a column saying when each row happened, and how to read it:
 * ``wall_clock`` — a ``TIMESTAMP_NTZ`` column, or a string holding date-times,
   records a local clock reading with no zone. It is read in the configured
   time zone (UTC when none is set) and converted to an instant. A string that
-  carries its own zone (``...Z`` or ``...+02:00``) is that instant already, so
-  the configured zone doesn't apply to it. Many such columns only hold days
+  carries its own zone after the time (``Z``, an offset such as ``+02:00``,
+  ``GMT``/``UTC+01:00``, a region such as ``Europe/Berlin``, or an abbreviation
+  such as ``CET``) is that instant already, so the configured zone doesn't
+  apply to it. Many such columns only hold days
   (every value at midnight, e.g. an ``ingestdate`` string); a minute cutoff
   would exclude whole days, so a value at exactly midnight also counts when
   its day is one the window touches. Deciding this per row, not by sampling
@@ -25,10 +27,16 @@ as a fixed value, so every action of a run (counts, the invalid-row sample,
 quarantine writes) sees the same window. Every value is converted to UTC
 explicitly, so the window doesn't depend on, or change, the Spark session's
 time zone: the run's own checks keep the workspace's setting.
+
+The window has a lower bound only: it keeps every row at or after the cutoff,
+including rows dated in the future (clock skew, or placeholder values such as
+``9999-12-31``). With a row limit, "latest N" orders newest first, so future-
+dated rows are picked before the window's real rows. Filter or fix such values
+upstream, or pin a column that never holds them.
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, available_timezones
@@ -88,8 +96,12 @@ _FIXED_OFFSET_ABBREVIATIONS = frozenset({"EST", "MST", "HST"})
 _NOT_ZONES = frozenset({"Factory", "localtime", "posixrules"})
 VALID_TIMEZONES: frozenset[str] = frozenset(available_timezones()) - _FIXED_OFFSET_ABBREVIATIONS - _NOT_ZONES
 
-# A date-time string that ends in its own zone: ``Z`` or a ``+hh:mm`` / ``-hhmm`` offset.
-_EXPLICIT_ZONE = r"(?i)\d{2}:\d{2}(:\d{2}(\.\d+)?)?\s*(z|utc|[+-]\d{2}(:?\d{2})?)$"
+# A date-time string that carries its own zone: anything after the time of day
+# other than more digits. Spark only accepts a zone there (``Z``, ``+02:00``,
+# ``-0500``, ``GMT``, ``UTC+01:00``, ``Europe/Berlin``, ``CET``), so any such
+# suffix on a value that parses as a timestamp is a zone. A simple linear
+# pattern (no nested quantifiers), safe on untrusted values.
+EXPLICIT_ZONE_PATTERN = r"\d{1,2}:\d{2}(:\d{2}(\.\d*)?)?\s*[^\s\d.:]"
 # Non-null values read to decide whether a string column holds date-times.
 _PROBE_ROWS = 20
 
@@ -143,6 +155,15 @@ def window_bounds(window: TimeWindow, now: datetime) -> WindowBounds:
     )
 
 
+def column_ref(name: str) -> Column:
+    """A reference to the top-level column *name*, even when it contains dots or backticks.
+
+    *F.col* and *df[name]* both read ``'a.b'`` as field *b* of a struct *a*, so
+    a column literally named ``a.b`` must be backtick-quoted.
+    """
+    return F.col(f"`{name.replace('`', '``')}`")
+
+
 def _source_type(data_type: DataType) -> str | None:
     if isinstance(data_type, StringType):
         return "string"
@@ -185,9 +206,9 @@ def detect_time_column(
     return next(iter(time_column_candidates(schema, name_priority, pinned)), None)
 
 
-def _reads_as_time(df: DataFrame, column: str) -> bool:
+def string_reads_as_time(df: DataFrame, column: str) -> bool:
     """Whether a string *column* holds date-times: any of its first non-null values reads as one."""
-    value = F.col(column)
+    value = column_ref(column)
     probe = df.select(value).where(value.isNotNull()).limit(_PROBE_ROWS)
     return probe.where(value.try_cast("timestamp").isNotNull()).limit(1).count() > 0
 
@@ -198,13 +219,15 @@ def plan_time_window(
     timezone_name: str | None = None,
     name_priority: Sequence[str] | None = None,
     pinned: str | None = None,
+    reads_as_time: Callable[[DataFrame, str], bool] = string_reads_as_time,
 ) -> TimeWindow | None:
     """Decide how to apply a *minutes* lookback to *df*, or None for no window.
 
     No window when *minutes* isn't a positive number, or no time column fits
     (logged). A string candidate whose values don't read as date-times (free
     text such as ``'Q3 FY26'``) is passed over for the next one, so it can't
-    turn the window into "no rows". Raises ValueError for an invalid
+    turn the window into "no rows"; *reads_as_time* decides that (it runs a
+    small Spark probe by default). Raises ValueError for an invalid
     *timezone_name*.
     """
     if not minutes or minutes <= 0:
@@ -220,7 +243,7 @@ def plan_time_window(
         pinned=pinned,
     )
     for column, source_type in candidates:
-        if source_type == "string" and not pinned and not _reads_as_time(df, column):
+        if source_type == "string" and not pinned and not reads_as_time(df, column):
             logger.info("Row Scope: string column '%s' doesn't hold date-times — trying the next column", column)
             continue
         kind = {"timestamp": "instant", "date": "day"}.get(source_type, "wall_clock")
@@ -259,10 +282,10 @@ def _as_utc(window: TimeWindow, value: Column) -> tuple[Column, Column | None]:
         return F.convert_timezone(None, utc, value), None
     if window.source_type == "timestamp_ntz":
         return F.convert_timezone(zone, utc, value), value
-    # A string: one that ends in its own zone is an instant; any other is a
+    # A string: one that carries its own zone is an instant; any other is a
     # wall-clock reading in the window's zone. try_cast leaves a value that
     # doesn't parse NULL, so it is simply outside the window.
-    explicit = value.rlike(_EXPLICIT_ZONE)
+    explicit = value.rlike(EXPLICIT_ZONE_PATTERN)
     local = F.when(~explicit, value.try_cast("timestamp_ntz"))
     instant = F.convert_timezone(None, utc, value.try_cast("timestamp"))
     return F.when(explicit, instant).otherwise(F.convert_timezone(zone, utc, local)), local
@@ -273,14 +296,15 @@ def apply_time_window(
 ) -> DataFrame:
     """Keep the rows of *df* inside *window*; with *sample_size*, the latest that many.
 
-    The cutoff is fixed at *now* (default: the current time). "Latest N" ties
-    (rows sharing a timestamp, or a whole day) are broken by a hash of the row
-    so repeated runs pick the same rows.
+    The cutoff is fixed at *now* (default: the current time). There is no upper
+    bound: rows dated after *now* are kept and, with *sample_size*, ranked
+    first. "Latest N" ties (rows sharing a timestamp, or a whole day) are
+    broken by a hash of the row so repeated runs pick the same rows.
     """
     bounds = window_bounds(window, now or datetime.now(timezone.utc))
     cutoff = F.lit(bounds.cutoff_utc.isoformat(sep=" ")).cast("timestamp_ntz")
     first_day = F.lit(bounds.first_day)
-    value = F.col(window.column)
+    value = column_ref(window.column)
     if window.kind == "day":
         order_by = value
         df = df.where(value >= first_day)
@@ -295,5 +319,5 @@ def apply_time_window(
     if not sample_size:
         return df
     hashable = hashable_columns(df)
-    tiebreak = [F.xxhash64(*[F.col(c) for c in hashable]).asc()] if hashable else []
+    tiebreak = [F.xxhash64(*[column_ref(c) for c in hashable]).asc()] if hashable else []
     return df.orderBy(order_by.desc(), *tiebreak).limit(sample_size)

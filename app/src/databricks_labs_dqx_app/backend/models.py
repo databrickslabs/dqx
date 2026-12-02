@@ -1734,6 +1734,8 @@ class BatchRunFromCatalogIn(BaseModel):
             "Optional lookback window in minutes. When set, each table's sample is restricted to rows "
             "within the window and ordered by the most recently detected timestamp/date column, most "
             "recent first (or, with sample_size unset/0, every row within the window — no row limit). "
+            "The window has no upper bound: rows dated in the future (clock skew, placeholder dates such as "
+            "9999-12-31) are always inside it and, with a row limit, are sampled first. "
             "Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' "
             "behaves the same as the real scheduled trigger would."
         ),
