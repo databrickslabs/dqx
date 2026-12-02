@@ -31,7 +31,7 @@ from tests.conftest import get_schema_validation_rules
 
 # How a text timestamp column is read when its values may or may not carry an offset: one with an offset keeps it,
 # one without is a wall-clock time in defaultTimezone.
-_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*(Z|z|[+-][0-9]{2}(:?[0-9]{2})?|[A-Za-z]+(/[A-Za-z_]+)*([+-][0-9]{1,2}(:?[0-9]{2})?)?)[ ]*$"
+_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*(Z|z|[+-][0-9]{2}(:?[0-9]{2})?|[A-Za-z]+(/[A-Za-z0-9_+-]+)*([+-][0-9]{1,2}(:?[0-9]{2})?)?)[ ]*$"
 
 
 def per_value_timestamp(column: str, zone: str = "UTC") -> str:
@@ -2897,6 +2897,11 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
         "physical_type, options, reason",
         [
             ("INT", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6"),
+            *[
+                (alias, {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6")
+                for alias in ("INTEGER", "LONG", "SHORT", "BYTE")
+            ],
+            ("DECIMAL(10,0)", {"minimum": 0.5, "maximum": 0.9}, "no integer is at least 0.5 and at most 0.9"),
             (
                 "DATE",
                 {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"},
@@ -2921,6 +2926,10 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
         [
             ("integer", "INT", {"exclusiveMinimum": 5, "exclusiveMaximum": 7}),
             ("integer", "INT", {"minimum": 5.5, "maximum": 6}),
+            # A strict upper bound with a fraction leaves 5 in range
+            ("integer", "INT", {"minimum": 5, "exclusiveMaximum": 5.5}),
+            # A DECIMAL with a scale holds fractions
+            (None, "DECIMAL(10,2)", {"minimum": 0.5, "maximum": 0.9}),
             ("number", "DOUBLE", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}),
             ("date", "DATE", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-03"}),
             ("timestamp", "TIMESTAMP", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"}),
@@ -3292,6 +3301,8 @@ class TestDataContractGeneratorRangeBoundValues(DataContractGeneratorTestBase):
             (None, "MAP<STRING,INT>", {"maximum": 1}),
             (None, "STRUCT<a:INT>", {"minimum": 0}),
             ("integer", "GEOMETRY(4326)", {"minimum": 0}),
+            (None, "FILE MANAGED", {"minimum": 0}),
+            (None, "OBJECT", {"maximum": 1}),
             (None, "INTERVAL DAY", {"minimum": 0}),
             (None, "VOID", {"maximum": 1}),
         ],
@@ -3417,7 +3428,7 @@ class TestDataContractGeneratorRangeBoundValues(DataContractGeneratorTestBase):
             rules = self._generate_range_rules(generator, prop)
 
         assert not rules
-        assert "Skipping range bounds on 'value': a bound is outside the range of timestamps in UTC." in caplog.messages
+        assert "Skipping range bounds on 'value': a bound's UTC time is outside the years 1 to 9999." in caplog.messages
 
     @pytest.mark.parametrize(
         "physical_type, logical_type, options, column, limits",
@@ -3764,7 +3775,7 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
                     "Skipping range bounds on 'value': logical type 'date' takes date or timestamp bounds, "
                     f"but physical type '{physical_type}' holds numbers.",
                 )
-                for physical_type in ("NUMERIC(10,2)", "DEC(10,2)", "LONG")
+                for physical_type in ("NUMERIC(10,2)", "DEC(10,2)", "LONG", "DECFLOAT")
             ],
             (
                 "integer",
@@ -3858,6 +3869,13 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
             ("DECIMAL(38,37)", {"maximum": 1e-37}, {"limit": "0.0000000000000000000000000000000000001"}),
             ("DECIMAL(38,38)", {"maximum": 1e-38}, {"limit": 1e-38}),
             ("DOUBLE", {"maximum": 0.1}, {"limit": 0.1}),
+            # DECFLOAT (Beta) is compared with a float limit as a double too; it holds up to 34 significant digits
+            ("DECFLOAT", {"maximum": 0.1}, {"limit": "0.1"}),
+            ("DECFLOAT(16)", {"minimum": 1e-35}, {"limit": "0.00000000000000000000000000000000001"}),
+            # Beyond a decimal literal's 38 digits, a DECFLOAT bound is a DECFLOAT literal, still exact
+            ("DECFLOAT", {"maximum": 1e40}, {"limit": "CAST('1e+40' AS DECFLOAT)"}),
+            # A bare DECIMAL is DECIMAL(10, 0)
+            ("DECIMAL", {"maximum": 0.1}, {"limit": "0.1"}),
         ],
     )
     def test_float_bounds_on_decimal_columns_are_exact_decimal_text(self, generator, physical_type, options, limits):
@@ -3907,6 +3925,69 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
         assert [(rule["name"], rule["check"]["arguments"]["column"]) for rule in rules] == [
             ("order_below_minimum", "try_cast(`order` AS DECIMAL(38, 6))")
         ]
+
+    @pytest.mark.parametrize("physical_type", ["TIME", "TIME(3)"])
+    @pytest.mark.parametrize("options", [{"minimum": 0}, {"minimum": "2024-01-01T08:00:00"}])
+    def test_bounds_on_a_time_column_are_skipped_with_warning(self, generator, caplog, physical_type, options):
+        """Test that bounds on a TIME column are skipped, as for logicalType time: Spark can't compare TIME with a
+        number or a timestamp, so the rule would fail the run."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert "Skipping range bounds on 'value': range bounds on time fields aren't supported yet." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            ("date", "DATE", {"minimum": "2024-01-01T10:00:00"}),
+            ("timestamp", "DATE", {"maximum": "2024-01-01T10:00:00Z"}),
+            ("date", "STRING", {"minimum": "2024-01-01T10:00"}),
+            (None, "DATE", {"minimum": "2024-01-01 10:00:00"}),
+        ],
+    )
+    def test_time_of_day_bounds_on_a_date_column_are_skipped_with_warning(
+        self, generator, caplog, logical_type, physical_type, options
+    ):
+        """Test that bounds with a time of day on a column compared as dates are skipped.
+
+        Spark would compare the dates as midnight in the session time zone, so the result would depend on it.
+        """
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert (
+            "Skipping range bounds on 'value': the column holds dates, but a bound has a time of day."
+            in caplog.messages
+        )
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            ("string", "STRING", {"minLength": 1}),
+            ("time", "STRING", {"format": "HH:mm:ss"}),
+            ("boolean", "BOOLEAN", {}),
+        ],
+    )
+    def test_fields_without_range_bounds_log_no_range_warning(
+        self, generator, caplog, logical_type, physical_type, options
+    ):
+        """Test that a field whose logicalTypeOptions have no range bounds logs nothing about range bounds."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalType": logical_type}
+        if options:
+            prop["logicalTypeOptions"] = options
+
+        with caplog.at_level(logging.WARNING):
+            self._generate_range_rules(generator, prop)
+
+        assert not [message for message in caplog.messages if "range bounds" in message]
 
     def test_utc_default_needs_no_time_zone_database(self, generator, caplog, monkeypatch):
         """Test that timestamp bounds without defaultTimezone work on a host without a time zone database (tzdata)."""
