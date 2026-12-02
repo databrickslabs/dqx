@@ -1,0 +1,1 @@
+import{j as e,aG as r}from"./index-5yydVy0A.js";import{u as o}from"./use-permissions-CXP4kvih.js";function i(){const{canCreateRules:t}=o();return t?e.jsx(r,{to:"/monitored-tables/import",replace:!0}):e.jsx(r,{to:"/registry-rules",replace:!0})}export{i as component};
