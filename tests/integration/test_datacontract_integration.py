@@ -480,7 +480,15 @@ class TestDataContractIntegration:
             "192.168.1.1",
             "2001:db8::1",
         ]
-        invalid_strings = ["user-at-example", "123e4567", "not a uri", "999.168.1.1", "2001:db8::zzzz"]
+        # Other valid forms: an uppercase UUID, and a URI that isn't a web address
+        other_valid_strings = [
+            "first.last@example.co.uk",
+            "123E4567-E89B-12D3-A456-426614174000",
+            "urn:isbn:0451450523",
+            "10.0.0.255",
+            "::1",
+        ]
+        invalid_strings = ["user-at-example", "123e4567", "example.com", "999.168.1.1", "2001:db8::zzzz"]
         contract = {
             "kind": "DataContract",
             "apiVersion": "v3.0.2",
@@ -541,7 +549,7 @@ class TestDataContractIntegration:
             [
                 ["valid", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30:00", *valid_strings],
                 ["invalid", "2024-13-45", "2024-01-15", "2024-01-15 10:30:00", "25:61:00", *invalid_strings],
-                ["time_not_a_time", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "abc", *valid_strings],
+                ["time_not_a_time", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "abc", *other_valid_strings],
                 ["time_missing_seconds", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30", *valid_strings],
                 ["null", None, None, None, None, *[None] * len(string_formats)],
             ],
