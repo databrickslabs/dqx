@@ -173,29 +173,22 @@ Predefined rules are automatically derived from schema field constraints defined
 
 ### Supported ODCS v3.x Property Constraints
 
-| Constraint | Location | Generated DQX Rule | Example |
-|------------|----------|-------------------|---------|
-| `required: true` | Direct property attribute | `is_not_null` | All mandatory properties |
-| `unique: true` | Direct property attribute | `is_unique` | Primary keys, identifiers |
-| `pattern` | `logicalTypeOptions` | `regex_match` | Email, phone, ID formats |
-| `minimum` + `maximum` | `logicalTypeOptions` | `is_in_range` or `sql_expression` (floats) | Age, amount limits |
-| `minimum` only | `logicalTypeOptions` | `is_aggr_not_less_than` | Positive amounts |
-| `maximum` only | `logicalTypeOptions` | `is_aggr_not_greater_than` | Upper bounds |
-| `minLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &gt;= N) | Minimum code length |
-| `maxLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &lt;= N) | Maximum field size |
-| `minLength` + `maxLength` | `logicalTypeOptions` | `sql_expression` (both checks) | Fixed-length codes |
-| `format` | `logicalTypeOptions` | `is_valid_date` (date) or `is_valid_timestamp` (timestamp or time; `datetime` is also accepted for compatibility) | Date, time, and timestamp formats such as `yyyy-MM-dd` or `HH:mm:ss` |
-| `format` (string) | `logicalTypeOptions` | `is_valid_email` (`email`), `is_valid_uuid` (`uuid`), `is_valid_url` (`uri`), `is_valid_ipv4_address` (`ipv4`) or `is_valid_ipv6_address` (`ipv6`); any other format is skipped with a warning | Email addresses, identifiers, links, IP addresses |
-| `enum` | Not supported directly | None; use `pattern` or a `type: library` quality rule | Status codes, categories |
+| Constraint | Location | Generated DQX Rule | Example | Notes |
+|------------|----------|-------------------|---------|-------|
+| `required: true` | Direct property attribute | `is_not_null` | All mandatory properties | |
+| `unique: true` | Direct property attribute | `is_unique` | Primary keys, identifiers | |
+| `pattern` | `logicalTypeOptions` | `regex_match` | Email, phone, ID formats | |
+| `minimum` + `maximum` | `logicalTypeOptions` | `is_in_range` or `sql_expression` (floats) | Age, amount limits | |
+| `minimum` only | `logicalTypeOptions` | `is_aggr_not_less_than` | Positive amounts | |
+| `maximum` only | `logicalTypeOptions` | `is_aggr_not_greater_than` | Upper bounds | |
+| `minLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &gt;= N) | Minimum code length | |
+| `maxLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &lt;= N) | Maximum field size | |
+| `minLength` + `maxLength` | `logicalTypeOptions` | `sql_expression` (both checks) | Fixed-length codes | |
+| `format` (date, time, timestamp) | `logicalTypeOptions` | `is_valid_date` (date) or `is_valid_timestamp` (timestamp or time; `datetime` is also accepted for compatibility) | `yyyy-MM-dd`, `HH:mm:ss` | ODCS defines `format` as a Java `DateTimeFormatter` pattern (e.g. `"yyyy-MM-dd'T'HH:mm:ss"`), which is passed to the check unchanged. It must be one of Spark's [datetime patterns](https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html). A Python `strftime` pattern (e.g. `"%Y-%m-%d"`) generates no rule and logs a warning. Any other invalid pattern (e.g. `"YYYY"`) will fail when checks run. |
+| `format` (string) | `logicalTypeOptions` | `is_valid_email`, `is_valid_uuid`, `is_valid_url`, `is_valid_ipv4_address` or `is_valid_ipv6_address` | Email addresses, identifiers, links, IP addresses | The format selects the check: `email`, `uuid`, `uri`, `ipv4` or `ipv6`. Any other format generates no rule and logs a warning. |
+| `enum` | Not supported directly | None; use `pattern` or a `type: library` quality rule | Status codes, categories | |
 
 A required object gets its own `is_not_null` check even when it defines child properties. Optional objects rely on their child checks and receive no object-level check. Regenerate saved rules from the contract if you generated them with DQX 0.17.2 or earlier.
-
-<Admonition type="info" title="Formatting date and time values">
-`format` is defined by ODCS as a Java `DateTimeFormatter` pattern (e.g. `"yyyy-MM-dd'T'HH:mm:ss"`) and is passed to the generated 
-check unchanged. It must be one of Spark's [datetime patterns](https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
-A Python `strftime` pattern (e.g. `"%Y-%m-%d"`) generates no rule and logs a warning. Any other invalid pattern (e.g. `"YYYY"`)
-will fail when checks run.
-</Admonition>
 
 ### Example Contract with Predefined Rules
 
@@ -1240,7 +1233,7 @@ pip install 'databricks-labs-dqx[datacontract]'
 - Verify field constraints are properly defined in the contract
 - Check that `generate_predefined_rules=True` (default)
 - Review supported constraint types in the [Predefined Rule Generation](#predefined-rule-generation) section
-- `format` must be a Spark datetime pattern (e.g., `format: 'yyyy-MM-dd'`). A Python `strftime` pattern such as `'%Y-%m-%d'` generates no rule and logs a warning
+- `format` must be a supported DQX string format or a Spark datetime pattern (e.g., `format: 'yyyy-MM-dd'`). A Python `strftime` pattern such as `'%Y-%m-%d'` generates no rule and logs a warning
 
 ### Explicit Rules Not Recognized
 

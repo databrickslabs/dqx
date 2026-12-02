@@ -459,6 +459,15 @@ class TestDataContractIntegration:
 
     def test_generated_format_rules_apply_on_spark(self, ws, spark):
         """Rules generated from logicalTypeOptions format pass valid values and fail invalid ones on Spark."""
+        string_formats = ["email", "uuid", "uri", "ipv4", "ipv6"]
+        valid_strings = [
+            "user@example.com",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "https://example.com/path",
+            "192.168.1.1",
+            "2001:db8::1",
+        ]
+        invalid_strings = ["user-at-example", "123e4567", "not a uri", "999.168.1.1", "2001:db8::zzzz"]
         contract = {
             "kind": "DataContract",
             "apiVersion": "v3.0.2",
@@ -495,6 +504,15 @@ class TestDataContractIntegration:
                             "logicalType": "time",
                             "logicalTypeOptions": {"format": "HH:mm:ss"},
                         },
+                        *(
+                            {
+                                "name": f"{string_format}_value",
+                                "physicalType": "STRING",
+                                "logicalType": "string",
+                                "logicalTypeOptions": {"format": string_format},
+                            }
+                            for string_format in string_formats
+                        ),
                     ],
                 },
             ],
@@ -508,13 +526,14 @@ class TestDataContractIntegration:
         )
         test_df = spark.createDataFrame(
             [
-                ["valid", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30:00"],
-                ["invalid", "2024-13-45", "2024-01-15", "2024-01-15 10:30:00", "25:61:00"],
-                ["time_not_a_time", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "abc"],
-                ["time_missing_seconds", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30"],
-                ["null", None, None, None, None],
+                ["valid", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30:00", *valid_strings],
+                ["invalid", "2024-13-45", "2024-01-15", "2024-01-15 10:30:00", "25:61:00", *invalid_strings],
+                ["time_not_a_time", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "abc", *valid_strings],
+                ["time_missing_seconds", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30", *valid_strings],
+                ["null", None, None, None, None, *[None] * len(string_formats)],
             ],
-            "case: string, event_date: string, short_date: string, event_ts: string, start_time: string",
+            "case: string, event_date: string, short_date: string, event_ts: string, start_time: string, "
+            + ", ".join(f"{string_format}_value: string" for string_format in string_formats),
         )
 
         checked_df = DQEngine(ws, spark).apply_checks_by_metadata(test_df, rules)
@@ -527,6 +546,7 @@ class TestDataContractIntegration:
                 "event_ts_valid_timestamp_format",
                 "short_date_valid_date_format",
                 "start_time_valid_time_format",
+                *(f"{string_format}_value_valid_{string_format}_format" for string_format in string_formats),
             },
             "time_not_a_time": {"start_time_valid_time_format"},
             "time_missing_seconds": {"start_time_valid_time_format"},
@@ -689,66 +709,6 @@ class TestDataContractIntegration:
                 process_text_rules=False,
             )
         assert "scale" in str(exc_info.value).lower() or "precision" in str(exc_info.value).lower()
-
-
-def test_generated_string_format_rules_apply_on_spark(ws, spark):
-    """Rules generated from a string logicalTypeOptions format pass valid values and fail invalid ones on Spark."""
-    string_formats = ["email", "uuid", "uri", "ipv4", "ipv6"]
-    contract = {
-        "kind": "DataContract",
-        "apiVersion": "v3.0.2",
-        "id": "test:string_formats",
-        "name": "String Formats",
-        "version": "1.0.0",
-        "status": "active",
-        "schema": [
-            {
-                "name": "contacts",
-                "physicalType": "table",
-                "properties": [
-                    {
-                        "name": f"{string_format}_value",
-                        "physicalType": "STRING",
-                        "logicalType": "string",
-                        "logicalTypeOptions": {"format": string_format},
-                    }
-                    for string_format in string_formats
-                ],
-            },
-        ],
-    }
-    rules = _generate_rules_from_temp_contract(
-        ws,
-        spark,
-        contract,
-        process_text_rules=False,
-        generate_schema_validation=False,
-    )
-    test_df = spark.createDataFrame(
-        [
-            [
-                "valid",
-                "user@example.com",
-                "123e4567-e89b-12d3-a456-426614174000",
-                "https://example.com/path",
-                "192.168.1.1",
-                "2001:db8::1",
-            ],
-            ["invalid", "user-at-example", "123e4567", "not a uri", "999.168.1.1", "2001:db8::zzzz"],
-            ["null", None, None, None, None, None],
-        ],
-        "case: string, email_value: string, uuid_value: string, uri_value: string, ipv4_value: string, "
-        "ipv6_value: string",
-    )
-
-    checked_df = DQEngine(ws, spark).apply_checks_by_metadata(test_df, rules)
-
-    flagged_by_case = {row["case"]: _flagged_names(row) for row in checked_df.select("case", "_errors").collect()}
-    assert flagged_by_case == {
-        "valid": set(),
-        "invalid": {f"{string_format}_value_valid_{string_format}_format" for string_format in string_formats},
-        "null": set(),
-    }
 
 
 class TestDataContractIntegrationErrors:
