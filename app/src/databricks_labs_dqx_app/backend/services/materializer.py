@@ -987,7 +987,9 @@ class Materializer:
             checks.extend(check for _row_id, _row_fqn, check in rendered)
         return checks
 
-    def render_applied_checks(self, table_fqn: str, applied_rules: list[AppliedRule]) -> list[dict[str, Any]]:
+    def render_applied_checks(
+        self, table_fqn: str, applied_rules: list[AppliedRule], *, own_table_only: bool = False
+    ) -> list[dict[str, Any]]:
         """Render a GIVEN list of applied-rule references to runner-shaped check dicts.
 
         The reference-resolution counterpart of :meth:`render_binding_checks`:
@@ -1012,6 +1014,10 @@ class Materializer:
         Registry rows for every reference are resolved in two grouped queries
         (``get_rules_many`` + ``get_versions_many``) and shared across the
         per-reference renders — no per-reference round-trip.
+
+        With *own_table_only*, a cross-table rule's checks (stored under the
+        synthetic ``__sql_check__/<name>`` table, not *table_fqn*) are left
+        out: they run on their own, not in this table's frozen version.
         """
         resolvable = [a for a in applied_rules if a.id]
         if not resolvable:
@@ -1030,7 +1036,7 @@ class Materializer:
             rendered = self._iter_rendered_checks(table_fqn, applied, rules=rules, versions=versions)
             if rendered is None:
                 continue
-            checks.extend(check for _row_id, _row_fqn, check in rendered)
+            checks.extend(check for _row_id, row_fqn, check in rendered if not own_table_only or row_fqn == table_fqn)
         return checks
 
     def render_binding_checks_counts_many(self, bindings: list[tuple[str, str]]) -> dict[str, int]:

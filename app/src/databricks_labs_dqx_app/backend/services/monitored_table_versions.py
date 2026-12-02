@@ -410,10 +410,12 @@ class MonitoredTableVersionService:
           threshold, tags or version pin differs is a change (a field a legacy
           snapshot didn't record isn't compared);
         * an applied rule that isn't frozen is a change only if it renders a
-          check. A version freezes only the rules that produced approved
-          checks, so a rule that renders none (its registry rule is missing or
-          unpublished, or it has no column mapping) is in no version and must
-          not read as a pending edit forever.
+          check on the table itself. A version freezes only the rules that
+          produced approved checks there, so a rule that renders none (its
+          registry rule is missing or unpublished, or it has no column
+          mapping), or only a cross-table check (run on its own, under a
+          ``__sql_check__/`` name), is in no version and must not read as a
+          pending edit forever.
 
         A snapshot whose entries can't be matched to applied rules (an entry
         without an id, or a repeated id) counts as changed: approving the table
@@ -453,7 +455,10 @@ class MonitoredTableVersionService:
         not_frozen = [applied for applied_id, applied in live.items() if applied_id not in frozen]
         if not not_frozen:
             return False
-        return bool(self._materializer.render_applied_checks(detail.table.table_fqn, not_frozen))
+        # A version freezes only the checks on the table itself, so a
+        # cross-table rule (run on its own) is never in one and must not read
+        # as a pending edit forever.
+        return bool(self._materializer.render_applied_checks(detail.table.table_fqn, not_frozen, own_table_only=True))
 
     def current_checks(self, binding_id: str) -> list[dict[str, Any]]:
         """The table's proposed rules: its current applied rules, rendered the way a run would render them."""

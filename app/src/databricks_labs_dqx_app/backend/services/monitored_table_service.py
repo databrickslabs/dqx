@@ -1171,14 +1171,24 @@ class MonitoredTableService:
         ``pending_approval``) stays blocked — the exact "the rule updated but
         the run still uses the old checks" gap (P23 item 1).
 
-        No-op (returns the binding unchanged) when the binding has no
-        materialized checks or the rolled-up status already matches, so it is
-        safe to call unconditionally after a re-materialization. Returns
-        ``None`` when *binding_id* does not exist.
+        A binding already in ``pending_approval`` is never lowered: only the
+        table-level approve, reject or withdraw ends a review. Submit can put a
+        binding into review with no pending check (a removal-only edit, or one
+        that changes what the approved version runs), so recomputing from the
+        checks alone would end that review without anyone approving it. A
+        re-materialization never moves a pending check to approved, so a
+        review backed by pending checks isn't affected.
+
+        No-op (returns the binding unchanged) when the binding is in review,
+        has no materialized checks, or the rolled-up status already matches,
+        so it is safe to call unconditionally after a re-materialization.
+        Returns ``None`` when *binding_id* does not exist.
         """
         table = self._get(binding_id)
         if table is None:
             return None
+        if table.status == "pending_approval":
+            return table
         statuses = {status for _, status in self.list_materialized_rule_statuses(binding_id)}
         if not statuses:
             return table

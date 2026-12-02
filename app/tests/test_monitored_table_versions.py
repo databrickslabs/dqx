@@ -546,7 +546,8 @@ class TestChangedSinceVersion:
         added = _applied("ar3")
         materializer.render_applied_checks.return_value = [_check("ar3", "ar3")]
         assert self._compare(service, sql, monitored_tables, [*self.FROZEN, added])
-        materializer.render_applied_checks.assert_called_once_with("cat.schema.customers", [added])
+        # Only checks on the table itself count: a cross-table rule is never frozen.
+        materializer.render_applied_checks.assert_called_once_with("cat.schema.customers", [added], own_table_only=True)
 
     def test_an_applied_rule_that_renders_no_check_is_not_a_change(self, service, sql, monitored_tables, materializer):
         """A version freezes only the rules that produced approved checks. A rule that

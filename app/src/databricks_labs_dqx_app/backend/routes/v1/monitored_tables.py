@@ -1701,16 +1701,16 @@ def submit_monitored_table(
             user_email=user_email,
         )
         status = _rollup_binding_status(monitored_tables_svc, binding_id)
-        reentering_review = (
-            status == "approved" and gate_detail.table.version > 0 and gate_detail.table.status != "approved"
-        )
+        reentering_review = status == "approved" and gate_detail.table.status != "approved"
         if status != "pending_approval" and (
             reentering_review or _submit_changes_approved_version(version_svc, monitored_tables_svc, binding_id)
         ):
-            # A rejected or withdrawn review of an approved table re-enters
-            # review even when its remaining checks are all approved. Otherwise
-            # no check is pending (rules were only removed, or every rule was),
-            # but the approved version still runs the old rules — review it.
+            # A table that isn't approved yet (never approved, or a withdrawn or
+            # rejected review) goes to review even when its checks are all
+            # approved: only a table-level approval freezes the version runs
+            # use. Otherwise no check is pending (rules were only removed, or
+            # every rule was), but the approved version still runs the old
+            # rules — review the change.
             status = "pending_approval"
         table = monitored_tables_svc.set_status(
             binding_id,

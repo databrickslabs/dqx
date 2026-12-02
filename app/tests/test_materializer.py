@@ -2139,6 +2139,42 @@ class TestRenderAppliedChecks:
         assert materializer.render_applied_checks("cat.schema.t", [idless]) == []
         registry.get_rules_many.assert_not_called()
 
+    def test_own_table_only_leaves_out_cross_table_checks(self, materializer, registry):
+        """A cross-table rule's check is stored under ``__sql_check__/<name>``, not
+        on the table, so a table's frozen version never holds it."""
+        column_rule = AppliedRule(
+            id="ar1", binding_id="b1", rule_id="r1", column_mapping=[{"column": "customer_id"}], mapping_hash="h"
+        )
+        # No column slots: one empty mapping group renders the cross-table query.
+        cross_table_rule = AppliedRule(id="ar2", binding_id="b1", rule_id="r2", column_mapping=[{}], mapping_hash="h2")
+        sql_definition = RuleDefinition.model_validate(
+            {"body": {"sql_query": "SELECT COUNT(*) > 100 AS condition FROM t"}, "slots": [], "parameters": []}
+        )
+        registry.get_rules_many.return_value = {
+            "r1": _published_rule(),
+            "r2": RegistryRule(
+                rule_id="r2",
+                mode="sql",
+                status="approved",
+                version=1,
+                definition=sql_definition,
+                user_metadata={"name": "Orders count", "severity": "High"},
+            ),
+        }
+        registry.get_versions_many.return_value = {
+            ("r1", 1): _version_snapshot(),
+            ("r2", 1): RuleVersion(
+                rule_id="r2", version=1, definition=sql_definition, user_metadata={"name": "Orders count"}
+            ),
+        }
+        rules = [column_rule, cross_table_rule]
+
+        every_check = materializer.render_applied_checks("cat.schema.customers", rules)
+        own_checks = materializer.render_applied_checks("cat.schema.customers", rules, own_table_only=True)
+
+        assert {c["check"]["function"] for c in every_check} == {"is_not_null", "sql_query"}
+        assert [c["check"]["function"] for c in own_checks] == ["is_not_null"]
+
     def test_unresolvable_ref_contributes_nothing(self, materializer, registry):
         applied = AppliedRule(
             id="ar1",

@@ -1480,10 +1480,12 @@ class TestSubmitMonitoredTable:
         svc, _ = self._submit_versioned_table(changed=True, stored_status=stored_status)
         self._assert_status_set(svc, "pending_approval")
 
-    def test_a_table_never_approved_is_not_compared(self):
+    def test_a_table_never_approved_goes_to_review_without_a_comparison(self):
+        """Its checks may all be approved one by one, but only a table-level
+        approval freezes the first version runs use — so it still enters review."""
         svc, version_svc = self._submit_versioned_table(changed=True, stored_status="draft", version=0)
         version_svc.changed_since_version.assert_not_called()
-        self._assert_status_set(svc, "approved")
+        self._assert_status_set(svc, "pending_approval")
 
     def test_a_failed_comparison_sends_the_submit_to_review(self, route_warnings):
         """The submit still succeeds; an extra review is safer than a skipped one."""
