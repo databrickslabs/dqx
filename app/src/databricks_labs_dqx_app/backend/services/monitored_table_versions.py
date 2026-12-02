@@ -110,8 +110,12 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
     """Pair two check lists by applied rule and classify each, like files in a git diff.
 
     A rule's checks are matched across the sides by its applied-rule id, so a
-    reordered or renamed check reads as one change, not scattered lines. Order:
-    the *after* side's rules as they appear, then rules only *before* had.
+    reordered or renamed check reads as one change, not scattered lines. A rule
+    re-applied with different columns gets a new applied-rule id; a rule only on
+    one side is therefore paired with one only on the other that applies the
+    same registry rule, so the edit reads as one modified rule rather than a
+    removal and an addition. Order: the *after* side's rules as they appear,
+    then rules only *before* had.
     """
     grouped_before: dict[str, list[dict[str, Any]]] = {}
     grouped_after: dict[str, list[dict[str, Any]]] = {}
@@ -119,9 +123,15 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
         for check in checks:
             if isinstance(check, dict):
                 grouped.setdefault(_rule_key(check), []).append(_without_run_stamps(check))
+    reapplied = _pair_reapplied_rules(grouped_before, grouped_after)
+    paired_before_keys = set(reapplied.values())
     changes: list[RuleChange] = []
-    for key in [*grouped_after, *(k for k in grouped_before if k not in grouped_after)]:
-        old, new = grouped_before.get(key, []), grouped_after.get(key, [])
+    for key in [*grouped_after, *(k for k in grouped_before if k not in grouped_after and k not in paired_before_keys)]:
+        if key in reapplied:
+            old = [_without_applied_rule_id(check) for check in grouped_before[reapplied[key]]]
+            new = [_without_applied_rule_id(check) for check in grouped_after[key]]
+        else:
+            old, new = grouped_before.get(key, []), grouped_after.get(key, [])
         if not old:
             status: RuleChangeStatus = "added"
         elif not new:
@@ -132,6 +142,40 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
             status = "unchanged"
         changes.append(RuleChange(key, _rule_name(new or old), status, old, new))
     return changes
+
+
+def _registry_rule_id(checks: list[dict[str, Any]]) -> str | None:
+    for check in checks:
+        rule_id = (check.get("user_metadata") or {}).get("registry_rule_id")
+        if rule_id:
+            return str(rule_id)
+    return None
+
+
+def _pair_reapplied_rules(
+    grouped_before: dict[str, list[dict[str, Any]]], grouped_after: dict[str, list[dict[str, Any]]]
+) -> dict[str, str]:
+    """Map each after-only rule key to a before-only rule key applying the same registry rule, one to one, in order."""
+    removed_by_rule: dict[str, list[str]] = {}
+    for key, checks in grouped_before.items():
+        rule_id = _registry_rule_id(checks)
+        if key not in grouped_after and rule_id:
+            removed_by_rule.setdefault(rule_id, []).append(key)
+    pairs: dict[str, str] = {}
+    for key, checks in grouped_after.items():
+        rule_id = _registry_rule_id(checks)
+        if key in grouped_before or not rule_id or not removed_by_rule.get(rule_id):
+            continue
+        pairs[key] = removed_by_rule[rule_id].pop(0)
+    return pairs
+
+
+def _without_applied_rule_id(check: dict[str, Any]) -> dict[str, Any]:
+    """*check* without its applied-rule id: for a re-applied rule it identifies the application, not a change."""
+    meta = check.get("user_metadata")
+    if not isinstance(meta, dict):
+        return check
+    return {**check, "user_metadata": {k: v for k, v in meta.items() if k != "applied_rule_id"}}
 
 
 def _canonical_checks(checks: list[dict[str, Any]]) -> list[str]:

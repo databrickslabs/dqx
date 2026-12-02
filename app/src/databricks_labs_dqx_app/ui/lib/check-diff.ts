@@ -34,9 +34,21 @@ export function checkName(check: unknown): string {
   return "";
 }
 
-/** A check's label in the UI: its name, else the function it calls. */
+/**
+ * A check's own name, which tells apart the checks of one rule: the check's
+ * *name* (for example "Value is present (order_id)"), else its rule's name.
+ */
+export function ownCheckName(check: unknown): string {
+  if (!isPlainObject(check)) return "";
+  for (const value of [check.name, metadataOf(check).name]) {
+    if (typeof value === "string" && value !== "") return value;
+  }
+  return "";
+}
+
+/** A check's label in the UI: its own name, else the function it calls. */
 export function checkLabel(check: unknown): string {
-  const name = checkName(check);
+  const name = ownCheckName(check);
   if (name) return name;
   if (isPlainObject(check) && isPlainObject(check.check) && typeof check.check.function === "string") {
     return check.check.function;
@@ -121,7 +133,7 @@ export function matchChecks(before: unknown[], after: unknown[]): CheckPair[] {
   const beforeOfAfter: (number | null)[] = after.map(() => null);
   pairByKey(mappedColumnsKey, before, after, afterOfBefore, beforeOfAfter);
   pairByKey(
-    (check) => checkName(check) || null,
+    (check) => ownCheckName(check) || null,
     before,
     after,
     afterOfBefore,

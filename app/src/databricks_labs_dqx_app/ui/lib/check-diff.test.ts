@@ -109,6 +109,10 @@ describe("rule names and roll-ups", () => {
 
   test("a check's label falls back to its function", () => {
     expect(checkLabel({ check: { function: "is_not_null" } })).toBe("is_not_null");
+    // A check's own name tells apart the checks of one rule, which share the rule's name.
+    expect(checkLabel({ name: "Value is present (order_id)", user_metadata: { name: "Value is present" } })).toBe(
+      "Value is present (order_id)",
+    );
   });
 
   test("the roll-up counts each status", () => {
