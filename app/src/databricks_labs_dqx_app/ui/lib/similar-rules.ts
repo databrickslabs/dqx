@@ -93,6 +93,22 @@ export function defaultReuseRuleIds(
   );
 }
 
+/** Reuse selection after a similar-rule lookup finishes.
+ *  When the imported rules are the same as in the previous lookup (e.g. the
+ *  unchanged YAML was parsed again on blur), the user's ticks and unticks are
+ *  kept, minus rules that are no longer offered. Otherwise the defaults apply. */
+export function reuseRuleIdsAfterLookup(
+  previous: { inputs: Pick<CreateRegistryRuleIn, "definition">[]; selection: ReadonlySet<string> },
+  choices: SimilarRuleChoice[],
+  inputs: Pick<CreateRegistryRuleIn, "definition">[],
+): Set<string> {
+  if (JSON.stringify(previous.inputs) !== JSON.stringify(inputs)) {
+    return defaultReuseRuleIds(choices, inputs);
+  }
+  const offered = new Set(choices.map((c) => c.rule.rule_id));
+  return new Set([...previous.selection].filter((id) => offered.has(id)));
+}
+
 /** "trim_strings: true, limit: 0" — or null when every parameter is left at its default. */
 export function parameterSummary(
   definition: Pick<RuleDefinition, "parameters"> | undefined,

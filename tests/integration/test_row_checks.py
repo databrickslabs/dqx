@@ -5575,3 +5575,52 @@ def test_col_is_in_list_bare_string_resolves_as_column(spark):
         checked_schema,
     )
     assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_greater_than_temporal_string_limits(spark, set_utc_timezone):
+    """Test is_greater_than check function respecting ISO timestamp strings and hour-only limit strings."""
+    schema = "d: timestamp"
+    test_df = spark.createDataFrame(
+        [
+            [datetime(2024, 1, 1, 9, 0, 0)],
+            [datetime(2024, 1, 1, 10, 0, 0)],
+            [datetime(2024, 1, 1, 11, 0, 0)],
+        ],
+        schema,
+    )
+    actual = test_df.select(
+        is_greater_than("d", "2024-01-01T10:00:00Z"),
+        is_greater_than("d", "2024-01-01T10:00:00z"),
+        is_greater_than("d", "2024-01-01T10"),
+        is_greater_than("d", "2024-01-01 10"),
+    )
+    checked_schema = (
+        "d_not_greater_than_limit: string, "
+        "d_not_greater_than_limit: string, "
+        "d_not_greater_than_limit: string, "
+        "d_not_greater_than_limit: string"
+    )
+    expected = spark.createDataFrame(
+        [
+            [
+                "Value '2024-01-01 09:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+                "Value '2024-01-01 09:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+                "Value '2024-01-01 09:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+                "Value '2024-01-01 09:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+            ],
+            [
+                "Value '2024-01-01 10:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+                "Value '2024-01-01 10:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+                "Value '2024-01-01 10:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+                "Value '2024-01-01 10:00:00' in Column 'd' is not greater than limit: 2024-01-01 10:00:00",
+            ],
+            [
+                None,
+                None,
+                None,
+                None,
+            ],
+        ],
+        checked_schema,
+    )
+    assertDataFrameEqual(actual, expected)
