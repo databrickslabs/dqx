@@ -1,3 +1,4 @@
+import inspect
 import logging
 from collections import Counter
 from datetime import datetime
@@ -5,13 +6,15 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 
 import pyspark.sql.functions as F
-from pyspark.errors import AnalysisException
+from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import DataFrame, Column, SparkSession
 
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.check_funcs import DATASET_AGGREGATE_ATTRIBUTE, DatasetAggregate
+from databricks.labs.dqx.errors import DQXError
 from databricks.labs.dqx.executor import DQCheckResult, DQRuleExecutorFactory
 from databricks.labs.dqx.rule import (
+    CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE,
     DQDatasetRule,
     DQRule,
 )
@@ -192,6 +195,23 @@ def _get_sql_expression_argument(check: DQRule) -> str | None:
 
 
 @dataclass(frozen=True)
+class CheckColumnArguments:
+    """
+    The column(s) a check is applied to, and where the check defines them.
+
+    Attributes:
+        columns: The check columns, as defined in the check.
+        is_list: True if they are the *columns* argument (a list), False if the *column* argument.
+        args_index: Index in *check_func_args* if they are supplied positionally, otherwise None (the *column* /
+            *columns* field of the check).
+    """
+
+    columns: list[str | Column]
+    is_list: bool
+    args_index: int | None = None
+
+
+@dataclass(frozen=True)
 class DQRuleManager:
     """
     Orchestrates the application of a data quality rule to a DataFrame and builds the final check result.
@@ -273,17 +293,190 @@ class DQRuleManager:
 
         Column names that contain characters requiring SQL identifier escaping (e.g. spaces, such as
         "Customer Name") are back-quoted so they are unambiguous in the skip / error messages.
+
+        Only the *column* / *columns* fields of the check are validated. A column supplied positionally via
+        *check_func_args* is not: the check is executed with it (and fails if it is invalid), as before.
         """
-        invalid_cols = []
+        arguments = self.check_column_arguments
+        if arguments is None or arguments.args_index is not None:
+            return []
+        return [
+            self._display_column_name(column)
+            for column, resolved in zip(arguments.columns, self._resolved_check_columns)
+            if resolved is None
+        ]
 
-        if self.check.column is not None and self._is_invalid_check_column(self.check.column):
-            invalid_cols.append(self._display_column_name(self.check.column))
-        elif self.check.columns is not None:  # either column or columns can be provided, but not both
-            for column in self.check.columns:
-                if self._is_invalid_check_column(column):
-                    invalid_cols.append(self._display_column_name(column))
+    @cached_property
+    def check_column_arguments(self) -> CheckColumnArguments | None:
+        """
+        Returns the column(s) the check is applied to, or None if it has none.
 
-        return invalid_cols
+        These are the *column* or *columns* field of the check. For check functions registered with
+        *register_for_column_name_resolution*, a *column* / *columns* argument supplied positionally via
+        *check_func_args* is included too, so the exact column name fallback applies to it (see *execution_check*).
+        """
+        if self.check.column is not None:
+            return CheckColumnArguments(columns=[self.check.column], is_list=False)
+        if self.check.columns is not None:  # either column or columns can be provided, but not both
+            return CheckColumnArguments(columns=list(self.check.columns), is_list=True)
+        if self._resolves_column_names:
+            return self._get_positional_column_arguments()
+        return None
+
+    @cached_property
+    def execution_check(self) -> DQRule:
+        """
+        Returns the check to execute.
+
+        For check functions registered with *register_for_column_name_resolution*, a check column that does not
+        resolve as defined but exactly matches one top-level column name (e.g. "amount (usd)", or a column
+        literally named "a.b") is replaced with a reference to that column (see *_name_resolved_check*).
+        Otherwise, and for all other check functions (including custom checks), this is *check* itself.
+
+        The returned check is only used to compute the check condition. Reported check details and fingerprints
+        come from *check*.
+        """
+        return self._name_resolved_check or self.check
+
+    @cached_property
+    def _name_resolved_check(self) -> DQRule | None:
+        """
+        Returns the check with each check column that resolves only by its exact name replaced with a reference to
+        that column. Returns None if no check column is resolved by name, or if the resulting check cannot be
+        resolved.
+
+        Without name resolution such a check is skipped due to its invalid column (or, if the column is supplied
+        positionally, fails), so its other arguments, e.g. limits or reference columns, are never evaluated. If one
+        of them is invalid, the check with the resolved columns cannot be resolved either: None is returned and the
+        check behaves exactly as without name resolution, with the same skip message.
+        """
+        arguments = self.check_column_arguments
+        if arguments is None or not self._resolves_column_names:
+            return None
+        candidates = self._name_resolution_candidates
+        if all(resolved is None or resolved is column for column, resolved in zip(arguments.columns, candidates)):
+            return None
+
+        columns = [column if resolved is None else resolved for column, resolved in zip(arguments.columns, candidates)]
+        value: list[str | Column] | str | Column = columns if arguments.is_list else columns[0]
+        if arguments.args_index is not None:
+            check_func_args = list(self.check.check_func_args)
+            check_func_args[arguments.args_index] = value
+            name_resolved_check = self.check.replace(check_func_args=check_func_args)
+        else:
+            name_resolved_check = self.check.replace(**{"columns" if arguments.is_list else "column": value})
+        return name_resolved_check if self._is_resolvable_check(name_resolved_check) else None
+
+    def _is_resolvable_check(self, check: DQRule) -> bool:
+        """
+        Returns True if the condition of *check* can be built and resolved on the input DataFrame, otherwise False.
+
+        This performs logical plan validation only, without triggering computation. Errors that only occur when the
+        data is processed (e.g. an invalid regular expression) are not detected. For a dataset-level check, the
+        check closure is applied with a copy of the reference cache, so the cache shared by the run is not modified.
+        """
+        try:
+            if isinstance(check, DQDatasetRule):
+                reference_cache = None if self.reference_cache is None else dict(self.reference_cache)
+                result = DQRuleExecutorFactory.create(check).apply(
+                    self.df, self.spark, self.ref_dfs, self.input_df, reference_cache
+                )
+                _ = result.check_df.select(result.condition).schema
+            else:
+                _ = self.df.select(check.get_check_condition()).schema
+        except (PySparkException, DQXError, ValueError, TypeError) as e:
+            logger.debug(
+                "Check with columns resolved by name cannot be resolved; it is evaluated as defined", exc_info=e
+            )
+            return False
+        return True
+
+    @cached_property
+    def _resolves_column_names(self) -> bool:
+        return bool(getattr(self.check.check_func, CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE, False))
+
+    @cached_property
+    def _resolved_check_columns(self) -> list[str | Column | None]:
+        """
+        Returns each check column as it is used to compute the check condition, in the same order as
+        *check_column_arguments*, or None if it cannot be resolved in the input DataFrame.
+
+        Columns resolved by name are only used if the check with them can be resolved (see *_name_resolved_check*).
+        """
+        arguments = self.check_column_arguments
+        if arguments is None:
+            return []
+        candidates = self._name_resolution_candidates
+        if self._name_resolved_check is not None:
+            return candidates
+        return [resolved if resolved is column else None for column, resolved in zip(arguments.columns, candidates)]
+
+    @cached_property
+    def _name_resolution_candidates(self) -> list[str | Column | None]:
+        """
+        Returns each check column unchanged if it resolves as defined, a reference to the column it exactly names
+        otherwise (see *_resolve_check_column*), or None if it cannot be resolved.
+        """
+        arguments = self.check_column_arguments
+        if arguments is None:
+            return []
+        return [self._resolve_check_column(column) for column in arguments.columns]
+
+    def _resolve_check_column(self, column: str | Column) -> str | Column | None:
+        """
+        Returns the check column unchanged if it resolves in the input DataFrame. Otherwise, for check functions
+        registered with *register_for_column_name_resolution*, returns a reference to the top-level column whose
+        name the string exactly matches (see *_get_exact_column_reference*). Returns None if it cannot be resolved.
+
+        Plain identifiers (e.g. "order") are not looked up by name: they are resolved by Spark only, as before.
+        """
+        if not self._is_invalid_check_column(column):
+            return column
+        if (
+            self._resolves_column_names
+            and isinstance(column, str)
+            and not VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(column)
+        ):
+            return self._get_exact_column_reference(column)
+        return None
+
+    def _get_exact_column_reference(self, name: str) -> Column | None:
+        """
+        Returns a reference to the top-level input column named exactly *name*, or None if there is no such column
+        or the match is ambiguous (several columns with this name, also when compared case-insensitively).
+
+        This uses the cached column names of the input, without a schema analysis. The name is back-quoted when it
+        contains a dot or a backtick, which Spark would otherwise read as a nested field or a quote.
+        """
+        columns = self._check_input_column_names
+        if columns.count(name) != 1 or sum(column.casefold() == name.casefold() for column in columns) != 1:
+            return None
+        if "." in name or "`" in name:
+            return F.col(quote_column_name(name))
+        return F.col(name)
+
+    def _get_positional_column_arguments(self) -> CheckColumnArguments | None:
+        """
+        Returns the *column* or *columns* argument of the check function if it is supplied positionally via
+        *check_func_args*, otherwise None.
+        """
+        if not self.check.check_func_args:
+            return None
+        signature = inspect.signature(self.check.check_func)
+        try:
+            bound = signature.bind_partial(*self.check.check_func_args)
+        except TypeError:
+            return None  # the check function rejects these arguments; it fails when the check is executed
+        parameter_names = list(signature.parameters)
+        column = bound.arguments.get("column")
+        if isinstance(column, (str, Column)):
+            return CheckColumnArguments(columns=[column], is_list=False, args_index=parameter_names.index("column"))
+        columns = bound.arguments.get("columns")
+        if isinstance(columns, (list, tuple)) and columns and all(isinstance(c, (str, Column)) for c in columns):
+            return CheckColumnArguments(
+                columns=list(columns), is_list=True, args_index=parameter_names.index("columns")
+            )
+        return None
 
     @staticmethod
     def _display_column_name(column: str | Column) -> str:
@@ -354,7 +547,10 @@ class DQRuleManager:
         """
         if not isinstance(self.check, DQDatasetRule) or self.skip_message:
             return None
-        _, closure, _ = self.check.check
+        execution_check = self.execution_check
+        if not isinstance(execution_check, DQDatasetRule):  # replace() keeps the type, this narrows it for typing
+            return None
+        _, closure, _ = execution_check.check
         return getattr(closure, DATASET_AGGREGATE_ATTRIBUTE, None)
 
     def process(self, df: DataFrame | None = None, aggregate_added: bool = False) -> DQCheckResult:
@@ -383,10 +579,11 @@ class DQRuleManager:
 
         if aggregate_added and self.dataset_aggregate is not None:
             raw_result = DQCheckResult(
-                condition=self.check.get_check_condition(), check_df=self.dataset_aggregate.add_condition(df)
+                condition=self.execution_check.get_check_condition(),
+                check_df=self.dataset_aggregate.add_condition(df),
             )
         else:
-            executor = DQRuleExecutorFactory.create(self.check)
+            executor = DQRuleExecutorFactory.create(self.execution_check)
             raw_result = executor.apply(df, self.spark, self.ref_dfs, self.input_df, self.reference_cache)
         return self._wrap_result(raw_result)
 

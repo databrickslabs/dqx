@@ -1,18 +1,27 @@
 from unittest.mock import create_autospec, PropertyMock
 
+import pytest
+import pyspark.sql.functions as F
 from pyspark.errors import AnalysisException
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession
 
 from databricks.labs.dqx import check_funcs
+from databricks.labs.dqx.check_funcs import make_condition
 from databricks.labs.dqx.executor import DQCheckResult
 from databricks.labs.dqx.manager import (
+    CheckColumnArguments,
     DQRuleManager,
     KnownInputSchema,
     KnownInputSchemaCache,
     build_known_input_schema,
     get_check_sql_expressions,
 )
-from databricks.labs.dqx.rule import DQRowRule, DQDatasetRule
+from databricks.labs.dqx.rule import (
+    CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE,
+    DQDatasetRule,
+    DQRowRule,
+    register_rule,
+)
 
 
 def _make_manager_with_missing_column(df: DataFrame, spark: SparkSession, *, suppress_skipped: bool) -> DQRuleManager:
@@ -585,3 +594,202 @@ def test_known_input_cache_without_facts_never_returns_any():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
 
     assert KnownInputSchemaCache(None).get(input_df, input_df) is None
+
+
+@register_rule("row")
+def custom_check_using_column_name(column: str) -> Column:
+    """A custom check that is not registered for column name resolution."""
+    return make_condition(F.col(column).isNull(), f"{column} is null", "custom_check_using_column_name")
+
+
+def _make_manager_for_check(
+    check: DQRowRule | DQDatasetRule, columns: list[str], resolves: bool, condition_resolves: bool = True
+) -> DQRuleManager:
+    """Manager on a mocked input with the given top-level *columns*.
+
+    The schema analysis of a check column as defined succeeds if *resolves*, otherwise it fails as it does for a
+    string that Spark cannot parse as the intended column. The schema analysis of a check condition (a CASE WHEN
+    expression built by make_condition) succeeds if *condition_resolves*, otherwise it fails as it does for an
+    invalid limit."""
+    df_mock = create_autospec(DataFrame)
+    type(df_mock).columns = PropertyMock(return_value=columns)
+
+    def select(*selected: Column) -> DataFrame:
+        is_condition = any("CASE WHEN" in str(column) for column in selected)
+        selected_df = create_autospec(DataFrame)
+        if not (condition_resolves if is_condition else resolves):
+            type(selected_df).schema = PropertyMock(side_effect=AnalysisException("unresolved"))
+        return selected_df
+
+    df_mock.select.side_effect = select
+    spark_mock = create_autospec(SparkSession)
+    return DQRuleManager(
+        check=check,
+        df=df_mock,
+        spark=spark_mock,
+        engine_user_metadata={},
+        run_time_overwrite=None,
+        run_id="test-run",
+    )
+
+
+@pytest.mark.parametrize(
+    "column_name, expected_reference",
+    [
+        ("amount (usd)", "amount (usd)"),
+        ("a.b", "`a.b`"),  # a dot would otherwise be read as a nested field
+        ("x`y", "`x``y`"),  # a backtick would otherwise be read as a quote
+    ],
+)
+def test_rule_manager_executes_unresolvable_exact_column_name_as_column_reference(column_name, expected_reference):
+    check = DQRowRule(check_func=check_funcs.is_not_null, column=column_name)
+    manager = _make_manager_for_check(check, [column_name, "other"], resolves=False)
+
+    assert manager.is_skipped is False
+    assert str(manager.execution_check.column) == str(F.col(expected_reference))
+    assert manager.check.column == column_name  # reported details and fingerprints keep the column as defined
+
+
+@pytest.mark.parametrize("column_name", ["amount (usd)", "a.b"])
+def test_rule_manager_skips_as_before_when_check_with_name_resolved_column_cannot_be_resolved(column_name):
+    """If the check with the column resolved by name still cannot be resolved (e.g. an invalid limit, which was never
+    evaluated because the check was skipped), it is skipped exactly as without name resolution."""
+    check = DQRowRule(
+        check_func=check_funcs.is_in_range,
+        column=column_name,
+        check_func_kwargs={"min_limit": "lo (x)", "max_limit": 100},
+    )
+    manager = _make_manager_for_check(check, [column_name, "lo (x)"], resolves=False, condition_resolves=False)
+
+    assert manager.execution_check is check
+    assert manager.is_skipped is True
+    assert manager.invalid_columns == [f"`{column_name}`" if column_name == "amount (usd)" else column_name]
+
+
+def test_rule_manager_uses_name_resolved_column_when_check_can_be_resolved():
+    check = DQRowRule(
+        check_func=check_funcs.is_in_range,
+        column="amount (usd)",
+        check_func_kwargs={"min_limit": "`lo (x)`", "max_limit": 100},
+    )
+    manager = _make_manager_for_check(check, ["amount (usd)", "lo (x)"], resolves=False, condition_resolves=True)
+
+    assert manager.is_skipped is False
+    assert str(manager.execution_check.column) == str(F.col("amount (usd)"))
+
+
+def test_rule_manager_executes_positional_column_as_defined_when_check_with_name_resolved_column_cannot_be_resolved():
+    """A positional column is never skipped: the check is executed as defined (and fails), as before."""
+    check = DQRowRule(check_func=check_funcs.is_in_range, check_func_args=["amount (usd)", "lo (x)", 100])
+    manager = _make_manager_for_check(check, ["amount (usd)", "lo (x)"], resolves=False, condition_resolves=False)
+
+    assert manager.is_skipped is False
+    assert manager.execution_check is check
+
+
+def test_rule_manager_keeps_column_that_resolves_as_defined():
+    """Names Spark already resolves (e.g. "Long Name", back-quoted by normalize_column_expr) are not changed."""
+    check = DQRowRule(check_func=check_funcs.is_not_null, column="Long Name")
+    manager = _make_manager_for_check(check, ["Long Name", "Long"], resolves=True)
+
+    assert manager.is_skipped is False
+    assert manager.execution_check is check
+
+
+@pytest.mark.parametrize(
+    "columns, column_name",
+    [
+        (["amount"], "amount (usd)"),  # no such column
+        (["amount (usd)", "amount (usd)"], "amount (usd)"),  # duplicate names
+        (["amount (usd)", "Amount (USD)"], "amount (usd)"),  # ambiguous when compared case-insensitively
+        (["Amount (USD)"], "amount (usd)"),  # only a case-insensitive match
+    ],
+)
+def test_rule_manager_skips_unresolvable_column_without_unique_exact_match(columns, column_name):
+    check = DQRowRule(check_func=check_funcs.is_not_null, column=column_name)
+    manager = _make_manager_for_check(check, columns, resolves=False)
+
+    assert manager.is_skipped is True
+    assert manager.invalid_columns == ["`amount (usd)`"]
+
+
+def test_rule_manager_keeps_columns_for_custom_check_not_registered_for_column_name_resolution():
+    check = DQRowRule(check_func=custom_check_using_column_name, column="amount (usd)")
+    manager = _make_manager_for_check(check, ["amount (usd)"], resolves=False)
+
+    assert manager.is_skipped is True
+    assert manager.execution_check is check
+
+
+def test_rule_manager_resolves_each_column_in_columns_list():
+    check = DQDatasetRule(check_func=check_funcs.is_unique, columns=["k (1)", "id"])
+    manager = _make_manager_for_check(check, ["k (1)", "id"], resolves=False)
+
+    assert manager.is_skipped is False
+    execution_columns = list(manager.execution_check.columns or [])
+    assert len(execution_columns) == 2
+    assert str(execution_columns[0]) == str(F.col("k (1)"))
+    assert execution_columns[1] == "id"  # resolved from the cached column list, unchanged
+
+
+@pytest.mark.parametrize("column_name", ["amount (usd)", "a.b"])
+def test_rule_manager_resolves_column_supplied_positionally(column_name):
+    check = DQRowRule(check_func=check_funcs.is_not_null, check_func_args=[column_name])
+    manager = _make_manager_for_check(check, [column_name], resolves=False)
+
+    assert manager.check_column_arguments == CheckColumnArguments(columns=[column_name], is_list=False, args_index=0)
+    assert manager.is_skipped is False
+    assert isinstance(manager.execution_check.check_func_args[0], Column)
+    assert manager.check.check_func_args == [column_name]
+
+
+def test_rule_manager_executes_unresolvable_column_supplied_positionally_unchanged():
+    """A positional column that cannot be resolved is not skipped: the check is executed with it, as before."""
+    check = DQRowRule(check_func=check_funcs.is_not_null, check_func_args=["missing (col)"])
+    manager = _make_manager_for_check(check, ["amount (usd)"], resolves=False)
+
+    assert manager.is_skipped is False
+    assert manager.invalid_columns == []
+    assert manager.execution_check is check
+
+
+def test_rule_manager_resolves_columns_supplied_positionally_with_other_arguments():
+    check = DQDatasetRule(check_func=check_funcs.is_aggr_not_greater_than, check_func_args=["amount (usd)", 50, "max"])
+    manager = _make_manager_for_check(check, ["amount (usd)"], resolves=False)
+
+    assert manager.is_skipped is False
+    execution_args = manager.execution_check.check_func_args
+    assert str(execution_args[0]) == str(F.col("amount (usd)"))
+    assert execution_args[1:] == [50, "max"]
+
+
+def test_rule_manager_does_not_inspect_positional_arguments_of_unregistered_check():
+    check = DQRowRule(check_func=custom_check_using_column_name, check_func_args=["amount (usd)"])
+    manager = _make_manager_for_check(check, ["amount (usd)"], resolves=False)
+
+    assert manager.check_column_arguments is None
+    assert manager.is_skipped is False  # unchanged behaviour: positional arguments of custom checks are not validated
+    assert manager.execution_check is check
+
+
+@pytest.mark.parametrize(
+    "check_func",
+    [
+        check_funcs.compare_datasets,
+        check_funcs.has_valid_schema,
+        check_funcs.sql_expression,
+        check_funcs.has_no_outliers,
+        check_funcs.has_json_keys,
+        check_funcs.has_valid_json_schema,
+        check_funcs.has_no_gaps_per_time_window,
+    ],
+)
+def test_checks_that_use_column_names_are_not_registered_for_column_name_resolution(check_func):
+    assert not getattr(check_func, CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE, False)
+
+
+@pytest.mark.parametrize(
+    "check_func", [check_funcs.is_not_null, check_funcs.is_in_list, check_funcs.is_unique, check_funcs.regex_match]
+)
+def test_built_in_column_checks_are_registered_for_column_name_resolution(check_func):
+    assert getattr(check_func, CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE, False)

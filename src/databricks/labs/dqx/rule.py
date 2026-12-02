@@ -35,6 +35,8 @@ __all__ = [
     "requires_dbr_version",
     "row_preserving",
     "CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE",
+    "register_for_column_name_resolution",
+    "CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE",
 ]
 
 CHECK_FUNC_REGISTRY: dict[str, str] = {}
@@ -42,6 +44,7 @@ CHECK_FUNC_REGISTRY_ORIGINAL_COLUMNS_PRESELECTION: set[str] = set()
 
 CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE = "dqx_requires_dbr_version"
 CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE = "dqx_row_preserving"
+CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE = "dqx_column_name_resolution"
 
 
 def register_rule(rule_type: str) -> Callable:
@@ -132,6 +135,41 @@ def row_preserving(func: Callable) -> Callable:
     """
     setattr(func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, True)
     return func
+
+
+def register_for_column_name_resolution() -> Callable:
+    """Marks a check function whose *column* / *columns* arguments are columns of the checked DataFrame.
+
+    String columns are parsed as Spark SQL expressions after back-quoting names that are not valid identifiers
+    (see *normalize_column_expr*). Some column names cannot be told apart from an expression or a nested path, for
+    example "amount (usd)" or a top-level column literally named "a.b", and are skipped as invalid columns. For a
+    check function marked with this decorator, such a name is passed as a column reference instead, provided it
+    otherwise does not resolve and it exactly matches one top-level column of the checked DataFrame. Columns
+    supplied positionally via *check_func_args* are handled the same way.
+
+    Check functions that are not marked, including custom checks, always receive the *column* / *columns*
+    arguments exactly as defined in the check. Only mark a check function that accepts both string and Column
+    values for these arguments.
+
+    Example usage:
+
+    ```python
+    @register_rule("row")
+    @register_for_column_name_resolution()
+    def my_check(column: str | Column) -> Column:
+        col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
+        ...
+    ```
+
+    Returns:
+        A decorator that marks the function for column name resolution.
+    """
+
+    def wrapper(func: Callable) -> Callable:
+        setattr(func, CHECK_FUNC_COLUMN_NAME_RESOLUTION_ATTRIBUTE, True)
+        return func
+
+    return wrapper
 
 
 class Criticality(Enum):

@@ -4950,9 +4950,17 @@ Most rules accept a `column` argument that can be a column name or a SQL express
 
 Because column names and a SQL expression cannot always be differentiated, some ambiguous cases are not back-quoted automatically: 
 * A name that contains expression characters such as parentheses (e.g. `amount (usd)`)
+* A name that contains a dot (e.g. `a.b`), which is read as field `b` of a column `a`
 * An operator-free expression that is treated as a name (e.g. `col not null`). 
 
-When working with these cases, back-quote the column name when defining the check.
+If such a name does not resolve as an expression, built-in checks use the column with exactly that name instead, provided the DataFrame has one top-level column with that name and no other column whose name differs from it only in case.
+This applies to the `column` and `columns` arguments, given by name or positionally. A name that resolves as an expression keeps its meaning: if the DataFrame has a struct column `a` with a field `b` and also a column named `a.b`, `a.b` refers to the field `b` of `a`.
+If the check still cannot be resolved with the column found by name, for example because a limit or a reference column is invalid, it is skipped as an invalid check column, as if the fallback did not exist.
+Other arguments are only validated by Spark when the data is processed, e.g. an invalid regular expression or date format, so they fail the run, as they do for any other column.
+
+The fallback does not apply to other arguments (e.g. `group_by` or `ref_columns`), to custom checks, or to these built-in checks:
+`compare_datasets`, `has_valid_schema`, `sql_expression`, `has_no_outliers`, `has_json_keys`, `has_valid_json_schema` and `has_no_gaps_per_time_window`.
+In those cases, and whenever a name could be read as a different column or expression, back-quote the column name when defining the check.
 
 <Tabs>
 <TabItem value="YAML" label="YAML">
