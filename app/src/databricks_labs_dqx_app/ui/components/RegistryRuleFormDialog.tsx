@@ -2642,12 +2642,26 @@ export function RegistryRuleFormDialog({
   // different rule (or opens fresh for creation). Keyed on open + rule_id via
   // a ref so we don't re-run on every parent re-render that hands us a new
   // `sourceRule` object identity for the same underlying rule.
+  //
+  // The key also carries the rule's server revision. The routed page can render
+  // a cached copy first (e.g. coming back from the list right after a save)
+  // and the fresh one a moment later; reloading on the newer revision keeps a
+  // saved draft from reading as its pre-save state. A newer revision never
+  // replaces the author's own unsaved edits.
   const rehydrateKeyRef = useRef<string | null>(null);
+  const hydratedRuleIdRef = useRef<string | null>(null);
+  const loadedKeyRef = useRef<string | null>(null);
+  // Set each render below: whether the form still matches what it last loaded.
+  const unchangedSinceLoadRef = useRef(true);
   useEffect(() => {
     if (!open) return;
-    const key = `${open}:${sourceRule?.rule_id ?? "new"}`;
+    const ruleKey = `${open}:${sourceRule?.rule_id ?? "new"}`;
+    const revision = sourceRule ? `${sourceRule.status}:${sourceRule.version}:${sourceRule.updated_at ?? ""}` : "";
+    const key = `${ruleKey}:${revision}`;
     if (rehydrateKeyRef.current === key) return;
+    if (hydratedRuleIdRef.current === ruleKey && !unchangedSinceLoadRef.current) return;
     rehydrateKeyRef.current = key;
+    hydratedRuleIdRef.current = ruleKey;
     // Drop any Low-Code cache from a previous rule/session (item 5) so a
     // reopened dialog never restores conditions that belong to another rule.
     lowcodeCacheRef.current = null;
@@ -3002,6 +3016,15 @@ export function RegistryRuleFormDialog({
     ? withMissingRequiredTagRows(snapshotFromRule(editingRule), tagDefinitions)
     : { ...PRISTINE_NEW_SNAPSHOT, ...newRuleDefaults };
   const isDirty = stableStringify(currentSnapshot) !== stableStringify(persistedSnapshot);
+  // What the form last loaded, for the rehydrate effect: a newer server copy may
+  // only replace the form while it still shows exactly that.
+  const loadedSignatureRef = useRef<string | null>(null);
+  if (loadedSignatureRef.current === null || rehydrateKeyRef.current !== loadedKeyRef.current) {
+    loadedKeyRef.current = rehydrateKeyRef.current;
+    loadedSignatureRef.current = stableStringify(persistedSnapshot);
+  }
+  // Also safe when the form already equals the newer copy (e.g. the author's own save).
+  unchangedSinceLoadRef.current = !isDirty || stableStringify(currentSnapshot) === loadedSignatureRef.current;
   // Whether anything the APPROVAL GATE cares about changed, which is a strictly
   // narrower question than `isDirty`. A publish freezes mode / definition /
   // polarity / user_metadata into `dq_rule_versions`; owner and author_kind
