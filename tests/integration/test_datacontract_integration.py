@@ -976,7 +976,8 @@ class TestDataContractRangeRulesIntegration:
     def test_integer_text_bounds_compare_exactly(self, ws, spark, set_utc_timezone):
         """Bounds on integers stored as text flag a value just past them.
 
-        As doubles, 9007199254740993 equals 2^53, so a DOUBLE cast would let it through; DECIMAL(38, 0) doesn't.
+        As doubles, 9007199254740993 equals 2^53, so a DOUBLE cast would let it through; DECIMAL(38, 6) doesn't, and it
+        keeps a fraction, so '-0.4' isn't rounded up to the minimum of 0.
         """
         contract = {
             "kind": "DataContract",
@@ -1005,13 +1006,15 @@ class TestDataContractRangeRulesIntegration:
         )
         test_df = spark.sql(
             "SELECT * FROM VALUES "
-            "(1, '9007199254740992'), (2, '9007199254740993'), (3, 'not a number') AS sample(row_id, text_count)"
+            "(1, '9007199254740992'), (2, '9007199254740993'), (3, 'not a number'), (4, '-0.4') "
+            "AS sample(row_id, text_count)"
         )
 
         assert _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) == {
             1: set(),
             2: {"text_count_out_of_range"},
             3: set(),
+            4: {"text_count_out_of_range"},
         }
 
     def test_range_rules_on_names_needing_escaping_compare_the_named_column(self, ws, spark, set_utc_timezone):
@@ -1060,6 +1063,118 @@ class TestDataContractRangeRulesIntegration:
             2: {"amount (usd)_below_minimum", "v - (SELECT 1000)_above_maximum"},
             3: set(),
         }
+
+    @staticmethod
+    def _range_contract(contract_id: str, properties: list[dict]) -> dict:
+        """Return a contract with one schema holding *properties*."""
+        return {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": contract_id,
+            "name": contract_id,
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [{"name": "events", "physicalType": "table", "properties": properties}],
+        }
+
+    def test_text_dates_in_their_format_are_range_checked(self, ws, spark, set_utc_timezone):
+        """Text dates written in the field's format are parsed with it, so the bound applies to them."""
+        contract = self._range_contract(
+            "test:formatted-text-dates",
+            [
+                {
+                    "name": "shipped",
+                    "physicalType": "STRING",
+                    "logicalType": "date",
+                    "logicalTypeOptions": {"format": "dd/MM/yyyy", "minimum": "2020-01-01"},
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        range_rules = [rule for rule in rules if rule["name"] == "shipped_below_minimum"]
+        test_df = spark.createDataFrame(
+            [[1, "01/01/2021"], [2, "31/12/1999"], [3, "not a date"], [4, None]], "row_id int, shipped string"
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, range_rules)
+        assert flagged_by_row == {1: set(), 2: {"shipped_below_minimum"}, 3: set(), 4: set()}
+
+    def test_text_timestamps_are_read_value_by_value_in_any_session_time_zone(self, ws, spark, set_utc_timezone):
+        """A text timestamp with an offset keeps it; one without is read in defaultTimezone, whatever the session."""
+        contract = self._range_contract(
+            "test:per-value-text-timestamps",
+            [
+                {
+                    "name": "seen",
+                    "physicalType": "STRING",
+                    "logicalType": "timestamp",
+                    # 09:00 in Tokyo is 00:00 UTC
+                    "logicalTypeOptions": {"minimum": "2024-01-01T09:00:00", "defaultTimezone": "Asia/Tokyo"},
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.createDataFrame(
+            [
+                [1, "2024-01-01 10:00:00"],  # 10:00 in Tokyo
+                [2, "2024-01-01 08:00:00"],  # 08:00 in Tokyo, before the bound
+                [3, "2024-01-01T01:00:00+00:00"],
+                [4, "2023-12-31T23:59:59Z"],
+                [5, "not a timestamp"],
+                [6, None],
+                [7, "2023-12-31 23:59:59 UTC"],  # a zone name, before the bound
+                [8, "2024-01-01T01:00:00 Europe/Paris"],  # 00:00 UTC, on the bound
+                [9, " 2024-01-01T00:30:00+05:30 "],  # 19:00 UTC the day before, with spaces around it
+            ],
+            "row_id int, seen string",
+        )
+
+        original_time_zone = spark.conf.get("spark.sql.session.timeZone")
+        try:
+            for time_zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+                spark.conf.set("spark.sql.session.timeZone", time_zone)
+                flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+                assert flagged_by_row == {
+                    1: set(),
+                    2: {"seen_below_minimum"},
+                    3: set(),
+                    4: {"seen_below_minimum"},
+                    5: set(),
+                    6: set(),
+                    7: {"seen_below_minimum"},
+                    8: set(),
+                    9: {"seen_below_minimum"},
+                }, time_zone
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", original_time_zone)
+
+    def test_float_bounds_on_decimal_columns_compare_exactly(self, ws, spark, set_utc_timezone):
+        """A float bound on a DECIMAL column compares exactly, not as a double that rounds the column."""
+        contract = self._range_contract(
+            "test:decimal-bounds",
+            [
+                {
+                    "name": "ratio",
+                    "physicalType": "DECIMAL(20,18)",
+                    "logicalType": "number",
+                    "logicalTypeOptions": {"maximum": 0.1},
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.sql(
+            "SELECT * FROM VALUES (1, CAST('0.100000000000000000' AS DECIMAL(20,18))), "
+            "(2, CAST('0.100000000000000001' AS DECIMAL(20,18))), (3, CAST(NULL AS DECIMAL(20,18))) AS t(row_id, ratio)"
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+        assert flagged_by_row == {1: set(), 2: {"ratio_above_maximum"}, 3: set()}
 
 
 class TestDataContractIntegrationErrors:
