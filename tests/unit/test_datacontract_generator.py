@@ -30,7 +30,7 @@ from tests.conftest import get_schema_validation_rules
 
 # How a text timestamp column is read when its values may or may not carry an offset: one with an offset keeps it,
 # one without is a wall-clock time in defaultTimezone.
-_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)$"
+_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*(Z|z|[+-][0-9]{2}(:?[0-9]{2})?|[A-Za-z]+(/[A-Za-z_]+)*([+-][0-9]{1,2}(:?[0-9]{2})?)?)[ ]*$"
 
 
 def per_value_timestamp(column: str, zone: str = "UTC") -> str:

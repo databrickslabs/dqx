@@ -1064,6 +1064,9 @@ class TestDataContractRangeRulesIntegration:
                 [4, "2023-12-31T23:59:59Z"],
                 [5, "not a timestamp"],
                 [6, None],
+                [7, "2023-12-31 23:59:59 UTC"],  # a zone name, before the bound
+                [8, "2024-01-01T01:00:00 Europe/Paris"],  # 00:00 UTC, on the bound
+                [9, " 2024-01-01T00:30:00+05:30 "],  # 19:00 UTC the day before, with spaces around it
             ],
             "row_id int, seen string",
         )
@@ -1080,6 +1083,9 @@ class TestDataContractRangeRulesIntegration:
                     4: {"seen_below_minimum"},
                     5: set(),
                     6: set(),
+                    7: {"seen_below_minimum"},
+                    8: set(),
+                    9: {"seen_below_minimum"},
                 }, time_zone
         finally:
             spark.conf.set("spark.sql.session.timeZone", original_time_zone)

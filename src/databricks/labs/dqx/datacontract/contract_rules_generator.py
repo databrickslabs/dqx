@@ -67,9 +67,10 @@ _NUMERIC_PHYSICAL_TYPE = re.compile(
 _DECIMAL_PHYSICAL_TYPE = re.compile(r"^\s*(DECIMAL|DEC|NUMERIC)\b", re.IGNORECASE)
 _TEMPORAL_PHYSICAL_TYPE = re.compile(r"^\s*(DATE|TIMESTAMP|TIMESTAMP_NTZ|TIMESTAMP_LTZ)\b", re.IGNORECASE)
 _TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*(TIMESTAMP|TIMESTAMP_NTZ|TIMESTAMP_LTZ)\b", re.IGNORECASE)
-# A text timestamp ending in an offset after its time, e.g. '2024-01-01 10:00+05:00' or '...Z' (not a date like
-# '2024-01-05', whose '-05' isn't an offset). Character classes rather than backslashes, as it goes into SQL text.
-_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*([Zz]|[+-][0-9]{2}(:?[0-9]{2})?)$"
+# A text timestamp ending in an offset or zone after its time, as TIMESTAMP_LTZ reads them: 'Z', '+05:30', '+0530',
+# ' UTC', ' GMT+05:00' or ' Europe/Paris', with surrounding spaces (not a date like '2024-01-05', whose '-05' isn't
+# an offset). Character classes rather than backslashes, as it goes into SQL text.
+_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*(Z|z|[+-][0-9]{2}(:?[0-9]{2})?|[A-Za-z]+(/[A-Za-z_]+)*([+-][0-9]{1,2}(:?[0-9]{2})?)?)[ ]*$"
 # Datetime pattern letters for an offset or zone, and quoted literal text, which can hold any letter.
 _OFFSET_PATTERN_LETTER = re.compile(r"[XxZOVz]")
 _QUOTED_PATTERN_TEXT = re.compile(r"'[^']*'")
