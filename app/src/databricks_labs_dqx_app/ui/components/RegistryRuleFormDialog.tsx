@@ -2651,15 +2651,26 @@ export function RegistryRuleFormDialog({
   const rehydrateKeyRef = useRef<string | null>(null);
   const hydratedRuleIdRef = useRef<string | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
-  // Set each render below: whether the form still matches what it last loaded.
+  // Set each render below: whether the form still shows what it last loaded, and
+  // whether it already equals the rule as given (then a newer revision needs no reload).
   const unchangedSinceLoadRef = useRef(true);
+  const matchesSourceRef = useRef(true);
   useEffect(() => {
     if (!open) return;
     const ruleKey = `${open}:${sourceRule?.rule_id ?? "new"}`;
     const revision = sourceRule ? `${sourceRule.status}:${sourceRule.version}:${sourceRule.updated_at ?? ""}` : "";
     const key = `${ruleKey}:${revision}`;
     if (rehydrateKeyRef.current === key) return;
-    if (hydratedRuleIdRef.current === ruleKey && !unchangedSinceLoadRef.current) return;
+    if (hydratedRuleIdRef.current === ruleKey) {
+      // Only the revision changed. Keep the author's unsaved edits; when the form
+      // already equals the newer copy (their own save), adopt it without reloading,
+      // which would reset tabs, the AI prompt and the builder's SQL tracking.
+      if (!unchangedSinceLoadRef.current) return;
+      if (matchesSourceRef.current) {
+        rehydrateKeyRef.current = key;
+        return;
+      }
+    }
     rehydrateKeyRef.current = key;
     hydratedRuleIdRef.current = ruleKey;
     // Drop any Low-Code cache from a previous rule/session (item 5) so a
@@ -3016,15 +3027,17 @@ export function RegistryRuleFormDialog({
     ? withMissingRequiredTagRows(snapshotFromRule(editingRule), tagDefinitions)
     : { ...PRISTINE_NEW_SNAPSHOT, ...newRuleDefaults };
   const isDirty = stableStringify(currentSnapshot) !== stableStringify(persistedSnapshot);
-  // What the form last loaded, for the rehydrate effect: a newer server copy may
-  // only replace the form while it still shows exactly that.
+  // What the form showed once it last loaded (the first render after each load),
+  // for the rehydrate effect: a newer server copy may only replace the form while
+  // it still shows exactly that.
+  const currentSignature = stableStringify(currentSnapshot);
   const loadedSignatureRef = useRef<string | null>(null);
   if (loadedSignatureRef.current === null || rehydrateKeyRef.current !== loadedKeyRef.current) {
     loadedKeyRef.current = rehydrateKeyRef.current;
-    loadedSignatureRef.current = stableStringify(persistedSnapshot);
+    loadedSignatureRef.current = currentSignature;
   }
-  // Also safe when the form already equals the newer copy (e.g. the author's own save).
-  unchangedSinceLoadRef.current = !isDirty || stableStringify(currentSnapshot) === loadedSignatureRef.current;
+  unchangedSinceLoadRef.current = currentSignature === loadedSignatureRef.current;
+  matchesSourceRef.current = !isDirty;
   // Whether anything the APPROVAL GATE cares about changed, which is a strictly
   // narrower question than `isDirty`. A publish freezes mode / definition /
   // polarity / user_metadata into `dq_rule_versions`; owner and author_kind

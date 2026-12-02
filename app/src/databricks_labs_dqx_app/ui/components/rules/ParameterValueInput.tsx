@@ -232,6 +232,12 @@ export function ParameterValueInput({
             <SelectItem value="false" className="font-mono text-xs">
               false
             </SelectItem>
+            {/* A stored value that isn't exactly true/false (e.g. "True" from an import) stays visible. */}
+            {value !== "" && value !== "true" && value !== "false" && (
+              <SelectItem value={value} className="font-mono text-xs">
+                {value}
+              </SelectItem>
+            )}
           </SelectContent>
         </Select>
         {lock ? <LockAffordance {...lock} /> : null}

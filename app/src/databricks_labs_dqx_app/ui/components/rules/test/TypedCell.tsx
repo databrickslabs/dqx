@@ -86,7 +86,7 @@ export function TypedCell({
 
   if (fam === "boolean") {
     // The app's own dropdown, not a native <select>: Radix items can't carry an
-    // empty value, so "no value" (null) uses a sentinel. Enter opens the list.
+    // empty value, so "no value" (null) uses a sentinel.
     return (
       <Select
         value={value ?? BOOLEAN_NONE_VALUE}
@@ -94,6 +94,13 @@ export function TypedCell({
         disabled={disabled}
       >
         <SelectTrigger
+          // Enter adds the next row, as in every other cell; Space or the arrow keys open the list.
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && onEnter) {
+              e.preventDefault();
+              onEnter();
+            }
+          }}
           className={
             className ??
             "h-8 w-full rounded-none border-0 bg-transparent px-2 font-mono text-xs shadow-none focus:bg-accent/40 focus-visible:ring-0 dark:bg-transparent dark:hover:bg-transparent"

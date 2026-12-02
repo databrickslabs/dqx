@@ -1966,7 +1966,7 @@
     "lowcodeValueParametersHeader": "Parametri",
     "lowcodeValueColumnsAndParameters": "Colonne e parametri",
     "lowcodeValueClearColumn": "Usa un valore letterale",
-    "lowcodeValueNoColumns": "Nessuna colonna compatibile",
+    "lowcodeValueNoColumns": "Nessuna variabile compatibile",
     "lowcodeQuantileTitle": "Quantile (0–1)",
     "lowcodeGroupByLabel": "Raggruppa per",
     "lowcodeFilterLabel": "Filtro",

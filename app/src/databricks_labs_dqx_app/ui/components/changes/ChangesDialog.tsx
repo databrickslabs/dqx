@@ -671,6 +671,11 @@ function ChangesBody({
     for (const item of items) out[item.status as Status] = (out[item.status as Status] ?? 0) + 1;
     return out;
   }, [items]);
+  // A focused status with nothing left (the compared sides changed) would leave an
+  // empty list behind a disabled pill: go back to the default view instead.
+  useEffect(() => {
+    if (focus !== null && counts[focus] === 0) setFocus(null);
+  }, [focus, counts]);
   const noHistory = sides.target.kind === "version" && sides.target.version === 0 && points.length === 0;
   const showPickers = points.length > 0 || offerProposed;
 
