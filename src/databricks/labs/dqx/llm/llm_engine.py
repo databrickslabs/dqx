@@ -31,6 +31,7 @@ class DQLLMEngine:
         self,
         model_config: LLMModelConfig,
         custom_check_functions: dict[str, Callable] | None = None,
+        rule_compiler: LLMRuleCompiler | None = None,
     ):
         """
         Initializes the LLM engine.
@@ -38,13 +39,14 @@ class DQLLMEngine:
         Args:
             model_config: Configuration for the LLM model.
             custom_check_functions: Optional custom check functions to include.
+            rule_compiler: Optional rule compiler; built from *custom_check_functions* when not given.
         """
         self._available_check_functions = json.dumps(get_required_check_functions_definitions(custom_check_functions))
 
         # Store configurator for creating per-request LM instances with current token
         # We do NOT call configure() - each request uses context() with the current token
         self._configurator = LLMModelConfigurator(model_config)
-        self._llm_rule_compiler = LLMRuleCompiler(custom_check_functions=custom_check_functions)
+        self._llm_rule_compiler = rule_compiler or LLMRuleCompiler(custom_check_functions=custom_check_functions)
 
     def detect_business_rules_with_llm(
         self, user_input: str = "", schema_info: str = "", summary_stats: dict[str, Any] | None = None
@@ -52,13 +54,15 @@ class DQLLMEngine:
         """
         Detect DQX rules based on natural language request with optional schema or summary statistics.
 
-        If schema_info is empty (default), it will automatically infer the schema
-        from the user_input before generating rules.
+        With *summary_stats*, the rules are generated from the statistics together with
+        *user_input* and *schema_info* (when given). Without them, an empty *schema_info*
+        (default) is first inferred from *user_input*.
 
         Args:
             user_input: Optional natural language description of data quality requirements.
-            schema_info: Optional JSON string containing table schema.
-                        If empty (default), triggers schema inference.
+            schema_info: Optional JSON string containing the table schema, with any Unity
+                Catalog context. If empty (default) and no *summary_stats* are given, the
+                schema is inferred from *user_input*.
             summary_stats: Optional dictionary containing summary statistics of the input data.
 
         Returns:
@@ -81,6 +85,7 @@ class DQLLMEngine:
                 return self._llm_rule_compiler.model_using_data_stats(
                     business_description=user_input or None,
                     data_summary_stats=stats_json,
+                    schema_info=schema_info,
                     available_functions=self._available_check_functions,
                 )
             return self._llm_rule_compiler.model(
