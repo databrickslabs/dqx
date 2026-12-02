@@ -2903,6 +2903,11 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
             ],
             ("DECIMAL(10,0)", {"minimum": 0.5, "maximum": 0.9}, "no integer is at least 0.5 and at most 0.9"),
             (
+                "DECIMAL(10)",
+                {"exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                "no integer is greater than 0 and less than 1",
+            ),
+            (
                 "DATE",
                 {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"},
                 "no date is greater than 2024-01-01 and less than 2024-01-02",
@@ -2930,6 +2935,9 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
             ("integer", "INT", {"minimum": 5, "exclusiveMaximum": 5.5}),
             # A DECIMAL with a scale holds fractions
             (None, "DECIMAL(10,2)", {"minimum": 0.5, "maximum": 0.9}),
+            # A bare NUMERIC can be another platform's type that holds any scale
+            (None, "numeric", {"exclusiveMinimum": 0, "exclusiveMaximum": 1}),
+            (None, "DECIMAL", {"exclusiveMinimum": 0, "exclusiveMaximum": 1}),
             ("number", "DOUBLE", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}),
             ("date", "DATE", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-03"}),
             ("timestamp", "TIMESTAMP", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"}),
@@ -3946,6 +3954,9 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
             ("timestamp", "DATE", {"maximum": "2024-01-01T10:00:00Z"}),
             ("date", "STRING", {"minimum": "2024-01-01T10:00"}),
             (None, "DATE", {"minimum": "2024-01-01 10:00:00"}),
+            # A date-only bound on a timestamp field becomes a timestamp, compared with the dates at session midnight
+            ("timestamp", "DATE", {"minimum": "2024-01-01"}),
+            ("datetime", "DATE", {"maximum": "2024-12-31"}),
         ],
     )
     def test_time_of_day_bounds_on_a_date_column_are_skipped_with_warning(
@@ -3964,7 +3975,7 @@ class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
 
         assert not rules
         assert (
-            "Skipping range bounds on 'value': the column holds dates, but a bound has a time of day."
+            "Skipping range bounds on 'value': the column holds dates, but the bounds compare as timestamps."
             in caplog.messages
         )
 

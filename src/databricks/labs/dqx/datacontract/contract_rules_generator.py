@@ -81,7 +81,6 @@ _QUOTED_PATTERN_TEXT = re.compile(r"'[^']*'")
 # Decimal literals Spark takes: up to 38 digits.
 _MAX_DECIMAL_DIGITS = 38
 _TIME_PHYSICAL_TYPE = re.compile(r"^\s*TIME\b", re.IGNORECASE)  # time of day; not TIMESTAMP
-_DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\b", re.IGNORECASE)
 _NTZ_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP_NTZ\b", re.IGNORECASE)
 _INTEGER_PHYSICAL_TYPE = re.compile(r"^\s*(TINYINT|BYTE|SMALLINT|SHORT|INT|INTEGER|BIGINT|LONG)\b", re.IGNORECASE)
 _DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\b", re.IGNORECASE)
@@ -411,15 +410,17 @@ def _unsupported_range_reason(
 
 
 def _incompatible_bounds_reason(
-    physical_type: str | None, cast_type: str | None, bounds: list[_RangeBound]
+    logical_type: str | None, physical_type: str | None, cast_type: str | None, bounds: list[_RangeBound]
 ) -> str | None:
     """Return why a field's bounds can't be compared with each other or with the column, or None if they can."""
     if len({bound.kind for bound in bounds}) > 1:
         return "the bounds mix numbers with dates or timestamps"
     compares_dates = cast_type == "DATE" or bool(physical_type and _DATE_PHYSICAL_TYPE.match(physical_type))
-    if compares_dates and any(_has_time(bound.value) for bound in bounds):
-        # Spark would compare the dates as midnight in the session time zone, so the result would depend on it.
-        return "the column holds dates, but a bound has a time of day"
+    if compares_dates and _is_timestamp_field(logical_type, physical_type, bounds):
+        # A timestamp field, or a bound with a time of day: Spark would compare the dates as midnight in the session
+        # time zone, so the result would depend on it. This includes a date-only bound on a timestamp field, which
+        # becomes a timestamp with an offset.
+        return "the column holds dates, but the bounds compare as timestamps"
     return None
 
 
@@ -435,8 +436,8 @@ def _describe_bound(bound: _RangeBound) -> str:
 def _whole_value_kind(logical_type: str | None, physical_type: str | None) -> str | None:
     """Return 'integer' or 'date' when a field holds only whole numbers or whole days, else None.
 
-    By logical type, else by physical type: an integer type (or an alias such as LONG), a DECIMAL with scale 0, or
-    DATE. Integer text counts too, as the contract says it holds whole numbers.
+    By logical type, else by physical type: an integer type (or an alias such as LONG), a DECIMAL whose precision is
+    written with scale 0 (DECIMAL(10) or DECIMAL(10,0)), or DATE. Integer text counts too, as the contract says it holds whole numbers.
     """
     if logical_type:
         return logical_type if logical_type in {"integer", "date"} else None
@@ -447,7 +448,8 @@ def _whole_value_kind(logical_type: str | None, physical_type: str | None) -> st
         and _DECIMAL_PHYSICAL_TYPE.match(physical_type)
         and not _DECFLOAT_PHYSICAL_TYPE.match(physical_type)
     ):
-        if _decimal_column_digits(physical_type)[1] == 0:
+        # Only with a precision written: a bare NUMERIC can be another platform's type that holds any scale.
+        if _DECIMAL_TYPE_PARAMETERS.search(physical_type) and _decimal_column_digits(physical_type)[1] == 0:
             return "integer"
     if physical_type and _DATE_PHYSICAL_TYPE.match(physical_type):
         return "date"
@@ -1445,7 +1447,7 @@ class DataContractRulesGenerator(DQEngineBase):
         if not bounds:
             return []
         cast_type = _text_cast_type(logical_type, physical_type, bounds, opts)
-        incompatible_reason = _incompatible_bounds_reason(physical_type, cast_type, bounds)
+        incompatible_reason = _incompatible_bounds_reason(logical_type, physical_type, cast_type, bounds)
         if incompatible_reason:
             _skip_range(column_path, incompatible_reason)
             return []
