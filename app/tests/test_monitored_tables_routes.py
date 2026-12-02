@@ -314,7 +314,7 @@ class TestListAndGet:
             "b1", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock(), version_svc=version_svc
         )
         assert result.unapproved_rule_changes is False
-        assert route_warnings() == ["Couldn't compare monitored table b1 with its approved version"]
+        assert route_warnings() == ["Couldn't compare monitored table 'b1' with its approved version"]
 
     def test_get_returns_detail_with_applied_rules(self):
         svc = MagicMock()
@@ -1492,7 +1492,29 @@ class TestSubmitMonitoredTable:
         svc, _ = self._submit_versioned_table(changed=RuntimeError("snapshot unreadable"))
         self._assert_status_set(svc, "pending_approval")
         assert route_warnings() == [
-            "Couldn't compare monitored table b1 with its approved version; sending it to review"
+            "Couldn't compare monitored table 'b1' with its approved version; sending it to review"
+        ]
+
+    def test_a_failed_re_read_sends_the_submit_to_review(self, route_warnings):
+        """Reading the table again after materializing it can fail too; the submit must
+        not fail halfway (its checks are already pending), so it goes to review."""
+        svc = MagicMock()
+        detail = MonitoredTableDetail(table=_approved_table(version=3), applied_rules=[])
+        svc.get.side_effect = [detail, RuntimeError("transient read error")]
+        svc.list_materialized_rule_statuses.return_value = [("r1", "approved")]
+        svc.set_status.return_value = _table(status="pending_approval")
+        extra = _submit_mt_extra()
+        submit_monitored_table(
+            "b1",
+            monitored_tables_svc=svc,
+            materializer=MagicMock(),
+            rules_catalog=MagicMock(),
+            obo_ws=_mock_obo_ws(),
+            **extra,
+        )
+        self._assert_status_set(svc, "pending_approval")
+        assert route_warnings() == [
+            "Couldn't compare monitored table 'b1' with its approved version; sending it to review"
         ]
 
     @pytest.mark.parametrize("prior_status", ["rejected", "draft"])
@@ -1828,7 +1850,8 @@ class TestApproveMonitoredTable:
         """With no checks left, the roll-up alone says draft — but approval froze the
         next (empty) version and history records approved, so the table is approved."""
         svc = MagicMock()
-        svc.get.return_value = MonitoredTableDetail(table=_table(status="pending_approval"), applied_rules=[])
+        table = MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status="pending_approval", version=3)
+        svc.get.return_value = MonitoredTableDetail(table=table, applied_rules=[])
         svc.list_materialized_rule_statuses.return_value = []
         svc.set_status.return_value = _table(status="approved")
         version_svc = MagicMock()

@@ -1537,7 +1537,10 @@ def _unapproved_rule_changes(version_svc: MonitoredTableVersionService | None, d
     try:
         return version_svc.changed_since_version(table.binding_id, table.version, detail)
     except Exception:
-        logger.warning(f"Couldn't compare monitored table {table.binding_id} with its approved version", exc_info=True)
+        # !r escapes newlines and control characters in the id (no forged log lines).
+        logger.warning(
+            f"Couldn't compare monitored table {table.binding_id!r} with its approved version", exc_info=True
+        )
         return False
 
 
@@ -1553,16 +1556,17 @@ def _submit_changes_approved_version(
     again here, after the submit materialized it, so an edit saved while the
     submit was in flight is compared too. A failed comparison counts as a
     change: an extra review is safer than a skipped one, and the submit still
-    succeeds.
+    succeeds — also when reading the table again fails.
     """
-    detail = monitored_tables_svc.get(binding_id)
-    if detail is None or detail.table.version <= 0:
-        return False
     try:
+        detail = monitored_tables_svc.get(binding_id)
+        if detail is None or detail.table.version <= 0:
+            return False
         return version_svc.changed_since_version(binding_id, detail.table.version, detail)
     except Exception:
+        # !r escapes newlines and control characters in the id (no forged log lines).
         logger.warning(
-            f"Couldn't compare monitored table {binding_id} with its approved version; sending it to review",
+            f"Couldn't compare monitored table {binding_id!r} with its approved version; sending it to review",
             exc_info=True,
         )
         return True
@@ -1594,6 +1598,7 @@ def _approve_binding_checks(
     binding_id: str,
     approver: str,
     *,
+    has_approved_version: bool,
     rationale: str | None = None,
 ) -> tuple[MonitoredTable, int, int | None]:
     """Approve a binding's ``pending_approval`` checks, roll up, and freeze a version.
@@ -1602,7 +1607,8 @@ def _approve_binding_checks(
     approve) and :func:`submit_monitored_table` (auto-approve under the
     ``auto_bypass`` / ``disabled`` approvals modes). Assumes the binding's
     checks are already at ``pending_approval`` (the submit half puts them there).
-    Returns ``(table, approved_count, new_version)``.
+    *has_approved_version* is whether the table had an approved version before
+    this approval. Returns ``(table, approved_count, new_version)``.
     """
     approved = _transition_binding_checks(
         monitored_tables_svc,
@@ -1613,9 +1619,14 @@ def _approve_binding_checks(
         user_email=approver,
     )
     status = _rollup_binding_status(monitored_tables_svc, binding_id)
-    if status == "draft" and not monitored_tables_svc.list_materialized_rule_statuses(binding_id):
-        # Approving a review that removed every rule approves the now-empty
-        # version frozen below; the roll-up alone reads "no checks" as draft.
+    if (
+        status == "draft"
+        and has_approved_version
+        and not monitored_tables_svc.list_materialized_rule_statuses(binding_id)
+    ):
+        # Approving a review that removed every rule from an approved table
+        # approves the now-empty version frozen below; the roll-up alone reads
+        # "no checks" as draft. A table never approved stays draft.
         status = "approved"
     table = monitored_tables_svc.set_status(
         binding_id,
@@ -1756,6 +1767,7 @@ def submit_monitored_table(
                 version_svc,
                 binding_id,
                 mark_auto_approver(user_email),
+                has_approved_version=gate_detail.table.version > 0,
                 rationale=rationale,
             )
             history.record(
@@ -1840,6 +1852,7 @@ def approve_monitored_table(
             version_svc,
             binding_id,
             user_email,
+            has_approved_version=detail.table.version > 0,
             rationale=rationale,
         )
         history.record(
