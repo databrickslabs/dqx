@@ -1787,6 +1787,12 @@ class TestDataContractSlaRulesIntegration:
             for time_zone in ("UTC", "America/Los_Angeles", "Asia/Kolkata"):
                 spark.conf.set("spark.sql.session.timeZone", time_zone)
                 assert _flagged_names_by_row_under_ansi(ws, spark, events(None), rules) == {0: set(), 1: set()}
+                # A date exactly 4 days old meets the SLA; compared with a timestamp limit it would be midnight and fail.
+                on_the_limit = spark.sql(
+                    "SELECT 0 AS row_id, current_timestamp() AS ts, CAST(localtimestamp() AS TIMESTAMP_NTZ) AS ntz, "
+                    "date_sub(current_date(), 4) AS dt"
+                )
+                assert _flagged_names_by_row_under_ansi(ws, spark, on_the_limit, rules) == {0: set()}, time_zone
                 # A stale element flags every row of the dataset, as dataset-level checks do.
                 for column in ("ts", "ntz", "dt"):
                     flagged = _flagged_names_by_row_under_ansi(ws, spark, events(column), rules)
