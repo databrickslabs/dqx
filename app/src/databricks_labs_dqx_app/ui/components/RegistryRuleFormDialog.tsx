@@ -130,6 +130,7 @@ import {
   type LowcodeAstV2,
 } from "@/lib/lowcodeAst";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import selector from "@/lib/selector";
 import { stripSqlLineComments } from "@/lib/sqlComments";
 import { mergeCarriedSlotsIntoSignature } from "@/lib/slotCarry";
@@ -5894,9 +5895,10 @@ export function RegistryRuleFormDialog({
     if (isPendingApproverEdit) {
       return (
         <Button
+          variant="outline"
           onClick={() => void handleEditAndApprove()}
           disabled={saving || (isDirty && !canSubmit)}
-          className="gap-2"
+          className={lifecycleActionClass("approve")}
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
           {isDirty ? t("rulesRegistry.actionEditAndApprove") : t("rulesRegistry.actionApprove")}

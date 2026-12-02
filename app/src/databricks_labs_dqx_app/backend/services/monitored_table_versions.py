@@ -126,12 +126,17 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
             status: RuleChangeStatus = "added"
         elif not new:
             status = "removed"
-        elif _canonical(old) != _canonical(new):
+        elif _canonical_checks(old) != _canonical_checks(new):
             status = "modified"
         else:
             status = "unchanged"
         changes.append(RuleChange(key, _rule_name(new or old), status, old, new))
     return changes
+
+
+def _canonical_checks(checks: list[dict[str, Any]]) -> list[str]:
+    """A rule's checks in a comparable form that ignores their order, which is not a change."""
+    return sorted(_canonical(check) for check in checks)
 
 
 def _canonical(value: Any) -> str:

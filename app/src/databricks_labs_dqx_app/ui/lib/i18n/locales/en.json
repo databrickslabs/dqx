@@ -1973,6 +1973,7 @@
     "lowcodeGroupByPlaceholder": "Pick columns to group by…",
     "lowcodeGroupByNoColumns": "Declare columns first to enable grouping",
     "lowcodeGroupBySearch": "Search columns…",
+    "lowcodeValueSearchPlaceholder": "Search variables…",
     "lowcodeGroupByEmpty": "No matching columns.",
     "lowcodeGroupByClear": "Clear selection",
     "lowcodeJoinsLabel": "Joins",
@@ -3542,7 +3543,17 @@
     "approvedVersion": "Approved (v{{version}})",
     "filterByStatus": "Filter by status",
     "draftAt": "Draft ({{at}})",
-    "loading": "Loading history…"
+    "loading": "Loading history…",
+    "checkRollup": {
+      "modified_one": "{{count}} check modified",
+      "modified_other": "{{count}} checks modified",
+      "added_one": "{{count}} check added",
+      "added_other": "{{count}} checks added",
+      "removed_one": "{{count}} check removed",
+      "removed_other": "{{count}} checks removed"
+    },
+    "renamed": "renamed {{from}} → {{to}}",
+    "unnamedCheck": "Unnamed check"
   },
   "savedViews": {
     "title": "Saved Views",

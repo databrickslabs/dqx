@@ -71,6 +71,7 @@ import {
   invalidateAfterRegistryRuleEdit,
 } from "@/lib/registry-rule-invalidation";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import { resolvePageTab } from "@/lib/registry-rule-page-tab";
 
 function extractApiError(err: unknown, fallback: string): string {
@@ -328,7 +329,7 @@ function RegistryRuleDetailPage() {
           <Button
             variant="outline"
             size="sm"
-            className="gap-2 h-8 text-red-600 border-red-400 hover:bg-red-50 dark:hover:bg-red-950"
+            className={lifecycleActionClass("reject")}
             onClick={() => setRejectConfirmOpen(true)}
             disabled={lifecycleBusy}
           >
@@ -348,7 +349,7 @@ function RegistryRuleDetailPage() {
         <Button
           variant="outline"
           size="sm"
-          className="gap-2 h-8 text-amber-600 border-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950"
+          className={lifecycleActionClass("revert")}
           onClick={handleRevoke}
           disabled={lifecycleBusy}
         >

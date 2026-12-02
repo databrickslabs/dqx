@@ -1972,6 +1972,7 @@
     "lowcodeGroupByPlaceholder": "Escolha colunas para agrupar…",
     "lowcodeGroupByNoColumns": "Declare colunas primeiro para habilitar o agrupamento",
     "lowcodeGroupBySearch": "Buscar colunas…",
+    "lowcodeValueSearchPlaceholder": "Pesquisar variáveis…",
     "lowcodeGroupByEmpty": "Nenhuma coluna correspondente.",
     "lowcodeGroupByClear": "Limpar seleção",
     "lowcodeJoinsLabel": "Junções",
@@ -3542,7 +3543,17 @@
     "approvedVersion": "Aprovada (v{{version}})",
     "filterByStatus": "Filtrar por status",
     "draftAt": "Rascunho ({{at}})",
-    "loading": "Carregando o histórico…"
+    "loading": "Carregando o histórico…",
+    "checkRollup": {
+      "modified_one": "{{count}} verificação modificada",
+      "modified_other": "{{count}} verificações modificadas",
+      "added_one": "{{count}} verificação adicionada",
+      "added_other": "{{count}} verificações adicionadas",
+      "removed_one": "{{count}} verificação removida",
+      "removed_other": "{{count}} verificações removidas"
+    },
+    "renamed": "renomeado {{from}} → {{to}}",
+    "unnamedCheck": "Verificação sem nome"
   },
   "savedViews": {
     "title": "Visualizações salvas",

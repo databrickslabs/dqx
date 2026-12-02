@@ -1972,6 +1972,7 @@
     "lowcodeGroupByPlaceholder": "Elige columnas para agrupar…",
     "lowcodeGroupByNoColumns": "Declara primero las columnas para habilitar la agrupación",
     "lowcodeGroupBySearch": "Buscar columnas…",
+    "lowcodeValueSearchPlaceholder": "Buscar variables…",
     "lowcodeGroupByEmpty": "No hay columnas coincidentes.",
     "lowcodeGroupByClear": "Borrar selección",
     "lowcodeJoinsLabel": "Uniones",
@@ -3542,7 +3543,17 @@
     "approvedVersion": "Aprobada (v{{version}})",
     "filterByStatus": "Filtrar por estado",
     "draftAt": "Borrador ({{at}})",
-    "loading": "Cargando el historial…"
+    "loading": "Cargando el historial…",
+    "checkRollup": {
+      "modified_one": "{{count}} check modificado",
+      "modified_other": "{{count}} checks modificados",
+      "added_one": "{{count}} check añadido",
+      "added_other": "{{count}} checks añadidos",
+      "removed_one": "{{count}} check eliminado",
+      "removed_other": "{{count}} checks eliminados"
+    },
+    "renamed": "renombrado {{from}} → {{to}}",
+    "unnamedCheck": "Check sin nombre"
   },
   "savedViews": {
     "title": "Vistas guardadas",

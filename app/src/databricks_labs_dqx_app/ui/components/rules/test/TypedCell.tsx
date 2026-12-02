@@ -9,6 +9,9 @@
 // only deliberate change from dqlake's uppercase families.
 
 import { useTranslation } from "react-i18next";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+
+const BOOLEAN_NONE_VALUE = "__none__";
 
 export type CellFamily = "numeric" | "temporal" | "boolean" | "text" | "any" | string;
 
@@ -82,19 +85,35 @@ export function TypedCell({
   }
 
   if (fam === "boolean") {
+    // The app's own dropdown, not a native <select>: Radix items can't carry an
+    // empty value, so "no value" (null) uses a sentinel. Enter opens the list.
     return (
-      <select
-        className={className ?? "appearance-none bg-transparent border-0 outline-none h-8 w-full px-2 text-xs focus:bg-accent/40"}
-        value={value ?? ""}
+      <Select
+        value={value ?? BOOLEAN_NONE_VALUE}
+        onValueChange={(next) => onChange(next === BOOLEAN_NONE_VALUE ? null : next)}
         disabled={disabled}
-        onChange={(e) => set(e.target.value)}
-        onKeyDown={onKeyDown}
-        aria-label={t("ruleTest.cellBooleanLabel")}
       >
-        <option value="">{placeholder ?? "—"}</option>
-        <option value="true">true</option>
-        <option value="false">false</option>
-      </select>
+        <SelectTrigger
+          className={
+            className ??
+            "h-8 w-full rounded-none border-0 bg-transparent px-2 font-mono text-xs shadow-none focus:bg-accent/40 focus-visible:ring-0 dark:bg-transparent dark:hover:bg-transparent"
+          }
+          aria-label={t("ruleTest.cellBooleanLabel")}
+        >
+          <SelectValue placeholder={placeholder ?? "—"} />
+        </SelectTrigger>
+        <SelectContent position="popper">
+          <SelectItem value={BOOLEAN_NONE_VALUE} className="text-xs">
+            {placeholder ?? "—"}
+          </SelectItem>
+          <SelectItem value="true" className="font-mono text-xs">
+            true
+          </SelectItem>
+          <SelectItem value="false" className="font-mono text-xs">
+            false
+          </SelectItem>
+        </SelectContent>
+      </Select>
     );
   }
 

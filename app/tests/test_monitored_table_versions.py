@@ -620,6 +620,12 @@ class TestCompareChecks:
         changes = compare_checks(before, list(reversed(before)))
         assert {c.status for c in changes} == {"unchanged"}
 
+    def test_reordered_checks_within_a_rule_are_not_a_change(self):
+        first = _rule_check("a1", "One")
+        second = {**_rule_check("a1", "One"), "name": "one_second_mapping"}
+        [change] = compare_checks([first, second], [second, first])
+        assert change.status == "unchanged"
+
     def test_run_stamps_are_not_a_change(self):
         stamped = _rule_check("a1", "One", run_mode="published", binding_version="7")
         [change] = compare_checks([_rule_check("a1", "One")], [stamped])

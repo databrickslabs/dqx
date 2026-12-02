@@ -1972,6 +1972,7 @@
     "lowcodeGroupByPlaceholder": "Scegli le colonne per cui raggruppare…",
     "lowcodeGroupByNoColumns": "Dichiara prima le colonne per abilitare il raggruppamento",
     "lowcodeGroupBySearch": "Cerca colonne…",
+    "lowcodeValueSearchPlaceholder": "Cerca variabili…",
     "lowcodeGroupByEmpty": "Nessuna colonna corrispondente.",
     "lowcodeGroupByClear": "Cancella selezione",
     "lowcodeJoinsLabel": "Join",
@@ -3542,7 +3543,17 @@
     "approvedVersion": "Approvata (v{{version}})",
     "filterByStatus": "Filtra per stato",
     "draftAt": "Bozza ({{at}})",
-    "loading": "Caricamento della cronologia…"
+    "loading": "Caricamento della cronologia…",
+    "checkRollup": {
+      "modified_one": "{{count}} controllo modificato",
+      "modified_other": "{{count}} controlli modificati",
+      "added_one": "{{count}} controllo aggiunto",
+      "added_other": "{{count}} controlli aggiunti",
+      "removed_one": "{{count}} controllo rimosso",
+      "removed_other": "{{count}} controlli rimossi"
+    },
+    "renamed": "rinominato {{from}} → {{to}}",
+    "unnamedCheck": "Controllo senza nome"
   },
   "savedViews": {
     "title": "Viste salvate",

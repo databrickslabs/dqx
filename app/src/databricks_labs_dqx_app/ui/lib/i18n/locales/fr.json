@@ -1971,7 +1971,8 @@
     "lowcodeFilterLabel": "Filtre",
     "lowcodeGroupByPlaceholder": "Choisir les colonnes à regrouper…",
     "lowcodeGroupByNoColumns": "Déclarez d'abord des colonnes pour activer le regroupement",
-    "lowcodeGroupBySearch": "Search columns… Rechercher des colonnes…",
+    "lowcodeGroupBySearch": "Rechercher des colonnes…",
+    "lowcodeValueSearchPlaceholder": "Rechercher des variables…",
     "lowcodeGroupByEmpty": "Aucune colonne correspondante.",
     "lowcodeGroupByClear": "Effacer la sélection",
     "lowcodeJoinsLabel": "Jointures",
@@ -3542,7 +3543,17 @@
     "approvedVersion": "Approuvée (v{{version}})",
     "filterByStatus": "Filtrer par statut",
     "draftAt": "Brouillon ({{at}})",
-    "loading": "Chargement de l’historique…"
+    "loading": "Chargement de l’historique…",
+    "checkRollup": {
+      "modified_one": "{{count}} contrôle modifié",
+      "modified_other": "{{count}} contrôles modifiés",
+      "added_one": "{{count}} contrôle ajouté",
+      "added_other": "{{count}} contrôles ajoutés",
+      "removed_one": "{{count}} contrôle supprimé",
+      "removed_other": "{{count}} contrôles supprimés"
+    },
+    "renamed": "renommé {{from}} → {{to}}",
+    "unnamedCheck": "Contrôle sans nom"
   },
   "savedViews": {
     "title": "Vues enregistrées",
