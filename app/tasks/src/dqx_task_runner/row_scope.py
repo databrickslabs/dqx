@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, available_timezones
 
+from databricks.labs.dqx.utils import quote_column_name
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
@@ -155,15 +156,6 @@ def window_bounds(window: TimeWindow, now: datetime) -> WindowBounds:
     )
 
 
-def column_ref(name: str) -> Column:
-    """A reference to the top-level column *name*, even when it contains dots or backticks.
-
-    *F.col* and *df[name]* both read ``'a.b'`` as field *b* of a struct *a*, so
-    a column literally named ``a.b`` must be backtick-quoted.
-    """
-    return F.col(f"`{name.replace('`', '``')}`")
-
-
 def _source_type(data_type: DataType) -> str | None:
     if isinstance(data_type, StringType):
         return "string"
@@ -208,7 +200,7 @@ def detect_time_column(
 
 def string_reads_as_time(df: DataFrame, column: str) -> bool:
     """Whether a string *column* holds date-times: any of its first non-null values reads as one."""
-    value = column_ref(column)
+    value = F.col(quote_column_name(column))
     probe = df.select(value).where(value.isNotNull()).limit(_PROBE_ROWS)
     return probe.where(value.try_cast("timestamp").isNotNull()).limit(1).count() > 0
 
@@ -304,7 +296,8 @@ def apply_time_window(
     bounds = window_bounds(window, now or datetime.now(timezone.utc))
     cutoff = F.lit(bounds.cutoff_utc.isoformat(sep=" ")).cast("timestamp_ntz")
     first_day = F.lit(bounds.first_day)
-    value = column_ref(window.column)
+    # Schema field names are literal: quote so 'a.b' isn't read as a struct field.
+    value = F.col(quote_column_name(window.column))
     if window.kind == "day":
         order_by = value
         df = df.where(value >= first_day)
@@ -319,5 +312,5 @@ def apply_time_window(
     if not sample_size:
         return df
     hashable = hashable_columns(df)
-    tiebreak = [F.xxhash64(*[column_ref(c) for c in hashable]).asc()] if hashable else []
+    tiebreak = [F.xxhash64(*[F.col(quote_column_name(c)) for c in hashable]).asc()] if hashable else []
     return df.orderBy(order_by.desc(), *tiebreak).limit(sample_size)
