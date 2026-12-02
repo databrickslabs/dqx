@@ -486,6 +486,18 @@ class TestSampleRowJson:
 
         assert str(expr) == "Column<'CAST(t AS STRING)'>"
 
+    def test_binary_is_serialised_as_base64(self, runner_module):
+        from pyspark.sql import functions as F
+        from pyspark.sql.types import BinaryType
+
+        # BinaryType.typeName() is "binary"; also accept the name-only stand-in used for
+        # types not present in every PySpark build.
+        expr = runner_module._jsonable(F.col("partner_guid"), BinaryType())
+        named = runner_module._jsonable(F.col("partner_guid"), _spark_type("binary"))
+
+        assert str(expr) == "Column<'base64(partner_guid)'>"
+        assert str(named) == "Column<'base64(partner_guid)'>"
+
     def test_other_types_are_left_to_to_json(self, runner_module):
         from pyspark.sql import functions as F
         from pyspark.sql.types import DateType, DecimalType, TimestampType
@@ -506,6 +518,20 @@ class TestSampleRowJson:
         assert "transform(a" in array_expr and "st_asewkb" in array_expr
         assert "transform_values(m" in map_expr and "st_asewkb" in map_expr
         assert "st_asewkb" in struct_expr and "CASE WHEN" in struct_expr.upper()
+
+    def test_nested_binary_values_are_converted(self, runner_module):
+        from pyspark.sql import functions as F
+        from pyspark.sql.types import ArrayType, BinaryType, MapType, StringType, StructField, StructType
+
+        binary = BinaryType()
+        array_expr = str(runner_module._jsonable(F.col("a"), ArrayType(binary)))
+        map_expr = str(runner_module._jsonable(F.col("m"), MapType(StringType(), binary)))
+        struct_type = StructType([StructField("guid", binary), StructField("id", StringType())])
+        struct_expr = str(runner_module._jsonable(F.col("s"), struct_type))
+
+        assert "transform(a" in array_expr and "base64(" in array_expr
+        assert "transform_values(m" in map_expr and "base64(" in map_expr
+        assert "base64(" in struct_expr and "CASE WHEN" in struct_expr.upper()
 
     def test_row_json_keeps_null_fields(self, runner_module):
         from pyspark.sql.types import LongType, StructField, StructType
@@ -530,6 +556,19 @@ class TestSampleRowJson:
 
         # Dots and backticks stay part of one top-level column name instead of a nested field reference.
         assert expr == "Column<'to_json(struct(`a.b` AS a.b, `x``y` AS x`y), map(ignoreNullFields, false))'>"
+
+    def test_row_json_base64_encodes_binary_columns(self, runner_module):
+        from pyspark.sql.types import BinaryType, StringType, StructField, StructType
+
+        df = MagicMock(name="df")
+        df.schema = StructType([StructField("id", StringType()), StructField("partner_guid", BinaryType())])
+
+        expr = str(runner_module._row_json(df))
+
+        assert expr == (
+            "Column<'to_json(struct(`id` AS id, base64(`partner_guid`) AS partner_guid), "
+            "map(ignoreNullFields, false))'>"
+        )
 
     def test_sample_rows_parses_the_json_built_in_spark(self, runner_module):
         df = MagicMock(name="df")
@@ -618,6 +657,81 @@ class TestQuarantineRowData:
 
         assert self._write_row_level(runner_module, schema) == expected
         assert self._write_sql(runner_module, schema) == expected
+
+    def test_writers_base64_encode_binary_columns(self, runner_module):
+        from pyspark.sql.types import ArrayType, BinaryType, StringType, StructField, StructType
+
+        schema = StructType(
+            [
+                StructField("id", StringType()),
+                StructField("partner_guid", BinaryType()),
+                StructField("_errors", ArrayType(StringType())),
+                StructField("_warnings", ArrayType(StringType())),
+            ]
+        )
+        expected = "Column<'parse_json(to_json(struct(`id` AS id, base64(`partner_guid`) AS partner_guid)))'>"
+
+        assert self._write_row_level(runner_module, schema) == expected
+        assert (
+            self._write_sql(
+                runner_module, StructType([StructField("id", StringType()), StructField("partner_guid", BinaryType())])
+            )
+            == expected
+        )
+
+
+# ---------------------------------------------------------------------------
+# DateTimeEncoder / _json_dumps — Python-side JSON of Spark-collected values
+# ---------------------------------------------------------------------------
+
+
+class TestJsonDumps:
+    """``_json_dumps`` must not raise on types Spark collects that stdlib JSON rejects.
+
+    Quarantine *row_data* is built in Spark, but sample payloads, metrics, and any
+    collected dict still go through this encoder. BINARY arrives as *bytes*; decimals
+    and dates are the other common non-JSON types on the same path.
+    """
+
+    def test_datetime_and_date_use_isoformat(self, runner_module):
+        from datetime import date, datetime
+
+        payload = {"ts": datetime(2026, 11, 20, 9, 0, 0), "d": date(2026, 11, 20)}
+        assert json.loads(runner_module._json_dumps(payload)) == {
+            "ts": "2026-11-20T09:00:00",
+            "d": "2026-11-20",
+        }
+
+    def test_decimal_becomes_float(self, runner_module):
+        from decimal import Decimal
+
+        assert json.loads(runner_module._json_dumps({"amount": Decimal("10.50")})) == {"amount": 10.5}
+
+    def test_bytes_like_become_base64(self, runner_module):
+        payload = {
+            "b": b"\xde\xad\xbe\xef",
+            "ba": bytearray(b"AB"),
+            "mv": memoryview(b"\x00\x01"),
+        }
+        assert json.loads(runner_module._json_dumps(payload)) == {
+            "b": "3q2+7w==",
+            "ba": "QUI=",
+            "mv": "AAE=",
+        }
+
+    def test_sap_guid_bytes_become_base64(self, runner_module):
+        # SAP PARTNER_GUID is a 16-byte BINARY UUID; encode as standard base64
+        # to match Spark *base64()* / *to_json*.
+        guid = bytes.fromhex("00163e0b2f1a1ee4a1b2c3d4e5f60708")
+        dumped = runner_module._json_dumps({"PARTNER_GUID": guid, "NAME": "ACME"})
+        assert json.loads(dumped) == {
+            "PARTNER_GUID": "ABY+Cy8aHuShssPU5fYHCA==",
+            "NAME": "ACME",
+        }
+
+    def test_stdlib_json_still_rejects_bytes_without_the_encoder(self):
+        with pytest.raises(TypeError, match="bytes is not JSON serializable"):
+            json.dumps({"PARTNER_GUID": b"\x00\x01"})
 
 
 # ---------------------------------------------------------------------------
