@@ -328,25 +328,15 @@ function FileSection({
     () => (item.perCheck ? matchChecks(item.before, item.after) : null),
     [item.perCheck, item.before, item.after],
   );
-  const nestedPairs = pairs !== null && pairs.length > 1 ? pairs : null;
-  const rows = useMemo(() => {
-    if (pairs === null) return itemRows(item.before, item.after);
-    return pairs.length === 1 ? checkRows(pairs[0]) : [];
-  }, [pairs, item.before, item.after]);
-  const allRows = useMemo(
-    () => (nestedPairs ? nestedPairs.flatMap((pair) => checkRows(pair)) : rows),
-    [nestedPairs, rows],
-  );
-  const counts = useMemo(
-    () => ({
-      added: allRows.filter((r) => r.right?.tag === "added").length,
-      removed: allRows.filter((r) => r.left?.tag === "removed").length,
-    }),
-    [allRows],
-  );
+  // Every rule nests its checks (a lone check too), so a rule header always
+  // counts checks and each check header counts its own changed lines.
+  const nestedPairs = pairs !== null && pairs.length > 0 ? pairs : null;
+  const rows = useMemo(() => (pairs === null ? itemRows(item.before, item.after) : []), [pairs, item.before, item.after]);
   const rename = item.perCheck ? renamedFrom(item.before, item.after) : null;
   const body = nestedPairs ? (
-    <CheckSections pairs={nestedPairs} layout={layout} changesOnly={changesOnly} />
+    // As for lines, only a modified rule has untouched checks worth folding: an
+    // unchanged rule picked with its pill shows its checks.
+    <CheckSections pairs={nestedPairs} layout={layout} changesOnly={changesOnly && status === "modified"} />
   ) : (
     <ItemDiff rows={rows} status={status} layout={layout} changesOnly={changesOnly} />
   );
@@ -372,15 +362,8 @@ function FileSection({
         </span>
         <span className="truncate text-sm font-medium">{label}</span>
         {rename && <RenameNote from={rename.from} to={rename.to} inline />}
-        <span className="ml-auto shrink-0 text-xs">
-          {nestedPairs ? (
-            <CheckRollup pairs={nestedPairs} />
-          ) : (
-            <span className="font-mono">
-              {counts.added > 0 && <span className="text-green-700 dark:text-green-400">+{counts.added} </span>}
-              {counts.removed > 0 && <span className="text-red-700 dark:text-red-400">−{counts.removed}</span>}
-            </span>
-          )}
+        <span className="ml-auto flex shrink-0 text-xs">
+          {nestedPairs ? <CheckRollup pairs={nestedPairs} /> : <LineCounts rows={rows} />}
         </span>
       </button>
       <Reveal open={open}>{body}</Reveal>
@@ -399,6 +382,18 @@ function RenameNote({ from, to, inline = false }: { from: string; to: string; in
     >
       {t("tableChanges.renamed", { from, to })}
     </div>
+  );
+}
+
+/** Git-style "+N −N" changed-line counts. */
+function LineCounts({ rows }: { rows: DiffRow[] }) {
+  const added = rows.filter((r) => r.right?.tag === "added").length;
+  const removed = rows.filter((r) => r.left?.tag === "removed").length;
+  return (
+    <span className="ml-auto shrink-0 font-mono">
+      {added > 0 && <span className="text-green-700 dark:text-green-400">+{added} </span>}
+      {removed > 0 && <span className="text-red-700 dark:text-red-400">−{removed}</span>}
+    </span>
   );
 }
 
@@ -455,6 +450,7 @@ function CheckSections({
             pair={entry.value}
             layout={layout}
             changesOnly={changesOnly}
+            alone={pairs.length === 1}
           />
         ),
       )}
@@ -472,10 +468,21 @@ function CheckGap({ count }: { count: number }) {
   );
 }
 
-function CheckSection({ pair, layout, changesOnly }: { pair: CheckPair; layout: Layout; changesOnly: boolean }) {
+function CheckSection({
+  pair,
+  layout,
+  changesOnly,
+  alone = false,
+}: {
+  pair: CheckPair;
+  layout: Layout;
+  changesOnly: boolean;
+  /** The rule's only check: always starts open. */
+  alone?: boolean;
+}) {
   const { t } = useTranslation();
   // Shown at all only when it changed, or when every check is shown.
-  const [open, setOpen] = useState(!changesOnly || pair.status !== "unchanged");
+  const [open, setOpen] = useState(alone || !changesOnly || pair.status !== "unchanged");
   const status = pair.status;
   const style = STATUS_STYLE[status];
   const rows = useMemo(() => checkRows(pair), [pair]);
@@ -493,6 +500,7 @@ function CheckSection({ pair, layout, changesOnly }: { pair: CheckPair; layout: 
           {t(`tableChanges.status.${status}`)}
         </span>
         <span className="truncate font-medium">{label}</span>
+        <LineCounts rows={rows} />
       </button>
       <Reveal open={open}>
         <ItemDiff rows={rows} status={status} layout={layout} changesOnly={changesOnly} />
