@@ -9,7 +9,8 @@ makes services testable via ``create_autospec(SqlExecutor)``.
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from typing import Any, Protocol, runtime_checkable
 
 from databricks.sdk import WorkspaceClient
@@ -18,6 +19,10 @@ from databricks.sdk.service.sql import Disposition, Format, StatementState, Stat
 from databricks_labs_dqx_app.backend.sql_utils import escape_json_for_sql_string_literal, escape_sql_string
 
 logger = logging.getLogger(__name__)
+
+# INLINE results are chunked; walking more than this many extra chunks is a
+# cycle or a runaway statement, not a legitimate download.
+_MAX_RESULT_CHUNKS = 10_000
 
 
 class SqlStatementError(RuntimeError):
@@ -136,6 +141,16 @@ class OltpExecutorProtocol(Protocol):
         Delta wraps in ``CAST(... AS STRING)``; Postgres returns the
         column verbatim because :func:`backend.pg_executor._to_text`
         ISO-formats it during row coercion.
+        """
+        ...
+
+    def transaction(self) -> AbstractContextManager[None]:
+        """Group ordinary executor calls into one unit of work.
+
+        Postgres commits or rolls back at the outermost boundary. Delta's
+        Statement Execution API has no multi-statement transaction, so its
+        implementation is a compatibility no-op; callers must not claim
+        atomicity on that fallback backend.
         """
         ...
 
@@ -669,6 +684,11 @@ class SqlExecutor:
         """
         return f"CAST({col} AS STRING)"
 
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Provide the shared unit-of-work surface; Delta statements still commit individually."""
+        yield
+
     def execute(self, sql: str, *, timeout_seconds: int = 120) -> None:
         """Execute a SQL statement that does not return rows.
 
@@ -734,6 +754,43 @@ class SqlExecutor:
             raise SqlStatementError(f"SQL execution failed: {msg}\nSQL: {sql}", getattr(status, "sql_state", None))
         raise RuntimeError(f"SQL statement ended in unexpected state {state}\nSQL: {sql}")
 
+    def _collect_statement_rows(self, resp: Any) -> list[list[str]]:
+        """Read every INLINE result chunk, not only the first.
+
+        ``execute_statement`` / ``get_statement`` return the first chunk
+        only (INLINE is capped around 25 MiB). Wide JSON from uniqueness
+        quarantine commonly fills that first chunk well before SQL LIMIT,
+        so callers that only read ``result.data_array`` silently drop the
+        rest of the set. Follow ``next_chunk_index`` the same way the
+        complete-result path does.
+        """
+        chunk = resp.result
+        statement_id = resp.statement_id
+        rows: list[list[str]] = []
+        seen: set[int] = set()
+        if getattr(getattr(resp, "manifest", None), "truncated", False):
+            logger.warning(
+                "SQL result marked truncated by the warehouse INLINE cap (statement_id=%s)",
+                statement_id,
+            )
+        while chunk is not None:
+            if chunk.data_array:
+                rows.extend(chunk.data_array)
+            next_index = chunk.next_chunk_index
+            if next_index is None or not statement_id:
+                break
+            if next_index in seen or len(seen) >= _MAX_RESULT_CHUNKS:
+                logger.warning(
+                    "Stopping SQL result chunk walk at index %s (statement_id=%s, chunks=%s)",
+                    next_index,
+                    statement_id,
+                    len(seen),
+                )
+                break
+            seen.add(next_index)
+            chunk = self._ws.statement_execution.get_statement_result_chunk_n(statement_id, next_index)
+        return rows
+
     def query(self, sql: str, *, timeout_seconds: int = 120) -> list[list[str]]:
         """Execute a SQL query and return rows as lists of strings.
 
@@ -767,9 +824,7 @@ class SqlExecutor:
         if state != StatementState.SUCCEEDED:
             raise RuntimeError(f"SQL query ended in unexpected state {state}\nSQL: {sql}")
 
-        if resp.result and resp.result.data_array:
-            return resp.result.data_array
-        return []
+        return self._collect_statement_rows(resp)
 
     def query_dicts(
         self, sql: str, *, timeout_seconds: int = 120, require_complete: bool = False
@@ -782,8 +837,9 @@ class SqlExecutor:
             sql: SQL query to execute.
             timeout_seconds: Maximum time to wait for statement completion.
             require_complete: Validate the result schema and read every data
-                chunk, rejecting incomplete or ambiguous results. Defaults to
-                the existing permissive first-chunk behavior.
+                chunk, rejecting incomplete or ambiguous results. When false
+                (the default), every INLINE chunk is still collected; a
+                warehouse-truncated result is logged rather than rejected.
 
         Raises:
             RuntimeError: The query fails or complete results cannot be verified.
@@ -909,14 +965,15 @@ class SqlExecutor:
                 chunk = self._ws.statement_execution.get_statement_result_chunk_n(resp.statement_id, index)
                 chunk_index = index
 
-        if not resp.result or not resp.result.data_array:
+        collected = self._collect_statement_rows(resp)
+        if not collected:
             return []
 
         columns = [
             col.name or ""
             for col in ((resp.manifest.schema.columns if resp.manifest and resp.manifest.schema else None) or [])
         ]
-        return [dict(zip(columns, row)) for row in resp.result.data_array]
+        return [dict(zip(columns, row)) for row in collected]
 
     # ------------------------------------------------------------------
     # CRUD-builder shortcuts (Protocol contract)

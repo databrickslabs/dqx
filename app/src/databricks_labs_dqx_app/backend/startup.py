@@ -268,7 +268,6 @@ class _Binder:
                 sql=sp_sql,
                 settings=self.settings,
                 app_name=conf.app_slug_name,
-                dashboard_id=conf.default_dashboard_id,
             ),
             delta_migrations=MigrationRunner(sp_sql),
             publish_wheels=publish_wheels,
@@ -384,6 +383,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
         )
         lifecycle.binder = binder
         configuration_store = SetupConfigurationStore(app_settings)
+        app_sp_id = compute.sp_application_id()
         orchestrator = SetupOrchestrator(
             runtime=setup_runtime,
             bootstrap=bootstrap,
@@ -393,7 +393,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
             binder=binder,
             jobs=TaskRunnerJobManager(sp_ws),
             app_settings=app_settings,
-            app_sp_id=compute.sp_application_id(),
+            app_sp_id=app_sp_id,
             overrides=SetupOverrides(app_settings),
         )
         app.state.setup_orchestrator = orchestrator
@@ -586,6 +586,11 @@ async def _run_post_migration_startup(
     except Exception:
         logger.warning("Could not seed reserved label definitions")
 
+    try:
+        await asyncio.to_thread(RegistryService(sql=oltp).refresh_fingerprints)
+    except Exception:
+        logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
+
     mark_tmp_schema_ready()
 
 
@@ -622,7 +627,7 @@ async def _ensure_metadata_dims(
         await refresh_metadata_dims(
             MetadataDimService(
                 sp_sql=delta_sql,
-                registry=RegistryService(sql=oltp),
+                registry=RegistryService(sql=oltp, app_settings=AppSettingsService(sql=oltp)),
                 monitored_tables=MonitoredTableService(sql=oltp, profiling_sql=delta_sql),
                 genie_schema=resources.genie_schema,
                 audience_groups=resources.audience.uc_principals,
@@ -698,7 +703,7 @@ async def _build_scheduler_data_product_service(
         perms=permissions,
         sp_ws=workspace,
     )
-    registry = await get_registry_service(sql=oltp, perms=permissions, sp_ws=workspace)
+    registry = await get_registry_service(sql=oltp, perms=permissions, sp_ws=workspace, app_settings=app_settings)
     rules_catalog = await get_rules_catalog_service(sql=oltp)
     materializer = await get_materializer(
         sql=oltp,
@@ -760,8 +765,8 @@ async def _start_scheduler(
             binding_runs = None
 
         monitored_tables = MonitoredTableService(sql=oltp, profiling_sql=delta_sql)
-        registry = RegistryService(sql=oltp)
         settings = AppSettingsService(sql=oltp)
+        registry = RegistryService(sql=oltp, app_settings=settings)
         tag_reconcile = TagReconcileService(
             registry=registry,
             monitored_tables=monitored_tables,
@@ -807,7 +812,7 @@ def _maybe_start_ai_bootstrap(
             return
         bootstrap = AiBootstrap(
             embeddings=RuleEmbeddingsService(sql=oltp, sp_ws=workspace, app_settings=app_settings),
-            registry=RegistryService(sql=oltp),
+            registry=RegistryService(sql=oltp, app_settings=app_settings),
         )
         app.state.ai_bootstrap_startup_task = asyncio.create_task(bootstrap.ensure_ai_ready())
     except Exception:

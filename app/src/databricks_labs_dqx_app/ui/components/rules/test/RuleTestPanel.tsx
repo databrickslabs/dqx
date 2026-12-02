@@ -49,14 +49,25 @@ import { AI_GRADIENT_URL } from "@/lib/ai-style";
 import { useAiAvailability, aiUnavailableReason } from "@/hooks/use-ai-availability";
 import { sqlEditorShape } from "@/lib/lowcodeCompile";
 import {
+  bindsEveryParameter,
+  PARAM_PLACEHOLDER_CLASS,
+  substituteParamPlaceholders,
+  substituteSqlParameters,
+  validateGroupParameterValues,
+} from "@/lib/apply-time-params";
+import { parseParamValue, paramValueToRaw } from "@/lib/registry-rule-conversion";
+import { ParameterValueInput } from "@/components/rules/ParameterValueInput";
+import {
   useRunRuleTest,
   useGenerateRuleTestData,
+  type RuleParameter,
   type RuleSlot,
   type RuleTestRunOut,
 } from "@/lib/api";
 import { findReferenceTables, inferRefTableColumns } from "@/lib/refTableColumns";
 import { ManualGrid, type ManualColumn } from "./ManualGrid";
 import { ResultGrid, type ResultColumn } from "./ResultGrid";
+import { DatasetVerdict } from "./DatasetVerdict";
 import { TableTestSource, type TableSourcePayload } from "./TableTestSource";
 import type { CellFamily } from "./TypedCell";
 import { useWarehousePrewarm } from "./useWarehousePrewarm";
@@ -132,6 +143,43 @@ function buildInitialManual(slots: RuleSlot[], predicate: string, refTables: str
 
 const CACHE_KEY = "registry-rule-test";
 
+function TestParameterFields({
+  parameters,
+  values,
+  onChange,
+}: {
+  parameters: RuleParameter[];
+  values: Record<string, string>;
+  onChange: (name: string, raw: string) => void;
+}) {
+  const { t } = useTranslation();
+  if (parameters.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      <h4 className="text-sm font-medium leading-none">{t("ruleTest.mapParameters")}</h4>
+      <div className="space-y-2">
+        {parameters.map((param) => (
+          <div key={param.name} className="grid grid-cols-[160px_24px_1fr] items-center gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className={`${PARAM_PLACEHOLDER_CLASS} text-xs truncate`}>{`{{${param.name}}}`}</span>
+              <span className="inline-block shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                {param.type}
+              </span>
+            </div>
+            <span className="text-muted-foreground text-xs justify-self-center self-center">&rarr;</span>
+            <ParameterValueInput
+              type={param.type}
+              value={values[param.name] ?? paramValueToRaw(param.value)}
+              onChange={(raw) => onChange(param.name, raw)}
+              aria-label={param.name}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function RuleTestPanel({
   predicate,
   polarity,
@@ -139,8 +187,12 @@ export function RuleTestPanel({
   canTest,
   ruleMode = "sql",
   lowcodeAdvanced = false,
+  checkFunction,
+  datasetLevel = false,
   nativeFunction,
   nativeArguments,
+  parameters = [],
+  compact = false,
 }: {
   /** Effective SQL predicate: raw in SQL mode, compiled AST in Low-Code mode. Unused for dqx_native. */
   predicate: string;
@@ -154,18 +206,30 @@ export function RuleTestPanel({
    *  forwarded so the route can reject a mis-testable rule (belt-and-braces —
    *  the parent already hides the surface for these). */
   lowcodeAdvanced?: boolean;
+  /** The check the saved body materializes to (`sql_query` or `sql_expression`).
+   *  Forwarded so the backend tests the rule with the same shape the job runs;
+   *  when omitted the shape is inferred from the predicate text. */
+  checkFunction?: "sql_query" | "sql_expression";
+  /** True when the rule runs at dataset level: its query returns one row whose
+   *  verdict covers the whole table, shown as a single pass/fail summary. */
+  datasetLevel?: boolean;
   /** DQX Native check function name (required when ruleMode is dqx_native). */
   nativeFunction?: string;
   /** Frozen native body.arguments with {{slot}} placeholders. */
   nativeArguments?: Record<string, unknown>;
+  /** Apply-time parameters to bind for this test (defaults pre-filled). */
+  parameters?: RuleParameter[];
+  /** The panel sits in a dialog: keep the results grid short so the dialog fits the viewport. */
+  compact?: boolean;
 }) {
   const { t } = useTranslation();
   const ai = useAiAvailability();
   const { ready: warehouseReady } = useWarehousePrewarm();
 
   // Whole-SELECT rules (`sql_query`) run as a query against the data instead of
-  // as a per-row predicate, which changes what the result grid holds.
-  const isCrossTable = sqlEditorShape(predicate) === "query";
+  // as a per-row predicate, which changes what the result grid holds. The saved
+  // check decides when known, matching the backend; the text is the fallback.
+  const isCrossTable = checkFunction ? checkFunction === "sql_query" : sqlEditorShape(predicate) === "query";
   // Each table the rule's query joins gets its own manual grid, so a cross-table
   // rule can be exercised on fabricated rows without creating any table. Read off
   // the query text, since that is where a joined table is named — and only for a
@@ -193,7 +257,11 @@ export function RuleTestPanel({
     s: slots.map((s) => [s.name, s.family]),
     fn: nativeFunction,
     args: nativeArguments,
+    params: parameters.map((p) => [p.name, p.type, paramValueToRaw(p.value)]),
   });
+  const [paramValues, setParamValues] = useState<Record<string, string>>(() =>
+    Object.fromEntries(parameters.map((p) => [p.name, paramValueToRaw(p.value)])),
+  );
   const [manual, setManualState] = useState<ManualState>(
     () => getManual(CACHE_KEY, logicHash) ?? buildInitialManual(slots, predicate, refTables),
   );
@@ -218,6 +286,7 @@ export function RuleTestPanel({
     const fresh = buildInitialManual(slots, predicate, refTables);
     setManualState(fresh);
     setManual(CACHE_KEY, logicHash, fresh);
+    setParamValues(Object.fromEntries(parameters.map((p) => [p.name, paramValueToRaw(p.value)])));
     setResult(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [logicHash]);
@@ -282,6 +351,38 @@ export function RuleTestPanel({
   const unfilledRefs = refTables.filter((tbl) => !(manual.refs[tbl]?.columns.length ?? 0));
   const adhocReady = manual.rows.length > 0 && unfilledRefs.length === 0;
   const canRun = mode === "adhoc" ? adhocReady : !!tablePayload;
+  const boundParameters = useMemo(
+    () =>
+      parameters.map((param) => ({
+        ...param,
+        value: parseParamValue(param.type, paramValues[param.name] ?? paramValueToRaw(param.value)),
+      })),
+    [parameters, paramValues],
+  );
+  let testPredicate = "";
+  let substitutionError: string | null = null;
+  if (ruleMode !== "dqx_native") {
+    try {
+      testPredicate = substituteSqlParameters(predicate, boundParameters);
+    } catch (err) {
+      testPredicate = predicate;
+      substitutionError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  const parameterError =
+    validateGroupParameterValues(parameters, paramValues, bindsEveryParameter(ruleMode)).error ??
+    substitutionError;
+  const testNativeArguments =
+    ruleMode === "dqx_native"
+      ? (substituteParamPlaceholders(
+          nativeArguments ?? {},
+          Object.fromEntries(
+            boundParameters
+              .filter((param) => param.value !== null && param.value !== undefined)
+              .map((param) => [param.name, param.value]),
+          ),
+        ) as Record<string, unknown>)
+      : undefined;
 
   const onGenerate = () => {
     setGenerating(true);
@@ -293,13 +394,13 @@ export function RuleTestPanel({
       ruleMode === "dqx_native"
         ? {
             function: nativeFunction,
-            native_arguments: nativeArguments,
+            native_arguments: testNativeArguments,
             polarity,
             row_count: 8,
             columns,
             ref_tables: refTables,
           }
-        : { predicate, polarity, row_count: 8, columns, ref_tables: refTables };
+        : { predicate: testPredicate, polarity, row_count: 8, columns, ref_tables: refTables };
     generateMutation.mutate(
       {
         data: generateBody,
@@ -337,11 +438,12 @@ export function RuleTestPanel({
   const onRun = () => {
     const common = {
       mode: ruleMode,
-      predicate: ruleMode === "dqx_native" ? "" : predicate,
+      predicate: testPredicate,
       function: ruleMode === "dqx_native" ? nativeFunction : undefined,
-      native_arguments: ruleMode === "dqx_native" ? nativeArguments : undefined,
+      native_arguments: testNativeArguments,
       polarity,
       lowcode_advanced: lowcodeAdvanced,
+      check_function: ruleMode === "dqx_native" ? undefined : checkFunction,
     };
     if (mode === "adhoc") {
       runMutation.mutate(
@@ -407,7 +509,10 @@ export function RuleTestPanel({
     () => new Set(mode === "table" ? (tablePayload?.mappedColumns ?? []) : manual.columns),
     [mode, tablePayload, manual.columns],
   );
-  const tableColumns: ResultColumn[] = (result?.columns ?? []).map((name) => ({ name, mapped: mappedSet.has(name) }));
+  const tableColumns = useMemo<ResultColumn[]>(
+    () => (result?.columns ?? []).map((name) => ({ name, mapped: mappedSet.has(name) })),
+    [result, mappedSet],
+  );
   const tableRows = useMemo(
     () => (result?.rows ?? []).map((r) => tableColumns.map((c) => (r.cells[c.name] == null ? null : String(r.cells[c.name])))),
     [result, tableColumns],
@@ -420,124 +525,154 @@ export function RuleTestPanel({
   }
 
   return (
-    <div className="space-y-4 max-w-4xl">
-      <div className="flex items-center justify-between">
-        <div className="inline-flex border rounded overflow-hidden text-xs">
-          <button
-            type="button"
-            onClick={() => switchMode("adhoc")}
-            className={cn("h-8 px-3", mode === "adhoc" ? "bg-primary text-primary-foreground" : "bg-background hover:bg-accent")}
-          >
-            {t("ruleTest.manualTest")}
-          </button>
-          <button
-            type="button"
-            onClick={() => switchMode("table")}
-            className={cn("h-8 px-3 border-l", mode === "table" ? "bg-primary text-primary-foreground" : "bg-background hover:bg-accent")}
-          >
-            {t("ruleTest.tableTest")}
-          </button>
+    <div className="space-y-4">
+      {/* The inputs keep a readable width; the results grid below spans the page. */}
+      <div className="space-y-4 max-w-4xl">
+        <div className="flex items-center justify-between">
+          <div className="inline-flex border rounded overflow-hidden text-xs">
+            <button
+              type="button"
+              onClick={() => switchMode("adhoc")}
+              className={cn("h-8 px-3", mode === "adhoc" ? "bg-primary text-primary-foreground" : "bg-background hover:bg-accent")}
+            >
+              {t("ruleTest.manualTest")}
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode("table")}
+              className={cn("h-8 px-3 border-l", mode === "table" ? "bg-primary text-primary-foreground" : "bg-background hover:bg-accent")}
+            >
+              {t("ruleTest.tableTest")}
+            </button>
+          </div>
         </div>
-      </div>
 
-      {mode === "adhoc" ? (
-        <div className="space-y-4">
-          {/* Label the grids only when there is more than one, so a plain
-              single-table rule keeps its uncluttered look. */}
-          {refTables.length > 0 && (
-            <p className="text-xs font-medium text-muted-foreground">{t("ruleTest.inputGridLabel")}</p>
-          )}
-          <ManualGrid
-            columns={manualColumns}
-            rows={manual.rows}
-            verdicts={manualVerdicts}
-            onCellChange={setCell}
-            onAddRow={addRow}
-            onDeleteRow={removeRow}
-          />
-          {refTables.map((tbl) => {
-            const grid = manual.refs[tbl] ?? { columns: [], rows: [], families: {} };
-            return (
-              <div key={tbl} className="space-y-1.5">
-                <p className="text-xs font-medium text-muted-foreground">
-                  {t("ruleTest.refGridLabel")} <code className="font-mono">{tbl}</code>
-                </p>
-                {grid.columns.length === 0 && (
-                  <p className="text-xs text-muted-foreground">{t("ruleTest.refGridEmpty")}</p>
-                )}
-                <ManualGrid
-                  columns={grid.columns.map((c) => ({ name: c, family: (grid.families[c] ?? "any") as CellFamily }))}
-                  rows={grid.rows}
-                  {...refHandlers(tbl)}
-                />
-              </div>
-            );
-          })}
-          {isCrossTable && <p className="text-xs text-muted-foreground">{t("ruleTest.manualQueryResultNote")}</p>}
-        </div>
-      ) : (
-        <div className="space-y-3">
-          <TableTestSource slots={slots} onReady={setTablePayload} />
-          {/* A cross-table rule runs as a query, so the grid shows the rows the
-              QUERY returns rather than every sampled row — say so up front, or a
-              rule that filters to violations looks like it lost rows. */}
-          {isCrossTable && <p className="text-xs text-muted-foreground">{t("ruleTest.crossTableResultNote")}</p>}
-        </div>
-      )}
-
-      {/* "Generate test data" sits BETWEEN the manual-entry grid and the Run
-          test button (not off to the side) — the natural step: fill the grid
-          with AI-generated rows, then run. Each control is wrapped in its own
-          block-level flex row so the (inline-flex) buttons stack vertically
-          and left-align instead of floating up beside the grid. */}
-      {mode === "adhoc" && (
-        <div className="flex">
-          <DisabledTooltip disabled={!ai.available} label={ai.reason ?? t("ruleTest.aiDisabled")}>
-            <Button variant="outline" onClick={onGenerate} disabled={!ai.available || generating}>
-              {generating ? (
-                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-              ) : (
-                <Sparkles className="mr-1.5 h-4 w-4" stroke={AI_GRADIENT_URL} />
-              )}
-              {t("ruleTest.generateData")}
-            </Button>
-          </DisabledTooltip>
-        </div>
-      )}
-
-      <div className="flex items-center justify-between">
-        <WarehouseWaitTooltip show={!warehouseReady} label={t("ruleTest.waitingForWarehouse")}>
-          <DisabledTooltip
-            disabled={mode === "adhoc" && unfilledRefs.length > 0}
-            label={t("ruleTest.refGridsIncomplete", { names: unfilledRefs.join(", ") })}
-          >
-            <Button onClick={onRun} disabled={!canRun || isPending || !warehouseReady}>
-              {isPending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
-              {isPending ? t("ruleTest.running") : t("ruleTest.runTest")}
-            </Button>
-          </DisabledTooltip>
-        </WarehouseWaitTooltip>
-        {mode === "table" && (
-          <SampleSelector
-            kind={sampleKind}
-            value={sampleValue}
-            onKind={(k) => {
-              setSampleKind(k);
-              if (k === "percent") setSampleValue(10);
-              else if (k === "records") setSampleValue(1000);
-            }}
-            onValue={setSampleValue}
-          />
+        {mode === "adhoc" ? (
+          <div className="space-y-4">
+            {parameters.length > 0 && (
+              <h4 className="text-sm font-medium leading-none">{t("ruleTest.dataLabel")}</h4>
+            )}
+            {/* Label the grids only when there is more than one, so a plain
+                single-table rule keeps its uncluttered look. */}
+            {refTables.length > 0 && (
+              <p className="text-xs font-medium text-muted-foreground">{t("ruleTest.inputGridLabel")}</p>
+            )}
+            <ManualGrid
+              columns={manualColumns}
+              rows={manual.rows}
+              verdicts={manualVerdicts}
+              onCellChange={setCell}
+              onAddRow={addRow}
+              onDeleteRow={removeRow}
+            />
+            {refTables.map((tbl) => {
+              const grid = manual.refs[tbl] ?? { columns: [], rows: [], families: {} };
+              return (
+                <div key={tbl} className="space-y-1.5">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {t("ruleTest.refGridLabel")} <code className="font-mono">{tbl}</code>
+                  </p>
+                  {grid.columns.length === 0 && (
+                    <p className="text-xs text-muted-foreground">{t("ruleTest.refGridEmpty")}</p>
+                  )}
+                  <ManualGrid
+                    columns={grid.columns.map((c) => ({ name: c, family: (grid.families[c] ?? "any") as CellFamily }))}
+                    rows={grid.rows}
+                    {...refHandlers(tbl)}
+                  />
+                </div>
+              );
+            })}
+            {isCrossTable && <p className="text-xs text-muted-foreground">{t("ruleTest.manualQueryResultNote")}</p>}
+            <TestParameterFields
+              parameters={parameters}
+              values={paramValues}
+              onChange={(name, raw) => setParamValues((prev) => ({ ...prev, [name]: raw }))}
+            />
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {parameters.length > 0 && (
+              <h4 className="text-sm font-medium leading-none">{t("ruleTest.dataLabel")}</h4>
+            )}
+            <TableTestSource slots={slots} onReady={setTablePayload} />
+            <TestParameterFields
+              parameters={parameters}
+              values={paramValues}
+              onChange={(name, raw) => setParamValues((prev) => ({ ...prev, [name]: raw }))}
+            />
+            {/* A cross-table rule runs as a query, so the grid shows the rows the
+                QUERY returns rather than every sampled row — say so up front, or a
+                rule that filters to violations looks like it lost rows. */}
+            {isCrossTable && <p className="text-xs text-muted-foreground">{t("ruleTest.crossTableResultNote")}</p>}
+          </div>
         )}
+
+        {/* "Generate test data" sits BETWEEN the manual-entry grid and the Run
+            test button (not off to the side) — the natural step: fill the grid
+            with AI-generated rows, then run. Each control is wrapped in its own
+            block-level flex row so the (inline-flex) buttons stack vertically
+            and left-align instead of floating up beside the grid. */}
+        {mode === "adhoc" && (
+          <div className="flex">
+            <DisabledTooltip disabled={!ai.available} label={ai.reason ?? t("ruleTest.aiDisabled")}>
+              <Button variant="outline" onClick={onGenerate} disabled={!ai.available || generating}>
+                {generating ? (
+                  <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="mr-1.5 h-4 w-4" stroke={AI_GRADIENT_URL} />
+                )}
+                {t("ruleTest.generateData")}
+              </Button>
+            </DisabledTooltip>
+          </div>
+        )}
+
+        <div className="flex items-center justify-between">
+          <WarehouseWaitTooltip show={!warehouseReady} label={t("ruleTest.waitingForWarehouse")}>
+            <DisabledTooltip
+              disabled={(mode === "adhoc" && unfilledRefs.length > 0) || Boolean(parameterError)}
+              label={
+                parameterError
+                  ? t("ruleTest.unboundParameters")
+                  : t("ruleTest.refGridsIncomplete", { names: unfilledRefs.join(", ") })
+              }
+            >
+              <Button onClick={onRun} disabled={!canRun || isPending || !warehouseReady || Boolean(parameterError)}>
+                {isPending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
+                {isPending ? t("ruleTest.running") : t("ruleTest.runTest")}
+              </Button>
+            </DisabledTooltip>
+          </WarehouseWaitTooltip>
+          {mode === "table" && (
+            <SampleSelector
+              kind={sampleKind}
+              value={sampleValue}
+              onKind={(k) => {
+                setSampleKind(k);
+                if (k === "percent") setSampleValue(10);
+                else if (k === "records") setSampleValue(1000);
+              }}
+              onValue={setSampleValue}
+            />
+          )}
+        </div>
       </div>
 
       {resultIsGrid &&
         (mode === "adhoc" || tablePayload) &&
         result &&
-        (result.rows.length === 0 ? (
+        (isCrossTable && datasetLevel ? (
+          <DatasetVerdict columns={result.columns} rows={result.rows} />
+        ) : result.rows.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t("ruleTest.noRows")}</p>
         ) : (
-          <ResultGrid columns={tableColumns} rows={tableRows} verdicts={result.rows.map((r) => r.passed)} />
+          <ResultGrid
+            columns={tableColumns}
+            rows={tableRows}
+            verdicts={result.rows.map((r) => r.passed)}
+            maxHeightClassName={compact ? "max-h-[40vh]" : undefined}
+          />
         ))}
 
       {result?.truncated && (

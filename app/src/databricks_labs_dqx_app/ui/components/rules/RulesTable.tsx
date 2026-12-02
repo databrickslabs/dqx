@@ -13,7 +13,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Badge } from "@/components/ui/badge";
 import { AlertTriangle, ChevronDown, ChevronRight, ChevronUp, ListTree, Lock, Sparkles } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useColumnLayout, type ColumnLayoutDef } from "@/components/data-table/column-layout";
+import type { ColumnLayoutDef } from "@/components/data-table/column-layout";
+import type { SavedViewsColumnLayout, SavedViewsMenuConfig } from "@/components/data-table/useSavedViews";
 import { EditColumnsDropdown, type SortableToggleListConfig } from "@/components/data-table/EditColumnsDropdown";
 import { FilterToolbar } from "@/components/data-table/FilterToolbar";
 import { GroupHeaderRow, countByGroup, toggleGroupKey } from "@/components/data-table/GroupHeaderRow";
@@ -29,6 +30,7 @@ import {
   STICKY_ACTIONS_HEAD_CLASS,
   STICKY_ACTIONS_CELL_CLASS,
   ACTIONS_COL_WIDTH,
+  ACTIONS_ROW_MIN_HEIGHT_CLASS,
 } from "@/components/data-table/sticky-actions";
 import { AI_GRADIENT_URL } from "@/lib/ai-style";
 import { AuthorKindIcon } from "./AuthorKindIcon";
@@ -68,7 +70,8 @@ export type RulesTableSortKey =
   | "modified"
   | "mode";
 
-type ColumnKey = RulesTableSortKey | "appliedTables" | "level" | "actions";
+export type RulesTableColumnKey = RulesTableSortKey | "appliedTables" | "level" | "actions";
+type ColumnKey = RulesTableColumnKey;
 
 interface ColumnDef {
   labelKey: string;
@@ -387,8 +390,7 @@ const COLUMNS: Record<ColumnKey, ColumnDef> = {
   },
   modified: {
     labelKey: "rulesRegistry.colModified",
-    // Always visible — owners need the modified timestamp at a glance.
-    toggleable: false,
+    toggleable: true,
     defaultVisible: true,
     defaultWidth: 140,
     sortable: true,
@@ -442,9 +444,8 @@ const COLUMNS: Record<ColumnKey, ColumnDef> = {
   },
   actions: {
     labelKey: "rulesRegistry.colActions",
-    // Pinned: always visible, since it's the only surface for the rule
-    // lifecycle actions (submit/approve/reject/deprecate/delete).
-    toggleable: false,
+    // Hideable, but always rendered last (see orderedKeys in RulesTable).
+    toggleable: true,
     defaultVisible: true,
     // Shared with the other overview tables so the Actions column width is
     // consistent app-wide (item B2-43).
@@ -544,10 +545,12 @@ export function getRulesTableSortConfig(key: RulesTableSortKey): SortColumnConfi
   return { dir: def.defaultSortDir ?? "asc", nullsFirst: def.nullsFirst ?? false };
 }
 
-// Column visibility/order/width bookkeeping (persisted to localStorage,
-// reconciled against the current ColumnKey set) lives in the shared
-// `useColumnLayout` hook — see components/data-table/column-layout.ts.
-const LS_KEY_LAYOUT = "dqx.rulesRegistry.layout";
+/** Column defaults of the Rules Registry, for its saved-view definitions. Column
+ *  visibility/order is owned by the caller's saved view (see `useSavedViews`). */
+export const RULES_TABLE_COLUMN_LAYOUT: {
+  defaultOrder: readonly ColumnKey[];
+  columns: Record<ColumnKey, ColumnLayoutDef>;
+} = { defaultOrder: DEFAULT_ORDER, columns: COLUMNS };
 
 export interface RulesTableSelection {
   selectedIds: Set<string>;
@@ -589,13 +592,17 @@ export interface RulesTableProps<F extends string = string> {
   emptyMessage?: ReactNode;
   /** When set, renders a leading checkbox column for bulk lifecycle actions. */
   selection?: RulesTableSelection;
-  /** Filters view of the Edit Columns menu (see `useFilterLayout`). */
+  /** Column order/visibility/widths — the saved view's column layout (see `useSavedViews`). */
+  columnLayout: SavedViewsColumnLayout<RulesTableColumnKey>;
+  /** Filters view of the Edit View menu. */
   filterLayout?: SortableToggleListConfig<F>;
+  /** Saved Views page of the Edit View menu. */
+  savedViews?: SavedViewsMenuConfig;
 }
 
 /**
  * The Rules Registry list table: selectable + drag-reorderable columns
- * (persisted to localStorage), stable widths across sort clicks, and
+ * (the caller's saved view), stable widths across sort clicks, and
  * optional per-column resize. Ported from dqlake's RulesTable and adapted
  * to DQX's registry-rule fields (dimension/severity/tags live in
  * `user_metadata` rather than as top-level columns).
@@ -614,7 +621,9 @@ export function RulesTable<F extends string = string>({
   toolbarExtra,
   emptyMessage,
   selection,
+  columnLayout,
   filterLayout,
+  savedViews,
 }: RulesTableProps<F>) {
   const { t } = useTranslation();
   const [expandedRuleIds, setExpandedRuleIds] = useState<Set<string>>(new Set());
@@ -640,19 +649,7 @@ export function RulesTable<F extends string = string>({
   const someSelected = showSelection && selection!.selectedIds.size > 0 && !allSelected;
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
 
-  const {
-    colOrder,
-    colWidths,
-    visibleKeys,
-    toggleColumn,
-    handleDragEnd,
-    sensors,
-    onResizeStart,
-  } = useColumnLayout<ColumnKey>({
-    storageKey: LS_KEY_LAYOUT,
-    defaultOrder: DEFAULT_ORDER,
-    columns: COLUMNS as Record<ColumnKey, ColumnLayoutDef>,
-  });
+  const { colOrder, colWidths, visibleKeys, toggleColumn, handleDragEnd, sensors, onResizeStart } = columnLayout;
 
   function handleHeaderClick(key: ColumnKey) {
     if (key === "actions" || key === "appliedTables" || key === "level" || !COLUMNS[key].sortable) return;
@@ -663,11 +660,10 @@ export function RulesTable<F extends string = string>({
     (showSelection ? 40 : 0) +
     visibleKeys.reduce((acc, k) => acc + (colWidths[k] ?? COLUMNS[k].defaultWidth), 0);
 
-  // Actions is pinned last: excluded from the Edit Columns list/reorder
-  // entirely (it's the only surface for rule lifecycle actions and must
-  // never be hidden or moved), and rendered as the final, sticky-right
-  // column regardless of where it happens to sit in the persisted column
-  // order — so a stale/corrupted layout payload can't move it.
+  // Actions is pinned last: kept out of the sortable Edit Columns list and shown
+  // there as a fixed (still toggleable) trailing entry instead, and rendered as
+  // the final, sticky-right column regardless of where it sits in the persisted
+  // column order — so a stale/corrupted layout payload can't move it.
   const editableOrder = colOrder.filter((k) => k !== "actions");
   const orderedKeys: ColumnKey[] = visibleKeys.includes("actions")
     ? [...visibleKeys.filter((k) => k !== "actions"), "actions"]
@@ -688,12 +684,18 @@ export function RulesTable<F extends string = string>({
           <EditColumnsDropdown
             order={editableOrder}
             labelOf={(key) => t(COLUMNS[key].labelKey)}
+            pinnedLast={{
+              label: t(COLUMNS.actions.labelKey),
+              checked: visibleKeys.includes("actions"),
+              onToggle: () => toggleColumn("actions"),
+            }}
             toggleableOf={(key) => COLUMNS[key].toggleable}
             isChecked={(key) => visibleKeys.includes(key)}
             onToggle={toggleColumn}
             onDragEnd={handleDragEnd}
             sensors={sensors}
             filters={filterLayout}
+            savedViews={savedViews}
           />
         }
       />
@@ -844,8 +846,8 @@ export function RulesTable<F extends string = string>({
                       )}
                       onClick={k === "actions" ? (e) => e.stopPropagation() : undefined}
                     >
-                      <CollapsibleCellContent phase={rowPhase} className="py-2">
-                        {k === "actions" ? renderActions(r) : COLUMNS[k].renderCell(r, ctx)}
+                      <CollapsibleCellContent phase={rowPhase} className={cn("py-2", ACTIONS_ROW_MIN_HEIGHT_CLASS)}>
+                        <div>{k === "actions" ? renderActions(r) : COLUMNS[k].renderCell(r, ctx)}</div>
                       </CollapsibleCellContent>
                     </TableCell>
                   );
