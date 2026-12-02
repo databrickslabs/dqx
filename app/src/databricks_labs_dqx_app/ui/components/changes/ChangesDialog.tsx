@@ -402,22 +402,37 @@ function RenameNote({ from, to, inline = false }: { from: string; to: string; in
   );
 }
 
-const ROLLUP_ORDER: CheckStatus[] = ["modified", "added", "removed"];
+const ROLLUP_ORDER: CheckStatus[] = ["added", "modified", "removed"];
+const ROLLUP_STYLE: Record<CheckStatus, { sign: string; text: string }> = {
+  added: { sign: "+", text: "text-green-700 dark:text-green-400" },
+  modified: { sign: "~", text: "text-amber-700 dark:text-amber-400" },
+  removed: { sign: "−", text: "text-red-700 dark:text-red-400" },
+  unchanged: { sign: "", text: "" },
+};
 
-/** "2 checks modified, 1 check added" for the checks of a rule that changed. */
+/** Git-style "+1 ~2 −1" counts of a rule's changed checks; the words are in the tooltip. */
 function CheckRollup({ pairs }: { pairs: CheckPair[] }) {
   const { t } = useTranslation();
   const counts = countByStatus(pairs);
-  const parts = ROLLUP_ORDER.filter((status) => counts[status] > 0).map((status) =>
-    t(`tableChanges.checkRollup.${status}`, { count: counts[status] }),
+  const shown = ROLLUP_ORDER.filter((status) => counts[status] > 0);
+  if (shown.length === 0) return null;
+  const summary = shown.map((status) => t(`tableChanges.checkRollup.${status}`, { count: counts[status] })).join(", ");
+  return (
+    <span className="flex gap-2 font-mono" title={summary} aria-label={summary}>
+      {shown.map((status) => (
+        <span key={status} aria-hidden className={ROLLUP_STYLE[status].text}>
+          {ROLLUP_STYLE[status].sign}
+          {counts[status]}
+        </span>
+      ))}
+    </span>
   );
-  if (parts.length === 0) return null;
-  return <span className="text-muted-foreground">{parts.join(", ")}</span>;
 }
 
 /**
  * The checks of a rule that has several, each its own section: a status, its
- * name, and its diff. Unchanged checks start folded.
+ * name, and its diff. With "Only show changes" each run of unchanged checks
+ * folds into one line; without it every check is shown, unchanged ones open too.
  */
 function CheckSections({
   pairs,
@@ -428,18 +443,39 @@ function CheckSections({
   layout: Layout;
   changesOnly: boolean;
 }) {
+  const shown = withGaps(pairs, (pair) => pair.status === "unchanged", changesOnly);
   return (
     <div className="divide-y">
-      {pairs.map((pair, i) => (
-        <CheckSection key={i} pair={pair} layout={layout} changesOnly={changesOnly} />
-      ))}
+      {shown.map((entry, i) =>
+        entry.kind === "gap" ? (
+          <CheckGap key={`gap-${i}`} count={entry.count} />
+        ) : (
+          <CheckSection
+            key={`${i}-${changesOnly}`}
+            pair={entry.value}
+            layout={layout}
+            changesOnly={changesOnly}
+          />
+        ),
+      )}
+    </div>
+  );
+}
+
+/** A folded run of unchanged checks inside a modified rule (when only changes are shown). */
+function CheckGap({ count }: { count: number }) {
+  const { t } = useTranslation();
+  return (
+    <div className="select-none border-l-2 border-border bg-muted/30 px-3 py-1 pl-9 text-xs text-muted-foreground">
+      {t("tableChanges.unchangedChecks", { count })}
     </div>
   );
 }
 
 function CheckSection({ pair, layout, changesOnly }: { pair: CheckPair; layout: Layout; changesOnly: boolean }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(pair.status !== "unchanged");
+  // Shown at all only when it changed, or when every check is shown.
+  const [open, setOpen] = useState(!changesOnly || pair.status !== "unchanged");
   const status = pair.status;
   const style = STATUS_STYLE[status];
   const rows = useMemo(() => checkRows(pair), [pair]);

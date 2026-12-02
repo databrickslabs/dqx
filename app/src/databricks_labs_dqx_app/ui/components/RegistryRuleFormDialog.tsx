@@ -2211,6 +2211,13 @@ interface RegistryRuleFormDialogProps {
    */
   headerTitle?: ReactNode;
   /**
+   * "page" variant only: the pending-approval banner, rendered below the
+   * header row (as on the Monitored Table page). It receives the form's
+   * Approve / "Edit and approve" button, which then sits in the banner with
+   * the route's other review actions instead of in the header.
+   */
+  pendingBanner?: (approveAction: ReactNode) => ReactNode;
+  /**
    * Optional AI proposal to apply once on mount (describe-a-rule handoff from
    * a monitored table). Cleared by the parent after pass; the form applies it
    * via the same path as Build-with-AI.
@@ -2415,6 +2422,7 @@ export function RegistryRuleFormDialog({
   headerActions,
   onApprove,
   headerTitle,
+  pendingBanner,
   initialAiProposal = null,
 }: RegistryRuleFormDialogProps) {
   const { t } = useTranslation();
@@ -5994,7 +6002,9 @@ export function RegistryRuleFormDialog({
     // actions menu as `headerActions` so they render inline, immediately
     // after Save/Submit, in this same row (B2-7) instead of a separate row
     // in the page's own title header.
-    const saveSubmitButtons = renderSaveSubmitButtons(true);
+    // A pending rule's Approve goes in the banner with the other review actions.
+    const approveInBanner = !!pendingBanner && editingRule?.status === "pending_approval" && !!onApprove;
+    const saveSubmitButtons = approveInBanner ? null : renderSaveSubmitButtons(true);
     const hasHeaderActions = !!(saveSubmitButtons || headerActions);
     return (
       <div className="space-y-6">
@@ -6014,6 +6024,7 @@ export function RegistryRuleFormDialog({
             )}
           </div>
         )}
+        {pendingBanner?.(approveInBanner ? renderSaveSubmitButtons(true) : null)}
         {formBody}
       </div>
     );
