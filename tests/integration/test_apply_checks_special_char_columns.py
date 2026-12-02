@@ -8,7 +8,7 @@ import pyspark.sql.functions as F
 import pytest
 import yaml
 from pyspark.errors import AnalysisException
-from pyspark.sql import Column
+from pyspark.sql import Column, Row
 
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.check_funcs import make_condition
@@ -19,7 +19,7 @@ from tests.integration.conftest import EXTRA_PARAMS
 SCHEMA = "id int, `amount (usd)` int, `a.b` string, a string"
 
 
-def _results(row, field: str) -> list[tuple]:
+def _results(row: Row, field: str) -> list[tuple]:
     return sorted(
         (result["name"], result["message"], result["columns"], result["skipped"]) for result in row[field] or []
     )
