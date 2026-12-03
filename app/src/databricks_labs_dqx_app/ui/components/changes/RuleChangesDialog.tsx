@@ -122,7 +122,14 @@ function useRuleChanges(target: RuleChangesTarget | null, historyTab = false): C
   };
   const before = side(sides.base, baseSnapshot.data?.data?.snapshot);
   const after = side(sides.target, targetSnapshot.data?.data?.snapshot);
-  const item: ChangeItem = { key: ruleId, name: target?.name ?? "", status: itemStatus(before, after), before, after };
+  const item: ChangeItem = {
+    key: ruleId,
+    name: target?.name ?? "",
+    status: itemStatus(before, after),
+    before,
+    after,
+    perCheck: true,
+  };
 
   const versions = ((data?.data ?? []) as RegistryRuleVersionOut[]).map((v) => ({
     version: v.version,
