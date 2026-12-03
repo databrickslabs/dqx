@@ -215,6 +215,7 @@ function LowcodeLogicBody({ registryRule }: { registryRule: RegistryRuleOut }) {
             onChange={() => {}}
             declaredColumns={declaredColumns.filter((c) => !c.name.includes("."))}
             disabled
+            showLabel={false}
           />
         </div>
       )}
@@ -374,7 +375,8 @@ export function RuleLogicDisclosure({
                     registryRule?.definition?.filter?.trim() || t("monitoredTables.applyRowFilterPlaceholder")
                   }
                   disabled={filter.disabled}
-                  className="font-mono text-xs"
+                  // Base Input sets md:text-sm, which would override text-xs on desktop.
+                  className="font-mono text-xs md:text-xs"
                   onChange={(e) => filter.onChange(e.target.value)}
                 />
               </div>

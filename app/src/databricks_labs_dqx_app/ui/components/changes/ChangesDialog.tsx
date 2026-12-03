@@ -23,6 +23,16 @@ import {
 } from "@/lib/history-points";
 import { cn } from "@/lib/utils";
 import { inlineChange, itemRows, unifiedRows, type DiffCell, type DiffRow } from "@/lib/yaml-diff";
+import {
+  checkLabel,
+  checkRows,
+  countByStatus,
+  matchChecks,
+  renamedFrom,
+  type CheckPair,
+  type CheckStatus,
+} from "@/lib/check-diff";
+import { isStatusShown, toggleStatusFocus, type StatusFocus } from "@/lib/changes-status-filter";
 
 /**
  * View changes, shared by tables, rules and collections, git-style: the object
@@ -47,6 +57,12 @@ export interface ChangeItem {
   status: string;
   before: unknown[];
   after: unknown[];
+  /**
+   * The item is a rule's list of checks: its checks are matched one by one and
+   * each gets its own section. Other items (collection members, settings) are
+   * one level.
+   */
+  perCheck?: boolean;
 }
 
 const STATUS_STYLE: Record<Status, { box: string; head: string; badge: string }> = {
@@ -305,15 +321,31 @@ function FileSection({
   const [open, setOpen] = useState(defaultOpen);
   const status = item.status as Status;
   const style = STATUS_STYLE[status] ?? STATUS_STYLE.unchanged;
-  const rows = useMemo(() => itemRows(item.before, item.after), [item.before, item.after]);
-  const counts = useMemo(
-    () => ({
-      added: rows.filter((r) => r.right?.tag === "added").length,
-      removed: rows.filter((r) => r.left?.tag === "removed").length,
-    }),
-    [rows],
+  // A rule's checks are matched one by one across the two sides.
+  const pairs = useMemo(
+    () => (item.perCheck ? matchChecks(item.before, item.after) : null),
+    [item.perCheck, item.before, item.after],
   );
-  if (!showHeader) return <ItemDiff rows={rows} status={status} layout={layout} changesOnly={changesOnly} />;
+  // Every rule nests its checks (a lone check too), so a rule header always
+  // counts checks and each check header counts its own changed lines.
+  const nestedPairs = pairs !== null && pairs.length > 0 ? pairs : null;
+  const rows = useMemo(() => (pairs === null ? itemRows(item.before, item.after) : []), [pairs, item.before, item.after]);
+  const rename = item.perCheck ? renamedFrom(item.before, item.after) : null;
+  const body = nestedPairs ? (
+    // As for lines, only a modified rule has untouched checks worth folding: an
+    // unchanged rule picked with its pill shows its checks.
+    <CheckSections pairs={nestedPairs} layout={layout} changesOnly={changesOnly && status === "modified"} />
+  ) : (
+    <ItemDiff rows={rows} status={status} layout={layout} changesOnly={changesOnly} />
+  );
+  if (!showHeader) {
+    return (
+      <div>
+        {rename && <RenameNote from={rename.from} to={rename.to} />}
+        {body}
+      </div>
+    );
+  }
   return (
     <div>
       <button
@@ -327,10 +359,147 @@ function FileSection({
           {t(`tableChanges.status.${status}`)}
         </span>
         <span className="truncate text-sm font-medium">{label}</span>
-        <span className="ml-auto shrink-0 font-mono text-xs">
-          {counts.added > 0 && <span className="text-green-700 dark:text-green-400">+{counts.added} </span>}
-          {counts.removed > 0 && <span className="text-red-700 dark:text-red-400">−{counts.removed}</span>}
+        {rename && <RenameNote from={rename.from} to={rename.to} inline />}
+        <span className="ml-auto flex shrink-0 text-xs">
+          {nestedPairs ? <CheckRollup pairs={nestedPairs} /> : <LineCounts rows={rows} />}
         </span>
+      </button>
+      <Reveal open={open}>{body}</Reveal>
+    </div>
+  );
+}
+
+function RenameNote({ from, to, inline = false }: { from: string; to: string; inline?: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className={cn(
+        "text-xs text-muted-foreground",
+        inline ? "truncate" : "border-b px-3 py-1.5",
+      )}
+    >
+      {t("tableChanges.renamed", { from, to })}
+    </div>
+  );
+}
+
+/** Git-style "+N −N" changed-line counts. */
+function LineCounts({ rows }: { rows: DiffRow[] }) {
+  const added = rows.filter((r) => r.right?.tag === "added").length;
+  const removed = rows.filter((r) => r.left?.tag === "removed").length;
+  return (
+    <span className="ml-auto shrink-0 font-mono">
+      {added > 0 && <span className="text-green-700 dark:text-green-400">+{added} </span>}
+      {removed > 0 && <span className="text-red-700 dark:text-red-400">−{removed}</span>}
+    </span>
+  );
+}
+
+const ROLLUP_ORDER: CheckStatus[] = ["added", "modified", "removed"];
+const ROLLUP_STYLE: Record<CheckStatus, { sign: string; text: string }> = {
+  added: { sign: "+", text: "text-green-700 dark:text-green-400" },
+  modified: { sign: "~", text: "text-amber-700 dark:text-amber-400" },
+  removed: { sign: "−", text: "text-red-700 dark:text-red-400" },
+  unchanged: { sign: "", text: "" },
+};
+
+/** Git-style "+1 ~2 −1" counts of a rule's changed checks; the words are in the tooltip. */
+function CheckRollup({ pairs }: { pairs: CheckPair[] }) {
+  const { t } = useTranslation();
+  const counts = countByStatus(pairs);
+  const shown = ROLLUP_ORDER.filter((status) => counts[status] > 0);
+  if (shown.length === 0) return null;
+  const summary = shown.map((status) => t(`tableChanges.checkRollup.${status}`, { count: counts[status] })).join(", ");
+  return (
+    <span className="flex gap-2 font-mono" title={summary} aria-label={summary}>
+      {shown.map((status) => (
+        <span key={status} aria-hidden className={ROLLUP_STYLE[status].text}>
+          {ROLLUP_STYLE[status].sign}
+          {counts[status]}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * A rule's checks, each its own section: a status, its name, its changed-line
+ * counts and its diff (a rule's only check starts open). Inside a modified rule,
+ * "Only show changes" folds each run of unchanged checks into one line; without
+ * it every check is shown, unchanged ones open too.
+ */
+function CheckSections({
+  pairs,
+  layout,
+  changesOnly,
+}: {
+  pairs: CheckPair[];
+  layout: Layout;
+  changesOnly: boolean;
+}) {
+  const shown = withGaps(pairs, (pair) => pair.status === "unchanged", changesOnly);
+  return (
+    <div className="divide-y">
+      {shown.map((entry, i) =>
+        entry.kind === "gap" ? (
+          <CheckGap key={`gap-${i}`} count={entry.count} />
+        ) : (
+          <CheckSection
+            key={`${i}-${changesOnly}`}
+            pair={entry.value}
+            layout={layout}
+            changesOnly={changesOnly}
+            alone={pairs.length === 1}
+          />
+        ),
+      )}
+    </div>
+  );
+}
+
+/** A folded run of unchanged checks inside a modified rule (when only changes are shown). */
+function CheckGap({ count }: { count: number }) {
+  const { t } = useTranslation();
+  return (
+    <div className="select-none border-l-2 border-border bg-muted/30 px-3 py-1 pl-9 text-xs text-muted-foreground">
+      {t("tableChanges.unchangedChecks", { count })}
+    </div>
+  );
+}
+
+function CheckSection({
+  pair,
+  layout,
+  changesOnly,
+  alone = false,
+}: {
+  pair: CheckPair;
+  layout: Layout;
+  changesOnly: boolean;
+  /** The rule's only check: always starts open. */
+  alone?: boolean;
+}) {
+  const { t } = useTranslation();
+  // Shown at all only when it changed, or when every check is shown.
+  const [open, setOpen] = useState(alone || !changesOnly || pair.status !== "unchanged");
+  const status = pair.status;
+  const style = STATUS_STYLE[status];
+  const rows = useMemo(() => checkRows(pair), [pair]);
+  const label = checkLabel(pair.after ?? pair.before) || t("tableChanges.unnamedCheck");
+  return (
+    <div className="border-l-2 border-border">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-2 px-3 py-1 text-left text-xs"
+      >
+        <Chevron open={open} />
+        <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide", style.badge)}>
+          {t(`tableChanges.status.${status}`)}
+        </span>
+        <span className="truncate font-medium">{label}</span>
+        <LineCounts rows={rows} />
       </button>
       <Reveal open={open}>
         <ItemDiff rows={rows} status={status} layout={layout} changesOnly={changesOnly} />
@@ -469,17 +638,10 @@ function ChangesBody({
   const { t } = useTranslation();
   const [layout, setLayout] = useState<Layout>("unified");
   const [changesOnly, setChangesOnly] = useState(true);
-  // Statuses switched off with their pill; unchanged items start off.
-  const [hidden, setHidden] = useState<Set<Status>>(() => new Set<Status>(["unchanged"]));
+  // A status pill narrows the list to its status; unchanged items start off.
+  const [focus, setFocus] = useState<StatusFocus>(null);
   const offerProposed = allowProposed && hasPending;
   const points = usePoints(versions, events);
-  const toggleStatus = (status: Status) =>
-    setHidden((current) => {
-      const next = new Set(current);
-      if (next.has(status)) next.delete(status);
-      else next.add(status);
-      return next;
-    });
   const pointLabel = (ref: SideRef): string => {
     if (ref.kind === "proposed") return t("tableChanges.proposed");
     if (ref.kind === "version") return ref.version === 0 ? t("tableChanges.nothing") : `v${ref.version}`;
@@ -501,13 +663,18 @@ function ChangesBody({
     ? changesOnly
       ? changed
       : items
-    : orderByStatus(items).filter((c) => !hidden.has(c.status as Status));
+    : orderByStatus(items).filter((c) => isStatusShown(focus, c.status as Status));
   const label = (c: ChangeItem) => labelFor?.(c) || c.name || c.key;
   const counts = useMemo(() => {
     const out: Record<Status, number> = { added: 0, removed: 0, modified: 0, unchanged: 0 };
     for (const item of items) out[item.status as Status] = (out[item.status as Status] ?? 0) + 1;
     return out;
   }, [items]);
+  // A focused status with nothing left (the compared sides changed) would leave an
+  // empty list behind a disabled pill: go back to the default view instead.
+  useEffect(() => {
+    if (focus !== null && counts[focus] === 0) setFocus(null);
+  }, [focus, counts]);
   const noHistory = sides.target.kind === "version" && sides.target.version === 0 && points.length === 0;
   const showPickers = points.length > 0 || offerProposed;
 
@@ -601,14 +768,14 @@ function ChangesBody({
             <div role="group" aria-label={t("tableChanges.filterByStatus")} className="flex flex-wrap gap-2 text-xs">
               {STATUS_ORDER.map((status) => {
                 const style = COUNT_STYLE[status];
-                const on = !hidden.has(status);
+                const on = isStatusShown(focus, status);
                 return (
                   <button
                     key={status}
                     type="button"
                     aria-pressed={on}
                     disabled={counts[status] === 0}
-                    onClick={() => toggleStatus(status)}
+                    onClick={() => setFocus((current) => toggleStatusFocus(current, status))}
                     className={cn(
                       "select-none rounded-full border px-2.5 py-1 transition-opacity disabled:cursor-default",
                       style.text,

@@ -1,7 +1,6 @@
 import type { Locator, Page } from "@playwright/test";
 
 import { expect, test } from "../../../fixtures";
-import { knownBug } from "../../../support/known-bugs";
 import { fetchLabelDefinitions, findLabelDefinition, putLabelDefinitions } from "../../../support/label-definitions";
 import { E2E_LABEL_KEY_PREFIX, e2eName, runTag } from "../../../support/names";
 import type { StudioHttp } from "../../../support/studio-api";
@@ -31,12 +30,14 @@ async function addTagKey(page: Page, key: string): Promise<Locator> {
 }
 
 /**
- * Adds an allowed value to *card*. The new value row opens expanded, so its Value
- * input is the only input in the expanded area.
+ * Adds an allowed value to *card*. The new value row opens expanded at the end of
+ * the list. The previously open row collapses with an animation and keeps its
+ * inputs in the DOM until it ends, so target the last expanded area (the new row),
+ * not the first.
  */
 async function addValue(card: Locator, value: string): Promise<void> {
   await card.getByRole("button", { name: "Add value" }).click();
-  const valueInput = card.locator("div.border-t input").first();
+  const valueInput = card.locator("div.border-t input").last();
   await valueInput.fill(value);
   await valueInput.blur();
 }
@@ -145,12 +146,8 @@ test.describe("Mandatory tags", () => {
     await addValue(card, "bronze");
     await addValue(card, "gold");
 
-    // Known Studio bug: adding a second allowed value to a tag drops the first one, both
-    // in the Settings card and on the server, so the tag ends up with only the second.
-    await knownBug("adding a second allowed value to a tag drops the first value", async () => {
-      await expect
-        .poll(async () => (await savedTag(api, key)).values, { timeout: 15_000 })
-        .toEqual(["bronze", "gold"]);
-    });
+    await expect
+      .poll(async () => (await savedTag(api, key)).values, { timeout: 15_000 })
+      .toEqual(["bronze", "gold"]);
   });
 });
