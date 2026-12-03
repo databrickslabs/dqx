@@ -36,6 +36,7 @@ from databricks.labs.dqx.profiler.profile_options import (
 from databricks.labs.dqx.profiler.profiler_column_metrics import (
     build_registered_metric_aggregations,
 )
+from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.profiler.semantic import (
     DQProfileContext,
     DQSemanticType,
@@ -68,7 +69,9 @@ class DQProfiler(DQEngineBase):
         super().__init__(workspace_client=workspace_client)
         self.spark = SparkSession.builder.getOrCreate() if spark is None else spark
 
-        llm_model_config = llm_model_config or LLMModelConfig()
+        llm_model_config = (llm_model_config or LLMModelConfig()).with_resolved_secrets(
+            SecretResolver(workspace_client).resolve
+        )
         self.llm_engine = (
             DQLLMPrimaryKeyEngine(model_config=llm_model_config, spark=self.spark) if LLM_ENABLED else None
         )

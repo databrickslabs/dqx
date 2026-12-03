@@ -225,7 +225,7 @@ You can configure the generator to use custom models or API endpoints:
     ```python
     from databricks.labs.dqx.profiler.generator import DQGenerator
     from databricks.sdk import WorkspaceClient
-    from databricks.labs.dqx.config import LLMModelConfig
+    from databricks.labs.dqx.config import DQSecret, LLMModelConfig
 
     ws = WorkspaceClient()
 
@@ -247,6 +247,14 @@ You can configure the generator to use custom models or API endpoints:
     model_config = LLMModelConfig(
       model_name="databricks/databricks-llama-4-maverick",
       api_key="your-api-key",
+      api_base="https://your-workspace.azuredatabricks.net/serving-endpoints"
+    )
+    generator = DQGenerator(workspace_client=ws, spark=spark, llm_model_config=model_config)
+
+    # Option 4: Reading the credentials from Databricks secrets instead of plain text (recommended)
+    model_config = LLMModelConfig(
+      model_name="databricks/databricks-llama-4-maverick",
+      api_key=DQSecret(scope="your-scope", key="your-api-key-secret"),
       api_base="https://your-workspace.azuredatabricks.net/serving-endpoints"
     )
     generator = DQGenerator(workspace_client=ws, spark=spark, llm_model_config=model_config)
@@ -454,8 +462,10 @@ Example of the configuration file (relevant fields only):
   llm_config:
     model:
       model_name: "databricks/databricks-claude-sonnet-4-5"
-      api_key: xxx    # optional API key for the model as secret in the format: secret_scope/secret_key. Not required by foundational models
-      api_base: xxx   # optional API base for the model as secret in the format: secret_scope/secret_key. Not required by foundational models
+      api_key:        # optional API key for the model as a reference to a Databricks secret. Not required by foundational models
+        scope: secret_scope
+        key: secret_key
+      api_base: xxx   # optional API base URL for the model, as plain text or as a secret reference like api_key. Not required by foundational models
   run_configs:
   - name: default
     checks_user_requirements: "business rules description"  # user input
@@ -465,7 +475,7 @@ Example of the configuration file (relevant fields only):
 
 The `api_key` and `api_base` are unnecessary when utilizing [Databricks foundational models](https://docs.databricks.com/aws/en/machine-learning/model-serving/foundation-model-overview).
 For enhanced security and streamlined workflow usage, it is advised to store them as [Databricks secrets](https://docs.databricks.com/aws/en/security/secrets/) within the configuration file.
-Use a slash-separated format for specifying the scope and key, such as `api_key: secret_scope/secret_key`.
+Reference a secret by its `scope` and `key`, as in the example above. A plain `secret_scope/secret_key` string is still read as a secret reference by the profiler workflow, but this form is deprecated.
 
 ## Best Practices
 
