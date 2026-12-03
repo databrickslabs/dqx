@@ -1,5 +1,5 @@
 import { findRefs } from "./columnRefs";
-import { isColumnRef, type AnyRow, type JoinAst, type LowcodeAstV2 } from "./lowcodeAst";
+import { isColumnRef, isParamRef, type AnyRow, type JoinAst, type LowcodeAstV2 } from "./lowcodeAst";
 import { operatorValidForFamily, VALIDITY_SQL_TYPE, type Family } from "./lowcodeOperators";
 import { INPUT_VIEW_SLOT } from "./refTableColumns";
 import { stripSqlLineComments } from "./sqlComments";
@@ -75,6 +75,10 @@ const ref = (c: string, qualify = false): string =>
   c.includes(".") ? quoteIdentPath(c) : qualify ? `{{input_view}}.{{${c}}}` : `{{${c}}}`;
 
 function quote(v: unknown): string {
+  // A Variable Parameter compiles to its bare token; the apply-time
+  // substitution renders it as a literal of the parameter's type. Handled here
+  // so every literal operand (comparisons, contains, regex, lengths…) accepts one.
+  if (isParamRef(v)) return `{{${v.$param}}}`;
   if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
   if (typeof v === "number") return String(v);
   if (v === null || v === undefined) return "NULL";
@@ -465,6 +469,16 @@ export function sqlEditorShape(sqlPredicate: string): "predicate" | "query" {
   if (!scan) return "predicate";
   if (/^select\b/i.test(scan)) return "query";
   return SQL_JOIN_RE.test(scan) ? "query" : "predicate";
+}
+
+/**
+ * The DQX check a saved SQL-authored body materializes to: `sql_query` when the
+ * body carries a `sql_query` key, otherwise `sql_expression`. Mirrors the backend
+ * `sql_check_function` helper, which the job's materializer uses, so the Test tab
+ * sends the same decision the saved rule will run with.
+ */
+export function sqlCheckFunctionOf(body: { sql_query?: unknown }): "sql_query" | "sql_expression" {
+  return "sql_query" in body ? "sql_query" : "sql_expression";
 }
 
 /**

@@ -7,11 +7,21 @@ read real SQL/JSON rather than MagicMock reprs.
 """
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
 from databricks_labs_dqx_app.backend.registry_models import RuleDefinition
 from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
+
+
+def _history_steps(sql) -> list[dict]:
+    """The lifecycle history rows the service wrote, in order."""
+    return [
+        c.kwargs["values"]
+        for c in sql.insert.call_args_list
+        if c.args and str(c.args[0]).endswith("dq_lifecycle_history")
+    ]
 
 
 @pytest.fixture
@@ -27,8 +37,15 @@ def sql(sql_executor_mock):
 
 
 @pytest.fixture
-def svc(sql):
-    return RegistryService(sql=sql)
+def app_settings():
+    settings = MagicMock()
+    settings.get_label_definitions.return_value = []
+    return settings
+
+
+@pytest.fixture
+def svc(sql, app_settings):
+    return RegistryService(sql=sql, app_settings=app_settings)
 
 
 def _native_definition(column: str = "id") -> RuleDefinition:
@@ -92,6 +109,36 @@ def _cas_confirm_row(rule, *, approver: str) -> list[str]:
 
 
 class TestCreateRule:
+    def test_create_rule_keeps_custom_tags(self, svc):
+        # Interactive create/update keep tags; batch import strips them instead.
+        rule, _ = svc.create_rule(
+            mode="dqx_native",
+            definition=_native_definition(),
+            user_email="alice@x",
+            user_metadata={"name": "Amount present", "businessTerm": "GGR", "owner_team": "risk"},
+        )
+        assert rule.user_metadata["businessTerm"] == "GGR"
+        assert rule.user_metadata["owner_team"] == "risk"
+
+    def test_update_draft_keeps_custom_tags(self, svc, sql):
+        from databricks_labs_dqx_app.backend.registry_models import RegistryRule
+
+        draft = RegistryRule(
+            rule_id="r1",
+            mode="dqx_native",
+            status="draft",
+            version=0,
+            definition=_native_definition(),
+            user_metadata={"name": "Amount present"},
+        )
+        sql.query.return_value = [_row_for(draft)]
+        updated = svc.update_draft(
+            "r1",
+            user_email="alice@x",
+            user_metadata={"name": "Amount present", "businessTerm": "GGR"},
+        )
+        assert updated.user_metadata["businessTerm"] == "GGR"
+
     def test_creates_draft_rule_with_fingerprint(self, svc, sql):
         rule, warning = svc.create_rule(
             mode="dqx_native",
@@ -216,8 +263,13 @@ class TestCreateRule:
     def test_records_history_on_create(self, svc, sql):
         svc.create_rule(mode="dqx_native", definition=_native_definition(), user_email="alice@x")
         # execute called twice: once for dq_rules insert, once for history
-        calls = [c.args[0] for c in sql.execute.call_args_list]
-        assert any("dq_rules_history" in c for c in calls)
+        (step,) = _history_steps(sql)
+        assert (step["object_type"], step["action"], step["new_status"], step["changed_by"]) == (
+            "registry_rule",
+            "create",
+            "draft",
+            "alice@x",
+        )
 
     def test_dedup_blocks_when_published_rule_shares_fingerprint(self, svc, sql):
         existing_definition = _native_definition()
@@ -522,7 +574,53 @@ class TestUpdateDraft:
         update_sql = next(c.args[0] for c in sql.execute.call_args_list if c.args[0].startswith("UPDATE"))
         assert "dq_rule_versions" not in update_sql
 
-    @pytest.mark.parametrize("status", ["pending_approval", "rejected", "deprecated"])
+    def test_edits_pending_approval_rule_in_place_without_leaving_the_queue(self, svc, sql):
+        """An approver can correct a pending rule; it stays pending until approve."""
+        from databricks_labs_dqx_app.backend.registry_models import RegistryRule
+
+        pending = RegistryRule(
+            rule_id="r1",
+            mode="dqx_native",
+            status="pending_approval",
+            version=1,
+            definition=_native_definition(),
+        )
+        sql.query.return_value = [_row_for(pending)]
+        from databricks_labs_dqx_app.backend.common.authorization import UserRole
+
+        updated = svc.update_draft(
+            "r1",
+            user_email="approver@x",
+            user_metadata={"name": "corrected"},
+            editor_role=UserRole.RULE_APPROVER,
+        )
+        assert updated.status == "pending_approval"
+        assert updated.version == 1
+        assert updated.user_metadata == {"name": "corrected"}
+        update_sql = next(c.args[0] for c in sql.execute.call_args_list if c.args[0].startswith("UPDATE"))
+        assert "dq_rule_versions" not in update_sql
+
+    def test_authors_cannot_edit_pending_approval_rules(self, svc, sql):
+        from databricks_labs_dqx_app.backend.common.authorization import UserRole
+        from databricks_labs_dqx_app.backend.registry_models import RegistryRule
+
+        pending = RegistryRule(
+            rule_id="r1",
+            mode="dqx_native",
+            status="pending_approval",
+            version=1,
+            definition=_native_definition(),
+        )
+        sql.query.return_value = [_row_for(pending)]
+        with pytest.raises(ValueError, match="approver or admin"):
+            svc.update_draft(
+                "r1",
+                user_email="alice@x",
+                user_metadata={"name": "sneak"},
+                editor_role=UserRole.RULE_AUTHOR,
+            )
+
+    @pytest.mark.parametrize("status", ["rejected", "deprecated"])
     def test_rejects_editing_non_editable_status(self, svc, sql, status):
         from databricks_labs_dqx_app.backend.registry_models import RegistryRule
 
@@ -673,6 +771,70 @@ class TestLifecycle:
         with pytest.raises(ValueError, match="Cannot transition"):
             svc.submit("r1", "alice@x")
 
+    def test_submit_rejects_missing_required_tag(self, sql, app_settings):
+        app_settings.get_label_definitions.return_value = [{"key": "owner_group", "values": ["a"], "required": True}]
+        sql.query.return_value = [_row_for(self._rule("draft"))]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        with pytest.raises(ValueError, match="owner_group"):
+            svc.submit("r1", "alice@x")
+        sql.execute.assert_not_called()
+
+    def test_submit_fails_closed_when_label_definitions_are_unavailable(self, sql, app_settings):
+        from databricks_labs_dqx_app.backend.services.registry_service import LabelDefinitionsUnavailableError
+
+        app_settings.get_label_definitions.side_effect = RuntimeError("settings unavailable")
+        sql.query.return_value = [_row_for(self._rule("draft"))]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        with pytest.raises(LabelDefinitionsUnavailableError, match="tag definitions"):
+            svc.submit("r1", "alice@x")
+        sql.execute.assert_not_called()
+
+    def test_submit_fails_closed_when_label_definitions_are_malformed(self, sql, app_settings):
+        from databricks_labs_dqx_app.backend.services.registry_service import LabelDefinitionsUnavailableError
+
+        def read_definitions(*, strict: bool = False) -> list[dict]:
+            # Mirrors AppSettingsService: a malformed value degrades to [] unless strict.
+            if strict:
+                raise ValueError("label_definitions setting is not a list")
+            return []
+
+        app_settings.get_label_definitions.side_effect = read_definitions
+        sql.query.return_value = [_row_for(self._rule("draft"))]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        with pytest.raises(LabelDefinitionsUnavailableError, match="tag definitions"):
+            svc.submit("r1", "alice@x")
+        sql.execute.assert_not_called()
+
+    def test_submit_reads_fresh_label_definitions_per_submission(self, sql, app_settings):
+        first = self._rule("draft")
+        second = self._rule("draft").model_copy(update={"rule_id": "r2"})
+        sql.query.side_effect = [
+            [_row_for(first)],
+            [_row_for(first)],
+            [_row_for(second)],
+            [_row_for(second)],
+        ]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        svc.submit("r1", "alice@x")
+        svc.submit("r2", "alice@x")
+        assert app_settings.get_label_definitions.call_count == 2
+        assert sql.query.call_count == 4
+
+    def test_batch_submit_shares_label_definitions_without_duplicate_rule_reads(self, sql, app_settings):
+        first = self._rule("draft")
+        second = self._rule("draft").model_copy(update={"rule_id": "r2"})
+        sql.query.side_effect = [
+            [_row_for(first)],
+            [_row_for(first)],
+            [_row_for(second)],
+            [_row_for(second)],
+        ]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        svc.submit("r1", "alice@x", label_definitions=[])
+        svc.submit("r2", "alice@x", label_definitions=[])
+        app_settings.get_label_definitions.assert_not_called()
+        assert sql.query.call_count == 4
+
     def test_reject_first_draft_is_terminal(self, svc, sql):
         """Rejecting a first-time draft's review (version 0) is terminal."""
         sql.query.return_value = [_row_for(self._rule("pending_approval", version=0))]
@@ -757,6 +919,44 @@ class TestLifecycle:
         updated = svc.revoke("r1", "author@x")
         assert updated.status == "approved"
 
+    @pytest.mark.parametrize("version", [0, 1])
+    def test_reject_records_a_reject_in_the_history(self, svc, sql, version):
+        """Rejecting a published rule's review and withdrawing it both return it to
+        approved, so the history names each instead of the status they land on."""
+        sql.query.return_value = [_row_for(self._rule("pending_approval", version=version))]
+        svc.reject("r1", "approver@x", rationale="too broad")
+        (step,) = _history_steps(sql)
+        assert (step["action"], step["rationale"]) == ("reject", "too broad")
+
+    @pytest.mark.parametrize("version", [0, 1])
+    def test_revoke_records_a_withdraw_in_the_history(self, svc, sql, version):
+        sql.query.return_value = [_row_for(self._rule("pending_approval", version=version))]
+        svc.revoke("r1", "author@x")
+        (step,) = _history_steps(sql)
+        assert step["action"] == "withdraw"
+
+    @pytest.mark.parametrize(
+        ("status", "transition", "expected"),
+        [
+            ("draft", "submit", ("submit", "draft", "pending_approval")),
+            ("approved", "deprecate", ("deprecate", "approved", "deprecated")),
+            ("deprecated", "undeprecate", ("reinstate", "deprecated", "approved")),
+        ],
+    )
+    def test_each_transition_records_its_lifecycle_step(self, svc, sql, status, transition, expected):
+        sql.query.return_value = [_row_for(self._rule(status, version=1 if status != "draft" else 0))]
+        getattr(svc, transition)("r1", "alice@x")
+        (step,) = _history_steps(sql)
+        assert (step["action"], step["prev_status"], step["new_status"]) == expected
+        assert step["object_type"] == "registry_rule"
+
+    def test_an_auto_approval_is_recorded_as_automatic(self, svc, sql):
+        pending = self._rule("pending_approval")
+        sql.query.side_effect = [[_row_for(pending)], [_cas_confirm_row(pending, approver="bob@x (auto)")]]
+        svc.approve("r1", "bob@x (auto)")
+        steps = _history_steps(sql)
+        assert [(s["action"], s["changed_by"], s["is_automatic"]) for s in steps] == [("approve", "bob@x", True)]
+
     def test_cannot_revoke_non_pending(self, svc, sql):
         sql.query.return_value = [_row_for(self._rule("draft"))]
         with pytest.raises(ValueError, match="not pending approval"):
@@ -797,8 +997,8 @@ class TestDelete:
         sql.query.return_value = [_row_for(rule)]
         svc.delete("r1", "alice@x")
         calls = [c.args[0] for c in sql.execute.call_args_list]
-        assert any(c.startswith("DELETE FROM") and "dq_rules" in c and "dq_rules_history" not in c for c in calls)
-        assert any("dq_rules_history" in c for c in calls)
+        assert any(c.startswith("DELETE FROM") and "dq_rules" in c for c in calls)
+        assert [step["action"] for step in _history_steps(sql)] == ["delete"]
 
     def test_delete_missing_rule_raises(self, svc, sql):
         sql.query.return_value = []
@@ -1057,7 +1257,7 @@ class TestSeedBuiltinRule:
         calls = [c.args[0] for c in sql.execute.call_args_list]
         assert any("INSERT INTO dqx_test.dqx_app_test.dq_rules " in c for c in calls)
         assert any("dq_rule_versions" in c for c in calls)
-        assert any("dq_rules_history" in c for c in calls)
+        assert [(step["action"], step["new_status"]) for step in _history_steps(sql)] == [("create", "approved")]
 
     def test_uses_provided_owner_and_user_email(self, svc, sql):
         rule = svc.seed_builtin_rule(
@@ -1320,6 +1520,54 @@ class TestMatchOrCreateApprovedRule:
         assert any("INSERT INTO dqx_test.dqx_app_test.dq_rules " in s for s in executed)
         assert any("INSERT INTO dqx_test.dqx_app_test.dq_rule_versions" in s for s in executed)
 
+    def test_match_or_create_rejects_missing_required_tag_before_creating(self, sql, app_settings):
+        from databricks_labs_dqx_app.backend.services.registry_service import MissingRequiredTagsError
+
+        app_settings.get_label_definitions.return_value = [{"key": "owner_group", "values": ["a"], "required": True}]
+        sql.query.side_effect = [[], []]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        with pytest.raises(MissingRequiredTagsError, match="owner_group") as excinfo:
+            svc.match_or_create_approved_rule(_native_definition(), {}, "alice@x")
+        assert excinfo.value.missing == ["owner_group"]
+        # No draft is created, so a later retry (after a default is set) isn't
+        # blocked by a stuck same-fingerprint draft.
+        sql.execute.assert_not_called()
+
+    def test_match_or_create_applies_mandatory_tag_default(self, sql, app_settings):
+        from databricks_labs_dqx_app.backend.registry_models import RegistryRule
+
+        app_settings.get_label_definitions.return_value = [
+            {"key": "owner_group", "values": ["core", "edge"], "required": True, "default_value": "core"}
+        ]
+        draft = RegistryRule(
+            rule_id="new1",
+            mode="dqx_native",
+            status="draft",
+            version=0,
+            definition=_native_definition(),
+            user_metadata={"owner_group": "core"},
+        )
+        pending = draft.model_copy(update={"status": "pending_approval"})
+        sql.query.side_effect = [
+            [],
+            [],
+            [],
+            [_row_for(draft)],
+            [_row_for(draft)],
+            [_row_for(pending)],
+            [_cas_confirm_row(pending, approver="alice@x")],
+        ]
+        svc = RegistryService(sql=sql, app_settings=app_settings)
+        rule, created = svc.match_or_create_approved_rule(_native_definition(), {"name": "Is not null"}, "alice@x")
+        assert created is True
+        assert rule is not None
+        assert rule.status == "approved"
+        inserts = [
+            c.args[0] for c in sql.execute.call_args_list if "INSERT INTO dqx_test.dqx_app_test.dq_rules " in c.args[0]
+        ]
+        assert len(inserts) == 1
+        assert '"owner_group": "core"' in inserts[0]
+
     def test_new_rule_attributed_to_profiling(self, svc, sql):
         from databricks_labs_dqx_app.backend.registry_models import RegistryRule
 
@@ -1353,7 +1601,7 @@ class TestMatchOrCreateApprovedRule:
         assert "'profiling'" in insert
         assert "'ai_assisted'" in insert
 
-    def test_match_or_create_seeds_grants_on_create(self, sql):
+    def test_match_or_create_seeds_grants_on_create(self, sql, app_settings):
         """match_or_create_approved_rule seeds grants when it creates a new rule (created=True).
 
         Since match_or_create_approved_rule delegates to create_rule, the seeding
@@ -1367,7 +1615,7 @@ class TestMatchOrCreateApprovedRule:
         from databricks_labs_dqx_app.backend.services.permissions_service import PermissionsService
 
         perms = create_autospec(PermissionsService, instance=True)
-        svc = RegistryService(sql=sql, permissions=perms)
+        svc = RegistryService(sql=sql, permissions=perms, app_settings=app_settings)
 
         # Build rows for the newly created rule at different lifecycle stages
         defn = _native_definition()
@@ -1420,7 +1668,7 @@ class TestMatchOrCreateApprovedRule:
         assert call_args.kwargs["owner_email"] == "alice@x"
         assert call_args.kwargs["grantor"] == "alice@x"
 
-    def test_match_or_create_does_not_seed_on_match(self, sql):
+    def test_match_or_create_does_not_seed_on_match(self, sql, app_settings):
         """match_or_create_approved_rule does NOT seed when it matches an existing rule."""
         from unittest.mock import create_autospec
         from databricks_labs_dqx_app.backend.registry_fingerprint import compute_registry_rule_fingerprint
@@ -1428,7 +1676,7 @@ class TestMatchOrCreateApprovedRule:
         from databricks_labs_dqx_app.backend.services.permissions_service import PermissionsService
 
         perms = create_autospec(PermissionsService, instance=True)
-        svc = RegistryService(sql=sql, permissions=perms)
+        svc = RegistryService(sql=sql, permissions=perms, app_settings=app_settings)
 
         defn = _native_definition()
         existing = RegistryRule(rule_id="existing-r1", mode="dqx_native", status="approved", version=1, definition=defn)

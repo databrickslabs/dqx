@@ -32,6 +32,7 @@ import { RESULTS_QUERY_OPTIONS } from "@/lib/results-invalidation";
 import { usePassThresholdEnabled } from "@/hooks/use-pass-threshold-enabled";
 import { GenieChatProvider } from "@/components/results/AskGenieButton";
 import { ScoreBox } from "@/components/results/ScoreBox";
+import { countChecksAndRules } from "@/components/results/testCounts";
 import { RunPicker } from "@/components/results/RunPicker";
 import { RunModeSelect, includeDraftsParam } from "@/components/results/RunModeSelect";
 import { RunReviewStatusPanel } from "@/components/RunReviewStatusPanel";
@@ -45,10 +46,7 @@ import { DimensionBreakdown } from "@/components/results/DimensionBreakdown";
 import { FilterChips } from "@/components/results/FilterChips";
 import { FailingRecordsTable } from "@/components/results/FailingRecordsTable";
 import { DownloadFailedRecordsMenu } from "@/components/results/DownloadFailedRecordsMenu";
-import {
-  EXPORT_ROW_LIMIT,
-  toFailingRecords,
-} from "@/components/results/failedRecordsExport";
+import { collectFailedRowPages, toFailingRecords } from "@/components/results/failedRecordsExport";
 import { toCountSeries } from "@/components/results/countSeries";
 import { computeSchemaDriftSummary } from "@/components/apply-rules/schemaDrift";
 
@@ -76,7 +74,7 @@ function CountInfo() {
     <span>
       <Trans
         i18nKey="resultsUi.countInfo"
-        components={{ b: <strong /> }}
+        components={{ b: <strong />, br: <br /> }}
       />
     </span>
   );
@@ -98,6 +96,12 @@ export type MultiFilters = {
   schema: string[];
   /** "passed" / "failed" check outcome (Global Results only). */
   outcome: string[];
+  /** Table owners (monitoredTableOwner identity) — Global Results only. */
+  owner: string[];
+  /** Collection (data product) ids — Global Results only. */
+  collection: string[];
+  /** DQ score bucket ("all" = any score) — Global Results only. */
+  scoreBucket: string;
   runId?: string | null;
 };
 
@@ -110,6 +114,9 @@ export const EMPTY_FILTERS: MultiFilters = {
   catalog: [],
   schema: [],
   outcome: [],
+  owner: [],
+  collection: [],
+  scoreBucket: "all",
 };
 
 /** Toggle a value in a facet's multi-select set: add if absent, remove if
@@ -583,13 +590,16 @@ function ResultsBody({
   const sevRanks = Object.fromEntries(severities.map((s) => [s.name, s.rank]));
 
   // Failing records: NON-suspense so filter changes refetch only this section.
+  const failedRowsParams = {
+    ...facetQueryParams(filters),
+    run_id: failedRowsRunId,
+    include_drafts: draftsParam,
+  };
   const failedRowsQuery = useGetDqResultsFailedRows(
     tableFqn,
     {
-      ...facetQueryParams(filters),
-      run_id: failedRowsRunId,
+      ...failedRowsParams,
       limit: 200,
-      include_drafts: draftsParam,
     },
     {
       query: { placeholderData: keepPreviousData, ...RESULTS_QUERY_OPTIONS },
@@ -605,6 +615,23 @@ function ResultsBody({
   const passRate = selectedRun?.pass_rate ?? null;
   const failedTests = selectedRun?.failed_tests ?? 0;
   const totalTests = selectedRun?.total_tests ?? 0;
+  const tableFailedTests = selectedRun?.table_failed_tests ?? null;
+  const tableTotalTests = selectedRun?.table_total_tests ?? null;
+  // Checks / rules for the score subtitle, in the SAME scope as the tests:
+  // the selected run, unfiltered — i.e. the BASE breakdown (run-scoped, no
+  // facets) for effectiveRunId, which is the selected run. Its by_rule rows
+  // are grouped by rule identity, so rules = distinct rules and checks = the
+  // summed check_count (see countChecksAndRules). While the run's breakdown is
+  // still loading (or only placeholder data from the previous run is shown)
+  // the counts are `undefined`, so the score box holds the line back and
+  // renders it once, complete; a failed breakdown query gives `null`, which
+  // falls back to the plain "X / Y tests passed".
+  const scopeCounts =
+    baseTableQuery.isPlaceholderData || baseTableQuery.isPending
+      ? undefined
+      : baseTableQuery.isError
+        ? null
+        : countChecksAndRules(baseTable?.by_rule);
   // Score direction vs the next-older run (runs are newest-first). null when
   // equal or there's no previous run.
   const prevPassRate =
@@ -627,6 +654,8 @@ function ResultsBody({
       rule_count: g.rule_count ?? null,
       check_count: g.check_count ?? null,
       total_tests: g.total_tests ?? null,
+      table_failed_tests: g.table_failed_tests ?? null,
+      table_total_tests: g.table_total_tests ?? null,
       // Carry the per-row breach flag + criticality through so DimensionBreakdown
       // can render the BreachIcon on each breached facet row (by dimension /
       // severity / rule / column). Omitting these — as this mapper previously
@@ -791,17 +820,16 @@ function ResultsBody({
 
   const failingRows = toFailingRecords(failedRows?.rows);
 
-  // Download fetches the WHOLE undrilled set for the selected run (no facet
-  // filters, high limit) — independent of the 200-capped, filtered on-screen
-  // table, but scoped to the same single run.
-  const fetchAllFailedRows = async () => {
-    const res = await getDqResultsFailedRows(tableFqn, {
-      run_id: failedRowsRunId,
-      limit: EXPORT_ROW_LIMIT,
-      include_drafts: draftsParam,
+  const fetchAllFailedRows = async () =>
+    collectFailedRowPages(async ({ offset, limit, run_id }) => {
+      const res = await getDqResultsFailedRows(tableFqn, {
+        ...failedRowsParams,
+        run_id: run_id ?? failedRowsParams.run_id,
+        offset,
+        limit,
+      });
+      return res.data;
     });
-    return toFailingRecords(res.data.rows);
-  };
 
   /** A small per-widget spinner overlay for the over-time charts (F1). */
   const ChartFrame = ({
@@ -885,6 +913,9 @@ function ResultsBody({
               passRate={passRate}
               failedTests={failedTests}
               totalTests={totalTests}
+              tableFailedTests={tableFailedTests}
+              tableTotalTests={tableTotalTests}
+              scopeCounts={scopeCounts}
               trend={scoreTrend}
               info={COUNT_INFO}
               breachCriticality={thresholdEnabled ? selectedRun?.breach_criticality : null}
@@ -1100,7 +1131,7 @@ function ResultsBody({
               ) : (
                 <FailingRecordsTable
                   rows={failingRows}
-                  total={failedRows?.total}
+                  total={failedRows?.total ?? undefined}
                   loading={failedRowsQuery.isFetching || failedRowsQuery.isPending}
                   severityColors={sevColors}
                   severityRanks={sevRanks}

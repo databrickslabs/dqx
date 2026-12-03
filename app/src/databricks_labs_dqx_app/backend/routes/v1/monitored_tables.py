@@ -8,7 +8,7 @@ renders them into ``dq_resolved_rules`` (Phase 3C).
 """
 
 from concurrent.futures import ThreadPoolExecutor
-from typing import Annotated
+from typing import Annotated, Any
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound, PermissionDenied
@@ -29,6 +29,8 @@ from databricks_labs_dqx_app.backend.dependencies import (
     get_materializer,
     get_monitored_table_service,
     get_monitored_table_version_service,
+    get_lifecycle_history_reader,
+    get_lifecycle_history_service,
     get_obo_ws,
     get_pending_application_service,
     get_permissions_service,
@@ -37,6 +39,7 @@ from databricks_labs_dqx_app.backend.dependencies import (
     get_rule_suggester,
     get_rules_catalog_service,
     get_schedule_grant_service,
+    get_scheduler_wake_marker,
     get_tag_suggestion_service,
     require_role,
 )
@@ -54,6 +57,7 @@ from databricks_labs_dqx_app.backend.services.schedule_grant_service import (
     manage_block_detail,
 )
 from databricks_labs_dqx_app.backend.logger import logger
+from databricks_labs_dqx_app.backend.services.scheduler_wake import SchedulerWakeMarker
 from databricks_labs_dqx_app.backend.models import (
     AppliedRuleOut,
     ApplyRuleIn,
@@ -69,7 +73,7 @@ from databricks_labs_dqx_app.backend.models import (
     MonitoredTableProfileOut,
     MonitoredTableReviewOut,
     MonitoredTableSummaryOut,
-    MonitoredTableVersionChecksOut,
+    MonitoredTableChangesOut,
     MonitoredTableVersionOut,
     ApplyProfilingSuggestionsIn,
     ApplyProfilingSuggestionsOut,
@@ -87,7 +91,10 @@ from databricks_labs_dqx_app.backend.models import (
     MatchRulesOut,
     SuggestRulesOut,
     TagSuggestionsOut,
+    HistoryEventOut,
+    RuleChangeOut,
 )
+from databricks_labs_dqx_app.backend.apply_time_params import RESERVED_PARAMETER_VALUES_KEY
 from databricks_labs_dqx_app.backend.registry_models import (
     MonitoredTable,
     get_rule_dimension,
@@ -99,6 +106,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks_labs_dqx_app.backend.services.apply_rules_service import (
     ApplyRulesService,
     DesiredAppliedRule,
+    InvalidAppliedParameterError,
     MappingIncompleteError,
     RuleNotPublishedError,
     UnsafeRowFilterError,
@@ -116,11 +124,16 @@ from databricks_labs_dqx_app.backend.services.materializer import Materializatio
 from databricks_labs_dqx_app.backend.services.monitored_table_service import (
     AppliedRuleSummary,
     DuplicateMonitoredTableError,
+    MonitoredTableDetail,
     MonitoredTableService,
     MonitoredTableSummary,
 )
 from databricks_labs_dqx_app.backend.sql_utils import validate_fqn
-from databricks_labs_dqx_app.backend.services.monitored_table_versions import MonitoredTableVersionService
+from databricks_labs_dqx_app.backend.services.monitored_table_versions import (
+    MonitoredTableVersionService,
+    compare_checks,
+)
+from databricks_labs_dqx_app.backend.services.lifecycle_history import LifecycleHistoryService
 from databricks_labs_dqx_app.backend.services.pending_application_service import PendingApplicationService
 from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
 from databricks_labs_dqx_app.backend.services.profiling_suggestion_service import (
@@ -158,13 +171,19 @@ def list_monitored_tables(
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
     materializer: Annotated[Materializer, Depends(get_materializer)],
+    wake: Annotated[SchedulerWakeMarker, Depends(get_scheduler_wake_marker)],
     status: Annotated[str | None, Query(description="Filter by status")] = None,
     owner: Annotated[str | None, Query(description="Filter by owner")] = None,
     catalog: Annotated[str | None, Query(description="Filter by catalog part of table_fqn")] = None,
     schema: Annotated[str | None, Query(description="Filter by schema part of table_fqn")] = None,
     name: Annotated[str | None, Query(description="Substring search over table_fqn")] = None,
 ) -> list[MonitoredTableSummaryOut]:
-    """List monitored tables, optionally filtered, with per-table applied-rule counts."""
+    """List monitored tables, optionally filtered, with per-table applied-rule counts.
+
+    Signals the scheduler on the way in (the Tables page load), so a run
+    started with no page watching gets its score refreshed promptly.
+    """
+    wake.signal()
     try:
         summaries = svc.list_monitored_tables(status=status, owner=owner, catalog=catalog, schema=schema, name=name)
         _apply_snapshot_check_counts(summaries, version_svc, materializer)
@@ -296,6 +315,7 @@ def get_monitored_table(
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     tag_suggestions: Annotated[TagSuggestionService, Depends(get_tag_suggestion_service)],
+    version_svc: Annotated[MonitoredTableVersionService | None, Depends(get_monitored_table_version_service)] = None,
 ) -> MonitoredTableDetailOut:
     """Get a monitored table binding plus its applied rules (joined to rule name/dimension/severity tags).
 
@@ -318,7 +338,9 @@ def get_monitored_table(
         # includes them; otherwise reuse the detail we already loaded.
         if attached:
             detail = svc.get(binding_id) or detail
-        return MonitoredTableDetailOut.from_domain(detail)
+        return MonitoredTableDetailOut.from_domain(
+            detail, unapproved_rule_changes=_unapproved_rule_changes(version_svc, detail)
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -341,6 +363,7 @@ def register_monitored_table(
     body: RegisterMonitoredTableIn,
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
     tag_suggestions: Annotated[TagSuggestionService, Depends(get_tag_suggestion_service)],
 ) -> MonitoredTableSummaryOut:
@@ -370,6 +393,14 @@ def register_monitored_table(
             tag_suggestions.apply_matches(table.binding_id, user_email)
         except Exception:
             logger.warning("Tag auto-apply after register failed (non-fatal)", exc_info=True)
+        history.record(
+            "monitored_table",
+            table.binding_id,
+            "create",
+            user_email,
+            new_status=table.status,
+            details={"table_fqn": table.table_fqn},
+        )
         return MonitoredTableSummaryOut.from_domain(MonitoredTableSummary(table=table, applied_rule_count=0))
     except DuplicateMonitoredTableError as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -441,6 +472,7 @@ def bulk_register_monitored_tables(
     body: BulkRegisterMonitoredTablesIn,
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     tag_suggestions: Annotated[TagSuggestionService, Depends(get_tag_suggestion_service)],
 ) -> BulkRegisterMonitoredTablesOut:
     """Register many tables under Rules Registry governance in one call.
@@ -476,6 +508,14 @@ def bulk_register_monitored_tables(
             try:
                 detail = svc.get_by_table_fqn(fqn)
                 if detail is not None:
+                    history.record(
+                        "monitored_table",
+                        detail.table.binding_id,
+                        "create",
+                        user_email,
+                        new_status=detail.table.status,
+                        details={"table_fqn": fqn},
+                    )
                     tag_suggestions.apply_matches(detail.table.binding_id, user_email)
             except Exception:
                 logger.warning("Tag auto-apply after bulk-register failed (non-fatal)", exc_info=True)
@@ -496,6 +536,7 @@ def delete_monitored_table(
     binding_id: str,
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -520,6 +561,7 @@ def delete_monitored_table(
     )
     try:
         svc.delete(binding_id, user_email)
+        history.record("monitored_table", binding_id, "delete", user_email)
         return {"status": "deleted", "binding_id": binding_id}
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -539,6 +581,7 @@ def update_monitored_table_owner(
     body: UpdateMonitoredTableOwnerIn,
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -559,6 +602,7 @@ def update_monitored_table_owner(
     )
     try:
         table = svc.update_owner(binding_id, body.owner, user_email)
+        history.record("monitored_table", binding_id, "update", user_email, details={"owner": body.owner})
         return MonitoredTableOut.from_domain(table)
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -730,28 +774,41 @@ def list_monitored_table_versions(
 
 
 @router.get(
-    "/{binding_id}/versions/{version}/checks",
-    response_model=MonitoredTableVersionChecksOut,
-    operation_id="getMonitoredTableVersionChecks",
+    "/{binding_id}/changes",
+    response_model=MonitoredTableChangesOut,
+    operation_id="getMonitoredTableChanges",
     dependencies=[require_role(*_ALL_ROLES)],
 )
-def get_monitored_table_version_checks(
+def get_monitored_table_changes(
     binding_id: str,
-    version: int,
+    svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
-) -> MonitoredTableVersionChecksOut:
-    """Return the frozen ``checks_json`` for a specific monitored-table version.
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_reader)],
+    base: Annotated[int | None, Query(ge=0, description="Base version (0 = nothing approved)")] = None,
+    target: Annotated[int | None, Query(ge=1, description="Target version; omit for the proposed rules")] = None,
+    base_step: Annotated[
+        int | None, Query(ge=1, description="History step on the base side, instead of a version")
+    ] = None,
+    target_step: Annotated[
+        int | None, Query(ge=1, description="History step on the target side, instead of a version")
+    ] = None,
+) -> MonitoredTableChangesOut:
+    """Compare a monitored table's rules between two sides, per rule (added / removed / modified / unchanged).
 
-    Complements ``listMonitoredTableVersions`` (metadata only): this is the
-    heavy per-version check payload that backs the Drafts & Review change-diff
-    popout, letting the UI diff a binding's previously frozen checks (vN-1)
-    against the proposed (current) rule set. Returns an empty ``checks`` list
-    when no snapshot exists for the requested version.
+    A side is an approved version, a history step (the rules a saved draft or
+    other step left), or for the target the proposed rules. With no *base* or
+    *target*: when the table has changes not yet approved (a draft, a pending
+    review, or a saved edit to an approved table) this compares the approved
+    version with the proposed rules; otherwise the latest version with the one
+    before it. *target* omitted with a *base* compares that version with the
+    proposed rules.
     """
+    if (base is not None and base_step is not None) or (target is not None and target_step is not None):
+        raise HTTPException(status_code=400, detail="Give a version or a history step for each side, not both")
     user_email = _current_user_email(obo_ws)
     perms.require_object(
         ObjectType.MONITORED_TABLE.value,
@@ -761,14 +818,104 @@ def get_monitored_table_version_checks(
         principal_ids=set(principal_ids),
         principal_email=user_email,
     )
+    detail = svc.get(binding_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Monitored table not found: {binding_id}")
+    approved = detail.table.version
+    pending = detail.table.status != "approved" or _unapproved_rule_changes(version_svc, detail)
+    if target is not None and target > approved:
+        raise HTTPException(status_code=400, detail=f"Version {target} doesn't exist (latest is {approved})")
+    steps = base_step is not None or target_step is not None
+    if base is None and base_step is None and target is None and target_step is None:
+        base, target = (approved, None) if pending or approved == 0 else (approved - 1, approved)
+    elif base is None and base_step is None:
+        base = max((target or approved) - 1, 0)
     try:
-        checks = version_svc.get_checks(binding_id, version)
-    except LookupError:
-        checks = []
+        if steps:
+            before = (
+                _step_checks(history, binding_id, base_step)
+                if base_step is not None
+                else version_svc.checks_or_empty(binding_id, base or 0)
+            )
+            if target_step is not None:
+                after = _step_checks(history, binding_id, target_step)
+            elif target is not None:
+                after = version_svc.checks_or_empty(binding_id, target)
+            else:
+                after = version_svc.current_checks(binding_id)
+            changes = compare_checks(before, after)
+        else:
+            changes = version_svc.compare(binding_id, base or 0, target)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.error(f"Failed to get frozen checks for monitored table {binding_id} v{version}: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get monitored table version checks: {e}")
-    return MonitoredTableVersionChecksOut(binding_id=binding_id, version=version, checks=checks)
+        logger.error(f"Failed to compare monitored table {binding_id} changes: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to compare monitored table changes: {e}")
+    counts = {status: 0 for status in ("added", "removed", "modified", "unchanged")}
+    for change in changes:
+        counts[change.status] += 1
+    return MonitoredTableChangesOut(
+        binding_id=binding_id,
+        approved_version=approved,
+        has_pending_changes=pending,
+        base_version=base or 0,
+        target_version=target,
+        base_step=base_step,
+        target_step=target_step,
+        counts=counts,
+        changes=[
+            RuleChangeOut(key=c.key, rule_name=c.rule_name, status=c.status, before=c.before, after=c.after)
+            for c in changes
+        ],
+    )
+
+
+@router.get(
+    "/{binding_id}/history",
+    response_model=list[HistoryEventOut],
+    operation_id="listMonitoredTableHistory",
+    dependencies=[require_role(*_ALL_ROLES)],
+)
+def list_monitored_table_history(
+    binding_id: str,
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_reader)],
+    obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    role: CurrentUserRole,
+    principal_ids: CurrentPrincipalIds,
+    perms: Annotated[PermissionsService, Depends(get_permissions_service)],
+) -> list[HistoryEventOut]:
+    """A monitored table's history, newest first: created, edits, and each submit, approve, reject and withdraw."""
+    perms.require_object(
+        ObjectType.MONITORED_TABLE.value,
+        binding_id,
+        Privilege.SELECT,
+        role=role,
+        principal_ids=set(principal_ids),
+        principal_email=_current_user_email(obo_ws),
+    )
+    try:
+        events = history.list_events("monitored_table", binding_id)
+    except Exception as e:
+        logger.error(f"Failed to list review events for monitored table {binding_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to list review events: {e}")
+    return [HistoryEventOut(**vars(e)) for e in events]
+
+
+def _step_checks(history: LifecycleHistoryService, binding_id: str, history_id: int) -> list[dict[str, Any]]:
+    """The rules a history step of the table left, as check dicts.
+
+    Raises:
+        LookupError: *history_id* isn't one of the table's steps (HTTP 404).
+    """
+    found, snapshot = history.get_snapshot("monitored_table", binding_id, history_id)
+    if not found:
+        raise LookupError(f"History step not found: {history_id}")
+    return _check_list(snapshot)
+
+
+def _check_list(value: object) -> list[dict[str, Any]]:
+    """A side of a table comparison as its check dicts (a snapshot or a version's checks)."""
+    return [check for check in value if isinstance(check, dict)] if isinstance(value, list) else []
 
 
 @router.post(
@@ -786,6 +933,7 @@ def run_monitored_table(
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
+    wake: Annotated[SchedulerWakeMarker, Depends(get_scheduler_wake_marker)],
 ) -> RunMonitoredTableOut:
     """Run a monitored table's approved (latest or pinned) or draft checks.
 
@@ -818,6 +966,7 @@ def run_monitored_table(
             rule_ids=body.rule_ids,
             sample_size=body.sample_size,
         )
+        wake.signal()
         return RunMonitoredTableOut(
             run_set_id=result.run_set_id,
             run_id=result.run_id,
@@ -863,6 +1012,7 @@ def apply_rule_to_table(
     body: ApplyRuleIn,
     svc: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -893,6 +1043,13 @@ def apply_rule_to_table(
             row_filter=body.row_filter,
             pass_threshold=body.pass_threshold,
             tags=body.tags,
+        )
+        history.record(
+            "monitored_table",
+            binding_id,
+            "update",
+            user_email,
+            details={"applied_rule": applied.id, "rule_id": applied.rule_id},
         )
         return AppliedRuleOut.from_domain(applied)
     except UnsafeRowFilterError as e:
@@ -944,6 +1101,7 @@ def batch_record_pending_applications(
                 user_email,
                 row_filter=entry.row_filter,
                 pass_threshold=entry.pass_threshold,
+                tags=entry.tags,
             )
             recorded += 1
         except Exception as e:
@@ -1036,6 +1194,7 @@ def save_applied_rules(
     body: SaveAppliedRulesIn,
     svc: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -1069,8 +1228,11 @@ def save_applied_rules(
             # non-empty override — otherwise clearing every per-column override
             # ("Use rule default") would silently leave the old map persisted.
             tags.pop(RESERVED_COLUMN_PASS_THRESHOLDS_KEY, None)
+            tags.pop(RESERVED_PARAMETER_VALUES_KEY, None)
             if entry.column_pass_thresholds:
                 tags[RESERVED_COLUMN_PASS_THRESHOLDS_KEY] = entry.column_pass_thresholds
+            if entry.parameter_values:
+                tags[RESERVED_PARAMETER_VALUES_KEY] = entry.parameter_values
             desired.append(
                 DesiredAppliedRule(
                     rule_id=entry.rule_id,
@@ -1083,6 +1245,9 @@ def save_applied_rules(
                 )
             )
         applied = svc.save_applied_rules(binding_id, desired, user_email)
+        history.record(
+            "monitored_table", binding_id, "update", user_email, details={"applied_rules": [a.rule_id for a in applied]}
+        )
         # Return the ENRICHED shape (rule_name/dimension/severity populated),
         # matching how the GET builds ``applied_rules`` via
         # ``AppliedRuleOut.from_summary`` (B2-26). The lean ``from_domain``
@@ -1105,6 +1270,8 @@ def save_applied_rules(
         return out
     except UnsafeRowFilterError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except InvalidAppliedParameterError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except MappingIncompleteError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except RuleNotPublishedError as e:
@@ -1126,6 +1293,7 @@ def remove_applied_rule(
     applied_rule_id: str,
     svc: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -1143,7 +1311,11 @@ def remove_applied_rule(
         principal_email=_current_user_email(obo_ws),
     )
     try:
-        svc.remove_applied(applied_rule_id, _current_user_email(obo_ws))
+        user_email = _current_user_email(obo_ws)
+        svc.remove_applied(applied_rule_id, user_email)
+        history.record(
+            "monitored_table", binding_id, "update", user_email, details={"removed_applied_rule": applied_rule_id}
+        )
         return {"status": "removed", "binding_id": binding_id, "applied_rule_id": applied_rule_id}
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1164,6 +1336,7 @@ def set_applied_rule_pin(
     body: SetAppliedRulePinIn,
     svc: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -1182,6 +1355,13 @@ def set_applied_rule_pin(
     )
     try:
         applied = svc.set_pin(applied_rule_id, body.pinned_version)
+        history.record(
+            "monitored_table",
+            binding_id,
+            "update",
+            _current_user_email(obo_ws),
+            details={"applied_rule": applied_rule_id, "pinned_version": body.pinned_version},
+        )
         return AppliedRuleOut.from_domain(applied)
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1202,6 +1382,7 @@ def set_applied_rule_severity_override(
     body: SetAppliedRuleSeverityOverrideIn,
     svc: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -1220,6 +1401,13 @@ def set_applied_rule_severity_override(
     )
     try:
         applied = svc.set_severity_override(applied_rule_id, body.severity)
+        history.record(
+            "monitored_table",
+            binding_id,
+            "update",
+            _current_user_email(obo_ws),
+            details={"applied_rule": applied_rule_id, "severity_override": body.severity},
+        )
         return AppliedRuleOut.from_domain(applied)
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1244,6 +1432,31 @@ def set_applied_rule_severity_override(
 # ------------------------------------------------------------------
 
 
+class BindingTransitionError(Exception):
+    """One or more of a binding's materialized checks could not change status.
+
+    Raised by :func:`_transition_binding_checks` after it has walked back the
+    checks it already moved, so the binding is never left half-transitioned.
+    The message is safe to show to the user: it names the affected rules and
+    carries only the lifecycle's own validation reasons (never raw backend
+    errors).
+    """
+
+
+_UNEXPECTED_TRANSITION_FAILURE = "unexpected error"
+
+
+def _describe_check(rules_catalog: RulesCatalogService, rule_id: str) -> str:
+    """User-facing label for a materialized check: its rule name, else its id."""
+    try:
+        entry = rules_catalog.get_by_rule_id(rule_id)
+    except Exception:  # the label is best effort; the failure itself is still reported
+        entry = None
+    name = entry.checks[0].get("name") if entry is not None and entry.checks else None
+    label = name if isinstance(name, str) and name.strip() else rule_id
+    return " ".join(label.split())
+
+
 def _transition_binding_checks(
     monitored_tables_svc: MonitoredTableService,
     rules_catalog: RulesCatalogService,
@@ -1257,28 +1470,70 @@ def _transition_binding_checks(
 
     Reuses ``RulesCatalogService.set_status`` (the per-rule transition path)
     so nothing about a check's audit trail differs from a hand-submitted one.
-    Per-row failures (e.g. a duplicate-pending guard) are logged and skipped
-    rather than aborting the whole binding — mirroring
-    ``RulesCatalogService.set_status_by_table``'s resilience. Returns the
-    count of checks actually transitioned.
+    The move is all-or-nothing: if any check is refused (e.g. by the
+    duplicate-pending guard), the checks this call already moved are walked
+    back to *from_status* where that is a legal transition, and
+    :class:`BindingTransitionError` is raised naming the refused rules. A
+    silently skipped check would otherwise drop out of the approved set
+    without anyone noticing.
+
+    Returns:
+        The count of checks transitioned.
+
+    Raises:
+        BindingTransitionError: One or more checks could not be transitioned.
     """
-    count = 0
+    moved: list[str] = []
+    failures: list[tuple[str, str]] = []
     for rule_id, status in monitored_tables_svc.list_materialized_rule_statuses(binding_id):
         if status != from_status:
             continue
         try:
             rules_catalog.set_status(rule_id, to_status, user_email)
-            count += 1
-        except Exception:  # one bad row must not abort the whole binding
+            moved.append(rule_id)
+        except ValueError as e:  # lifecycle validation: illegal transition, duplicate guard
+            failures.append((rule_id, str(e)))
+        except Exception:
             logger.warning(
-                "Failed to transition materialized check %s (%s -> %s) for binding %s",
-                rule_id,
-                from_status,
-                to_status,
-                binding_id,
+                f"Failed to transition materialized check {rule_id} ({from_status} -> {to_status}) "
+                f"for binding {binding_id}",
                 exc_info=True,
             )
-    return count
+            failures.append((rule_id, _UNEXPECTED_TRANSITION_FAILURE))
+    if not failures:
+        return len(moved)
+
+    if from_status in RulesCatalogService.VALID_TRANSITIONS.get(to_status, set()):
+        for rule_id in moved:
+            try:
+                rules_catalog.set_status(rule_id, from_status, user_email)
+            except Exception:
+                logger.warning(
+                    f"Failed to roll materialized check {rule_id} back to {from_status} for binding {binding_id}",
+                    exc_info=True,
+                )
+    failed_ids = ", ".join(rule_id for rule_id, _ in failures)
+    logger.warning(
+        f"Refused to move binding {binding_id} checks {from_status} -> {to_status}: "
+        f"{len(failures)} check(s) failed ({failed_ids})"
+    )
+    details = "; ".join(f"{_describe_check(rules_catalog, rule_id)}: {reason}" for rule_id, reason in failures)
+    raise BindingTransitionError(
+        f"{len(failures)} rule(s) on this table could not be moved to '{to_status}'. {details}"
+    )
+
+
+def _unapproved_rule_changes(version_svc: MonitoredTableVersionService | None, detail: MonitoredTableDetail) -> bool:
+    """Whether an approved table's applied rules changed since its approved version (best-effort)."""
+    table = detail.table
+    if version_svc is None or table.status != "approved" or table.version <= 0:
+        return False
+    try:
+        return version_svc.changed_since_version(table.binding_id, table.version, detail)
+    except Exception:
+        # Display/review hint only: a failed comparison must not break the read or the submit.
+        logger.warning("Couldn't compare %s with its approved version", table.binding_id, exc_info=True)
+        return False
 
 
 def _rollup_binding_status(monitored_tables_svc: MonitoredTableService, binding_id: str) -> str:
@@ -1354,6 +1609,7 @@ def submit_monitored_table(
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     body: LifecycleRationaleIn | None = None,
 ) -> MonitoredTableReviewOut:
     """Submit a monitored table for review.
@@ -1412,13 +1668,32 @@ def submit_monitored_table(
             to_status="pending_approval",
             user_email=user_email,
         )
+        status = _rollup_binding_status(monitored_tables_svc, binding_id)
+        if status == "approved" and (
+            gate_detail.table.status != "approved" or _unapproved_rule_changes(version_svc, gate_detail)
+        ):
+            # A rejected or withdrawn review must re-enter review even when its
+            # remaining checks are all approved. For an approved table, detect
+            # removal-only edits whose frozen version still runs the old set.
+            status = "pending_approval"
         table = monitored_tables_svc.set_status(
             binding_id,
-            _rollup_binding_status(monitored_tables_svc, binding_id),
+            status,
             user_email,
             rationale=rationale,
             set_rationale=True,
         )
+        # A re-submit of a table already in review only counts when it adds a note.
+        if status == "pending_approval" and (gate_detail.table.status != status or rationale):
+            history.record(
+                "monitored_table",
+                binding_id,
+                "submit",
+                user_email,
+                prev_status=gate_detail.table.status,
+                new_status=status,
+                rationale=rationale,
+            )
         # Approvals mode (issue #94): in ``disabled`` mode, or ``auto_bypass``
         # when the caller can edit AND approve this binding, publish in the same
         # call — the caller is recorded as the approver with an ``(auto)`` marker.
@@ -1442,6 +1717,16 @@ def submit_monitored_table(
                 mark_auto_approver(user_email),
                 rationale=rationale,
             )
+            history.record(
+                "monitored_table",
+                binding_id,
+                "approve",
+                mark_auto_approver(user_email),
+                prev_status=status,
+                new_status="approved",
+                version=new_version,
+                rationale=rationale,
+            )
             return MonitoredTableReviewOut(
                 table=MonitoredTableOut.from_domain(table),
                 affected_check_count=approved,
@@ -1450,7 +1735,7 @@ def submit_monitored_table(
         return MonitoredTableReviewOut(table=MonitoredTableOut.from_domain(table), affected_check_count=submitted)
     except HTTPException:
         raise
-    except DraftRunRequiredError as e:
+    except (DraftRunRequiredError, BindingTransitionError) as e:
         raise HTTPException(status_code=409, detail=str(e))
     except MaterializationError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1473,6 +1758,7 @@ def approve_monitored_table(
     rules_catalog: Annotated[RulesCatalogService, Depends(get_rules_catalog_service)],
     version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     body: LifecycleRationaleIn | None = None,
 ) -> MonitoredTableReviewOut:
     """Approve a monitored table — approving every ``pending_approval`` check mapped to it.
@@ -1506,13 +1792,24 @@ def approve_monitored_table(
                 ),
             )
         user_email = _current_user_email(obo_ws)
+        rationale = body.rationale if body else None
         table, approved, new_version = _approve_binding_checks(
             monitored_tables_svc,
             rules_catalog,
             version_svc,
             binding_id,
             user_email,
-            rationale=body.rationale if body else None,
+            rationale=rationale,
+        )
+        history.record(
+            "monitored_table",
+            binding_id,
+            "approve",
+            user_email,
+            prev_status="pending_approval",
+            new_status="approved",
+            version=new_version,
+            rationale=rationale,
         )
         return MonitoredTableReviewOut(
             table=MonitoredTableOut.from_domain(table),
@@ -1521,6 +1818,8 @@ def approve_monitored_table(
         )
     except HTTPException:
         raise
+    except BindingTransitionError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -1539,6 +1838,7 @@ def reject_monitored_table(
     monitored_tables_svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     rules_catalog: Annotated[RulesCatalogService, Depends(get_rules_catalog_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     body: LifecycleRationaleIn | None = None,
 ) -> MonitoredTableReviewOut:
     """Reject a monitored table — rejecting every ``pending_approval`` check mapped to it.
@@ -1577,16 +1877,28 @@ def reject_monitored_table(
             to_status="rejected",
             user_email=user_email,
         )
+        rationale = body.rationale if body else None
         table = monitored_tables_svc.set_status(
             binding_id,
             "rejected",
             user_email,
-            rationale=body.rationale if body else None,
+            rationale=rationale,
             set_rationale=True,
+        )
+        history.record(
+            "monitored_table",
+            binding_id,
+            "reject",
+            user_email,
+            prev_status="pending_approval",
+            new_status="rejected",
+            rationale=rationale,
         )
         return MonitoredTableReviewOut(table=MonitoredTableOut.from_domain(table), affected_check_count=rejected)
     except HTTPException:
         raise
+    except BindingTransitionError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -1605,6 +1917,7 @@ def revert_monitored_table(
     monitored_tables_svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     rules_catalog: Annotated[RulesCatalogService, Depends(get_rules_catalog_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
 ) -> MonitoredTableReviewOut:
     """Withdraw a pending submission — walk the binding back to ``draft``.
 
@@ -1641,9 +1954,14 @@ def revert_monitored_table(
             user_email=user_email,
         )
         table = monitored_tables_svc.set_status(binding_id, "draft", user_email, set_rationale=True)
+        history.record(
+            "monitored_table", binding_id, "withdraw", user_email, prev_status="pending_approval", new_status="draft"
+        )
         return MonitoredTableReviewOut(table=MonitoredTableOut.from_domain(table), affected_check_count=reverted)
     except HTTPException:
         raise
+    except BindingTransitionError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -1780,6 +2098,7 @@ def apply_profiling_suggestions(
     body: ApplyProfilingSuggestionsIn,
     svc: Annotated[ProfilingSuggestionService, Depends(get_profiling_suggestion_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -1805,6 +2124,9 @@ def apply_profiling_suggestions(
     )
     try:
         result = svc.apply_suggestions(binding_id, body.indices, user_email)
+        history.record(
+            "monitored_table", binding_id, "update", user_email, details={"profiling_suggestions": list(body.indices)}
+        )
         return ApplyProfilingSuggestionsOut.from_domain(result)
     except ProfilingBindingNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
