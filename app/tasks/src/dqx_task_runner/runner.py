@@ -678,7 +678,6 @@ def _run_dryrun(
             result_catalog,
             result_schema,
             run_type=run_type,
-            custom_metrics=custom_metrics,
             job_run_id=job_run_id,
         )
         return
@@ -820,8 +819,6 @@ def _run_dryrun_sql_check(
     result_catalog: str,
     result_schema: str,
     run_type: str = "dryrun",
-    # Accepted for API symmetry with the other dry-run paths; SQL checks bypass the observer.
-    custom_metrics: list[str] | None = None,
     job_run_id: int | None = None,
 ) -> None:
     """Run a cross-table SQL check dry run.
@@ -1337,7 +1334,6 @@ def _run_scheduled(
             result_catalog,
             result_schema,
             run_type="scheduled",
-            custom_metrics=custom_metrics,
             job_run_id=job_run_id,
         )
         return

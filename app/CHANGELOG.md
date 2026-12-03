@@ -4,10 +4,44 @@
 
 Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB and Marketplace.
 
+### Upgrade notes
+
+- Lakebase migration v6 adds collection versions and a single lifecycle history for rules, tables and collections. It copies the rule history into the new table, then drops `dq_rules_history` ([#1595](https://github.com/databrickslabs/dqx/pull/1595)).
+- The next `bundle deploy` deletes the unused `[<target>] DQX Quality Overview` dashboard and revokes the deployer's schema grant that only the dashboard needed. Copy the dashboard first if you've customised it ([#1670](https://github.com/databrickslabs/dqx/pull/1670)).
+- Batch import now requires a `severity` when the workspace has a severity vocabulary. This changes the API for Marketplace and direct callers ([#1662](https://github.com/databrickslabs/dqx/pull/1662)).
+- A rule filter that's unsafe or can't be analysed now fails the run. Before, the filter was skipped silently ([#1611](https://github.com/databrickslabs/dqx/pull/1611)).
+
+### Features
+
+- Registry rules can leave non-column arguments unbound, as `{{placeholder}}` variable parameters. You supply the values per mapping group when you apply the rule to a table, including for SQL and low-code rules ([#1663](https://github.com/databrickslabs/dqx/pull/1663)).
+- Admins can mark tags as mandatory and set a default value per tag. New rules and batch imports get the defaults, and submitting a rule requires every mandatory value. Drafts can still be saved without them ([#1717](https://github.com/databrickslabs/dqx/pull/1717), [#1716](https://github.com/databrickslabs/dqx/issues/1716)).
+- YAML import offers to reuse similar existing rules and names any missing required parameters. An applied `row_filter` now replaces the rule's default filter instead of being ANDed with it ([#1662](https://github.com/databrickslabs/dqx/pull/1662)).
+- View changes shows a git-style diff per item for rules, monitored tables and collections. The History tab shows approved versions, drafts and review steps, and any two of them can be compared ([#1595](https://github.com/databrickslabs/dqx/pull/1595)).
+- Saved views on the Tables, Rules, Collections, Schedules and Global Results pages. Views can be personal or shared with the organisation, with starring and defaults. Global Results gets Owner, Collection and DQ score filters, and Outcomes is renamed Alerts ([#1682](https://github.com/databrickslabs/dqx/pull/1682), [#1681](https://github.com/databrickslabs/dqx/issues/1681), [#1683](https://github.com/databrickslabs/dqx/issues/1683)).
+- The Rules page can filter and group by Status ([#1720](https://github.com/databrickslabs/dqx/pull/1720)).
+- Checks with a filter are scored against the rows the filter selected, not every row in the table. Table-level checks count as one test each ([#1611](https://github.com/databrickslabs/dqx/pull/1611), [#1576](https://github.com/databrickslabs/dqx/issues/1576)).
+- `is_greater_than` and `is_less_than` are listed under Numeric & Comparable and can be used on the Rule Test tab ([#1698](https://github.com/databrickslabs/dqx/pull/1698), [#1633](https://github.com/databrickslabs/dqx/issues/1633)).
+- SQL and low-code rules that read another table now warn the author when the task runner can't read that table, and give the GRANT SQL to fix it ([#1666](https://github.com/databrickslabs/dqx/pull/1666)).
+- The setup screens have a language picker and an optional "deploy the demo" step at the end. Resetting the database now keeps the setup state ([#1624](https://github.com/databrickslabs/dqx/pull/1624)).
+
+### Fixes
+
+- An older Studio install in the same workspace can no longer adopt this install's task-runner job, which used to fail its setup with `task_runner_reconciliation_failed`. The runner job is now tagged only `app=dqx-studio`, and `CAN_VIEW` on it goes to the Studio audience instead of every workspace user ([#1769](https://github.com/databrickslabs/dqx/pull/1769)).
+- Runs on tables with GEOMETRY or GEOGRAPHY columns no longer fail when sampling invalid rows ([#1621](https://github.com/databrickslabs/dqx/pull/1621), [#1619](https://github.com/databrickslabs/dqx/issues/1619)).
+- Two rules that differ only in `filter` are no longer merged into one on submit or batch import ([#1611](https://github.com/databrickslabs/dqx/pull/1611)).
+- Run row counts are BIGINT. Failed-record downloads page through the rows with the active filters applied. Unapproved schedules show "waiting for approval", and approvers can edit a pending rule and approve it in one step ([#1665](https://github.com/databrickslabs/dqx/pull/1665)).
+- The Rule Test tab decides between row-level and dataset-level the same way the job does, so a rule that passes Test no longer fails in the job ([#1666](https://github.com/databrickslabs/dqx/pull/1666)).
+- When a rule is applied to a table more than once, the column picker hides only a column set that's already applied ([#1666](https://github.com/databrickslabs/dqx/pull/1666)).
+- Fixed a race between Save and Submit on collections, and the reset-database dialog no longer closes early ([#1666](https://github.com/databrickslabs/dqx/pull/1666)).
+- Table Test results span the page, scroll both ways under a sticky header, and have a column picker ([#1692](https://github.com/databrickslabs/dqx/pull/1692)).
+- In Edit view, the Actions column can be hidden and stays pinned last. The View changes and Revert icons now highlight on hover in dark mode ([#1729](https://github.com/databrickslabs/dqx/pull/1729)).
+- Pass-threshold breach markers on multi-table trend charts are drawn on the breaching table's own point ([#1682](https://github.com/databrickslabs/dqx/pull/1682), [#1684](https://github.com/databrickslabs/dqx/issues/1684)).
+
 ### Packaging and deployment
 
 - Upgraded orval to 8.48.0, which clears the npm audit advisories in the frontend build tooling ([#1742](https://github.com/databrickslabs/dqx/pull/1742)).
 - Building Studio from source now needs Node.js 22.18 or newer (was 18). `app/package.json` declares this in `engines`, so `make app-install` fails early on an older Node.
+- Added a Playwright suite that runs against a deployed Studio as a pre-release check. It covers setup, smoke, accessibility and customer journeys (`make app-e2e PROFILE=<profile>`) ([#1659](https://github.com/databrickslabs/dqx/pull/1659)).
 
 ## 0.1.2
 
