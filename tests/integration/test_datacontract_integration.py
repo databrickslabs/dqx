@@ -1157,6 +1157,8 @@ class TestDataContractRangeRulesIntegration:
                 [7, "2023-12-31 23:59:59 UTC"],  # a zone name, before the bound
                 [8, "2024-01-01T01:00:00 Europe/Paris"],  # 00:00 UTC, on the bound
                 [9, " 2024-01-01T00:30:00+05:30 "],  # 19:00 UTC the day before, with spaces around it
+                [10, "2023-12-31T20:00:00 Etc/GMT+5"],  # UTC-5, so 01:00 UTC, after the bound
+                [11, "2023-12-31T18:00:00 America/Port-au-Prince"],  # UTC-5, so 23:00 UTC the day before
             ],
             "row_id int, seen string",
         )
@@ -1176,6 +1178,8 @@ class TestDataContractRangeRulesIntegration:
                     7: {"seen_below_minimum"},
                     8: set(),
                     9: {"seen_below_minimum"},
+                    10: set(),
+                    11: {"seen_below_minimum"},
                 }, time_zone
         finally:
             spark.conf.set("spark.sql.session.timeZone", original_time_zone)
@@ -1203,6 +1207,48 @@ class TestDataContractRangeRulesIntegration:
 
         flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
         assert flagged_by_row == {1: set(), 2: {"ratio_above_maximum"}, 3: set()}
+
+    def test_exclusive_bounds_on_timestamp_ntz_compare_as_wall_clock(self, ws, spark, set_utc_timezone):
+        """Exclusive bounds on a TIMESTAMP_NTZ column are wall-clock literals, so every session flags the same rows."""
+        contract = self._range_contract(
+            "test:exclusive-ntz-bounds",
+            [
+                {
+                    "name": "seen",
+                    "physicalType": "TIMESTAMP_NTZ",
+                    "logicalType": "timestamp",
+                    # 18:00 at +02:00 is 16:00 in UTC, the default time zone
+                    "logicalTypeOptions": {
+                        "exclusiveMinimum": "2024-01-01T12:00:00",
+                        "exclusiveMaximum": "2024-01-01T18:00:00+02:00",
+                    },
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.sql(
+            "SELECT * FROM VALUES "
+            "(1, TIMESTAMP_NTZ'2024-01-01 12:00:00'), (2, TIMESTAMP_NTZ'2024-01-01 12:00:01'), "
+            "(3, TIMESTAMP_NTZ'2024-01-01 15:59:59'), (4, TIMESTAMP_NTZ'2024-01-01 16:00:00'), "
+            "(5, CAST(NULL AS TIMESTAMP_NTZ)) AS t(row_id, seen)"
+        )
+
+        original_time_zone = spark.conf.get("spark.sql.session.timeZone")
+        try:
+            for time_zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+                spark.conf.set("spark.sql.session.timeZone", time_zone)
+                flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+                assert flagged_by_row == {
+                    1: {"seen_at_or_below_exclusive_minimum"},
+                    2: set(),
+                    3: set(),
+                    4: {"seen_at_or_above_exclusive_maximum"},
+                    5: set(),
+                }, time_zone
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", original_time_zone)
 
 
 class TestDataContractIntegrationErrors:

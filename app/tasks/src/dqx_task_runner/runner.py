@@ -678,7 +678,6 @@ def _run_dryrun(
             result_catalog,
             result_schema,
             run_type=run_type,
-            custom_metrics=custom_metrics,
             job_run_id=job_run_id,
         )
         return
@@ -1338,7 +1337,6 @@ def _run_scheduled(
             result_catalog,
             result_schema,
             run_type="scheduled",
-            custom_metrics=custom_metrics,
             job_run_id=job_run_id,
         )
         return
