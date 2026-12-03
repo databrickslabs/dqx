@@ -37,6 +37,7 @@ import {
   type User as UserType,
 } from "@/lib/api";
 import { invalidateAfterMonitoredTableChange } from "@/lib/monitored-table-invalidation";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import {
   ApprovalQueueCard,
   ApprovalTh,
@@ -306,7 +307,7 @@ function RegistryApprovalsSection({
                       variant="outline"
                       disabled={busy}
                       onClick={() => confirmRevoke(rule)}
-                      className="gap-1 h-7 text-xs text-amber-700 border-amber-400 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950"
+                      className={lifecycleActionClass("revert")}
                     >
                       <Undo2 className="h-3 w-3" />
                       {busy ? t("rulesDrafts.ellipsis") : t("rulesDrafts.revokeAction")}
