@@ -13,6 +13,7 @@ import datetime
 import logging
 import os
 import tempfile
+from collections.abc import Mapping
 from typing import Any, NamedTuple
 
 import pytest
@@ -1756,7 +1757,7 @@ _SLA_CONTRACT = {
 _SLA_RULE_NAMES = {"ts": "ts_latency", "ntz": "ntz_latency", "dt": "dt_latency"}
 
 
-def _sla_events(spark: SparkSession, ages_in_days: dict[int, dict[str, int | None]]):
+def _sla_events(spark: SparkSession, ages_in_days: Mapping[int, Mapping[str, int | None]]):
     """Rows whose ts, ntz and dt values are the given number of days old (None for NULL)."""
 
     def value(column: str, days: int | None) -> str:
@@ -1825,27 +1826,27 @@ class TestDataContractSlaRulesIntegration:
         )
         assert [rule["check"]["function"] for rule in rules] == ["is_aggr_not_less_than"] * 3
 
-        fresh = {0: {"ts": 2, "ntz": 2, "dt": 4}, 1: {"ts": 30, "ntz": 30, "dt": 30}}
         original_time_zone = spark.conf.get("spark.sql.session.timeZone")
         try:
             for time_zone in self._TIME_ZONES:
                 spark.conf.set("spark.sql.session.timeZone", time_zone)
-                # Old rows don't matter while the newest one is within the SLA, including a date exactly 4 days old.
-                assert _flagged_names_by_row_under_ansi(ws, spark, _sla_events(spark, fresh), rules) == {
-                    0: set(),
-                    1: set(),
-                }, time_zone
-                # With no values there is no newest value, so nothing is flagged (documented).
-                all_null = {0: {"ts": None, "ntz": None, "dt": None}}
-                assert _flagged_names_by_row_under_ansi(ws, spark, _sla_events(spark, all_null), rules) == {0: set()}
-                for column, name in _SLA_RULE_NAMES.items():
-                    stale = {row_id: {**ages, column: 10 + row_id} for row_id, ages in fresh.items()}
-                    checked = DQEngine(ws, spark).apply_checks_by_metadata(_sla_events(spark, stale), rules)
-                    rows = checked.select("row_id", "_errors").collect()
-                    # A stale table flags every row, with the SLA's message.
-                    for row in rows:
-                        assert {(e["name"], e["message"]) for e in row["_errors"] or []} == {
-                            (name, f"No data in {column} within the last 4 d (ODCS latency SLA)")
-                        }, (time_zone, column, row["row_id"])
+                self._assert_full_table_results(ws, spark, rules, time_zone)
         finally:
             spark.conf.set("spark.sql.session.timeZone", original_time_zone)
+
+    @staticmethod
+    def _assert_full_table_results(ws, spark, rules: list[dict], time_zone: str) -> None:
+        fresh = {0: {"ts": 2, "ntz": 2, "dt": 4}, 1: {"ts": 30, "ntz": 30, "dt": 30}}
+        # Old rows don't matter while the newest one is within the SLA, including a date exactly 4 days old.
+        flagged = _flagged_names_by_row_under_ansi(ws, spark, _sla_events(spark, fresh), rules)
+        assert flagged == {0: set(), 1: set()}, time_zone
+        # With no values there is no newest value, so nothing is flagged (documented).
+        all_null = {0: {"ts": None, "ntz": None, "dt": None}}
+        assert _flagged_names_by_row_under_ansi(ws, spark, _sla_events(spark, all_null), rules) == {0: set()}
+        # A stale element flags every row, with the SLA's message.
+        for column, name in _SLA_RULE_NAMES.items():
+            stale = {row_id: {**ages, column: 10 + row_id} for row_id, ages in fresh.items()}
+            rows = DQEngine(ws, spark).apply_checks_by_metadata(_sla_events(spark, stale), rules).collect()
+            expected = {(name, f"No data in {column} within the last 4 d (ODCS latency SLA)")}
+            errors = {row["row_id"]: {(e["name"], e["message"]) for e in row["_errors"] or []} for row in rows}
+            assert errors == {0: expected, 1: expected}, (time_zone, column)

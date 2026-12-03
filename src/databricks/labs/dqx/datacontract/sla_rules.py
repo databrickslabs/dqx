@@ -39,8 +39,6 @@ _NOT_DATA_PROPERTIES = frozenset(
         "av",
         "throughput",
         "th",
-        "errorrate",
-        "er",
         "generalavailability",
         "ga",
         "endofsupport",
@@ -57,8 +55,8 @@ _NOT_DATA_PROPERTIES = frozenset(
 )
 _MINUTES_PER_DAY = 24 * 60
 # Minutes per unit. ODCS lists "d, day, days for days; y, yr, years for years, etc. Units use the ISO standard"; the
-# others are the UCUM time codes (SI and ISO 80000-3 units), with UCUM's mean month and year. Units under a minute
-# aren't supported, as is_data_fresh takes whole minutes.
+# others are UCUM time codes, as proposed for ODCS units in RFC-0069 (bitol-io/tsc#151), with UCUM's mean month and
+# year. Units under a minute aren't supported, as is_data_fresh takes whole minutes.
 _MINUTES_PER_UNIT = {
     "min": 1,
     "h": 60,
@@ -77,6 +75,8 @@ _SUB_DAY_UNITS = frozenset({"min", "h"})
 _DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\s*$", re.IGNORECASE)
 _TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP(_NTZ|_LTZ)?\s*$", re.IGNORECASE)
 _WHOLE_NUMBER = re.compile(r"^\s*[0-9]+\s*$")
+# Spark holds an interval in microseconds as a 64-bit integer; a longer INTERVAL n MINUTES fails the whole run.
+_MAX_MINUTES = (2**63 - 1) // 60_000_000
 
 # Builds the final rule dict from the check, rule name, schema name, field path and SLA metadata.
 SlaRuleFactory = Callable[[dict, str, str, str, dict[str, str]], dict]
@@ -151,13 +151,17 @@ class SlaRulesBuilder:
         if minutes_per_unit is None:
             _warn_skip(sla, f"the unit must be one of {', '.join(_MINUTES_PER_UNIT)}")
             return []
-        if not sla.element or not sla.element.strip():
+        if value * minutes_per_unit > _MAX_MINUTES:
+            _warn_skip(sla, "it is longer than a Spark interval can hold")
+            return []
+        elements = [e.strip() for e in (sla.element or "").split(",") if e.strip()]
+        if not elements:
             _warn_skip(sla, "it has no element")
             return []
 
         latency = _Latency(value, unit, value * minutes_per_unit)
         rules = []
-        for element in (e.strip() for e in sla.element.split(",")):
+        for element in elements:
             resolved = _resolve_element(element, odcs.schema_ or [])
             if isinstance(resolved, str):
                 _warn_skip(sla, resolved, element)
@@ -273,6 +277,6 @@ def _temporal_kind(prop: SchemaProperty) -> str | None:
 
 def _warn_skip(sla: ServiceLevelAgreementProperty, reason: str, element: str | None = None) -> None:
     where = f" on element '{sanitize_for_logging(element)}'" if element else ""
-    label = sanitize_for_logging(str(sla.property))
+    label = sanitize_for_logging(sla.property or "(none)")
     sla_id = f" (id '{sanitize_for_logging(sla.id)}')" if sla.id else ""
     logger.warning(f"Skipping SLA property '{label}'{sla_id}{where}: {reason}.")

@@ -178,11 +178,24 @@ def test_latency_with_unsupported_unit_is_skipped(generator, tmp_path, caplog, u
     assert _warnings(caplog) == [f"Skipping SLA property 'latency' (id 'lat'): the unit must be one of {_UNITS}."]
 
 
-@pytest.mark.parametrize("value, minutes", [(4, 5760), (4.0, 5760), ("4", 5760), (" 12 ", 17280)])
-def test_latency_accepts_whole_number_values(generator, tmp_path, value, minutes):
+@pytest.mark.parametrize(
+    "value, minutes, recorded", [(4, 5760, "4"), (4.0, 5760, "4"), ("4", 5760, "4"), (" 12 ", 17280, "12")]
+)
+def test_latency_accepts_whole_number_values(generator, tmp_path, value, minutes, recorded):
     rules = _generate(generator, tmp_path, _contract([_latency(value=value)]))
 
     assert rules[0]["check"]["arguments"]["max_age_minutes"] == minutes
+    assert rules[0]["user_metadata"]["sla_value"] == recorded
+
+
+def test_latency_longer_than_a_spark_interval_is_skipped(generator, tmp_path, caplog):
+    # Spark holds an interval in microseconds as a 64-bit integer: about 292,000 years.
+    contract = _contract([_latency(value=292_000, unit="y"), _latency(value=300_000, unit="y")])
+
+    rules = _generate(generator, tmp_path, contract)
+
+    assert [rule["check"]["arguments"]["max_age_minutes"] for rule in rules] == [292_000 * 525_960]
+    assert _warnings(caplog) == ["Skipping SLA property 'latency': it is longer than a Spark interval can hold."]
 
 
 @pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "1.5", "P4D", "four", "", "4; DROP TABLE x", None])
@@ -323,6 +336,7 @@ def test_skipped_element_does_not_drop_the_other_elements(generator, tmp_path, c
     "prop",
     [
         {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "DATE"},
+        {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "date"},
         {"name": "txn_ref_dt", "logicalType": "date"},
     ],
 )
@@ -347,7 +361,7 @@ def test_timestamp_physical_types(generator, tmp_path, physical_type):
     assert rules[0]["check"]["arguments"] == {"column": "txn_ref_dt", "max_age_minutes": 5760}
 
 
-@pytest.mark.parametrize("unit", ["h", "min"])
+@pytest.mark.parametrize("unit", ["h", "min", "H", "MIN"])
 def test_date_element_with_a_sub_day_unit_is_skipped(generator, tmp_path, caplog, unit):
     prop = {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "DATE"}
 
@@ -367,6 +381,8 @@ def test_other_sla_properties_are_skipped_and_logged(generator, tmp_path, caplog
         {"property": "frequency", "value": 1, "valueExt": 1, "unit": "d", "element": "tab1.txn_ref_dt"},
         {"property": "timeOfAvailability", "value": "09:00-08:00", "element": "tab1.txn_ref_dt"},
         {"property": "freshness", "value": 1, "unit": "d", "element": "tab1.txn_ref_dt"},
+        {"property": "errorRate", "value": 1, "unit": "%"},
+        {"value": 4, "unit": "d", "element": "tab1.txn_ref_dt"},
     ]
 
     with caplog.at_level(logging.INFO):
@@ -378,11 +394,46 @@ def test_other_sla_properties_are_skipped_and_logged(generator, tmp_path, caplog
         "Skipping SLA property 'frequency': only latency is supported.",
         "Skipping SLA property 'timeOfAvailability': only latency is supported.",
         "Skipping SLA property 'freshness': only latency is supported.",
+        "Skipping SLA property 'errorRate': only latency is supported.",
+        "Skipping SLA property '(none)': only latency is supported.",
     ]
     assert (
         "SLA properties availability, el, endOfSupport, generalAvailability are not about the data's values, "
         "so no checks are generated for them." in [rec.message for rec in caplog.records]
     )
+
+
+@pytest.mark.parametrize(
+    "prop", ["AV", "throughput", "th", "ga", "es", "endOfLife", "timeToDetect", "td", "tn", "timeToRepair", "tr"]
+)
+def test_lifecycle_and_service_properties_are_logged_without_a_warning(generator, tmp_path, caplog, prop):
+    with caplog.at_level(logging.INFO):
+        assert not _generate(generator, tmp_path, _contract([{"property": prop, "value": 1}]))
+
+    assert not _warnings(caplog)
+    assert f"SLA properties {prop} are not about the data's values, so no checks are generated for them." in [
+        rec.message for rec in caplog.records
+    ]
+
+
+def test_element_list_ignores_empty_parts(generator, tmp_path, caplog):
+    rules = _generate(generator, tmp_path, _contract([_latency(element="tab1.txn_ref_dt, ,")]))
+
+    assert [rule["check"]["arguments"]["column"] for rule in rules] == ["txn_ref_dt"]
+    assert not _warnings(caplog)
+
+
+def test_blank_element_is_skipped(generator, tmp_path, caplog):
+    assert not _generate(generator, tmp_path, _contract([_latency(element="   ")]))
+    assert _warnings(caplog) == ["Skipping SLA property 'latency': it has no element."]
+
+
+def test_reserved_word_element_is_quoted(generator, tmp_path):
+    prop = {"name": "order", "logicalType": "date", "physicalType": "DATE"}
+
+    rules = _generate(generator, tmp_path, _contract([_latency(element="tab1.order")], _schema(prop)))
+
+    assert rules[0]["check"]["arguments"]["column"] == "`order`"
 
 
 def test_contract_without_sla_properties_gives_no_sla_rules(generator, tmp_path):
