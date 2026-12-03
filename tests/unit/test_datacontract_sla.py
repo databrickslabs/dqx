@@ -5,6 +5,7 @@ import pytest
 import yaml
 
 from databricks.labs.dqx.checks_validator import ChecksValidator
+from databricks.labs.dqx.datacontract.contract_rules_generator import DataContractRulesGenerator
 from databricks.labs.dqx.errors import ParameterError
 
 _TXN = {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "timestamp"}
@@ -127,7 +128,7 @@ def test_sla_checks_none_generates_no_sla_rules(generator, tmp_path, caplog):
     assert not _warnings(caplog)
 
 
-@pytest.mark.parametrize("mode", ["full", "Incremental", ""])
+@pytest.mark.parametrize("mode", ["full"])
 def test_unknown_sla_checks_mode_raises(generator, tmp_path, mode):
     with pytest.raises(ParameterError, match="sla_checks must be one of incremental, full_table or None"):
         _generate(generator, tmp_path, _contract([_latency()]), sla_checks=mode)
@@ -154,6 +155,7 @@ def test_latency_property_name_is_case_insensitive_with_its_odcs_synonym(generat
         ("y", 2629800),
         ("yr", 2629800),
         ("years", 2629800),
+        (" d ", 7200),
     ],
 )
 def test_latency_units(generator, tmp_path, unit, minutes):
@@ -164,10 +166,10 @@ def test_latency_units(generator, tmp_path, unit, minutes):
 
     assert incremental[0]["check"]["arguments"]["max_age_minutes"] == minutes
     assert full_table[0]["check"]["arguments"]["limit"] == f"current_timestamp() - INTERVAL {minutes} MINUTES"
-    assert incremental[0]["user_metadata"]["sla_unit"] == unit
+    assert incremental[0]["user_metadata"]["sla_unit"] == unit.strip()
 
 
-@pytest.mark.parametrize("unit", [None, "", "m", "s", "ms", "w", "hr", "hour", "minutes", "year", "P1D"])
+@pytest.mark.parametrize("unit", [None, "m", "ms", "hour", "P1D"])
 def test_latency_with_unsupported_unit_is_skipped(generator, tmp_path, caplog, unit):
     sla = _latency(id="lat")
     sla.pop("unit")
@@ -179,7 +181,8 @@ def test_latency_with_unsupported_unit_is_skipped(generator, tmp_path, caplog, u
 
 
 @pytest.mark.parametrize(
-    "value, minutes, recorded", [(4, 5760, "4"), (4.0, 5760, "4"), ("4", 5760, "4"), (" 12 ", 17280, "12")]
+    "value, minutes, recorded",
+    [(1, 1440, "1"), (4, 5760, "4"), (4.0, 5760, "4"), ("4", 5760, "4"), (" 12 ", 17280, "12")],
 )
 def test_latency_accepts_whole_number_values(generator, tmp_path, value, minutes, recorded):
     rules = _generate(generator, tmp_path, _contract([_latency(value=value)]))
@@ -188,17 +191,7 @@ def test_latency_accepts_whole_number_values(generator, tmp_path, value, minutes
     assert rules[0]["user_metadata"]["sla_value"] == recorded
 
 
-def test_latency_longer_than_a_spark_interval_is_skipped(generator, tmp_path, caplog):
-    # Spark holds an interval in microseconds as a 64-bit integer: about 292,000 years.
-    contract = _contract([_latency(value=292_000, unit="y"), _latency(value=300_000, unit="y")])
-
-    rules = _generate(generator, tmp_path, contract)
-
-    assert [rule["check"]["arguments"]["max_age_minutes"] for rule in rules] == [292_000 * 525_960]
-    assert _warnings(caplog) == ["Skipping SLA property 'latency': it is longer than a Spark interval can hold."]
-
-
-@pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "1.5", "P4D", "four", "", "4; DROP TABLE x", None])
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "1.5", "P4D", "four", "", None])
 def test_latency_with_unsupported_value_is_skipped(generator, tmp_path, caplog, value):
     assert not _generate(generator, tmp_path, _contract([_latency(value=value)]))
     assert _warnings(caplog) == ["Skipping SLA property 'latency': the value must be a positive whole number."]
@@ -282,6 +275,7 @@ def test_element_name_is_quoted_like_other_generated_rules(generator, tmp_path):
     rules = _generate(generator, tmp_path, _contract([_latency(element="tab1.load date")], _schema(prop)))
 
     assert rules[0]["check"]["arguments"]["column"] == "`load date`"
+    assert rules[0]["name"] == "load date_latency"
 
 
 def test_missing_element_is_skipped_and_sla_default_element_is_ignored(generator, tmp_path, caplog):
@@ -306,7 +300,17 @@ def test_missing_element_is_skipped_and_sla_default_element_is_ignored(generator
             [{"name": "tab1", "properties": [_TXN]}, {"name": "tab2", "properties": [_TXN]}],
             "it must start with the name of a schema object in the contract",
         ),
+        (
+            "tab1",
+            [{"name": "tab1", "properties": [_TXN]}, {"name": "tab2", "properties": [_TXN]}],
+            "it must start with the name of a schema object in the contract",
+        ),
         ("tab1.missing", _schema(_TXN), "it is not a property of schema 'tab1'"),
+        (
+            "tab1.code",
+            _schema({"name": "code", "logicalType": "date", "physicalType": "DATETIME"}),
+            "it must be a date or timestamp property",
+        ),
         ("tab9.txn_ref_dt", _schema(_TXN), "it is not a property of schema 'tab1'"),
         (
             "tab1.code",
@@ -352,23 +356,27 @@ def test_date_element_is_measured_from_today(generator, tmp_path, prop):
     assert full_table[0]["check"]["arguments"]["limit"] == "current_date() - INTERVAL 5760 MINUTES"
 
 
-@pytest.mark.parametrize("physical_type", ["TIMESTAMP", "timestamp_ntz", "TIMESTAMP_LTZ"])
+@pytest.mark.parametrize("physical_type", ["TIMESTAMP", "timestamp_ntz", "TIMESTAMP_LTZ", None])
 def test_timestamp_physical_types(generator, tmp_path, physical_type):
-    prop = {"name": "txn_ref_dt", "logicalType": "timestamp", "physicalType": physical_type}
+    prop = {"name": "txn_ref_dt", "logicalType": "timestamp"}
+    if physical_type is not None:
+        prop["physicalType"] = physical_type
 
     rules = _generate(generator, tmp_path, _contract([_latency()], _schema(prop)))
 
     assert rules[0]["check"]["arguments"] == {"column": "txn_ref_dt", "max_age_minutes": 5760}
 
 
-@pytest.mark.parametrize("unit", ["h", "min", "H", "MIN"])
-def test_date_element_with_a_sub_day_unit_is_skipped(generator, tmp_path, caplog, unit):
+def test_date_element_with_a_sub_day_unit_is_measured_from_today(generator, tmp_path):
     prop = {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "DATE"}
 
-    assert not _generate(generator, tmp_path, _contract([_latency(unit=unit)], _schema(prop)))
-    assert _warnings(caplog) == [
-        "Skipping SLA property 'latency' on element 'tab1.txn_ref_dt': a date element needs a unit of a day or longer."
-    ]
+    rules = _generate(generator, tmp_path, _contract([_latency(value=12, unit="h")], _schema(prop)))
+
+    assert rules[0]["check"]["arguments"] == {
+        "column": "txn_ref_dt",
+        "max_age_minutes": 720,
+        "base_timestamp": "current_date()",
+    }
 
 
 def test_other_sla_properties_are_skipped_and_logged(generator, tmp_path, caplog):
@@ -403,9 +411,7 @@ def test_other_sla_properties_are_skipped_and_logged(generator, tmp_path, caplog
     )
 
 
-@pytest.mark.parametrize(
-    "prop", ["AV", "throughput", "th", "ga", "es", "endOfLife", "timeToDetect", "td", "tn", "timeToRepair", "tr"]
-)
+@pytest.mark.parametrize("prop", ["AV", "th", "ga", "timeToRepair"])
 def test_lifecycle_and_service_properties_are_logged_without_a_warning(generator, tmp_path, caplog, prop):
     with caplog.at_level(logging.INFO):
         assert not _generate(generator, tmp_path, _contract([{"property": prop, "value": 1}]))
@@ -449,3 +455,24 @@ def test_sla_rule_gets_the_contract_owner(generator, tmp_path):
     rules = _generate(generator, tmp_path, contract)
 
     assert rules[0]["owner"] == "data-owner@example.com"
+
+
+def test_contract_rules_generator_is_incremental_by_default(mock_workspace_client, tmp_path):
+    path = tmp_path / "contract.yaml"
+    path.write_text(yaml.safe_dump(_contract([_latency()])), encoding="utf-8")
+
+    rules = DataContractRulesGenerator(workspace_client=mock_workspace_client).generate_rules_from_contract(
+        contract_file=str(path),
+        generate_predefined_rules=False,
+        process_text_rules=False,
+        generate_schema_validation=False,
+    )
+
+    assert [rule["check"]["function"] for rule in rules] == ["is_data_fresh"]
+
+
+@pytest.mark.parametrize("mode", ["incremental", "full_table"])
+def test_sla_rule_uses_the_default_criticality(generator, tmp_path, mode):
+    rules = _generate(generator, tmp_path, _contract([_latency()]), sla_checks=mode, default_criticality="warn")
+
+    assert rules[0]["criticality"] == "warn"

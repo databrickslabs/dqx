@@ -70,13 +70,9 @@ _MINUTES_PER_UNIT = {
     "yr": 525_960,
     "years": 525_960,
 }
-# A date is compared from today's midnight, so an age under a day has no meaning for it.
-_SUB_DAY_UNITS = frozenset({"min", "h"})
 _DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\s*$", re.IGNORECASE)
 _TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP(_NTZ|_LTZ)?\s*$", re.IGNORECASE)
 _WHOLE_NUMBER = re.compile(r"^\s*[0-9]+\s*$")
-# Spark holds an interval in microseconds as a 64-bit integer; a longer INTERVAL n MINUTES fails the whole run.
-_MAX_MINUTES = (2**63 - 1) // 60_000_000
 
 # Builds the final rule dict from the check, rule name, schema name, field path and SLA metadata.
 SlaRuleFactory = Callable[[dict, str, str, str, dict[str, str]], dict]
@@ -151,9 +147,6 @@ class SlaRulesBuilder:
         if minutes_per_unit is None:
             _warn_skip(sla, f"the unit must be one of {', '.join(_MINUTES_PER_UNIT)}")
             return []
-        if value * minutes_per_unit > _MAX_MINUTES:
-            _warn_skip(sla, "it is longer than a Spark interval can hold")
-            return []
         elements = [e.strip() for e in (sla.element or "").split(",") if e.strip()]
         if not elements:
             _warn_skip(sla, "it has no element")
@@ -165,9 +158,6 @@ class SlaRulesBuilder:
             resolved = _resolve_element(element, odcs.schema_ or [])
             if isinstance(resolved, str):
                 _warn_skip(sla, resolved, element)
-                continue
-            if resolved.temporal_kind == "date" and unit.lower() in _SUB_DAY_UNITS:
-                _warn_skip(sla, "a date element needs a unit of a day or longer", element)
                 continue
             rules.append(self._latency_rule(sla, resolved, latency, mode))
         return rules

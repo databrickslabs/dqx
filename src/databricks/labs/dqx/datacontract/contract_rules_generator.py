@@ -811,9 +811,7 @@ class DataContractRulesGenerator(DQEngineBase):
         Note:
             Exactly one of 'contract' or 'contract_file' must be provided.
         """
-        self._validate_inputs(contract, contract_file, contract_format)
-        if sla_checks is not None and sla_checks not in SLA_CHECK_MODES:
-            raise ParameterError(f"sla_checks must be one of {', '.join(SLA_CHECK_MODES)} or None, got '{sla_checks}'")
+        self._validate_inputs(contract, contract_file, contract_format, sla_checks)
         odcs = self._load_contract_spec(contract, contract_file)
         self._validate_contract_spec(odcs)
 
@@ -833,8 +831,13 @@ class DataContractRulesGenerator(DQEngineBase):
 
         return valid_rules
 
-    def _validate_inputs(self, contract: DataContract | None, contract_file: str | None, contract_format: str) -> None:
+    def _validate_inputs(
+        self, contract: DataContract | None, contract_file: str | None, contract_format: str, sla_checks: str | None
+    ) -> None:
         """Validate input parameters."""
+        if sla_checks is not None and sla_checks not in SLA_CHECK_MODES:
+            raise ParameterError(f"sla_checks must be one of {', '.join(SLA_CHECK_MODES)} or None, got '{sla_checks}'")
+
         if contract is None and contract_file is None:
             raise ParameterError("Either 'contract' or 'contract_file' must be provided")
 
