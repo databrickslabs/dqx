@@ -44,7 +44,7 @@ from databricks.labs.dqx.datacontract.library_metrics import (
     sql_literal,
     with_unique_names,
 )
-from databricks.labs.dqx.datacontract.sla_rules import SlaRulesBuilder
+from databricks.labs.dqx.datacontract.sla_rules import SLA_CHECK_MODES, SlaRulesBuilder
 from databricks.labs.dqx.datacontract.skip_reason import SkipReason
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
@@ -768,7 +768,7 @@ class DataContractRulesGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
-        process_sla_rules: bool = True,
+        sla_checks: str | None = "incremental",
     ) -> list[dict]:
         """
         Generate DQX quality rules from an ODCS v3.x data contract.
@@ -800,7 +800,7 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation: Passed as the strict argument to has_valid_schema (default True = exact columns, order, types; False = permissive).
             default_criticality: Default criticality level for generated rules (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
-            process_sla_rules: Whether to generate rules from the contract's slaProperties (default True). Only latency becomes a rule: a dataset-level check that the newest value of its element is no older than the SLA value.
+            sla_checks: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -812,6 +812,8 @@ class DataContractRulesGenerator(DQEngineBase):
             Exactly one of 'contract' or 'contract_file' must be provided.
         """
         self._validate_inputs(contract, contract_file, contract_format)
+        if sla_checks is not None and sla_checks not in SLA_CHECK_MODES:
+            raise ParameterError(f"sla_checks must be one of {', '.join(SLA_CHECK_MODES)} or None, got '{sla_checks}'")
         odcs = self._load_contract_spec(contract, contract_file)
         self._validate_contract_spec(odcs)
 
@@ -824,8 +826,8 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation,
             default_criticality,
         )
-        if process_sla_rules:
-            dq_rules.extend(self._process_sla_rules(odcs, default_criticality, dq_rules))
+        if sla_checks is not None:
+            dq_rules.extend(self._process_sla_rules(odcs, default_criticality, dq_rules, sla_checks))
         self._apply_contract_owners(dq_rules, odcs)
         valid_rules = self._validate_generated_rules(dq_rules)
 
@@ -2156,7 +2158,7 @@ class DataContractRulesGenerator(DQEngineBase):
         ).build_for_schema(schema_obj, schema_name, taken_names)
 
     def _process_sla_rules(
-        self, odcs: OpenDataContractStandard, default_criticality: str, existing_rules: list[dict]
+        self, odcs: OpenDataContractStandard, default_criticality: str, existing_rules: list[dict], mode: str
     ) -> list[dict]:
         """Generate rules from the contract's slaProperties, named so they don't repeat a name in *existing_rules*."""
 
@@ -2165,5 +2167,5 @@ class DataContractRulesGenerator(DQEngineBase):
                 check, name, default_criticality, None, schema_name, field, odcs, extra_metadata=sla_metadata
             )
 
-        rules = SlaRulesBuilder(build_rule, self._column_for_path).build(odcs)
+        rules = SlaRulesBuilder(build_rule, self._column_for_path).build(odcs, mode)
         return with_unique_names(rules, {rule["name"] for rule in existing_rules if rule.get("name")})

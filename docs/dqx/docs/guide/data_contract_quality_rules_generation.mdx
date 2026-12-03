@@ -870,67 +870,67 @@ If a contract's `type: library` entries misbehave, or you'd rather express quali
   <AvailableSinceVersion version="0.17.3" heading={false} />
 </FeatureTags>
 
-An ODCS contract can declare service-level agreements in its top-level `slaProperties`. ODCS lists the property names (case-insensitive, with short synonyms) but doesn't define how each one is measured. DQX generates a rule for `latency` only, which ODCS describes as "preferred to freshness":
+An ODCS contract can declare service-level agreements in its top-level `slaProperties`. ODCS defines `latency` as "the elapsed time between the generation of a data element and the point at which it becomes available for consumption" ([RFC 0025](https://github.com/bitol-io/tsc/blob/main/rfcs/approved/odcs-v3.1.0/0025-scheduling-sla-checks.md)), and DQX generates a rule for each `latency` entry:
 
 ```yaml
 slaProperties:
   - id: latency_4_days
-    property: latency   # or ly
+    property: latency   # or ly; case-insensitive
     value: 4
     unit: d
     element: tab1.txn_ref_dt
 ```
 
-becomes a dataset-level check that the newest value of the element is at most 4 days old:
+SLA rules are generated whenever a contract has `slaProperties`. Pick how they check the data with `sla_checks`:
 
-```yaml
-- name: txn_ref_dt_latency
-  criticality: error
-  check:
-    function: is_aggr_not_less_than
-    arguments:
-      column: txn_ref_dt
-      aggr_type: max
-      limit: current_timestamp() - INTERVAL 4 DAYS
-  user_metadata:
-    rule_type: sla
-    dimension: timeliness   # a DQX default; ODCS SLA properties have no dimension
-    sla_property: latency
-    sla_value: "4"
-    sla_unit: d
-    sla_id: latency_4_days  # when set, like driver and description
-    # ... plus contract_id, contract_version, odcs_version, schema and field
-```
-
-When the newest value is too old, every row of the dataset is flagged, as with other dataset-level checks. To check that each row is recent instead, for example on each incremental batch, write an [explicit rule](#explicit-rule-generation) with the row-level `is_data_fresh` check.
-
-- **`element`**: ODCS's `object.element` notation. "If there is only one object in the contract, the object name is not required." Separate several elements with commas to get one rule each. Without `element`, DQX uses the deprecated `slaDefaultElement`. The element must be a property of the contract's schema with a `DATE` or `TIMESTAMP` (`TIMESTAMP_NTZ`, `TIMESTAMP_LTZ`) `physicalType`, or with a `date` or `timestamp` `logicalType` when it has no `physicalType`. Nested properties use dotted paths, e.g. `tab1.audit.loaded_at`.
-- **`value`**: a positive whole number.
-- **`unit`** (case-insensitive): `min`, `minute`, `minutes`, `h`, `hr`, `hour`, `hours`, `d`, `day`, `days`, `y`, `yr`, `year`, `years`. DQX doesn't accept `m`, which could mean minutes or months, or units under a minute. On a `DATE` element the unit must be days or years, and the limit is `current_date() - INTERVAL n DAYS`.
-- Rule names are `<field>_latency`, suffixed `_2`, `_3`, ... if a name is already taken.
-
-DQX **skips** every other SLA entry:
-
-- `retention`, `frequency`, `timeOfAvailability` and unrecognized properties, with one warning each.
-- `availability`, `throughput`, `errorRate`, `generalAvailability`, `endOfSupport`, `endOfLife`, `timeToDetect`, `timeToNotify` and `timeToRepair` (and their synonyms), which are about the product's lifecycle or service rather than the data's values, with one info line for all of them.
-- A `latency` entry whose value, unit or element can't be used, with a warning naming the reason. A skipped element doesn't stop the entry's other elements from producing rules.
-
-<Admonition type="note" title="Streaming and empty data">
-`is_aggr_not_less_than` is a dataset-level check, so on a streaming DataFrame apply it inside `foreachBatch`. If the element is `NULL` in every row, or the DataFrame is empty, there is no newest value and nothing is flagged; mark the property `required: true` to also generate an `is_not_null` rule.
-</Admonition>
-
-Disable SLA rule generation with `process_sla_rules=False` (default `True`):
+| `sla_checks` | Use it when | Generated check | Flags |
+|---|---|---|---|
+| `"incremental"` (default) | you check each new batch or stream as it arrives | `is_data_fresh` with `max_age_minutes: 5760` | each row whose element is older than 4 days |
+| `"full_table"` | you check the whole table, e.g. on a schedule | `is_aggr_not_less_than` with `aggr_type: max` and `limit: current_timestamp() - INTERVAL 5760 MINUTES` | every row, when the table's newest element is older than 4 days |
+| `None` | you don't want SLA rules | none | |
 
 <Tabs>
   <TabItem value="Python" label="Python" default>
     ```python
     rules = generator.generate_rules_from_contract(
         contract_file="contract.yaml",
-        process_sla_rules=False  # No rules from slaProperties, and no SLA warnings
+        sla_checks="full_table",  # "incremental" (default), "full_table", or None
     )
     ```
   </TabItem>
 </Tabs>
+
+<Admonition type="warning" title="Checking whole tables in incremental mode">
+`incremental` checks every row it's given. Applied to a whole table, it flags every historical row older than the SLA. Use `sla_checks="full_table"` for whole-table checks.
+</Admonition>
+
+The `full_table` rule says which SLA failed, with a `message_expr` such as `No data in txn_ref_dt within the last 4 d (ODCS latency SLA)`. Both modes name the rule `<field>_latency` (suffixed `_2`, `_3`, ... if the name is taken) and record the SLA in `user_metadata`:
+
+```yaml
+user_metadata:
+  rule_type: sla
+  dimension: timeliness   # a DQX default; ODCS SLA properties have no dimension
+  sla_property: latency
+  sla_value: "4"
+  sla_unit: d
+  sla_checks: incremental
+  sla_id: latency_4_days  # when set, like driver and description
+  # ... plus contract_id, contract_version, odcs_version, schema and field
+```
+
+- **`element`**: ODCS's `object.element` notation. "If there is only one object in the contract, the object name is not required." Separate several elements with commas to get one rule each. The element must be a property of the contract's schema with a `DATE` or `TIMESTAMP` (`TIMESTAMP_NTZ`, `TIMESTAMP_LTZ`) `physicalType`, or a `date` or `timestamp` `logicalType` when it has no `physicalType`. Nested properties use dotted paths, e.g. `tab1.audit.loaded_at`. The deprecated `slaDefaultElement` is not used.
+- **`value`**: a positive whole number.
+- **`unit`** (case-insensitive): ODCS's `d`, `day`, `days`, `y`, `yr`, `years`, and the UCUM time codes `min`, `h`, `wk`, `mo` and `a`. A month is 30.4375 days and a year 365.25 days, as in UCUM. Units under a minute aren't supported. On a `DATE` element the unit must be a day or longer, and the age is measured from today's midnight, so a date exactly 4 days old meets a 4-day SLA.
+
+DQX **skips** every other SLA entry:
+
+- `retention`, `frequency`, `timeOfAvailability` and unrecognized properties, with one warning each. ODCS doesn't define how these are measured from the data.
+- `availability`, `throughput`, `errorRate`, `generalAvailability`, `endOfSupport`, `endOfLife`, `timeToDetect`, `timeToNotify` and `timeToRepair` (and their synonyms), which are about the product's lifecycle or service rather than the data's values, with one info line for all of them.
+- A `latency` entry whose value, unit or element can't be used, with a warning naming the reason. A skipped element doesn't stop the entry's other elements from producing rules.
+
+<Admonition type="note" title="Streaming, empty data and NULLs">
+`full_table` uses a dataset-level check, so on a streaming DataFrame apply it inside `foreachBatch`. A `NULL` element is never flagged, and if the element is `NULL` in every row there is no newest value, so `full_table` flags nothing either; mark the property `required: true` to also generate an `is_not_null` rule.
+</Admonition>
 
 ## Complete Usage Example
 

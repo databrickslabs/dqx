@@ -1733,70 +1733,119 @@ class TestLibraryMetricsApplyMatrix:
             assert {rule["name"] for rule in rules} <= _flagged_names(row)
 
 
+_SLA_CONTRACT = {
+    "kind": "DataContract",
+    "apiVersion": "v3.1.0",
+    "id": "test:sla-latency",
+    "name": "SLA latency",
+    "version": "1.0.0",
+    "status": "active",
+    "schema": [
+        {
+            "name": "events",
+            "physicalType": "table",
+            "properties": [
+                {"name": "ts", "physicalType": "TIMESTAMP", "logicalType": "timestamp"},
+                {"name": "ntz", "physicalType": "TIMESTAMP_NTZ", "logicalType": "timestamp"},
+                {"name": "dt", "physicalType": "DATE", "logicalType": "date"},
+            ],
+        },
+    ],
+    "slaProperties": [{"property": "latency", "value": 4, "unit": "d", "element": "events.ts, events.ntz, events.dt"}],
+}
+_SLA_RULE_NAMES = {"ts": "ts_latency", "ntz": "ntz_latency", "dt": "dt_latency"}
+
+
+def _sla_events(spark: SparkSession, ages_in_days: dict[int, dict[str, int | None]]):
+    """Rows whose ts, ntz and dt values are the given number of days old (None for NULL)."""
+
+    def value(column: str, days: int | None) -> str:
+        if days is None:
+            return {"ts": "CAST(NULL AS TIMESTAMP)", "ntz": "CAST(NULL AS TIMESTAMP_NTZ)", "dt": "CAST(NULL AS DATE)"}[
+                column
+            ]
+        return {
+            "ts": f"current_timestamp() - make_interval(0, 0, 0, {days})",
+            "ntz": f"CAST(localtimestamp() - make_interval(0, 0, 0, {days}) AS TIMESTAMP_NTZ)",
+            "dt": f"date_sub(current_date(), {days})",
+        }[column]
+
+    selects = [
+        f"SELECT {row_id} AS row_id, " + ", ".join(f"{value(c, ages[c])} AS {c}" for c in ("ts", "ntz", "dt"))
+        for row_id, ages in ages_in_days.items()
+    ]
+    return spark.sql(" UNION ALL ".join(selects))
+
+
 class TestDataContractSlaRulesIntegration:
-    """Rules generated from ODCS slaProperties, applied on Spark."""
+    """Rules generated from ODCS slaProperties, applied on Spark in each session time zone.
 
-    def test_latency_rules_flag_only_stale_datasets(self, ws, spark):
-        """A latency SLA flags a dataset whose newest element value is older than the SLA, for each temporal type."""
-        contract = {
-            "kind": "DataContract",
-            "apiVersion": "v3.1.0",
-            "id": "test:sla-latency",
-            "name": "SLA latency",
-            "version": "1.0.0",
-            "status": "active",
-            "schema": [
-                {
-                    "name": "events",
-                    "physicalType": "table",
-                    "properties": [
-                        {"name": "ts", "physicalType": "TIMESTAMP", "logicalType": "timestamp"},
-                        {"name": "ntz", "physicalType": "TIMESTAMP_NTZ", "logicalType": "timestamp"},
-                        {"name": "dt", "physicalType": "DATE", "logicalType": "date"},
-                    ],
-                },
-            ],
-            "slaProperties": [
-                {"property": "latency", "value": 4, "unit": "d", "element": "events.ts, events.ntz, events.dt"},
-            ],
-        }
+    Ages keep a day's margin from the 4-day SLA, so a midnight during the run can't change the result, except for the
+    DATE exactly 4 days old, which checks that dates are measured from today's midnight.
+    """
+
+    _TIME_ZONES = ("UTC", "America/Los_Angeles", "Asia/Kolkata")
+
+    def test_incremental_latency_flags_rows_older_than_the_sla(self, ws, spark):
         rules = _generate_rules_from_temp_contract(
-            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+            ws, spark, _SLA_CONTRACT, process_text_rules=False, generate_schema_validation=False
         )
-        assert [rule["name"] for rule in rules] == ["ts_latency", "ntz_latency", "dt_latency"]
+        assert [rule["check"]["function"] for rule in rules] == ["is_data_fresh"] * 3
 
-        def events(stale_column: str | None):
-            """Two rows, 2 and 3 days old; *stale_column* (if any) is 10 and 11 days old instead.
-
-            The day's margin either side of the 4-day SLA keeps the test stable across midnight.
-            """
-
-            def age(column: str) -> int:
-                return 10 if column == stale_column else 2
-
-            return spark.sql(
-                "SELECT row_id, "
-                f"current_timestamp() - make_interval(0, 0, 0, {age('ts')} + row_id) AS ts, "
-                f"CAST(localtimestamp() - make_interval(0, 0, 0, {age('ntz')} + row_id) AS TIMESTAMP_NTZ) AS ntz, "
-                f"date_sub(current_date(), {age('dt')} + row_id) AS dt "
-                "FROM VALUES (0), (1) AS t(row_id)"
-            )
-
+        test_df = _sla_events(
+            spark,
+            {
+                0: {"ts": 2, "ntz": 2, "dt": 2},
+                1: {"ts": 10, "ntz": 10, "dt": 10},
+                2: {"ts": 2, "ntz": 2, "dt": 4},
+                3: {"ts": None, "ntz": None, "dt": None},
+            },
+        )
         original_time_zone = spark.conf.get("spark.sql.session.timeZone")
         try:
-            for time_zone in ("UTC", "America/Los_Angeles", "Asia/Kolkata"):
+            for time_zone in self._TIME_ZONES:
                 spark.conf.set("spark.sql.session.timeZone", time_zone)
-                assert _flagged_names_by_row_under_ansi(ws, spark, events(None), rules) == {0: set(), 1: set()}
-                # A date exactly 4 days old meets the SLA; compared with a timestamp limit it would be midnight and fail.
-                on_the_limit = spark.sql(
-                    "SELECT 0 AS row_id, current_timestamp() AS ts, CAST(localtimestamp() AS TIMESTAMP_NTZ) AS ntz, "
-                    "date_sub(current_date(), 4) AS dt"
-                )
-                assert _flagged_names_by_row_under_ansi(ws, spark, on_the_limit, rules) == {0: set()}, time_zone
-                # A stale element flags every row of the dataset, as dataset-level checks do.
-                for column in ("ts", "ntz", "dt"):
-                    flagged = _flagged_names_by_row_under_ansi(ws, spark, events(column), rules)
-                    expected = {f"{column}_latency"}
-                    assert flagged == {0: expected, 1: expected}, (time_zone, column)
+                assert _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) == {
+                    0: set(),
+                    1: set(_SLA_RULE_NAMES.values()),
+                    2: set(),
+                    3: set(),
+                }, time_zone
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", original_time_zone)
+
+    def test_full_table_latency_flags_the_table_when_its_newest_value_is_older_than_the_sla(self, ws, spark):
+        rules = _generate_rules_from_temp_contract(
+            ws,
+            spark,
+            _SLA_CONTRACT,
+            process_text_rules=False,
+            generate_schema_validation=False,
+            sla_checks="full_table",
+        )
+        assert [rule["check"]["function"] for rule in rules] == ["is_aggr_not_less_than"] * 3
+
+        fresh = {0: {"ts": 2, "ntz": 2, "dt": 4}, 1: {"ts": 30, "ntz": 30, "dt": 30}}
+        original_time_zone = spark.conf.get("spark.sql.session.timeZone")
+        try:
+            for time_zone in self._TIME_ZONES:
+                spark.conf.set("spark.sql.session.timeZone", time_zone)
+                # Old rows don't matter while the newest one is within the SLA, including a date exactly 4 days old.
+                assert _flagged_names_by_row_under_ansi(ws, spark, _sla_events(spark, fresh), rules) == {
+                    0: set(),
+                    1: set(),
+                }, time_zone
+                # With no values there is no newest value, so nothing is flagged (documented).
+                all_null = {0: {"ts": None, "ntz": None, "dt": None}}
+                assert _flagged_names_by_row_under_ansi(ws, spark, _sla_events(spark, all_null), rules) == {0: set()}
+                for column, name in _SLA_RULE_NAMES.items():
+                    stale = {row_id: {**ages, column: 10 + row_id} for row_id, ages in fresh.items()}
+                    checked = DQEngine(ws, spark).apply_checks_by_metadata(_sla_events(spark, stale), rules)
+                    rows = checked.select("row_id", "_errors").collect()
+                    # A stale table flags every row, with the SLA's message.
+                    for row in rows:
+                        assert {(e["name"], e["message"]) for e in row["_errors"] or []} == {
+                            (name, f"No data in {column} within the last 4 d (ODCS latency SLA)")
+                        }, (time_zone, column, row["row_id"])
         finally:
             spark.conf.set("spark.sql.session.timeZone", original_time_zone)

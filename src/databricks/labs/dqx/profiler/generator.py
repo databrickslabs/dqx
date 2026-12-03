@@ -262,7 +262,7 @@ class DQGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
-        process_sla_rules: bool = True,
+        sla_checks: str | None = "incremental",
     ) -> list[dict]:
         """
         Generate DQX quality rules from a data contract specification.
@@ -286,7 +286,7 @@ class DQGenerator(DQEngineBase):
             strict_schema_validation: Passed as strict to has_valid_schema (default True = exact match; False = permissive).
             default_criticality: Default criticality for generated rules as "warn" or "error" (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
-            process_sla_rules: Whether to generate rules from the contract's slaProperties (default True). Only latency becomes a rule: a dataset-level check that the newest value of its element is no older than the SLA value.
+            sla_checks: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -322,7 +322,7 @@ class DQGenerator(DQEngineBase):
             strict_schema_validation=strict_schema_validation,
             default_criticality=default_criticality,
             process_library_rules=process_library_rules,
-            process_sla_rules=process_sla_rules,
+            sla_checks=sla_checks,
         )
         logger.info(
             f"✅ Quality rules generation from a data contract specification completed. Generated {len(dq_rules)} rules."

@@ -1,8 +1,15 @@
 """ODCS *slaProperties* mapped onto DQX rules.
 
-ODCS lists SLA properties by name (case-insensitive, with short synonyms) but doesn't define how each one is
-measured. DQX maps only *latency*: a dataset-level check that the newest value of the SLA *element* is no older
-than *value* *unit*. Every other property is skipped and logged.
+ODCS (v3.1+) lists SLA properties by name, case-insensitive with short synonyms, and its approved RFC 0025 defines
+latency as "the elapsed time between the generation of a data element and the point at which it becomes available for
+consumption". DQX maps only *latency*, in one of two modes:
+
+- *incremental*: a row-level *is_data_fresh* check that each value of the SLA *element* is no older than the SLA, for
+  data checked as it arrives.
+- *full_table*: a dataset-level *is_aggr_not_less_than* check that the newest value of the element is no older than
+  the SLA, for a whole table.
+
+Every other property is skipped and logged.
 """
 
 import logging
@@ -17,9 +24,11 @@ from open_data_contract_standard.model import (  # type: ignore
     ServiceLevelAgreementProperty,
 )
 
-from databricks.labs.dqx.utils import sanitize_for_logging
+from databricks.labs.dqx.utils import escape_sql_string_literal, sanitize_for_logging
 
 logger = logging.getLogger(__name__)
+
+SLA_CHECK_MODES = ("incremental", "full_table")
 
 _LATENCY_PROPERTIES = frozenset({"latency", "ly"})
 # ODCS properties about the product's lifecycle or service rather than the data's values, so there is nothing a data
@@ -46,25 +55,25 @@ _NOT_DATA_PROPERTIES = frozenset(
         "tr",
     }
 )
-# Units ODCS lists ("d, day, days for days; y, yr, years for years, etc.") plus hours and minutes, as Spark interval
-# units. 'm' is left out because it could be minutes or months; units under a minute describe a service latency.
-_INTERVAL_UNITS = {
-    "min": "MINUTES",
-    "minute": "MINUTES",
-    "minutes": "MINUTES",
-    "h": "HOURS",
-    "hr": "HOURS",
-    "hour": "HOURS",
-    "hours": "HOURS",
-    "d": "DAYS",
-    "day": "DAYS",
-    "days": "DAYS",
-    "y": "YEARS",
-    "yr": "YEARS",
-    "year": "YEARS",
-    "years": "YEARS",
+_MINUTES_PER_DAY = 24 * 60
+# Minutes per unit. ODCS lists "d, day, days for days; y, yr, years for years, etc. Units use the ISO standard"; the
+# others are the UCUM time codes (SI and ISO 80000-3 units), with UCUM's mean month and year. Units under a minute
+# aren't supported, as is_data_fresh takes whole minutes.
+_MINUTES_PER_UNIT = {
+    "min": 1,
+    "h": 60,
+    "d": _MINUTES_PER_DAY,
+    "day": _MINUTES_PER_DAY,
+    "days": _MINUTES_PER_DAY,
+    "wk": 7 * _MINUTES_PER_DAY,
+    "mo": 43_830,  # 30.4375 days
+    "a": 525_960,  # 365.25 days
+    "y": 525_960,
+    "yr": 525_960,
+    "years": 525_960,
 }
-_DATE_INTERVAL_UNITS = frozenset({"DAYS", "YEARS"})
+# A date is compared from today's midnight, so an age under a day has no meaning for it.
+_SUB_DAY_UNITS = frozenset({"min", "h"})
 _DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\s*$", re.IGNORECASE)
 _TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP(_NTZ|_LTZ)?\s*$", re.IGNORECASE)
 _WHOLE_NUMBER = re.compile(r"^\s*[0-9]+\s*$")
@@ -81,6 +90,14 @@ class _Element(NamedTuple):
     temporal_kind: str  # "date" or "timestamp"
 
 
+class _Latency(NamedTuple):
+    """A latency SLA's value and unit, as written in the contract, and its length in minutes."""
+
+    value: int
+    unit: str
+    minutes: int
+
+
 class SlaRulesBuilder:
     """Builds DQX rules from a contract's *slaProperties*.
 
@@ -94,11 +111,12 @@ class SlaRulesBuilder:
         self._rule_factory = rule_factory
         self._column_for = column_for
 
-    def build(self, odcs: OpenDataContractStandard) -> list[dict]:
+    def build(self, odcs: OpenDataContractStandard, mode: str) -> list[dict]:
         """Build one rule per resolvable *latency* element, logging every SLA entry that doesn't become a rule.
 
         Args:
             odcs: The parsed contract.
+            mode: One of *SLA_CHECK_MODES*.
 
         Returns:
             The generated rules; names may repeat and are made unique by the caller.
@@ -109,7 +127,7 @@ class SlaRulesBuilder:
             name = (sla.property or "").strip()
             key = name.lower()
             if key in _LATENCY_PROPERTIES:
-                rules.extend(self._latency_rules(sla, odcs))
+                rules.extend(self._latency_rules(sla, odcs, mode))
             elif key in _NOT_DATA_PROPERTIES:
                 not_data.append(name)
             else:
@@ -121,57 +139,76 @@ class SlaRulesBuilder:
             )
         return rules
 
-    def _latency_rules(self, sla: ServiceLevelAgreementProperty, odcs: OpenDataContractStandard) -> list[dict]:
-        amount = _positive_whole_number(sla.value)
-        if amount is None:
+    def _latency_rules(
+        self, sla: ServiceLevelAgreementProperty, odcs: OpenDataContractStandard, mode: str
+    ) -> list[dict]:
+        value = _positive_whole_number(sla.value)
+        if value is None:
             _warn_skip(sla, "the value must be a positive whole number")
             return []
-        interval_unit = _INTERVAL_UNITS.get((sla.unit or "").strip().lower())
-        if interval_unit is None:
-            _warn_skip(sla, f"the unit must be one of {', '.join(_INTERVAL_UNITS)}")
+        unit = (sla.unit or "").strip()
+        minutes_per_unit = _MINUTES_PER_UNIT.get(unit.lower())
+        if minutes_per_unit is None:
+            _warn_skip(sla, f"the unit must be one of {', '.join(_MINUTES_PER_UNIT)}")
             return []
-        elements = sla.element or odcs.slaDefaultElement
-        if not elements or not elements.strip():
-            _warn_skip(sla, "it has no element, and the contract has no slaDefaultElement")
+        if not sla.element or not sla.element.strip():
+            _warn_skip(sla, "it has no element")
             return []
 
+        latency = _Latency(value, unit, value * minutes_per_unit)
         rules = []
-        for element in (e.strip() for e in elements.split(",")):
+        for element in (e.strip() for e in sla.element.split(",")):
             resolved = _resolve_element(element, odcs.schema_ or [])
             if isinstance(resolved, str):
                 _warn_skip(sla, resolved, element)
                 continue
-            if resolved.temporal_kind == "date" and interval_unit not in _DATE_INTERVAL_UNITS:
-                _warn_skip(sla, "a date element needs a unit in days or years", element)
+            if resolved.temporal_kind == "date" and unit.lower() in _SUB_DAY_UNITS:
+                _warn_skip(sla, "a date element needs a unit of a day or longer", element)
                 continue
-            rules.append(self._latency_rule(sla, resolved, amount, interval_unit))
+            rules.append(self._latency_rule(sla, resolved, latency, mode))
         return rules
 
     def _latency_rule(
-        self, sla: ServiceLevelAgreementProperty, element: _Element, amount: int, interval_unit: str
+        self, sla: ServiceLevelAgreementProperty, element: _Element, latency: _Latency, mode: str
     ) -> dict:
+        column = self._column_for(element.path)
+        # A date is measured from today's midnight, so a date exactly N days old meets an N-day SLA.
         now = "current_date()" if element.temporal_kind == "date" else "current_timestamp()"
-        check = {
-            "function": "is_aggr_not_less_than",
-            "arguments": {
-                "column": self._column_for(element.path),
-                "aggr_type": "max",
-                "limit": f"{now} - INTERVAL {amount} {interval_unit}",
-            },
-        }
         field = ".".join(element.path)
+        if mode == "full_table":
+            check = {
+                "function": "is_aggr_not_less_than",
+                "arguments": {
+                    "column": column,
+                    "aggr_type": "max",
+                    "limit": f"{now} - INTERVAL {latency.minutes} MINUTES",
+                },
+            }
+        else:
+            arguments: dict[str, object] = {"column": column, "max_age_minutes": latency.minutes}
+            if element.temporal_kind == "date":
+                arguments["base_timestamp"] = now
+            check = {"function": "is_data_fresh", "arguments": arguments}
+
         metadata = {
             "rule_type": "sla",
             # A DQX default: ODCS SLA properties have no dimension.
             "dimension": "timeliness",
             "sla_property": "latency",
-            "sla_value": str(amount),
-            "sla_unit": (sla.unit or "").strip(),
+            "sla_value": str(latency.value),
+            "sla_unit": latency.unit,
+            "sla_checks": mode,
         }
         for key, value in (("sla_id", sla.id), ("driver", sla.driver), ("description", sla.description)):
             if isinstance(value, str) and value.strip():
                 metadata[key] = value.strip()
-        return self._rule_factory(check, f"{field}_latency", element.schema_name, field, metadata)
+        rule = self._rule_factory(check, f"{field}_latency", element.schema_name, field, metadata)
+        if mode == "full_table":
+            # The default message names the newest value and the limit; this one says which SLA failed. A static
+            # literal, as an expression such as max(...) over () would move every row into one partition.
+            message = f"No data in {field} within the last {latency.value} {latency.unit} (ODCS latency SLA)"
+            rule["message_expr"] = f"'{escape_sql_string_literal(message)}'"
+        return rule
 
 
 def _positive_whole_number(value: object) -> int | None:
