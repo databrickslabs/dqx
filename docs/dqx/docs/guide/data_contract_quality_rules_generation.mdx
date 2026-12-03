@@ -50,7 +50,7 @@ DQX natively supports Open Data Contract Standard (ODCS) v3.x contracts. ODCS is
 **Key Features:**
 - **Native Processing**: DQX processes ODCS v3.x contracts directly without conversion
 - **Schema Validation**: Generates one `has_valid_schema` rule per schema when enabled (default strict; optional permissive)
-- **Property Constraints**: Extracts constraints from `logicalTypeOptions` (pattern, minimum, maximum, minLength, maxLength, minItems, maxItems, format); other options such as `exclusiveMinimum` or `exclusiveMaximum` are ignored
+- **Property Constraints**: Extracts constraints from `logicalTypeOptions` (pattern, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minLength, maxLength, minItems, maxItems, format); other options such as `multipleOf` are ignored
 - **Quality Sections**: Handles explicit DQX rules via `implementation` blocks in quality sections
 - **Version Compatibility**: Loads ODCS v3.x contracts (v3.0.x and later); versions before v3.0 are not supported
 
@@ -178,9 +178,10 @@ Predefined rules are automatically derived from schema field constraints defined
 | `required: true` | Direct property attribute | `is_not_null` | All mandatory properties |
 | `unique: true` | Direct property attribute | `is_unique` | Primary keys, identifiers |
 | `pattern` | `logicalTypeOptions` | `regex_match` | Email, phone, ID formats |
-| `minimum` + `maximum` | `logicalTypeOptions` | `is_in_range` or `sql_expression` (floats) | Age, amount limits |
-| `minimum` only | `logicalTypeOptions` | `is_aggr_not_less_than` | Positive amounts |
-| `maximum` only | `logicalTypeOptions` | `is_aggr_not_greater_than` | Upper bounds |
+| `minimum` + `maximum` | `logicalTypeOptions` | `is_in_range` | Age, amount limits |
+| `minimum` only | `logicalTypeOptions` | `is_not_less_than` | Positive amounts |
+| `maximum` only | `logicalTypeOptions` | `is_not_greater_than` | Upper bounds |
+| `exclusiveMinimum` / `exclusiveMaximum` | `logicalTypeOptions` | `is_greater_than` / `is_less_than`; see [Exclusive bounds](#exclusive-bounds) | Strictly positive amounts, percentages below 100 |
 | `minLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &gt;= N) | Minimum code length |
 | `maxLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &lt;= N) | Maximum field size |
 | `minLength` + `maxLength` | `logicalTypeOptions` | `sql_expression` (both checks) | Fixed-length codes |
@@ -197,6 +198,55 @@ A required object gets its own `is_not_null` check even when it defines child pr
 check unchanged. It must be one of Spark's [datetime patterns](https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
 A Python `strftime` pattern (e.g. `"%Y-%m-%d"`) generates no rule and logs a warning. Any other invalid pattern (e.g. `"YYYY"`)
 will fail when checks run.
+</Admonition>
+
+#### Range constraints
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+ODCS defines `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum` for each value, so DQX generates row-level checks that flag only the rows outside the bounds. An `integer` or `number` field takes number bounds, and a `date` or `timestamp` field (`timestamp` from ODCS v3.1.0) takes date or timestamp bounds. A field without a logical type takes the kind of bound its physical type holds: numbers for numeric types (including aliases such as `LONG` or `NUMERIC`, and `DECFLOAT`), dates or timestamps for `DATE` and the `TIMESTAMP` types, or either kind for other types. ODCS types date and timestamp bounds as plain strings; DQX reads them in ISO 8601: `2020-01-01`, `2020-01-01T10:00:00`, `2020-01-01T10:00:00.5` or `2020-01-01T10:00:00+00:00`, with 1 to 6 fractional second digits (a `Z` offset is passed as `+00:00`). Integer bounds must fit in 64 bits.
+
+**Number bounds** are passed as written. On a `DECIMAL` or `DECFLOAT` column, a bound with decimals is passed as decimal text, such as `"0.1"`, which the check reads as an exact SQL decimal literal; as a double, `0.100000000000000001` would equal `0.1`.
+
+**Date and timestamp bounds.** A date bound is passed as ISO text. ODCS reads a timestamp without an offset in the field's `defaultTimezone`, UTC by default, so DQX adds that offset to timestamp bounds, following daylight saving time (a time a spring-forward change skips, such as `02:30`, takes the offset from before the change, so it means `03:30`). A date bound on a timestamp field, or on a date field stored in a `TIMESTAMP` column, is midnight at the start of that day. Every bound then means the same instant whatever the Spark session or client time zone is. A `TIMESTAMP_NTZ` column holds wall-clock time with no time zone, so its bounds are passed as `TIMESTAMP_NTZ` literals of their wall-clock time in `defaultTimezone` (e.g. `TIMESTAMP_NTZ '2024-01-01 12:00:00'`); a bound without an offset is already a wall-clock time and is kept as written.
+
+**Text columns.** A column stored as text (`STRING`, `VARCHAR`, `CHAR`) is read as its logical type first, so a malformed value becomes NULL instead of failing the run under ANSI mode. The range check passes it, so use `format` or `pattern` to flag it. Text is read as `DATE` for `date`, `DECIMAL(38, 6)` for `integer` (exact for integers of up to 32 digits, keeping 6 decimal places), and `DOUBLE` for `number` (exact for integers up to 2<sup>53</sup>); without a logical type, it follows the bounds, with `DECIMAL(38, 6)` when every number bound is an integer. Text in the field's `format` (e.g. `dd/MM/yyyy`) is parsed with it. A text timestamp with an offset or zone keeps it (`Z`, `±HH:MM` or `±HHMM` after the time, or a zone such as `UTC`, `GMT+05:00`, `Europe/Paris` or `Etc/GMT+5`), and one without is read in `defaultTimezone`, whatever the session time zone. Checking each value for an offset roughly doubles the cost of reading the column; if every value has an offset, `timezone: true` skips that check, and with `timezone: false`, values are wall-clock times, compared like a `TIMESTAMP_NTZ` column. The check's `column` is then that SQL expression, which appears in saved rules and violation messages; the rule name keeps the field's name.
+
+These are skipped with a warning, so a contract value is never evaluated as a SQL expression:
+- a bound of another kind, such as `minimum: "5"` on an `integer` field, `minimum: other_column`, `.inf`, an integer beyond 64 bits, or a date written without dashes (`20240101`);
+- bounds on logical types ODCS gives no range (`string`, `boolean`, `object`, `array`, `map` and `vector`);
+- bounds the column's physical type can't hold, such as `logicalType: integer` on a `DATE` column, which would fail the run;
+- bounds on a column of a physical type Spark can't compare with a range (`BOOLEAN`, `BINARY`, `VARIANT`, `OBJECT`, `ARRAY`, `MAP`, `STRUCT`, `FILE`, `GEOMETRY`, `GEOGRAPHY`, `INTERVAL` and `VOID`), which would fail the run;
+- timestamp bounds on a column compared as dates (a `DATE` column, or text read as `date`): a bound with a time of day, or any bound on a `timestamp` field stored as `DATE`, which Spark would compare with the dates at midnight in the session time zone;
+- bounds on `time` fields, or on a `TIME` column: ODCS allows them from v3.1.0, but DQX doesn't support them yet ([#1638](https://github.com/databrickslabs/dqx/issues/1638), [#1713](https://github.com/databrickslabs/dqx/issues/1713));
+- bounds on a timestamp field whose `defaultTimezone` isn't an exact time zone name (e.g. `asia/tokyo` instead of `Asia/Tokyo`);
+- timestamp bounds whose UTC time falls outside the years 1 to 9999, such as `minimum: 0001-01-01` in `Asia/Tokyo`;
+- bounds that mix a number with a date or timestamp, such as `minimum: 1` with `maximum: "2024-01-01"` on a field without a logical type;
+- bounds that no value could satisfy, such as a `minimum` greater than its `maximum`, `exclusiveMinimum: 5` with `exclusiveMaximum: 5`, strict bounds with no whole value between them on an integer or date field (`exclusiveMinimum: 5` with `exclusiveMaximum: 6`; without a logical type, an integer column or a `DECIMAL` with a precision and scale 0, such as `DECIMAL(10,0)`), or wall-clock times that a daylight saving change puts in reverse order.
+
+<Admonition type="note" title="Previous behavior">
+In DQX v0.17.2 and earlier, a `minimum` or `maximum` on its own generated a dataset-level aggregate check (`is_aggr_not_less_than` / `is_aggr_not_greater_than`) for integers and dates, so one out-of-range value flagged every row, and float bounds generated `sql_expression` checks. The rule names are unchanged, except with a v3.0.x exclusive flag (see [Exclusive bounds](#exclusive-bounds)); regenerate checks saved from a contract to get the row-level checks. Timestamp bounds without an offset were passed without one, so Spark read them in the session or client time zone.
+</Admonition>
+
+##### Exclusive bounds
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+`exclusiveMinimum` and `exclusiveMaximum` have two forms, and DQX reads both, whatever the contract's `apiVersion`:
+
+| ODCS version | Form | Example | Generated rules |
+|---|---|---|---|
+| v3.0.x | A flag that makes `minimum` / `maximum` exclusive | `minimum: 0` with `exclusiveMinimum: true` | `<column>_at_or_below_exclusive_minimum` (value &gt; 0), instead of `<column>_below_minimum` |
+| v3.1.0 and later | A bound of its own | `exclusiveMaximum: 100` | `<column>_at_or_above_exclusive_maximum` (value &lt; 100) |
+
+Each exclusive bound gets its own rule, with `is_greater_than` or `is_less_than`. In the v3.0.x form, the flag replaces the inclusive check on that side, so `minimum: 18`, `maximum: 100` and `exclusiveMaximum: true` give `<column>_below_minimum` (value &gt;= 18) and `<column>_at_or_above_exclusive_maximum` (value &lt; 100). `exclusiveMinimum: true` without a `minimum` is skipped with a warning. From v3.1.0, `minimum` and `exclusiveMinimum` (or the maximums) can both be set; each gets its own rule.
+
+<Admonition type="note" title="Previous behavior">
+In DQX v0.17.2 and earlier, `exclusiveMinimum` and `exclusiveMaximum` were ignored. So a v3.0.x flag such as `minimum: 18` with `exclusiveMinimum: true` generated `<column>_below_minimum` (value &gt;= 18), and it now generates `<column>_at_or_below_exclusive_minimum` (value &gt; 18) instead. With both `minimum` and `maximum`, the flag splits `<column>_out_of_range` in two: `minimum: 18`, `maximum: 100` and `exclusiveMaximum: true` give `<column>_below_minimum` and `<column>_at_or_above_exclusive_maximum`. Regenerate checks saved from a contract to pick up the exclusive rules.
 </Admonition>
 
 ### Example Contract with Predefined Rules
@@ -237,8 +287,8 @@ will fail when checks run.
             physicalType: decimal(10,2)
             required: true              # → is_not_null
             logicalTypeOptions:
-              minimum: 0.01               # → sql_expression (floats)
-              maximum: 100000.00          # → sql_expression (floats)
+              minimum: 0.01               # with maximum → is_in_range
+              maximum: 100000.00
           
           - name: order_status
             logicalType: string
@@ -266,7 +316,7 @@ will fail when checks run.
     # - is_unique for order_id
     # - regex_match for order_id (pattern validation)
     # - regex_match for customer_email (email validation)
-    # - sql_expression for order_total (float range: 0.01 to 100000.00)
+    # - is_in_range for order_total (range: 0.01 to 100000.00)
     # - regex_match for order_status (pattern validation)
     ```
   </TabItem>
@@ -604,7 +654,7 @@ Every metric shares the same **threshold fields** (one of which must be set) and
 Every library metric is evaluated against the eight ODCS threshold fields: `mustBe`, `mustNotBe`, `mustBeGreaterOrEqualTo`, `mustBeLessOrEqualTo`, `mustBeGreaterThan`, `mustBeLessThan`, `mustBeBetween`, `mustNotBeBetween`. Each field set on an entry produces its own rule, so a range written as two fields on one entry (e.g. `mustBeGreaterOrEqualTo: 10` and `mustBeLessOrEqualTo: 1000`) enforces both bounds.
 
 - **`mustBe: 0`** is special-cased for `nullValues`, `missingValues`, `invalidValues`, and `duplicateValues`: it maps onto a cheap **row-level** check (`is_not_null`, `is_not_in_list`, `is_in_list`/`regex_match`, or `is_unique`) that pinpoints the offending rows, rather than a dataset-level count.
-- **`mustBe`, `mustNotBe`, `mustBeGreaterOrEqualTo`, `mustBeLessOrEqualTo`** (including `mustBe` with a non-zero value) map onto exact-fit **dataset-level aggregate checks** — `is_aggr_equal`, `is_aggr_not_equal`, `is_aggr_not_less_than`, `is_aggr_not_greater_than` — over the metric's count or percentage, for `rowCount`, `nullValues`, `missingValues`, and `invalidValues`.
+- **`mustBe`, `mustNotBe`, `mustBeGreaterOrEqualTo`, `mustBeLessOrEqualTo`** (including `mustBe` with a non-zero value) map onto exact-fit **dataset-level aggregate checks** — `is_aggr_equal`, `is_aggr_not_equal`, `is_aggr_not_less_than`, `is_aggr_not_greater_than` — over the metric's count or percentage, for `rowCount`, `nullValues`, `missingValues`, and `invalidValues`. They are dataset-level by design, because a library metric describes the whole dataset; `logicalTypeOptions` bounds such as `minimum` apply to each value and generate row-level checks (see [Range constraints](#range-constraints)).
 - **`mustBeGreaterThan`, `mustBeLessThan`, `mustBeBetween`, `mustNotBeBetween`** have no strict-inequality or range equivalent among DQX's aggregate checks, so they fall back to a dataset-level [`sql_query`](/docs/reference/quality_checks#using-sql-query) check. For `mustBeBetween`/`mustNotBeBetween`, **both bounds are inclusive** — a value exactly equal to either bound counts as being "between" them. The ODCS spec is inconsistent here: its operator table writes `mustBeBetween: [0, 100]` as `∈` (a closed interval), while a note calls it equivalent to `mustBeGreaterThan` + `mustBeLessThan`. DQX follows SQL `BETWEEN`, so `mustBeBetween: [0, 5]` passes a column with no nulls.
 - **`duplicateValues` is the one exception**: every non-`mustBe: 0` threshold falls back to `sql_query`, not just the four above. See [duplicateValues](#duplicatevalues) below for exactly what it counts.
 
@@ -889,8 +939,8 @@ Here's a complete example showing contract-based rule generation with every rule
             physicalType: decimal(5,2)
             required: true           # Predefined: is_not_null
             logicalTypeOptions:
-              minimum: -40.0           # Predefined: sql_expression (range check)
-              maximum: 125.0           # Predefined: sql_expression (range check)
+              minimum: -40.0           # Predefined: is_in_range (range check)
+              maximum: 125.0           # Predefined: is_in_range (range check)
             quality:
               # Text (rule_type: text_llm): property-level expectation
               - type: text
@@ -1275,3 +1325,12 @@ pip install 'databricks-labs-dqx[datacontract]'
 - Complex business logic (text based rules) may still require manual rule definition or refinement.
 - `type: library` covers five metrics only (see [Metric Rule Generation](#metric-rule-generation)) and is not intended to grow into a general ODCS interpreter; use `type: custom` with `engine: dqx` for anything beyond simple row-count/null/duplicate/allowlist checks.
 
+## Frequently Asked Questions
+
+<details>
+<summary><strong>Q: How exactly are number bounds compared?</strong></summary>
+
+A bound with decimals on a `DECIMAL` or `DECFLOAT` column, such as `maximum: 0.1`, is passed as decimal text, so Spark compares it exactly. On other numeric columns it's a double, as the column is. A check written by hand with a float limit still compares a `DECIMAL` column as two doubles ([#1745](https://github.com/databrickslabs/dqx/issues/1745)). Generated `exclusiveMinimum` and `exclusiveMaximum` bounds are passed the same exact way.
+
+Integer text is compared as `DECIMAL(38, 6)`: a fraction is kept to 6 decimal places (`10.4` is above a maximum of 10, while `0.4999996` rounds to `0.5`), and text with more than 32 digits before the point doesn't count as a number and passes. Use `pattern` to flag such values. A `FLOAT` column is compared as a double, so a stored `0.1` reads as `0.10000000149` and is above `maximum: 0.1`; use `DOUBLE` or `DECIMAL` for values compared with decimal bounds.
+</details>
