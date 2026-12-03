@@ -2212,6 +2212,7 @@
     "submitDisabledNoChangesHint": "Nenhuma alteração para enviar — as verificações desta tabela já estão aprovadas.",
     "submitDisabledNeedsAttentionHint_one": "Corrija a {{count}} regra que precisa de atenção em Aplicar regras antes de enviar.",
     "submitDisabledNeedsAttentionHint_other": "Corrija as {{count}} regras que precisam de atenção em Aplicar regras antes de enviar.",
+    "unapprovedChangesNote": "Alterações salvas ainda não aprovadas — as execuções usam a v{{version}}.",
     "submitDisabledNeedsDraftRunHint": "Uma execução de rascunho é necessária antes de você enviar para revisão",
     "submitDisabledStaleDraftRunHint": "Você não pode enviar para aprovação sem antes executar seu rascunho",
     "toastPublished": "Tabela publicada.",

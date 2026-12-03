@@ -1155,11 +1155,13 @@ class MonitoredTableService:
     def rollup_status(self, binding_id: str, user_email: str) -> MonitoredTable | None:
         """Roll a binding's own status up from its materialized checks' statuses.
 
-        Mirrors the submit/approve/reject route orchestration's
-        ``_rollup_binding_status`` (``routes/v1/monitored_tables.py``): any
-        check still ``pending_approval`` keeps the binding
-        ``pending_approval``; otherwise if any check is ``approved`` the
-        binding is ``approved``; with neither it falls back to ``draft``.
+        Uses the same rule as the route helper ``_rollup_binding_status``
+        (``routes/v1/monitored_tables.py``): any check still
+        ``pending_approval`` makes the binding ``pending_approval``; otherwise
+        if any check is ``approved`` the binding is ``approved``; with neither
+        it falls back to ``draft``. Unlike that helper (which the submit and
+        approve routes call while they decide the review themselves), this
+        method never lowers a binding that is already in review — see below.
 
         Exposed as a service method (not just a route helper) because a
         registry-rule REPUBLISH re-materializes a follower binding's checks
@@ -1171,14 +1173,24 @@ class MonitoredTableService:
         ``pending_approval``) stays blocked — the exact "the rule updated but
         the run still uses the old checks" gap (P23 item 1).
 
-        No-op (returns the binding unchanged) when the binding has no
-        materialized checks or the rolled-up status already matches, so it is
-        safe to call unconditionally after a re-materialization. Returns
-        ``None`` when *binding_id* does not exist.
+        A binding already in ``pending_approval`` is never lowered: only the
+        table-level approve, reject or withdraw ends a review. Submit can put a
+        binding into review with no pending check (a removal-only edit, or one
+        that changes what the approved version runs), so recomputing from the
+        checks alone would end that review without anyone approving it. A
+        re-materialization never moves a pending check to approved, so a
+        review backed by pending checks isn't affected.
+
+        No-op (returns the binding unchanged) when the binding is in review,
+        has no materialized checks, or the rolled-up status already matches,
+        so it is safe to call unconditionally after a re-materialization.
+        Returns ``None`` when *binding_id* does not exist.
         """
         table = self._get(binding_id)
         if table is None:
             return None
+        if table.status == "pending_approval":
+            return table
         statuses = {status for _, status in self.list_materialized_rule_statuses(binding_id)}
         if not statuses:
             return table
