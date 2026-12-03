@@ -155,19 +155,53 @@ def _registry_rule_id(checks: list[dict[str, Any]]) -> str | None:
 def _pair_reapplied_rules(
     grouped_before: dict[str, list[dict[str, Any]]], grouped_after: dict[str, list[dict[str, Any]]]
 ) -> dict[str, str]:
-    """Map each after-only rule key to a before-only rule key applying the same registry rule, one to one, in order."""
+    """Map each after-only rule key to a before-only rule key applying the same registry rule, one to one.
+
+    Among the applications of one registry rule, those sharing the most mapped columns pair
+    first (so ``r1@a, r1@b`` -> ``r1@b, r1@c`` pairs ``b`` with ``b``); the rest pair in order.
+    """
     removed_by_rule: dict[str, list[str]] = {}
-    for key, checks in grouped_before.items():
-        rule_id = _registry_rule_id(checks)
-        if key not in grouped_after and rule_id:
-            removed_by_rule.setdefault(rule_id, []).append(key)
+    added_by_rule: dict[str, list[str]] = {}
+    for grouped, other, by_rule in (
+        (grouped_before, grouped_after, removed_by_rule),
+        (grouped_after, grouped_before, added_by_rule),
+    ):
+        for key, checks in grouped.items():
+            rule_id = _registry_rule_id(checks)
+            if key not in other and rule_id:
+                by_rule.setdefault(rule_id, []).append(key)
     pairs: dict[str, str] = {}
-    for key, checks in grouped_after.items():
-        rule_id = _registry_rule_id(checks)
-        if key in grouped_before or not rule_id or not removed_by_rule.get(rule_id):
-            continue
-        pairs[key] = removed_by_rule[rule_id].pop(0)
+    for rule_id, added in added_by_rule.items():
+        removed = removed_by_rule.get(rule_id, [])
+        columns = {key: _mapped_columns(grouped_before[key]) for key in removed}
+        columns.update({key: _mapped_columns(grouped_after[key]) for key in added})
+        # Most shared columns first; ties keep list order (sort is stable).
+        candidates = sorted(
+            ((new, old) for new in added for old in removed if columns[new] & columns[old]),
+            key=lambda pair: -len(columns[pair[0]] & columns[pair[1]]),
+        )
+        for new, old in candidates:
+            if new not in pairs and old not in pairs.values():
+                pairs[new] = old
+        leftover = [old for old in removed if old not in pairs.values()]
+        for new in added:
+            if new not in pairs and leftover:
+                pairs[new] = leftover.pop(0)
     return pairs
+
+
+def _mapped_columns(checks: list[dict[str, Any]]) -> frozenset[str]:
+    """The columns an application of a rule maps, across its checks (``user_metadata.mapped_columns`` JSON lists)."""
+    columns: set[str] = set()
+    for check in checks:
+        raw = (check.get("user_metadata") or {}).get("mapped_columns")
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            continue
+        if isinstance(parsed, list):
+            columns.update(str(column) for column in parsed)
+    return frozenset(columns)
 
 
 def _without_applied_rule_id(check: dict[str, Any]) -> dict[str, Any]:

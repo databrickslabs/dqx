@@ -820,9 +820,8 @@ def _run_dryrun_sql_check(
     result_catalog: str,
     result_schema: str,
     run_type: str = "dryrun",
-    custom_metrics: (
-        list[str] | None
-    ) = None,  # noqa: ARG001 — accepted for API symmetry; SQL checks bypass the observer.
+    # Accepted for API symmetry with the other dry-run paths; SQL checks bypass the observer.
+    custom_metrics: list[str] | None = None,
     job_run_id: int | None = None,
 ) -> None:
     """Run a cross-table SQL check dry run.

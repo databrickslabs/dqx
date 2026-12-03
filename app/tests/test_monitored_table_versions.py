@@ -653,6 +653,15 @@ class TestCompareChecks:
         changes = compare_checks(before, after)
         assert [(c.key, c.status) for c in changes] == [("n1", "unchanged"), ("o2", "removed")]
 
+    def test_reapplications_pair_by_shared_mapped_columns_before_order(self):
+        def app(aid: str, column: str) -> dict:
+            return _rule_check(aid, "P", column=column, registry_rule_id="r1", mapped_columns=f'["{column}"]')
+
+        changes = compare_checks([app("o_a", "a"), app("o_b", "b")], [app("n_b", "b"), app("n_c", "c")])
+        by_key = {c.key: c.status for c in changes}
+        # b stays b (unchanged); a -> c is the one modified application.
+        assert by_key == {"n_b": "unchanged", "n_c": "modified"}
+
     def test_different_registry_rules_are_not_paired(self):
         changes = compare_checks(
             [_rule_check("old", "A", registry_rule_id="r1")], [_rule_check("new", "B", registry_rule_id="r2")]

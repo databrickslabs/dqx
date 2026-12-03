@@ -3030,13 +3030,19 @@ export function RegistryRuleFormDialog({
   // What the form showed once it last loaded (the first render after each load),
   // for the rehydrate effect: a newer server copy may only replace the form while
   // it still shows exactly that.
+  // Also recorded: the loaded rule's own baseline (the dirty check's), so state the
+  // form normalises after loading (tag rows, Low-Code parsing) still counts as unedited.
   const currentSignature = stableStringify(currentSnapshot);
+  const persistedSignature = stableStringify(persistedSnapshot);
   const loadedSignatureRef = useRef<string | null>(null);
+  const loadedPersistedSignatureRef = useRef<string | null>(null);
   if (loadedSignatureRef.current === null || rehydrateKeyRef.current !== loadedKeyRef.current) {
     loadedKeyRef.current = rehydrateKeyRef.current;
     loadedSignatureRef.current = currentSignature;
+    loadedPersistedSignatureRef.current = persistedSignature;
   }
-  unchangedSinceLoadRef.current = currentSignature === loadedSignatureRef.current;
+  unchangedSinceLoadRef.current =
+    currentSignature === loadedSignatureRef.current || currentSignature === loadedPersistedSignatureRef.current;
   matchesSourceRef.current = !isDirty;
   // Whether anything the APPROVAL GATE cares about changed, which is a strictly
   // narrower question than `isDirty`. A publish freezes mode / definition /

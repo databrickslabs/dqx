@@ -321,9 +321,7 @@ function FileSection({
   const [open, setOpen] = useState(defaultOpen);
   const status = item.status as Status;
   const style = STATUS_STYLE[status] ?? STATUS_STYLE.unchanged;
-  // A rule's checks are matched one by one; a rule with a single check on
-  // (at most) one side per side shows that check's diff directly, without a
-  // redundant nested level.
+  // A rule's checks are matched one by one across the two sides.
   const pairs = useMemo(
     () => (item.perCheck ? matchChecks(item.before, item.after) : null),
     [item.perCheck, item.before, item.after],
@@ -425,9 +423,10 @@ function CheckRollup({ pairs }: { pairs: CheckPair[] }) {
 }
 
 /**
- * The checks of a rule that has several, each its own section: a status, its
- * name, and its diff. With "Only show changes" each run of unchanged checks
- * folds into one line; without it every check is shown, unchanged ones open too.
+ * A rule's checks, each its own section: a status, its name, its changed-line
+ * counts and its diff (a rule's only check starts open). Inside a modified rule,
+ * "Only show changes" folds each run of unchanged checks into one line; without
+ * it every check is shown, unchanged ones open too.
  */
 function CheckSections({
   pairs,
