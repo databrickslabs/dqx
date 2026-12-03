@@ -152,6 +152,7 @@ import {
   formatProfileDuration,
 } from "@/lib/profile-format";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import { useAiAvailability, aiUnavailableReason } from "@/hooks/use-ai-availability";
 import { AI_BUTTON_BG, AI_BANNER_BG, AI_BANNER_BORDER, AI_GRADIENT_URL } from "@/lib/ai-style";
 import { AddRulesDialog } from "@/components/apply-rules/AddRulesDialog";
@@ -815,7 +816,7 @@ function MonitoredTableDetailPage() {
                   onClick={() =>
                     setDiffTarget({ bindingId, name: table.table_fqn, version: table.version ?? 0 })
                   }
-                  className="gap-1.5 h-7 text-xs text-purple-700 border-purple-300 hover:bg-purple-50 dark:text-purple-300 dark:border-purple-700 dark:hover:bg-purple-950"
+                  className={lifecycleActionClass("view")}
                 >
                   <GitCompare className="h-3.5 w-3.5" />
                   {t("rulesDrafts.diff.viewChanges")}
@@ -828,7 +829,7 @@ function MonitoredTableDetailPage() {
                     size="sm"
                     disabled={lifecycleBusy}
                     onClick={handleRevert}
-                    className="gap-1.5 h-7 text-xs text-amber-700 border-amber-400 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900"
+                    className={lifecycleActionClass("revert")}
                   >
                     {revertMutation.isPending ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -845,7 +846,7 @@ function MonitoredTableDetailPage() {
                       size="sm"
                       disabled={lifecycleBusy}
                       onClick={() => handleApprove(null)}
-                      className="gap-1.5 h-7 text-xs text-emerald-700 border-emerald-400 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                      className={lifecycleActionClass("approve")}
                     >
                       {approveMutation.isPending ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -859,7 +860,7 @@ function MonitoredTableDetailPage() {
                       size="sm"
                       disabled={lifecycleBusy}
                       onClick={() => setRejectConfirmOpen(true)}
-                      className="gap-1.5 h-7 text-xs text-red-700 border-red-400 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950"
+                      className={lifecycleActionClass("reject")}
                     >
                       {rejectMutation.isPending ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />

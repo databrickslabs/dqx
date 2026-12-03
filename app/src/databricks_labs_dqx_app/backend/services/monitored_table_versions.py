@@ -110,8 +110,12 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
     """Pair two check lists by applied rule and classify each, like files in a git diff.
 
     A rule's checks are matched across the sides by its applied-rule id, so a
-    reordered or renamed check reads as one change, not scattered lines. Order:
-    the *after* side's rules as they appear, then rules only *before* had.
+    reordered or renamed check reads as one change, not scattered lines. A rule
+    re-applied with different columns gets a new applied-rule id; a rule only on
+    one side is therefore paired with one only on the other that applies the
+    same registry rule, so the edit reads as one modified rule rather than a
+    removal and an addition. Order: the *after* side's rules as they appear,
+    then rules only *before* had.
     """
     grouped_before: dict[str, list[dict[str, Any]]] = {}
     grouped_after: dict[str, list[dict[str, Any]]] = {}
@@ -119,19 +123,98 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
         for check in checks:
             if isinstance(check, dict):
                 grouped.setdefault(_rule_key(check), []).append(_without_run_stamps(check))
+    reapplied = _pair_reapplied_rules(grouped_before, grouped_after)
+    paired_before_keys = set(reapplied.values())
     changes: list[RuleChange] = []
-    for key in [*grouped_after, *(k for k in grouped_before if k not in grouped_after)]:
-        old, new = grouped_before.get(key, []), grouped_after.get(key, [])
+    for key in [*grouped_after, *(k for k in grouped_before if k not in grouped_after and k not in paired_before_keys)]:
+        if key in reapplied:
+            old = [_without_applied_rule_id(check) for check in grouped_before[reapplied[key]]]
+            new = [_without_applied_rule_id(check) for check in grouped_after[key]]
+        else:
+            old, new = grouped_before.get(key, []), grouped_after.get(key, [])
         if not old:
             status: RuleChangeStatus = "added"
         elif not new:
             status = "removed"
-        elif _canonical(old) != _canonical(new):
+        elif _canonical_checks(old) != _canonical_checks(new):
             status = "modified"
         else:
             status = "unchanged"
         changes.append(RuleChange(key, _rule_name(new or old), status, old, new))
     return changes
+
+
+def _registry_rule_id(checks: list[dict[str, Any]]) -> str | None:
+    for check in checks:
+        rule_id = (check.get("user_metadata") or {}).get("registry_rule_id")
+        if rule_id:
+            return str(rule_id)
+    return None
+
+
+def _pair_reapplied_rules(
+    grouped_before: dict[str, list[dict[str, Any]]], grouped_after: dict[str, list[dict[str, Any]]]
+) -> dict[str, str]:
+    """Map each after-only rule key to a before-only rule key applying the same registry rule, one to one.
+
+    Among the applications of one registry rule, those sharing the most mapped columns pair
+    first (so ``r1@a, r1@b`` -> ``r1@b, r1@c`` pairs ``b`` with ``b``); the rest pair in order.
+    """
+    removed_by_rule: dict[str, list[str]] = {}
+    added_by_rule: dict[str, list[str]] = {}
+    for grouped, other, by_rule in (
+        (grouped_before, grouped_after, removed_by_rule),
+        (grouped_after, grouped_before, added_by_rule),
+    ):
+        for key, checks in grouped.items():
+            rule_id = _registry_rule_id(checks)
+            if key not in other and rule_id:
+                by_rule.setdefault(rule_id, []).append(key)
+    pairs: dict[str, str] = {}
+    for rule_id, added in added_by_rule.items():
+        removed = removed_by_rule.get(rule_id, [])
+        columns = {key: _mapped_columns(grouped_before[key]) for key in removed}
+        columns.update({key: _mapped_columns(grouped_after[key]) for key in added})
+        # Most shared columns first; ties keep list order (sort is stable).
+        candidates = sorted(
+            ((new, old) for new in added for old in removed if columns[new] & columns[old]),
+            key=lambda pair: -len(columns[pair[0]] & columns[pair[1]]),
+        )
+        for new, old in candidates:
+            if new not in pairs and old not in pairs.values():
+                pairs[new] = old
+        leftover = [old for old in removed if old not in pairs.values()]
+        for new in added:
+            if new not in pairs and leftover:
+                pairs[new] = leftover.pop(0)
+    return pairs
+
+
+def _mapped_columns(checks: list[dict[str, Any]]) -> frozenset[str]:
+    """The columns an application of a rule maps, across its checks (``user_metadata.mapped_columns`` JSON lists)."""
+    columns: set[str] = set()
+    for check in checks:
+        raw = (check.get("user_metadata") or {}).get("mapped_columns")
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            continue
+        if isinstance(parsed, list):
+            columns.update(str(column) for column in parsed)
+    return frozenset(columns)
+
+
+def _without_applied_rule_id(check: dict[str, Any]) -> dict[str, Any]:
+    """*check* without its applied-rule id: for a re-applied rule it identifies the application, not a change."""
+    meta = check.get("user_metadata")
+    if not isinstance(meta, dict):
+        return check
+    return {**check, "user_metadata": {k: v for k, v in meta.items() if k != "applied_rule_id"}}
+
+
+def _canonical_checks(checks: list[dict[str, Any]]) -> list[str]:
+    """A rule's checks in a comparable form that ignores their order, which is not a change."""
+    return sorted(_canonical(check) for check in checks)
 
 
 def _canonical(value: Any) -> str:
