@@ -620,6 +620,60 @@ class TestCompareChecks:
         changes = compare_checks(before, list(reversed(before)))
         assert {c.status for c in changes} == {"unchanged"}
 
+    def test_a_rule_reapplied_with_another_column_is_one_modified_rule(self):
+        before = [
+            _rule_check("old", "Present", column="a", registry_rule_id="r1"),
+            _rule_check("old", "Present", column="b", registry_rule_id="r1"),
+        ]
+        after = [
+            _rule_check("new", "Present", column="a", registry_rule_id="r1"),
+            _rule_check("new", "Present", column="b", registry_rule_id="r1"),
+            _rule_check("new", "Present", column="c", registry_rule_id="r1"),
+        ]
+        [change] = compare_checks(before, after)
+        assert change.key == "new"
+        assert change.status == "modified"
+        assert [c["check"]["arguments"]["column"] for c in change.after] == ["a", "b", "c"]
+        # The application id changed with the re-apply; it is identity, not content.
+        assert all("applied_rule_id" not in c["user_metadata"] for c in change.before + change.after)
+
+    def test_a_rule_reapplied_unchanged_is_unchanged(self):
+        [change] = compare_checks(
+            [_rule_check("old", "Present", registry_rule_id="r1")],
+            [_rule_check("new", "Present", registry_rule_id="r1")],
+        )
+        assert change.status == "unchanged"
+
+    def test_reapplied_rules_pair_one_to_one(self):
+        before = [
+            _rule_check("o1", "P", registry_rule_id="r1"),
+            _rule_check("o2", "P", column="x", registry_rule_id="r1"),
+        ]
+        after = [_rule_check("n1", "P", registry_rule_id="r1")]
+        changes = compare_checks(before, after)
+        assert [(c.key, c.status) for c in changes] == [("n1", "unchanged"), ("o2", "removed")]
+
+    def test_reapplications_pair_by_shared_mapped_columns_before_order(self):
+        def app(aid: str, column: str) -> dict:
+            return _rule_check(aid, "P", column=column, registry_rule_id="r1", mapped_columns=f'["{column}"]')
+
+        changes = compare_checks([app("o_a", "a"), app("o_b", "b")], [app("n_b", "b"), app("n_c", "c")])
+        by_key = {c.key: c.status for c in changes}
+        # b stays b (unchanged); a -> c is the one modified application.
+        assert by_key == {"n_b": "unchanged", "n_c": "modified"}
+
+    def test_different_registry_rules_are_not_paired(self):
+        changes = compare_checks(
+            [_rule_check("old", "A", registry_rule_id="r1")], [_rule_check("new", "B", registry_rule_id="r2")]
+        )
+        assert sorted(c.status for c in changes) == ["added", "removed"]
+
+    def test_reordered_checks_within_a_rule_are_not_a_change(self):
+        first = _rule_check("a1", "One")
+        second = {**_rule_check("a1", "One"), "name": "one_second_mapping"}
+        [change] = compare_checks([first, second], [second, first])
+        assert change.status == "unchanged"
+
     def test_run_stamps_are_not_a_change(self):
         stamped = _rule_check("a1", "One", run_mode="published", binding_version="7")
         [change] = compare_checks([_rule_check("a1", "One")], [stamped])
