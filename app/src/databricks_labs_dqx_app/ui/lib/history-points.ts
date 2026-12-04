@@ -152,9 +152,17 @@ export function historyOpenTarget(
   if (timelineLoading) return null;
   const newest = pickerPoints(points)[0]?.ref;
   if (!newest) return null;
-  const followsNewest =
-    sides.isDefault ||
-    (sides.picked === null && sameRef(sides.base, NOTHING) && refKey(sides.target) === autoOpened);
-  if (!followsNewest) return null;
+  if (!sides.isDefault && !isAutoOpened(sides, autoOpened)) return null;
   return sides.isDefault || !sameRef(sides.target, newest) ? newest : null;
+}
+
+/**
+ * Whether the comparison is still the one a History tab opened on by itself
+ * (*autoOpened* is that state's key, or null once the user changed it).
+ */
+export function isAutoOpened(
+  sides: { picked: string | null; base: SideRef; target: SideRef },
+  autoOpened: string | null,
+): boolean {
+  return autoOpened !== null && sides.picked === null && sameRef(sides.base, NOTHING) && refKey(sides.target) === autoOpened;
 }

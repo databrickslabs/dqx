@@ -3,6 +3,7 @@ import {
   NOTHING,
   historyOpenTarget,
   historyPoints,
+  isAutoOpened,
   pickerPoints,
   parseRefKey,
   pointTime,
@@ -137,5 +138,17 @@ describe("historyOpenTarget", () => {
 
   test("has nothing to open on an object with no saved states", () => {
     expect(historyOpenTarget([], false, untouched, null)).toBeNull();
+  });
+});
+
+describe("isAutoOpened", () => {
+  test("is the state the tab opened on, nothing picked, compared with nothing", () => {
+    expect(isAutoOpened({ picked: null, base: NOTHING, target: stepRef(2) }, "s2")).toBe(true);
+  });
+
+  test("isn't once the user changed it, or picked an entry", () => {
+    expect(isAutoOpened({ picked: null, base: NOTHING, target: stepRef(2) }, null)).toBe(false);
+    expect(isAutoOpened({ picked: null, base: versionRef(1), target: stepRef(2) }, "s2")).toBe(false);
+    expect(isAutoOpened({ picked: "e2", base: NOTHING, target: stepRef(2) }, "s2")).toBe(false);
   });
 });

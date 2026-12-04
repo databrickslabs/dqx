@@ -26,6 +26,21 @@ type Props = {
   autoHeight?: boolean;
 };
 
+/**
+ * Colours for {{column}} / {{parameter}} placeholders. A base theme, because only
+ * base themes support the &light / &dark selectors (EditorView.theme throws on them).
+ */
+const placeholderTheme = EditorView.baseTheme({
+  ".cm-dqx-column-ref": { color: "#2563eb", fontWeight: "600" },
+  ".cm-dqx-param-ref": { color: "#b45309", fontWeight: "600" },
+  "&dark .cm-dqx-column-ref": { color: "#60a5fa" },
+  "&dark .cm-dqx-param-ref": { color: "#fbbf24" },
+  // The SQL highlighter wraps the name inside a placeholder in its own token span,
+  // and the dark theme colours identifiers (red), so only the braces took the
+  // placeholder colour. The whole {{name}} keeps the mark's colour.
+  ".cm-dqx-column-ref *, .cm-dqx-param-ref *": { color: "inherit" },
+});
+
 function placeholderHighlightPlugin(columnNames: Set<string>, paramNames: Set<string>) {
   const columnMark = Decoration.mark({ class: "cm-dqx-column-ref" });
   const paramMark = Decoration.mark({ class: "cm-dqx-param-ref" });
@@ -163,14 +178,6 @@ export function PredicateEditor({
         // Fixed-height editors reserve a comfortable 132px min; auto-height
         // ones start at a single line and grow with their content.
         ".cm-scroller": { minHeight: autoHeight ? "auto" : "132px" },
-        ".cm-dqx-column-ref": { color: "#2563eb", fontWeight: "600" },
-        ".cm-dqx-param-ref": { color: "#b45309", fontWeight: "600" },
-        "&dark .cm-dqx-column-ref": { color: "#60a5fa" },
-        "&dark .cm-dqx-param-ref": { color: "#fbbf24" },
-        // The SQL highlighter wraps the name inside a placeholder in its own token
-        // span, and the dark theme colours identifiers (red), so only the braces
-        // took the placeholder colour. The whole {{name}} keeps the mark's colour.
-        ".cm-dqx-column-ref *, .cm-dqx-param-ref *": { color: "inherit" },
       }),
     [autoHeight],
   );
@@ -190,7 +197,7 @@ export function PredicateEditor({
       height={autoHeight ? undefined : "132px"}
       placeholder={placeholder}
       theme={resolvedTheme}
-      extensions={[sql(), unknownRefLinter, slotCompletion, fontSizeTheme, highlight, EditorView.lineWrapping]}
+      extensions={[sql(), unknownRefLinter, slotCompletion, fontSizeTheme, placeholderTheme, highlight, EditorView.lineWrapping]}
       className="border rounded-md overflow-hidden"
       basicSetup={{ foldGutter: false }}
     />

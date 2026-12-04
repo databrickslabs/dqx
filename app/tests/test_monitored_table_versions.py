@@ -338,6 +338,8 @@ class TestGetChecks:
         # re-rendered from the frozen ref, pinned to the RESOLVED registry version
         args = materializer.render_applied_checks.call_args
         assert args.args[0] == "cat.schema.customers"
+        # A run never executes a rule deleted from the registry since.
+        assert args.kwargs["include_deleted_rules"] is False
         applied = args.args[1]
         assert applied[0].id == "ar1"
         assert applied[0].pinned_version == 2
@@ -411,6 +413,26 @@ class TestGetChecks:
     def test_empty_refs_returns_empty_without_rendering(self, service, sql, materializer):
         _dispatch(sql, {f"FROM {_VERSIONS}": [[json.dumps({"rule_refs": []})]]})
         assert service.get_checks("b1", 1) == []
+        materializer.render_applied_checks.assert_not_called()
+
+
+class TestChecksOrEmpty:
+    def test_comparisons_include_rules_deleted_since(self, service, sql, materializer):
+        # Deleting a rule must not rewrite a table's approved history.
+        state = {
+            "rule_refs": [
+                {"applied_rule_id": "ar1", "rule_id": "r1", "registry_version": 1, "column_mapping": [{"column": "id"}]}
+            ]
+        }
+        _dispatch(sql, {f"FROM {_VERSIONS}": [[json.dumps(state)]], f"FROM {_TABLES}": [["cat.schema.customers"]]})
+        materializer.render_applied_checks.return_value = []
+
+        service.checks_or_empty("b1", 1)
+
+        assert materializer.render_applied_checks.call_args.kwargs["include_deleted_rules"] is True
+
+    def test_version_zero_is_empty(self, service, materializer):
+        assert service.checks_or_empty("b1", 0) == []
         materializer.render_applied_checks.assert_not_called()
 
 
