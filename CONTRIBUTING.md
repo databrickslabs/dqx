@@ -81,20 +81,6 @@ Please make sure the following items are done before marking your pull request a
 - [ ] **Security considerations**: Sensitive data (keys, passwords, etc.) is not hardcoded or exposed.
 - [ ] **Performance considerations**: New code does not introduce obvious performance bottlenecks. Benchmarks are added if performance is a concern.
 
-## Maintainers
-
-Maintainers review and merge pull requests, triage issues, and guide the project's direction. For a question or change
-in a specific area, mention the maintainers responsible for it in the issue or pull request.
-
-| Maintainer       | GitHub                                           | Areas                                               |
-|------------------|--------------------------------------------------|-----------------------------------------------------|
-| Marcin Wojtyczka | [mwojtyczka](https://github.com/mwojtyczka)       | Project-wide                                        |
-| Alex Ott         | [alexott](https://github.com/alexott)             | Project-wide                                        |
-| Greg Hansen      | [ghanse](https://github.com/ghanse)               | Project-wide                                        |
-| Varun Bhandary   | [vb-dbrks](https://github.com/vb-dbrks)           | AI-assisted features, ODCS data contracts           |
-| Tasha Yang       | [berrybluecode](https://github.com/berrybluecode) | DQX Studio                                          |
-| Oliver Gordon    | [OGordon100](https://github.com/OGordon100)       | DQX Studio                                          |
-
 ## Development guide
 
 The [development guide](https://databrickslabs.github.io/dqx/docs/dev/contributing/) on the docs site covers:
