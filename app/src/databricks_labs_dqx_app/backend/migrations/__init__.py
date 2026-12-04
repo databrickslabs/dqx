@@ -20,6 +20,19 @@ The Delta schema contains the tables the Spark task runner reads or writes:
   ``dq_validation_runs`` / ``dq_profiling_results`` with ``INT`` counts
   are widened in place (Delta type widening). Fresh installs already
   get ``BIGINT`` from the v1 baseline, so v3 is a no-op there.
+- **v4 — Incremental scans.** ``dq_validation_runs`` records each run's
+  scan mode, Delta version range, base run, changed-row count, fallback
+  reason, schema hash and row-check totals; ``dq_row_results`` holds the
+  per-row row-check results an incremental scan folds from.
+- **v5 — Incremental dataset checks.** ``dq_dataset_check_state`` holds
+  the mergeable state of dataset checks an incremental scan updates
+  instead of re-running them on the whole table, and
+  ``dq_validation_runs.dataset_check_modes`` records which dataset checks
+  a run evaluated incrementally.
+- **v6 — Sketch-backed dataset checks.** ``dq_dataset_check_state.sketch``
+  holds the binary KLL or Theta sketch of dataset checks whose state is a
+  sketch (quantiles and distinct counts); the count of values deleted since
+  the sketch was built is an ordinary state item.
 
 Transactional application state is always created by
 :mod:`backend.migrations.postgres` in Lakebase. There is no Delta OLTP
@@ -250,7 +263,7 @@ class Migration:
     sql_template: str
 
 
-# Order is significant: v1 before v2 before v3.
+# Order is significant: v1 before v2 before v3 before v4 before v5.
 #
 # v1 and v2 are baselines — every table is defined at its final shape
 # with liquid clustering, primary keys, and CHECK constraints. Editing a
@@ -412,6 +425,54 @@ MIGRATIONS: list[Migration] = [
             f"ALTER TABLE {_PLACEHOLDER}.dq_profiling_results SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true');"
             f"ALTER TABLE {_PLACEHOLDER}.dq_profiling_results ALTER COLUMN rows_profiled TYPE BIGINT"
         ),
+    ),
+    Migration(
+        version=4,
+        description="Incremental scans: scan columns on validation runs and per-row check results",
+        sql_template=(
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN scan_mode STRING;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN start_version BIGINT;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN end_version BIGINT;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN base_run_id STRING;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN changed_rows BIGINT;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN fallback_reason STRING;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN schema_hash STRING;"
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN scan_state_json STRING;"
+            f"CREATE TABLE IF NOT EXISTS {_PLACEHOLDER}.dq_row_results ("
+            "  table_fqn STRING NOT NULL,"
+            "  rule_fingerprint STRING NOT NULL,"
+            "  row_key STRING NOT NULL,"
+            "  errors ARRAY<STRING>,"
+            "  warnings ARRAY<STRING>,"
+            "  evaluated ARRAY<STRING>,"
+            "  reference_time TIMESTAMP,"
+            "  source_version BIGINT,"
+            "  run_id STRING"
+            ") CLUSTER BY (table_fqn, row_key)"
+        ),
+    ),
+    Migration(
+        version=5,
+        description="Incremental dataset checks: dataset check state and per-run dataset check modes",
+        sql_template=(
+            f"ALTER TABLE {_PLACEHOLDER}.dq_validation_runs ADD COLUMN dataset_check_modes STRING;"
+            f"CREATE TABLE IF NOT EXISTS {_PLACEHOLDER}.dq_dataset_check_state ("
+            "  table_fqn STRING NOT NULL,"
+            "  rule_fingerprint STRING NOT NULL,"
+            "  check_name STRING NOT NULL,"
+            "  group_key STRING NOT NULL,"
+            "  item STRING NOT NULL,"
+            "  count BIGINT,"
+            "  sum STRING,"
+            "  source_version BIGINT,"
+            "  run_id STRING"
+            ") CLUSTER BY (table_fqn, check_name, group_key)"
+        ),
+    ),
+    Migration(
+        version=6,
+        description="Sketch-backed dataset checks: binary sketch column on the dataset check state",
+        sql_template=f"ALTER TABLE {_PLACEHOLDER}.dq_dataset_check_state ADD COLUMN sketch BINARY",
     ),
 ]
 

@@ -23,9 +23,14 @@ from databricks_labs_dqx_app.backend.services.binding_run_service import (
     BindingNotFoundError,
     BindingRunError,
     BindingRunService,
+    ConcurrentScanError,
+    IncrementalNotAllowedError,
     MissingSnapshotError,
     NeverApprovedError,
+    NoNewVersionsError,
 )
+from databricks_labs_dqx_app.backend.services.incremental_planner import HistoryEntry
+from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
 from databricks_labs_dqx_app.backend.services.job_service import JobService
 from databricks_labs_dqx_app.backend.services.materializer import Materializer
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableDetail, MonitoredTableService
@@ -65,6 +70,7 @@ def view_service():
     mock = create_autospec(ViewService, instance=True)
     mock.create_view.return_value = "dqx_studio_tmp.tmp_view_1"
     mock.create_view_from_sql.return_value = "dqx_studio_tmp.tmp_view_2"
+    mock.latest_version.return_value = None
     return mock
 
 
@@ -697,3 +703,188 @@ class TestCustomMetrics:
 
         _, kwargs = job_service.submit_run.call_args
         assert "custom_metrics" not in kwargs["config"]
+
+
+_STATE = '{"input_row_count":3}'
+
+
+@pytest.fixture
+def runs_sql():
+    mock = create_autospec(SqlExecutor, instance=True)
+    mock.query.return_value = []
+    return mock
+
+
+@pytest.fixture
+def incremental_service(
+    monitored_tables,
+    version_service,
+    materializer,
+    view_service,
+    job_service,
+    run_set_service,
+    settings_service,
+    runs_sql,
+):
+    from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
+
+    monitored_tables.get.return_value = _detail()
+    version_service.get_checks.return_value = _CHECKS
+    settings_service.get_incremental_rebaseline_days.return_value = 7
+    settings_service.get_incremental_uncertainty_threshold.return_value = 2.5
+    view_service.latest_version.return_value = 15
+    view_service.column_types.return_value = [("id", "bigint"), ("amount", "double")]
+    view_service.primary_key_columns.return_value = ["id"]
+    view_service.history.return_value = [HistoryEntry(v, "MERGE", {}) for v in (15, 14, 13, 12)]
+    view_service.create_changes_view.return_value = "dqx_studio_tmp.tmp_view_changes"
+    stamped = [{**c, "user_metadata": {"run_mode": "published", "binding_version": "2"}} for c in _CHECKS]
+    fingerprint = compute_rule_set_fingerprint_by_metadata(stamped)
+    from databricks_labs_dqx_app.backend.services.view_service import schema_hash
+
+    runs_sql.query_dicts.return_value = [
+        {
+            "run_id": "base-1",
+            "end_version": "11",
+            "rule_set_fingerprint": fingerprint,
+            "schema_hash": schema_hash([("id", "bigint"), ("amount", "double")]),
+            "scan_state_json": _STATE,
+            "last_full_scan_at": "2099-01-01 00:00:00",
+        }
+    ]
+    return BindingRunService(
+        monitored_tables=monitored_tables,
+        version_service=version_service,
+        materializer=materializer,
+        view_service=view_service,
+        job_service=job_service,
+        run_set_service=run_set_service,
+        settings_service=settings_service,
+        runs_table=_RUNS_TABLE,
+        runs_sql=runs_sql,
+    )
+
+
+def _submitted_scan(job_service) -> dict:
+    return job_service.submit_run.call_args.kwargs["config"]["scan"]
+
+
+class TestIncrementalScans:
+    def test_tables_without_history_send_no_scan_config(self, service, monitored_tables, version_service, job_service):
+        monitored_tables.get.return_value = _detail()
+        version_service.get_checks.return_value = _CHECKS
+        service.run_binding("b1", source="approved", version=None, user_email="u")
+        assert "scan" not in job_service.submit_run.call_args.kwargs["config"]
+
+    def test_approved_full_runs_are_pinned_and_rebuild_state(
+        self, incremental_service, view_service, job_service, runs_sql
+    ):
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u")
+        view_service.create_view.assert_called_once_with("cat.schema.tbl", version=15)
+        view_service.create_changes_view.assert_not_called()
+        scan = _submitted_scan(job_service)
+        assert (scan["mode"], scan["end_version"], scan["row_key"]) == ("full", 15, ["id"])
+        assert scan["fallback_reason"] is None
+        runs_sql.query_dicts.assert_not_called()
+
+    @pytest.mark.parametrize(("source", "sample_size"), [("draft", None), ("approved", 500)])
+    def test_draft_and_sampled_runs_are_not_pinned(
+        self, incremental_service, view_service, job_service, materializer, source, sample_size
+    ):
+        materializer.render_binding_checks.return_value = _CHECKS
+        incremental_service.run_binding("b1", source=source, version=None, user_email="u", sample_size=sample_size)
+        view_service.create_view.assert_called_once_with("cat.schema.tbl")
+        assert "scan" not in job_service.submit_run.call_args.kwargs["config"]
+
+    def test_incremental_is_refused_while_another_run_is_running(
+        self, incremental_service, job_service, view_service, runs_sql
+    ):
+        runs_sql.query.return_value = [["other-run"]]
+        with pytest.raises(ConcurrentScanError):
+            incremental_service.run_binding(
+                "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+            )
+        job_service.submit_run.assert_not_called()
+        view_service.create_view.assert_not_called()
+
+    def test_full_run_while_another_runs_leaves_state_alone(self, incremental_service, job_service, runs_sql):
+        runs_sql.query.return_value = [["other-run"]]
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u")
+        assert _submitted_scan(job_service)["row_key"] == []
+
+    @pytest.mark.parametrize(("source", "sample_size"), [("draft", None), ("approved", 1000)])
+    def test_rejected_for_draft_and_sampled_runs(self, incremental_service, job_service, source, sample_size):
+        with pytest.raises(IncrementalNotAllowedError):
+            incremental_service.run_binding(
+                "b1", source=source, version=None, user_email="u", sample_size=sample_size, scan_mode="incremental"
+            )
+        job_service.submit_run.assert_not_called()
+
+    def test_plans_an_incremental_scan_over_a_pinned_view(self, incremental_service, view_service, job_service):
+        result = incremental_service.run_binding(
+            "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+        )
+        view_service.create_view.assert_called_once_with("cat.schema.tbl", version=15)
+        view_service.create_changes_view.assert_called_once_with("cat.schema.tbl", 12, 15)
+        scan = _submitted_scan(job_service)
+        assert scan["mode"] == "incremental"
+        assert (scan["start_version"], scan["end_version"]) == (12, 15)
+        assert scan["base_run_id"] == "base-1"
+        assert scan["base_state"] == _STATE
+        assert scan["uncertainty_threshold"] == 2.5
+        assert scan["row_key"] == ["id"]
+        assert scan["changes_view_fqn"] == "dqx_studio_tmp.tmp_view_changes"
+        assert result.scan_mode == "incremental"
+
+    def test_no_new_versions_skips_without_a_job(self, incremental_service, view_service, job_service):
+        view_service.latest_version.return_value = 11
+        with pytest.raises(NoNewVersionsError):
+            incremental_service.run_binding(
+                "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+            )
+        job_service.submit_run.assert_not_called()
+        view_service.create_view.assert_not_called()
+
+    def test_no_row_key_falls_back_to_a_full_scan(self, incremental_service, view_service, job_service):
+        view_service.primary_key_columns.return_value = []
+        result = incremental_service.run_binding(
+            "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+        )
+        scan = _submitted_scan(job_service)
+        assert scan["mode"] == "full"
+        assert scan["fallback_reason"] == "no_row_key"
+        assert result.fallback_reason == "no_row_key"
+        view_service.create_view.assert_called_once_with("cat.schema.tbl", version=15)
+        view_service.create_changes_view.assert_not_called()
+
+    def test_user_row_key_is_used_without_a_primary_key(
+        self, incremental_service, monitored_tables, view_service, job_service
+    ):
+        view_service.primary_key_columns.return_value = []
+        detail = _detail()
+        detail.table.row_key_columns = ["id"]
+        monitored_tables.get.return_value = detail
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert _submitted_scan(job_service)["row_key"] == ["id"]
+        assert _submitted_scan(job_service)["mode"] == "incremental"
+
+    def test_change_feed_view_failure_falls_back_to_a_full_scan(self, incremental_service, view_service, job_service):
+        view_service.create_changes_view.side_effect = RuntimeError("[DELTA_MISSING_CHANGE_DATA] x")
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        scan = _submitted_scan(job_service)
+        assert scan["mode"] == "full"
+        assert scan["fallback_reason"] == "cdf_unavailable"
+
+    def test_tables_without_history_scan_in_full_unpinned(self, incremental_service, view_service, job_service):
+        view_service.latest_version.return_value = None
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert "scan" not in job_service.submit_run.call_args.kwargs["config"]
+        view_service.create_view.assert_called_once_with("cat.schema.tbl")
+
+    def test_submit_failure_drops_both_views(self, incremental_service, view_service, job_service):
+        job_service.submit_run.side_effect = RuntimeError("boom")
+        with pytest.raises(RuntimeError):
+            incremental_service.run_binding(
+                "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+            )
+        dropped = [c.args[0] for c in view_service.drop_view.call_args_list]
+        assert dropped == ["dqx_studio_tmp.tmp_view_1", "dqx_studio_tmp.tmp_view_changes"]

@@ -6,6 +6,7 @@ import {
   useListMonitoredTables,
   type User as UserType,
 } from "@/lib/api";
+import { compareScanLabels, SCAN_BADGE_CLASS, scanBadge, type ScanProvenance } from "@/lib/scan-mode";
 import { isAxiosError } from "axios";
 import {
   useListValidationRuns,
@@ -18,6 +19,7 @@ import { useCurrentUserSuspense } from "@/hooks/use-suspense-queries";
 import selector from "@/lib/selector";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   Table,
   TableBody,
@@ -110,6 +112,8 @@ interface HistoryRun {
    *  the true start can't be recovered (old runs). */
   duration_seconds: number | null;
   job_run_id: number | null;
+  /** validation only: how a run requested as incremental read the table. */
+  scan: ScanProvenance | null;
 }
 
 function validationToHistory(run: ValidationRunSummaryOut): HistoryRun {
@@ -125,6 +129,14 @@ function validationToHistory(run: ValidationRunSummaryOut): HistoryRun {
     error_message: run.error_message,
     duration_seconds: run.duration_seconds ?? null,
     job_run_id: run.job_run_id ?? null,
+    scan: {
+      scan_mode: run.scan_mode,
+      start_version: run.start_version,
+      end_version: run.end_version,
+      changed_rows: run.changed_rows,
+      fallback_reason: run.fallback_reason,
+      dataset_check_modes: run.dataset_check_modes,
+    },
   };
 }
 
@@ -141,6 +153,7 @@ function profileToHistory(run: ProfileRunSummaryOut): HistoryRun {
     error_message: null,
     duration_seconds: run.duration_seconds ?? null,
     job_run_id: run.job_run_id ?? null,
+    scan: null,
   };
 }
 
@@ -236,7 +249,7 @@ function runElapsed(run: HistoryRun, now: number, frozenElapsedMs?: number): str
 }
 
 type SortDir = "asc" | "desc";
-type RunsSortKey = "table" | "type" | "status" | "run_by" | "run_date";
+type RunsSortKey = "table" | "type" | "status" | "scan" | "run_by" | "run_date";
 
 function SortableHeader({
   label,
@@ -542,7 +555,9 @@ function RunHistoryContent() {
     });
 
     const dir = rSortDir === "asc" ? 1 : -1;
+    const scanLabel = (run: HistoryRun) => (run.scan ? scanBadge(run.scan, t)?.label ?? null : null);
     return [...filtered].sort((a, b) => {
+      if (rSortKey === "scan") return compareScanLabels(scanLabel(a), scanLabel(b), dir);
       let cmp = 0;
       switch (rSortKey) {
         case "table":
@@ -576,6 +591,7 @@ function RunHistoryContent() {
     runByFilter,
     rSortKey,
     rSortDir,
+    t,
   ]);
 
   const availableSchemas = catalogFilter !== "all" ? schemasByCatalog[catalogFilter] || [] : [];
@@ -793,6 +809,9 @@ function RunHistoryContent() {
                     <SortableHeader label={t("runsHistory.headerStatus")} sortKey="status" active={rSortKey === "status"} direction={rSortDir} onSort={handleRunsSort} />
                   </TableHead>
                   <TableHead className="text-xs font-medium">
+                    <SortableHeader label={t("runsHistory.headerScan")} sortKey="scan" active={rSortKey === "scan"} direction={rSortDir} onSort={handleRunsSort} />
+                  </TableHead>
+                  <TableHead className="text-xs font-medium">
                     <SortableHeader label={t("runsHistory.headerRunBy")} sortKey="run_by" active={rSortKey === "run_by"} direction={rSortDir} onSort={handleRunsSort} />
                   </TableHead>
                   <TableHead className="text-xs font-medium text-right">{t("runsHistory.headerTime")}</TableHead>
@@ -918,6 +937,12 @@ function RunHistoryRow({
   // there in Stream D).
   const expandable = run.status === "FAILED";
   const runUrl = runUrlBase && run.job_run_id != null ? `${runUrlBase}/${run.job_run_id}` : null;
+  const scan = run.scan ? scanBadge(run.scan, t) : null;
+  const scanBadgeEl = scan && (
+    <Badge variant="outline" className={cn("text-[10px] font-normal", SCAN_BADGE_CLASS)}>
+      {scan.label}
+    </Badge>
+  );
 
   return (
     <>
@@ -968,6 +993,16 @@ function RunHistoryRow({
         <TableCell>
           <StatusBadge status={run.status} />
         </TableCell>
+        <TableCell className="text-center">
+          {scanBadgeEl && scan?.tooltip ? (
+            <Tooltip>
+              <TooltipTrigger asChild>{scanBadgeEl}</TooltipTrigger>
+              <TooltipContent>{scan.tooltip}</TooltipContent>
+            </Tooltip>
+          ) : (
+            scanBadgeEl
+          )}
+        </TableCell>
         <TableCell className="text-xs text-muted-foreground truncate max-w-[180px]" title={run.requesting_user ?? ""}>
           {run.requesting_user ?? "—"}
         </TableCell>
@@ -997,7 +1032,7 @@ function RunHistoryRow({
       </TableRow>
       {expandable && isExpanded && (
         <TableRow className="hover:bg-transparent">
-          <TableCell colSpan={8} className="p-0">
+          <TableCell colSpan={9} className="p-0">
             <div className="border-t bg-muted/10 p-4 space-y-4">
               {run.error_message ? (
                 <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950/30 p-3">

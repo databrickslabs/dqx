@@ -70,6 +70,12 @@ import {
   useSaveRequireDraftRunSettings,
   getGetRequireDraftRunSettingsQueryKey,
   useGetDraftRunSampleLimit,
+  useGetIncrementalRebaselineDays,
+  useSaveIncrementalRebaselineDays,
+  getGetIncrementalRebaselineDaysQueryKey,
+  useGetIncrementalUncertaintyThreshold,
+  useSaveIncrementalUncertaintyThreshold,
+  getGetIncrementalUncertaintyThresholdQueryKey,
   useGetProfilerSample,
   useSaveProfilerSample,
   useSaveDraftRunSampleLimit,
@@ -112,6 +118,7 @@ import { toast } from "sonner";
 import { useCurrentUserRoleSuspense } from "@/hooks/use-suspense-queries";
 import { usePermissions } from "@/hooks/use-permissions";
 import { sampleValueForKind } from "@/lib/sampling";
+import { parseRebaselineDays, parseUncertaintyThreshold } from "@/lib/scan-mode";
 import { Fragment, Suspense, useMemo, useState, useRef, useEffect, useCallback, type ComponentType, type ReactNode, type RefObject } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -2244,6 +2251,157 @@ function sampleToLimit(kind: SampleKind, value: number): number {
   return value;
 }
 
+function IncrementalRebaselineSettings() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const { data: resp, isLoading } = useGetIncrementalRebaselineDays();
+  const settings = resp?.data;
+  const saveMutation = useSaveIncrementalRebaselineDays();
+  const { isAdmin } = usePermissions();
+  const [value, setValue] = useState("");
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    if (settings && !hydrated) {
+      setValue(String(settings.incremental_rebaseline_days));
+      setHydrated(true);
+    }
+  }, [settings, hydrated]);
+
+  if (isLoading || !settings) return <Skeleton className="h-32 w-full" />;
+
+  const max = settings.incremental_rebaseline_days_max ?? 365;
+  const days = parseRebaselineDays(value, max);
+
+  const handleSave = () => {
+    if (days === null || days === settings.incremental_rebaseline_days) return;
+    saveMutation.mutate(
+      { data: { incremental_rebaseline_days: days } },
+      {
+        onSuccess: () => {
+          void queryClient.invalidateQueries({ queryKey: getGetIncrementalRebaselineDaysQueryKey() });
+          toast.success(t("config.incrementalRebaselineSaved"));
+        },
+        onError: (err: unknown) => {
+          const axErr = err as AxiosError<{ detail?: string }>;
+          toast.error(axErr?.response?.data?.detail ?? t("config.failedSaveIncrementalRebaseline"));
+        },
+      },
+    );
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Clock className="h-5 w-5" />
+          {t("config.incrementalRebaselineTitle")}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="flex items-center justify-between gap-4 rounded-md border p-3">
+          <div className="space-y-0.5 pr-4">
+            <Label htmlFor="incremental-rebaseline-days" className="text-sm">
+              {t("config.incrementalRebaselineLabel")}
+            </Label>
+            <p className="text-[11px] text-muted-foreground">
+              {t("config.incrementalRebaselineHint", { days: settings.incremental_rebaseline_days_default ?? 7 })}
+            </p>
+          </div>
+          <Input
+            id="incremental-rebaseline-days"
+            type="number"
+            min={1}
+            max={max}
+            step={1}
+            value={value}
+            aria-invalid={days === null}
+            disabled={!isAdmin || saveMutation.isPending}
+            onChange={(e) => setValue(e.target.value)}
+            onBlur={handleSave}
+            className="h-8 w-20 shrink-0"
+          />
+        </div>
+        {days === null && (
+          <p className="text-xs text-destructive">{t("config.incrementalRebaselineInvalid", { max })}</p>
+        )}
+        <IncrementalUncertaintyThresholdRow />
+      </CardContent>
+    </Card>
+  );
+}
+
+function IncrementalUncertaintyThresholdRow() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const { data: resp, isLoading } = useGetIncrementalUncertaintyThreshold();
+  const settings = resp?.data;
+  const saveMutation = useSaveIncrementalUncertaintyThreshold();
+  const { isAdmin } = usePermissions();
+  const [value, setValue] = useState("");
+  const [hydrated, setHydrated] = useState(false);
+
+  useEffect(() => {
+    if (settings && !hydrated) {
+      setValue(String(settings.incremental_uncertainty_threshold));
+      setHydrated(true);
+    }
+  }, [settings, hydrated]);
+
+  if (isLoading || !settings) return <Skeleton className="h-14 w-full" />;
+
+  const max = settings.incremental_uncertainty_threshold_max ?? 50;
+  const percent = parseUncertaintyThreshold(value, max);
+
+  const handleSave = () => {
+    if (percent === null || percent === settings.incremental_uncertainty_threshold) return;
+    saveMutation.mutate(
+      { data: { incremental_uncertainty_threshold: percent } },
+      {
+        onSuccess: () => {
+          void queryClient.invalidateQueries({ queryKey: getGetIncrementalUncertaintyThresholdQueryKey() });
+          toast.success(t("config.incrementalUncertaintySaved"));
+        },
+        onError: (err: unknown) => {
+          const axErr = err as AxiosError<{ detail?: string }>;
+          toast.error(axErr?.response?.data?.detail ?? t("config.failedSaveIncrementalUncertainty"));
+        },
+      },
+    );
+  };
+
+  return (
+    <>
+      <div className="flex items-center justify-between gap-4 rounded-md border p-3">
+        <div className="space-y-0.5 pr-4">
+          <Label htmlFor="incremental-uncertainty-threshold" className="text-sm">
+            {t("config.incrementalUncertaintyLabel")}
+          </Label>
+          <p className="text-[11px] text-muted-foreground">
+            {t("config.incrementalUncertaintyHint", { percent: settings.incremental_uncertainty_threshold_default ?? 1 })}
+          </p>
+        </div>
+        <Input
+          id="incremental-uncertainty-threshold"
+          type="number"
+          min={0}
+          max={max}
+          step={0.1}
+          value={value}
+          aria-invalid={percent === null}
+          disabled={!isAdmin || saveMutation.isPending}
+          onChange={(e) => setValue(e.target.value)}
+          onBlur={handleSave}
+          className="h-8 w-20 shrink-0"
+        />
+      </div>
+      {percent === null && (
+        <p className="text-xs text-destructive">{t("config.incrementalUncertaintyInvalid", { max })}</p>
+      )}
+    </>
+  );
+}
+
 function DraftRunSampleLimitSettings() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -2973,6 +3131,7 @@ function ConfigPage() {
       { id: "compute", tab: "compute", title: t("config.computeTitle"), keywords: t("config.kwCompute"), render: () => <ComputeSettingsCard /> },
       { id: "draftSample", tab: "compute", title: t("config.draftSampleTitle"), keywords: t("config.kwDraftSample"), render: () => <DraftRunSampleLimitSettings /> },
       { id: "profilerSample", tab: "compute", title: t("config.profilerSampleTitle"), keywords: t("config.kwProfilerSample"), render: () => <ProfilerSampleSettings /> },
+      { id: "incrementalRebaseline", tab: "compute", title: t("config.incrementalRebaselineTitle"), keywords: t("config.kwIncrementalRebaseline"), render: () => <IncrementalRebaselineSettings /> },
       { id: "branding", tab: "theme", title: t("config.styling.brandingTitle"), keywords: t("config.kwBranding"), render: () => <BrandingCard /> },
       { id: "theme", tab: "theme", title: t("config.styling.themeTitle"), keywords: t("config.kwTheme"), render: () => <ThemeCard /> },
       { id: "resetDatabase", tab: "danger", title: t("config.resetDbTitle"), keywords: t("config.kwDanger"), render: () => <DangerZoneCard /> },

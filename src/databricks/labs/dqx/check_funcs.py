@@ -746,22 +746,11 @@ def is_in_distribution(
 
         filtered = source_df.filter(safe_filter_expr(row_filter)) if row_filter else source_df
 
-        is_string_column = isinstance(column_type, (types.StringType, types.CharType))
-        group_expr = col_expr
-        normalized_distribution: _VALUES_DISTRIBUTION = distribution.copy()
-        if is_string_column and not case_sensitive:
-            group_expr = F.lower(col_expr)
-            normalized_distribution = cast(
-                _VALUES_DISTRIBUTION, {k.lower() if isinstance(k, str) else k: v for k, v in distribution.items()}
-            )
-
-        expected_keys_ordered = list(normalized_distribution.keys())
-        per_key_aliases = [f"__cnt_{i}" for i in range(len(expected_keys_ordered))]
-
-        # Explicit cast pins the literal to the column type so byte/short/date keys don't rely
-        # on implicit Spark upcasting — a future type addition with different equality semantics
-        # would otherwise silently miscount into the residual bucket instead of erroring.
-        key_lits = [F.lit(k).cast(column_type) for k in expected_keys_ordered]
+        group_expr, normalized_distribution = is_in_distribution_grouping(
+            col_expr, column_type, distribution, case_sensitive
+        )
+        per_key_aliases = [f"__cnt_{i}" for i in range(len(normalized_distribution))]
+        key_lits = is_in_distribution_key_literals(normalized_distribution, column_type)
 
         # Single-pass conditional aggregation bounded by length of distribution:
         # one COUNT(when col == key) per expected key + one COUNT(col) for the total.
@@ -781,29 +770,13 @@ def is_in_distribution(
         # pipeline lazy so apply_checks doesn't force an eager job.
         agg_df = filtered.agg(*aggregations).limit(1)
 
-        total_col = F.col("__total")
-        deviation_terms = _is_in_distribution_get_deviation_terms(
+        _, is_violation_column, message_expression = is_in_distribution_verdict(
             normalized_distribution,
-            per_key_aliases,
-            total_col,
+            [F.col(alias) for alias in per_key_aliases],
+            F.col("__total"),
+            distance,
+            col_expr_str,
         )
-        tvd_col = F.lit(0.5) * reduce(py_operator.add, deviation_terms)
-
-        # Absolute-tolerance boundary check: treat tvd within 1e-9 of distance as equal, so
-        # IEEE-754 rounding (e.g. abs(0.15-0.2) == 0.05000000000000002) can't push a boundary
-        # case above distance and fire the check, honoring the docstring's "less than or equal".
-        distance_lit = F.lit(distance)
-        is_close_col = F.abs(tvd_col - distance_lit) <= F.lit(_FLOAT_NOISE_THRESHOLD)
-        tvd_violation_col = (tvd_col > distance_lit) & ~is_close_col
-
-        tvd_message_col = F.concat(
-            F.lit(f"Column '{col_expr_str}' actual distribution deviates from expected by TVD="),
-            F.format_string("%.6f", tvd_col),
-            F.lit(f", which exceeds the allowed distance={distance}."),
-        )
-
-        is_violation_column = F.when(total_col == 0, F.lit(False)).otherwise(tvd_violation_col)
-        message_expression = F.when(total_col == 0, F.lit("")).otherwise(tvd_message_col)
         stats_df = agg_df.select(is_violation_column.alias(condition_col), message_expression.alias(message_col))
 
         return df.crossJoin(stats_df)
@@ -815,6 +788,84 @@ def is_in_distribution(
     )
 
     return condition, apply
+
+
+def is_in_distribution_grouping(
+    column: Column, column_type: types.DataType, distribution: _VALUES_DISTRIBUTION, case_sensitive: bool
+) -> tuple[Column, _VALUES_DISTRIBUTION]:
+    """Returns the expression *is_in_distribution* groups values by, and the distribution normalised to match it.
+
+    Args:
+        column: The checked column expression.
+        column_type: Spark type of the checked column.
+        distribution: The expected distribution.
+        case_sensitive: Whether string values are compared case-sensitively.
+
+    Returns:
+        The grouping expression (lower-cased for case-insensitive string columns) and the distribution with its
+        keys normalised the same way.
+    """
+    if isinstance(column_type, (types.StringType, types.CharType)) and not case_sensitive:
+        normalized = {k.lower() if isinstance(k, str) else k: v for k, v in distribution.items()}
+        return F.lower(column), cast(_VALUES_DISTRIBUTION, normalized)
+    return column, distribution.copy()
+
+
+def is_in_distribution_key_literals(distribution: _VALUES_DISTRIBUTION, column_type: types.DataType) -> list[Column]:
+    """Returns the distribution keys as literals of the checked column's type, in distribution order.
+
+    The explicit cast pins each literal to the column type so byte, short and date keys don't rely on implicit
+    upcasting.
+
+    Args:
+        distribution: The normalised expected distribution.
+        column_type: Spark type of the checked column.
+
+    Returns:
+        One literal column per distribution key.
+    """
+    return [F.lit(k).cast(column_type) for k in distribution]
+
+
+def is_in_distribution_verdict(
+    distribution: _VALUES_DISTRIBUTION,
+    key_counts: list[Column],
+    total: Column,
+    distance: float,
+    column_expression: str,
+) -> tuple[Column, Column, Column]:
+    """Computes the total variation distance of *is_in_distribution* and whether it violates *distance*.
+
+    Args:
+        distribution: The normalised expected distribution.
+        key_counts: Count of non-null values equal to each distribution key, in distribution order.
+        total: Count of all non-null values.
+        distance: The maximum allowed distance.
+        column_expression: The checked column, for the message.
+
+    Returns:
+        The distance, the violation condition (False when *total* is 0 or the distance is within 1e-9 of
+        *distance*), and the violation message.
+    """
+    expected_values = list(distribution.values())
+    expected_residual = 1.0 - math.fsum(expected_values)
+    residual_count = total - reduce(py_operator.add, key_counts)
+    deviation_terms = [
+        F.abs(F.lit(expected_value) - key_count / total)
+        for expected_value, key_count in zip(expected_values, key_counts)
+    ]
+    deviation_terms.append(F.abs(F.lit(expected_residual) - residual_count / total))
+    tvd = F.lit(0.5) * reduce(py_operator.add, deviation_terms)
+
+    distance_lit = F.lit(distance)
+    is_close = F.abs(tvd - distance_lit) <= F.lit(_FLOAT_NOISE_THRESHOLD)
+    message = F.concat(
+        F.lit(f"Column '{column_expression}' actual distribution deviates from expected by TVD="),
+        F.format_string("%.6f", tvd),
+        F.lit(f", which exceeds the allowed distance={distance}."),
+    )
+    violation = F.when(total == 0, F.lit(False)).otherwise((tvd > distance_lit) & ~is_close)
+    return tvd, violation, F.when(total == 0, F.lit("")).otherwise(message)
 
 
 def _is_in_distribution_get_data_type(df: DataFrame, column: Column, column_expression: str) -> types.DataType:
@@ -857,27 +908,6 @@ def _is_in_distribution_validate_column_key_compatibility(
             f"Column '{column_expression}' type '{column_type.simpleString()}' is not compatible "
             f"with 'distribution' key type '{key_type.__name__}'; expected '{expected_python_type.__name__}'."
         )
-
-
-def _is_in_distribution_get_deviation_terms(
-    distribution: _VALUES_DISTRIBUTION,
-    per_key_aliases: list[str],
-    total_column: Column,
-) -> list[Column]:
-    expected_values = list(distribution.values())
-    # fsum keeps residual precision stable across many keys.
-    expected_residual = 1.0 - math.fsum(expected_values)
-
-    listed_count_column = reduce(py_operator.add, (F.col(alias) for alias in per_key_aliases))
-    residual_count_column = total_column - listed_count_column
-    actual_residual_column = residual_count_column / total_column
-
-    deviation_terms = [
-        F.abs(F.lit(expected_value) - F.col(alias) / total_column)
-        for expected_value, alias in zip(expected_values, per_key_aliases)
-    ]
-    deviation_terms.append(F.abs(F.lit(expected_residual) - actual_residual_column))
-    return deviation_terms
 
 
 def _is_in_distribution_validate_distribution(

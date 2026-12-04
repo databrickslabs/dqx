@@ -1339,6 +1339,7 @@ export interface ExtraParams {
   run_id_overwrite?: string | null;
   suppress_skipped?: boolean;
   variables?: ExtraParamsVariables;
+  resolve_ref_tables_from_ref_dfs?: boolean;
 }
 
 /**
@@ -1546,6 +1547,14 @@ export const DataProductOutScheduleKind = {
   profiling_and_dq: 'profiling_and_dq',
 } as const;
 
+export type DataProductOutScheduleScanMode = typeof DataProductOutScheduleScanMode[keyof typeof DataProductOutScheduleScanMode];
+
+
+export const DataProductOutScheduleScanMode = {
+  full: 'full',
+  incremental: 'incremental',
+} as const;
+
 export type DataProductOutStatus = typeof DataProductOutStatus[keyof typeof DataProductOutStatus];
 
 
@@ -1571,6 +1580,7 @@ export interface DataProductOut {
   schedule_kind?: DataProductOutScheduleKind;
   /** Rows each scheduled run samples per member table. None or 0 = the whole table. */
   schedule_sample_size?: number | null;
+  schedule_scan_mode?: DataProductOutScheduleScanMode;
   status: DataProductOutStatus;
   version: number;
   /** Author's change rationale while status is pending_approval */
@@ -1606,6 +1616,19 @@ export interface DataProductRunSubmissionOut {
   view_fqn: string;
   /** None for draft-source submissions */
   binding_version?: number | null;
+}
+
+/**
+ * How an incremental run evaluated each dataset-level check.
+ *
+ * *approximate* lists the incremental checks whose verdict came from a sketch; *uncertain* lists the
+ * full-table checks re-run because a sketch verdict was too likely to be wrong.
+ */
+export interface DatasetCheckModesOut {
+  incremental?: string[];
+  full_table?: string[];
+  approximate?: string[];
+  uncertain?: string[];
 }
 
 export interface DefaultPassThresholdIn {
@@ -2325,6 +2348,42 @@ export interface ImplementedRuleOut {
   table_fqn: string;
 }
 
+export interface IncrementalRebaselineDaysIn {
+  /**
+     * An incremental scan runs in full once the last full scan is older than this many days.
+     * @minimum 1
+     * @maximum 365
+     */
+  incremental_rebaseline_days: number;
+}
+
+/**
+ * Effective re-baseline interval + the default/bounds for the UI.
+ */
+export interface IncrementalRebaselineDaysOut {
+  incremental_rebaseline_days: number;
+  incremental_rebaseline_days_default?: number;
+  incremental_rebaseline_days_max?: number;
+}
+
+export interface IncrementalUncertaintyThresholdIn {
+  /**
+     * A sketch-evaluated dataset check re-runs on the full table when its verdict is wrong with a probability above this percent.
+     * @minimum 0
+     * @maximum 50
+     */
+  incremental_uncertainty_threshold: number;
+}
+
+/**
+ * Effective uncertainty threshold + the default/bounds for the UI.
+ */
+export interface IncrementalUncertaintyThresholdOut {
+  incremental_uncertainty_threshold: number;
+  incremental_uncertainty_threshold_default?: number;
+  incremental_uncertainty_threshold_max?: number;
+}
+
 export interface InstallationSettings {
   install_folder: string;
 }
@@ -2620,6 +2679,17 @@ export const MonitoredTableOutScheduleKind = {
 } as const;
 
 /**
+ * How each scheduled run reads the table
+ */
+export type MonitoredTableOutScheduleScanMode = typeof MonitoredTableOutScheduleScanMode[keyof typeof MonitoredTableOutScheduleScanMode];
+
+
+export const MonitoredTableOutScheduleScanMode = {
+  full: 'full',
+  incremental: 'incremental',
+} as const;
+
+/**
  * A ``dq_monitored_tables`` row as returned to the frontend.
  */
 export interface MonitoredTableOut {
@@ -2639,6 +2709,10 @@ export interface MonitoredTableOut {
   schedule_kind?: MonitoredTableOutScheduleKind;
   /** Rows each scheduled run samples. None or 0 = the whole table. */
   schedule_sample_size?: number | null;
+  /** How each scheduled run reads the table */
+  schedule_scan_mode?: MonitoredTableOutScheduleScanMode;
+  /** Row key columns used by incremental scans when the table has no primary key */
+  row_key_columns?: string[];
   last_profiled_at?: string | null;
   /** Newest terminal validation-run instant for this table (either trigger surface); drives the overview 'Last run' column. */
   last_run_at?: string | null;
@@ -3497,6 +3571,17 @@ export const RunDataProductInSource = {
 } as const;
 
 /**
+ * 'full' reads every row; 'incremental' reads only rows changed since the last scan (approved, unsampled runs only).
+ */
+export type RunDataProductInScanMode = typeof RunDataProductInScanMode[keyof typeof RunDataProductInScanMode];
+
+
+export const RunDataProductInScanMode = {
+  full: 'full',
+  incremental: 'incremental',
+} as const;
+
+/**
  * Body of ``POST /data-products/{id}/run`` (``runDataProduct``).
  */
 export interface RunDataProductIn {
@@ -3504,16 +3589,21 @@ export interface RunDataProductIn {
   source: RunDataProductInSource;
   /** Rows to sample (0 = full table). Ignored for scheduled approved runs, which always scan the whole table. When omitted, defaults to 1000 on a draft run and to the full table on an approved run. Applied to every member. */
   sample_size?: number | null;
+  /** 'full' reads every row; 'incremental' reads only rows changed since the last scan (approved, unsampled runs only). */
+  scan_mode?: RunDataProductInScanMode;
 }
 
 /**
  * Response of ``POST /data-products/{id}/run``.
  */
 export interface RunDataProductOut {
-  run_set_id: string;
+  /** None when no member run was started */
+  run_set_id?: string | null;
   submitted?: DataProductRunSubmissionOut[];
   /** '{table_fqn}: {reason}' entries for members that were skipped or failed */
   skipped?: string[];
+  /** Member tables an incremental run skipped because nothing changed */
+  unchanged?: string[];
 }
 
 /**
@@ -3541,6 +3631,17 @@ export const RunMonitoredTableInSource = {
 } as const;
 
 /**
+ * 'full' reads every row; 'incremental' reads only rows changed since the last scan (approved, unsampled runs only).
+ */
+export type RunMonitoredTableInScanMode = typeof RunMonitoredTableInScanMode[keyof typeof RunMonitoredTableInScanMode];
+
+
+export const RunMonitoredTableInScanMode = {
+  full: 'full',
+  incremental: 'incremental',
+} as const;
+
+/**
  * Body of ``POST /monitored-tables/{binding_id}/run`` (``runMonitoredTable``).
  */
 export interface RunMonitoredTableIn {
@@ -3552,7 +3653,20 @@ export interface RunMonitoredTableIn {
   rule_ids?: string[] | null;
   /** Rows to sample (0 = full table). Ignored for scheduled approved runs, which always scan the whole table. When omitted, defaults to 1000 on a draft run and to the full table on an approved run. */
   sample_size?: number | null;
+  /** 'full' reads every row; 'incremental' reads only rows changed since the last scan (approved, unsampled runs only). */
+  scan_mode?: RunMonitoredTableInScanMode;
 }
+
+/**
+ * How the run was planned to read the table
+ */
+export type RunMonitoredTableOutScanMode = typeof RunMonitoredTableOutScanMode[keyof typeof RunMonitoredTableOutScanMode];
+
+
+export const RunMonitoredTableOutScanMode = {
+  full: 'full',
+  incremental: 'incremental',
+} as const;
 
 /**
  * Response of ``POST /monitored-tables/{binding_id}/run``.
@@ -3562,6 +3676,10 @@ export interface RunMonitoredTableOut {
   run_id: string;
   job_run_id: number;
   view_fqn: string;
+  /** How the run was planned to read the table */
+  scan_mode?: RunMonitoredTableOutScanMode;
+  /** Why an incremental request was planned as a full scan, if it was */
+  fallback_reason?: string | null;
 }
 
 /**
@@ -3726,6 +3844,17 @@ export const UpdateDataProductInScheduleKind = {
 } as const;
 
 /**
+ * How each scheduled run reads member tables: 'full' or 'incremental'
+ */
+export type UpdateDataProductInScheduleScanMode = typeof UpdateDataProductInScheduleScanMode[keyof typeof UpdateDataProductInScheduleScanMode] | null;
+
+
+export const UpdateDataProductInScheduleScanMode = {
+  full: 'full',
+  incremental: 'incremental',
+} as const;
+
+/**
  * Body of ``PATCH /data-products/{id}`` (``updateDataProduct``).
  *
  * Every field is optional; the route uses ``model_dump(exclude_unset=True)``
@@ -3744,6 +3873,8 @@ export interface UpdateDataProductIn {
   schedule_kind?: UpdateDataProductInScheduleKind;
   /** Rows each scheduled run samples per member table. None or 0 = the whole table. */
   schedule_sample_size?: number | null;
+  /** How each scheduled run reads member tables: 'full' or 'incremental' */
+  schedule_scan_mode?: UpdateDataProductInScheduleScanMode;
 }
 
 /**
@@ -4539,6 +4670,17 @@ export interface UpdateMonitoredTableOwnerIn {
 }
 
 /**
+ * Request body for setting the columns that identify a row (used when the table has no primary key).
+ */
+export interface UpdateMonitoredTableRowKeyIn {
+  /**
+     * Row key columns; empty clears them
+     * @maxItems 32
+     */
+  row_key_columns?: string[];
+}
+
+/**
  * What the scheduled run does: profiling only, DQ only, or both (default both)
  */
 export type UpdateMonitoredTableScheduleInScheduleKind = typeof UpdateMonitoredTableScheduleInScheduleKind[keyof typeof UpdateMonitoredTableScheduleInScheduleKind];
@@ -4548,6 +4690,17 @@ export const UpdateMonitoredTableScheduleInScheduleKind = {
   profiling_only: 'profiling_only',
   dq_only: 'dq_only',
   profiling_and_dq: 'profiling_and_dq',
+} as const;
+
+/**
+ * How each scheduled run reads the table: 'full' or 'incremental' (changed rows only).
+ */
+export type UpdateMonitoredTableScheduleInScheduleScanMode = typeof UpdateMonitoredTableScheduleInScheduleScanMode[keyof typeof UpdateMonitoredTableScheduleInScheduleScanMode];
+
+
+export const UpdateMonitoredTableScheduleInScheduleScanMode = {
+  full: 'full',
+  incremental: 'incremental',
 } as const;
 
 /**
@@ -4565,6 +4718,8 @@ export interface UpdateMonitoredTableScheduleIn {
   schedule_kind?: UpdateMonitoredTableScheduleInScheduleKind;
   /** Rows each scheduled run samples. None or 0 = scan the whole table (the default). */
   schedule_sample_size?: number | null;
+  /** How each scheduled run reads the table: 'full' or 'incremental' (changed rows only). */
+  schedule_scan_mode?: UpdateMonitoredTableScheduleInScheduleScanMode;
 }
 
 export type UpdateRegistryRuleInMode = typeof UpdateRegistryRuleInMode[keyof typeof UpdateRegistryRuleInMode] | null;
@@ -4677,6 +4832,12 @@ export interface ValidationRunSummaryOut {
   created_at?: string | null;
   error_message?: string | null;
   duration_seconds?: number | null;
+  scan_mode?: string | null;
+  start_version?: number | null;
+  end_version?: number | null;
+  changed_rows?: number | null;
+  fallback_reason?: string | null;
+  dataset_check_modes?: DatasetCheckModesOut | null;
   job_run_id?: number | null;
   checks?: ValidationRunSummaryOutChecksItem[];
   review_status?: string | null;
@@ -9117,6 +9278,534 @@ export const useSaveDraftRunSampleLimit = <TError = AxiosError<HTTPValidationErr
         TContext
       > => {
       return useMutation(getSaveDraftRunSampleLimitMutationOptions(options), queryClient);
+    }
+
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export const getIncrementalRebaselineDays = (
+     options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<IncrementalRebaselineDaysOut>> => {
+
+
+    return axios.get(
+      `/api/v1/config/incremental-rebaseline-days`,options
+    );
+  }
+
+export const getGetIncrementalRebaselineDaysUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/config/incremental-rebaseline-days`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getGetIncrementalRebaselineDaysQueryKey = () => {
+    return [
+    `/api/v1/config/incremental-rebaseline-days`
+    ] as const;
+    }
+
+
+export const getGetIncrementalRebaselineDaysQueryOptions = <TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+) => {
+
+const {query: queryOptions, axios: axiosOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetIncrementalRebaselineDaysQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>> = ({ signal }) => getIncrementalRebaselineDays({ signal, ...axiosOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetIncrementalRebaselineDaysQueryResult = NonNullable<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>>
+export type GetIncrementalRebaselineDaysQueryError = AxiosError<HTTPValidationError>
+
+
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDays<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncrementalRebaselineDays>>,
+          TError,
+          Awaited<ReturnType<typeof getIncrementalRebaselineDays>>
+        > , 'initialData'
+      >, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDays<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncrementalRebaselineDays>>,
+          TError,
+          Awaited<ReturnType<typeof getIncrementalRebaselineDays>>
+        > , 'initialData'
+      >, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDays<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDays<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetIncrementalRebaselineDaysQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+export const getGetIncrementalRebaselineDaysSuspenseQueryOptions = <TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>( options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+) => {
+
+const {query: queryOptions, axios: axiosOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetIncrementalRebaselineDaysQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>> = ({ signal }) => getIncrementalRebaselineDays({ signal, ...axiosOptions });
+
+
+
+
+
+   return  queryOptionsBuilder({ queryKey, ...queryOptions, queryFn: queryOptions?.queryFn ?? queryFn}) as UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> } & { throwOnError?: ((this: never, error: TError) => boolean) & { readonly __inferenceOnly: never } }
+}
+
+export type GetIncrementalRebaselineDaysSuspenseQueryResult = NonNullable<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>>
+export type GetIncrementalRebaselineDaysSuspenseQueryError = AxiosError<HTTPValidationError>
+
+
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDaysSuspense<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options: { query:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDaysSuspense<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDaysSuspense<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan re-baseline interval in days (admin only).
+ * @summary Get Incremental Rebaseline Days
+ */
+export function useGetIncrementalRebaselineDaysSuspense<TData = Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalRebaselineDays>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+ ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetIncrementalRebaselineDaysSuspenseQueryOptions(options)
+
+  const query = useSuspenseQuery(queryOptions, queryClient) as  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+/**
+ * Update the incremental-scan re-baseline interval in days (admin only).
+ * @summary Save Incremental Rebaseline Days
+ */
+export const saveIncrementalRebaselineDays = (
+    incrementalRebaselineDaysIn: IncrementalRebaselineDaysIn, options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<IncrementalRebaselineDaysOut>> => {
+
+
+    return axios.put(
+      `/api/v1/config/incremental-rebaseline-days`,
+      incrementalRebaselineDaysIn,options
+    );
+  }
+
+export const getSaveIncrementalRebaselineDaysUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/config/incremental-rebaseline-days`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getSaveIncrementalRebaselineDaysMutationKey = () => ['saveIncrementalRebaselineDays'] as const;
+
+export const getSaveIncrementalRebaselineDaysMutationOptions = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveIncrementalRebaselineDays>>, TError,SaveIncrementalRebaselineDaysMutationVariables, TContext>, axios?: AxiosRequestConfig}
+): UseMutationOptions<Awaited<ReturnType<typeof saveIncrementalRebaselineDays>>, TError,SaveIncrementalRebaselineDaysMutationVariables, TContext> => {
+
+const mutationKey = getSaveIncrementalRebaselineDaysMutationKey();
+const {mutation: mutationOptions, axios: axiosOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, axios: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof saveIncrementalRebaselineDays>>, SaveIncrementalRebaselineDaysMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  saveIncrementalRebaselineDays(data,axiosOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type SaveIncrementalRebaselineDaysMutationResult = NonNullable<Awaited<ReturnType<typeof saveIncrementalRebaselineDays>>>
+    export type SaveIncrementalRebaselineDaysMutationBody = IncrementalRebaselineDaysIn
+    export type SaveIncrementalRebaselineDaysMutationError = AxiosError<HTTPValidationError>
+    export type SaveIncrementalRebaselineDaysMutationVariables = {data: IncrementalRebaselineDaysIn}
+
+    /**
+ * Update the incremental-scan re-baseline interval in days (admin only).
+ * @summary Save Incremental Rebaseline Days
+ */
+export const useSaveIncrementalRebaselineDays = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveIncrementalRebaselineDays>>, TError,SaveIncrementalRebaselineDaysMutationVariables, TContext>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof saveIncrementalRebaselineDays>>,
+        TError,
+        SaveIncrementalRebaselineDaysMutationVariables,
+        TContext
+      > => {
+      return useMutation(getSaveIncrementalRebaselineDaysMutationOptions(options), queryClient);
+    }
+
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export const getIncrementalUncertaintyThreshold = (
+     options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<IncrementalUncertaintyThresholdOut>> => {
+
+
+    return axios.get(
+      `/api/v1/config/incremental-uncertainty-threshold`,options
+    );
+  }
+
+export const getGetIncrementalUncertaintyThresholdUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/config/incremental-uncertainty-threshold`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getGetIncrementalUncertaintyThresholdQueryKey = () => {
+    return [
+    `/api/v1/config/incremental-uncertainty-threshold`
+    ] as const;
+    }
+
+
+export const getGetIncrementalUncertaintyThresholdQueryOptions = <TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+) => {
+
+const {query: queryOptions, axios: axiosOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetIncrementalUncertaintyThresholdQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>> = ({ signal }) => getIncrementalUncertaintyThreshold({ signal, ...axiosOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetIncrementalUncertaintyThresholdQueryResult = NonNullable<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>>
+export type GetIncrementalUncertaintyThresholdQueryError = AxiosError<HTTPValidationError>
+
+
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThreshold<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>,
+          TError,
+          Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>
+        > , 'initialData'
+      >, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThreshold<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>,
+          TError,
+          Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>
+        > , 'initialData'
+      >, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThreshold<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThreshold<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetIncrementalUncertaintyThresholdQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+export const getGetIncrementalUncertaintyThresholdSuspenseQueryOptions = <TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>( options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+) => {
+
+const {query: queryOptions, axios: axiosOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetIncrementalUncertaintyThresholdQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>> = ({ signal }) => getIncrementalUncertaintyThreshold({ signal, ...axiosOptions });
+
+
+
+
+
+   return  queryOptionsBuilder({ queryKey, ...queryOptions, queryFn: queryOptions?.queryFn ?? queryFn}) as UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> } & { throwOnError?: ((this: never, error: TError) => boolean) & { readonly __inferenceOnly: never } }
+}
+
+export type GetIncrementalUncertaintyThresholdSuspenseQueryResult = NonNullable<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>>
+export type GetIncrementalUncertaintyThresholdSuspenseQueryError = AxiosError<HTTPValidationError>
+
+
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThresholdSuspense<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options: { query:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThresholdSuspense<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThresholdSuspense<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Return the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Get Incremental Uncertainty Threshold
+ */
+export function useGetIncrementalUncertaintyThresholdSuspense<TData = Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getIncrementalUncertaintyThreshold>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+ ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetIncrementalUncertaintyThresholdSuspenseQueryOptions(options)
+
+  const query = useSuspenseQuery(queryOptions, queryClient) as  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+/**
+ * Update the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Save Incremental Uncertainty Threshold
+ */
+export const saveIncrementalUncertaintyThreshold = (
+    incrementalUncertaintyThresholdIn: IncrementalUncertaintyThresholdIn, options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<IncrementalUncertaintyThresholdOut>> => {
+
+
+    return axios.put(
+      `/api/v1/config/incremental-uncertainty-threshold`,
+      incrementalUncertaintyThresholdIn,options
+    );
+  }
+
+export const getSaveIncrementalUncertaintyThresholdUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/config/incremental-uncertainty-threshold`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getSaveIncrementalUncertaintyThresholdMutationKey = () => ['saveIncrementalUncertaintyThreshold'] as const;
+
+export const getSaveIncrementalUncertaintyThresholdMutationOptions = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveIncrementalUncertaintyThreshold>>, TError,SaveIncrementalUncertaintyThresholdMutationVariables, TContext>, axios?: AxiosRequestConfig}
+): UseMutationOptions<Awaited<ReturnType<typeof saveIncrementalUncertaintyThreshold>>, TError,SaveIncrementalUncertaintyThresholdMutationVariables, TContext> => {
+
+const mutationKey = getSaveIncrementalUncertaintyThresholdMutationKey();
+const {mutation: mutationOptions, axios: axiosOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, axios: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof saveIncrementalUncertaintyThreshold>>, SaveIncrementalUncertaintyThresholdMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  saveIncrementalUncertaintyThreshold(data,axiosOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type SaveIncrementalUncertaintyThresholdMutationResult = NonNullable<Awaited<ReturnType<typeof saveIncrementalUncertaintyThreshold>>>
+    export type SaveIncrementalUncertaintyThresholdMutationBody = IncrementalUncertaintyThresholdIn
+    export type SaveIncrementalUncertaintyThresholdMutationError = AxiosError<HTTPValidationError>
+    export type SaveIncrementalUncertaintyThresholdMutationVariables = {data: IncrementalUncertaintyThresholdIn}
+
+    /**
+ * Update the incremental-scan uncertainty threshold in percent (admin only).
+ * @summary Save Incremental Uncertainty Threshold
+ */
+export const useSaveIncrementalUncertaintyThreshold = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveIncrementalUncertaintyThreshold>>, TError,SaveIncrementalUncertaintyThresholdMutationVariables, TContext>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof saveIncrementalUncertaintyThreshold>>,
+        TError,
+        SaveIncrementalUncertaintyThresholdMutationVariables,
+        TContext
+      > => {
+      return useMutation(getSaveIncrementalUncertaintyThresholdMutationOptions(options), queryClient);
     }
 
 /**
@@ -21418,6 +22107,93 @@ export const useUpdateMonitoredTableOwner = <TError = AxiosError<HTTPValidationE
         TContext
       > => {
       return useMutation(getUpdateMonitoredTableOwnerMutationOptions(options), queryClient);
+    }
+
+/**
+ * Set the columns that identify a row, used by incremental scans when the table has no primary key.
+ *
+ * Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
+ * binding's review status.
+ * @summary Update Monitored Table Row Key
+ */
+export const updateMonitoredTableRowKey = (
+    bindingId: string,
+    updateMonitoredTableRowKeyIn: UpdateMonitoredTableRowKeyIn, options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<MonitoredTableOut>> => {
+
+
+    return axios.patch(
+      `/api/v1/monitored-tables/${bindingId}/row-key`,
+      updateMonitoredTableRowKeyIn,options
+    );
+  }
+
+export const getUpdateMonitoredTableRowKeyUrl = (bindingId: string,) => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/monitored-tables/${bindingId}/row-key`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getUpdateMonitoredTableRowKeyMutationKey = () => ['updateMonitoredTableRowKey'] as const;
+
+export const getUpdateMonitoredTableRowKeyMutationOptions = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateMonitoredTableRowKey>>, TError,UpdateMonitoredTableRowKeyMutationVariables, TContext>, axios?: AxiosRequestConfig}
+): UseMutationOptions<Awaited<ReturnType<typeof updateMonitoredTableRowKey>>, TError,UpdateMonitoredTableRowKeyMutationVariables, TContext> => {
+
+const mutationKey = getUpdateMonitoredTableRowKeyMutationKey();
+const {mutation: mutationOptions, axios: axiosOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, axios: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateMonitoredTableRowKey>>, UpdateMonitoredTableRowKeyMutationVariables> = (props) => {
+          const {bindingId,data} = props ?? {};
+
+          return  updateMonitoredTableRowKey(bindingId,data,axiosOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateMonitoredTableRowKeyMutationResult = NonNullable<Awaited<ReturnType<typeof updateMonitoredTableRowKey>>>
+    export type UpdateMonitoredTableRowKeyMutationBody = UpdateMonitoredTableRowKeyIn
+    export type UpdateMonitoredTableRowKeyMutationError = AxiosError<HTTPValidationError>
+    export type UpdateMonitoredTableRowKeyMutationVariables = {bindingId: string;data: UpdateMonitoredTableRowKeyIn}
+
+    /**
+ * Set the columns that identify a row, used by incremental scans when the table has no primary key.
+ *
+ * Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
+ * binding's review status.
+ * @summary Update Monitored Table Row Key
+ */
+export const useUpdateMonitoredTableRowKey = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateMonitoredTableRowKey>>, TError,UpdateMonitoredTableRowKeyMutationVariables, TContext>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateMonitoredTableRowKey>>,
+        TError,
+        UpdateMonitoredTableRowKeyMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateMonitoredTableRowKeyMutationOptions(options), queryClient);
     }
 
 /**

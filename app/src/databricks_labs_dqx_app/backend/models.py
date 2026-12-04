@@ -25,6 +25,8 @@ from .registry_models import MonitoredTableStatus as MonitoredTableStatusDomain
 from .registry_models import ScheduleKind as RegistryScheduleKind
 from .registry_models import SCHEDULE_KIND_DEFAULT as REGISTRY_SCHEDULE_KIND_DEFAULT
 from .registry_models import MAX_SCHEDULE_SAMPLE_SIZE
+from .registry_models import SCAN_MODE_DEFAULT as REGISTRY_SCAN_MODE_DEFAULT
+from .registry_models import ScanMode as RegistryScanMode
 from .registry_models import MonitoredTableVersion as MonitoredTableVersionDomain
 from .rule_enums import RuleSource, RuleStatus
 from .setup.models import GrantErrorCode
@@ -811,6 +813,18 @@ class UpdateMonitoredTableScheduleIn(BaseModel):
         le=MAX_SCHEDULE_SAMPLE_SIZE,
         description="Rows each scheduled run samples. None or 0 = scan the whole table (the default).",
     )
+    schedule_scan_mode: RegistryScanMode = Field(
+        default=REGISTRY_SCAN_MODE_DEFAULT,
+        description="How each scheduled run reads the table: 'full' or 'incremental' (changed rows only).",
+    )
+
+
+class UpdateMonitoredTableRowKeyIn(BaseModel):
+    """Request body for setting the columns that identify a row (used when the table has no primary key)."""
+
+    row_key_columns: list[str] = Field(
+        default_factory=list, max_length=32, description="Row key columns; empty clears them"
+    )
 
 
 class UpdateMonitoredTableOwnerIn(BaseModel):
@@ -1099,6 +1113,12 @@ class MonitoredTableOut(BaseModel):
         default=None,
         description="Rows each scheduled run samples. None or 0 = the whole table.",
     )
+    schedule_scan_mode: RegistryScanMode = Field(
+        default=REGISTRY_SCAN_MODE_DEFAULT, description="How each scheduled run reads the table"
+    )
+    row_key_columns: list[str] = Field(
+        default_factory=list, description="Row key columns used by incremental scans when the table has no primary key"
+    )
     last_profiled_at: str | None = None
     last_run_at: str | None = Field(
         default=None,
@@ -1129,6 +1149,8 @@ class MonitoredTableOut(BaseModel):
             schedule_tz=table.schedule_tz,
             schedule_kind=table.schedule_kind,
             schedule_sample_size=table.schedule_sample_size,
+            schedule_scan_mode=table.schedule_scan_mode,
+            row_key_columns=table.row_key_columns,
             last_profiled_at=table.last_profiled_at.isoformat() if table.last_profiled_at else None,
             last_run_at=table.last_run_at.isoformat() if table.last_run_at else None,
             pending_rationale=table.pending_rationale,
@@ -1747,6 +1769,19 @@ class DryRunResultsOut(BaseModel):
     sample_invalid: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class DatasetCheckModesOut(BaseModel):
+    """How an incremental run evaluated each dataset-level check.
+
+    *approximate* lists the incremental checks whose verdict came from a sketch; *uncertain* lists the
+    full-table checks re-run because a sketch verdict was too likely to be wrong.
+    """
+
+    incremental: list[str] = Field(default_factory=list)
+    full_table: list[str] = Field(default_factory=list)
+    approximate: list[str] = Field(default_factory=list)
+    uncertain: list[str] = Field(default_factory=list)
+
+
 class ValidationRunSummaryOut(BaseModel):
     run_id: str
     source_table_fqn: str
@@ -1769,6 +1804,14 @@ class ValidationRunSummaryOut(BaseModel):
     # "Time" column matches the linked Databricks job. None when the run is
     # still RUNNING or its true start can't be recovered (old runs).
     duration_seconds: float | None = None
+    # Incremental scan provenance; all None for runs that weren't requested as incremental.
+    scan_mode: str | None = None
+    start_version: int | None = None
+    end_version: int | None = None
+    changed_rows: int | None = None
+    fallback_reason: str | None = None
+    # Incremental runs only: which dataset checks were evaluated incrementally and which re-ran on the full table.
+    dataset_check_modes: DatasetCheckModesOut | None = None
     # Databricks task-runner job run id (``dq_validation_runs.job_run_id``).
     # Combined with the workspace host + task-runner ``job_id`` (see
     # ``GET /config/workspace-host``) the UI builds a deep link to the run
@@ -1858,6 +1901,13 @@ class RunMonitoredTableIn(BaseModel):
             "to the full table on an approved run."
         ),
     )
+    scan_mode: RegistryScanMode = Field(
+        default=REGISTRY_SCAN_MODE_DEFAULT,
+        description=(
+            "'full' reads every row; 'incremental' reads only rows changed since the last scan "
+            "(approved, unsampled runs only)."
+        ),
+    )
 
 
 class RunMonitoredTableOut(BaseModel):
@@ -1867,6 +1917,12 @@ class RunMonitoredTableOut(BaseModel):
     run_id: str
     job_run_id: int
     view_fqn: str
+    scan_mode: RegistryScanMode = Field(
+        default=REGISTRY_SCAN_MODE_DEFAULT, description="How the run was planned to read the table"
+    )
+    fallback_reason: str | None = Field(
+        default=None, description="Why an incremental request was planned as a full scan, if it was"
+    )
 
 
 class RunSetMemberDetailOut(BaseModel):
@@ -1954,6 +2010,9 @@ class UpdateDataProductIn(BaseModel):
         le=MAX_SCHEDULE_SAMPLE_SIZE,
         description="Rows each scheduled run samples per member table. None or 0 = the whole table.",
     )
+    schedule_scan_mode: RegistryScanMode | None = Field(
+        default=None, description="How each scheduled run reads member tables: 'full' or 'incremental'"
+    )
 
 
 class AddDataProductMemberIn(BaseModel):
@@ -1993,6 +2052,13 @@ class RunDataProductIn(BaseModel):
             "Rows to sample (0 = full table). Ignored for scheduled approved runs, which "
             "always scan the whole table. When omitted, defaults to 1000 on a draft run and "
             "to the full table on an approved run. Applied to every member."
+        ),
+    )
+    scan_mode: RegistryScanMode = Field(
+        default=REGISTRY_SCAN_MODE_DEFAULT,
+        description=(
+            "'full' reads every row; 'incremental' reads only rows changed since the last scan "
+            "(approved, unsampled runs only)."
         ),
     )
 
@@ -2057,6 +2123,7 @@ class DataProductOut(BaseModel):
         default=None,
         description="Rows each scheduled run samples per member table. None or 0 = the whole table.",
     )
+    schedule_scan_mode: RegistryScanMode = REGISTRY_SCAN_MODE_DEFAULT
     status: RegistryDataProductStatus
     version: int
     pending_rationale: str | None = Field(
@@ -2097,6 +2164,7 @@ class DataProductOut(BaseModel):
             schedule_tz=product.schedule_tz,
             schedule_kind=product.schedule_kind,
             schedule_sample_size=product.schedule_sample_size,
+            schedule_scan_mode=product.schedule_scan_mode,
             status=product.status,
             version=product.version,
             pending_rationale=product.pending_rationale,
@@ -2186,10 +2254,13 @@ class DataProductRunSubmissionOut(BaseModel):
 class RunDataProductOut(BaseModel):
     """Response of ``POST /data-products/{id}/run``."""
 
-    run_set_id: str
+    run_set_id: str | None = Field(default=None, description="None when no member run was started")
     submitted: list[DataProductRunSubmissionOut] = Field(default_factory=list)
     skipped: list[str] = Field(
         default_factory=list, description="'{table_fqn}: {reason}' entries for members that were skipped or failed"
+    )
+    unchanged: list[str] = Field(
+        default_factory=list, description="Member tables an incremental run skipped because nothing changed"
     )
 
     @classmethod
@@ -2198,6 +2269,7 @@ class RunDataProductOut(BaseModel):
             run_set_id=result.run_set_id,
             submitted=[DataProductRunSubmissionOut.from_domain(s) for s in result.submitted],
             skipped=result.skipped,
+            unchanged=result.unchanged,
         )
 
 
