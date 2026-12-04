@@ -840,19 +840,24 @@ class TestMemberTableFqns:
         assert service.member_table_fqns("p1") == ["c.s.t1"]
 
 
-class TestCollectionCountContaining:
-    """How many collections a monitored table belongs to (guards deleting it)."""
+class TestCollectionNamesContaining:
+    """The collections a monitored table belongs to (guards deleting it)."""
 
-    def test_counts_its_memberships(self, service, sql):
-        sql.query.return_value = [["2"]]
-        assert service.collection_count_containing("b1") == 2
+    def test_lists_the_collection_names(self, service, sql):
+        sql.query.return_value = [["Finance"], ["Sales"]]
+        assert service.collection_names_containing("b1") == ["Finance", "Sales"]
         query = sql.query.call_args.args[0]
-        assert _MEMBERS in query
-        assert "'b1'" in query
+        assert "m.binding_id = 'b1'" in query
+        assert "ORDER BY p.name" in query
 
     def test_a_table_in_no_collection_has_none(self, service, sql):
-        sql.query.return_value = [["0"]]
-        assert service.collection_count_containing("b1") == 0
+        sql.query.return_value = []
+        assert service.collection_names_containing("b1") == []
+
+    def test_binding_id_is_escaped(self, service, sql):
+        sql.query.return_value = []
+        service.collection_names_containing("b'1")
+        assert "m.binding_id = 'b''1'" in sql.query.call_args.args[0]
 
 
 class TestMemberFqns:

@@ -404,7 +404,7 @@ class MonitoredTableVersionService:
         rows = self._sql.query(sql)
         return [self._row_to_version(row) for row in rows]
 
-    def get_checks(self, binding_id: str, version: int, *, include_deleted_rules: bool = False) -> list[dict[str, Any]]:
+    def get_checks(self, binding_id: str, version: int) -> list[dict[str, Any]]:
         """Reconstruct the runner-shaped check dicts for a specific frozen version.
 
         Loads the version's frozen references (``state_json.rule_refs``) and
@@ -417,9 +417,6 @@ class MonitoredTableVersionService:
         Args:
             binding_id: The monitored-table binding.
             version: The frozen version number.
-            include_deleted_rules: Also render rules deleted from the registry
-                since, from their pinned snapshots (comparisons only; a run
-                never executes a deleted rule).
 
         Returns:
             The list of DQX check dicts the runner consumes.
@@ -444,7 +441,7 @@ class MonitoredTableVersionService:
         if table_fqn is None:
             return []
         applied = [self._ref_to_applied(binding_id, ref) for ref in refs if isinstance(ref, dict)]
-        return self._materializer.render_applied_checks(table_fqn, applied, include_deleted_rules=include_deleted_rules)
+        return self._materializer.render_applied_checks(table_fqn, applied)
 
     def changed_since_version(self, binding_id: str, version: int, detail: MonitoredTableDetail | None = None) -> bool:
         """Whether *binding_id*'s applied rules differ from its frozen *version*.
@@ -514,16 +511,11 @@ class MonitoredTableVersionService:
         return compare_checks(before, after)
 
     def checks_or_empty(self, binding_id: str, version: int) -> list[dict[str, Any]]:
-        """The checks of a frozen *version* as approved; none for version 0 or a missing snapshot.
-
-        For comparisons: rules deleted since still show (see
-        :meth:`Materializer.render_applied_checks`), so a later delete doesn't
-        rewrite approved history. Runs use :meth:`get_checks`, which skips them.
-        """
+        """The checks of a frozen *version*; none for version 0 or a missing snapshot."""
         if version <= 0:
             return []
         try:
-            return self.get_checks(binding_id, version, include_deleted_rules=True)
+            return self.get_checks(binding_id, version)
         except LookupError:
             return []
 

@@ -2152,7 +2152,7 @@ class TestRenderAppliedChecks:
         registry.get_versions_many.return_value = {}
         assert materializer.render_applied_checks("cat.schema.t", [applied]) == []
 
-    def test_comparisons_render_a_deleted_rule_from_its_pinned_snapshot(self, materializer, registry):
+    def test_deleted_rule_still_renders_from_its_pinned_snapshot(self, materializer, registry):
         # Deleting a registry rule removes its dq_rules row but keeps its version
         # snapshots, so an approved table version still shows the rule it had.
         applied = AppliedRule(
@@ -2167,9 +2167,7 @@ class TestRenderAppliedChecks:
         registry.get_rules_many.return_value = {}  # the rule was deleted
         registry.get_versions_many.return_value = {("r1", 1): snapshot}
 
-        # Runs (the default) never execute a deleted rule.
-        assert materializer.render_applied_checks("cat.schema.customers", [applied]) == []
-        checks = materializer.render_applied_checks("cat.schema.customers", [applied], include_deleted_rules=True)
+        checks = materializer.render_applied_checks("cat.schema.customers", [applied])
 
         expected, _ = render_check(
             mode="dqx_native",
@@ -2196,7 +2194,7 @@ class TestRenderAppliedChecks:
         )
         registry.get_rules_many.return_value = {}
         registry.get_versions_many.return_value = {("r1", 1): _version_snapshot()}  # mode not frozen
-        assert materializer.render_applied_checks("cat.schema.t", [applied], include_deleted_rules=True) == []
+        assert materializer.render_applied_checks("cat.schema.t", [applied]) == []
 
     def test_live_render_still_skips_a_deleted_rule(self, materializer, registry, monitored_tables):
         # Only frozen versions render without the live rule; a draft render doesn't.

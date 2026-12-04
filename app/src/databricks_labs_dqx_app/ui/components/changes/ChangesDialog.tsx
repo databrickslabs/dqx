@@ -13,7 +13,6 @@ import {
   PROPOSED_REF,
   historyPoints,
   historyOpenTarget,
-  isAutoOpened,
   pickerPoints,
   parseRefKey,
   pointTime,
@@ -900,16 +899,6 @@ export function ChangesPanel(view: ChangesViewProps) {
   // A History tab opens on the object as it is now (its newest saved state) against
   // nothing, and follows it until the user picks something (see historyOpenTarget).
   const autoOpened = useRef<string | null>(null);
-  // Once the user changes the comparison it stops following, even if they later
-  // set it back to what it opened on.
-  const sidesKey = `${sides.picked ?? ""}|${refKey(sides.base)}|${refKey(sides.target)}`;
-  const forgetRef = useRef<() => void>(() => undefined);
-  forgetRef.current = () => {
-    if (!sides.isDefault && !isAutoOpened(sides, autoOpened.current)) autoOpened.current = null;
-  };
-  useEffect(() => {
-    forgetRef.current();
-  }, [sidesKey]);
   const openTarget = historyOpenTarget(points, !!view.timelineLoading, sides, autoOpened.current);
   const openKey = openTarget ? refKey(openTarget) : null;
   const openRef = useRef<(() => void) | null>(null);

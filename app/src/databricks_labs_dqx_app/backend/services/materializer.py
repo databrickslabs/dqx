@@ -595,9 +595,9 @@ class Materializer:
         With *allow_deleted_rule*, a reference that pins a version still resolves
         after its registry rule was deleted (``registry_rule`` is then None):
         deleting a rule removes only its ``dq_rules`` row, and the pinned
-        ``dq_rule_versions`` snapshot is all a render needs. Comparisons of
-        frozen table versions pass it, so a later delete doesn't rewrite
-        approved history. Runs and live renders don't.
+        ``dq_rule_versions`` snapshot is all a render needs. Frozen table
+        versions pass it, so a later delete doesn't rewrite approved history.
+        Live renders don't: a rule can't be deleted while it's applied.
         """
         registry_rule = rules.get(applied.rule_id) if rules is not None else self._registry.get_rule(applied.rule_id)
         if not applied.id or (registry_rule is None and not (allow_deleted_rule and applied.pinned_version)):
@@ -675,7 +675,7 @@ class Materializer:
         rendered_mode = version_snapshot.mode or (registry_rule.mode if registry_rule else None)
         if rendered_mode is None:
             # A legacy snapshot of a deleted rule: without the live rule its mode is unknown.
-            logger.warning(f"Skipping applied rule {applied.id}: rule {applied.rule_id} was deleted")
+            logger.warning("Skipping applied rule %s: rule %s was deleted", applied.id, applied.rule_id)
             return None
         # When ONE applied rule maps to MULTIPLE columns (several mapping
         # groups), each group renders a separate check — but they all inherit
@@ -1000,9 +1000,7 @@ class Materializer:
             checks.extend(check for _row_id, _row_fqn, check in rendered)
         return checks
 
-    def render_applied_checks(
-        self, table_fqn: str, applied_rules: list[AppliedRule], *, include_deleted_rules: bool = False
-    ) -> list[dict[str, Any]]:
+    def render_applied_checks(self, table_fqn: str, applied_rules: list[AppliedRule]) -> list[dict[str, Any]]:
         """Render a GIVEN list of applied-rule references to runner-shaped check dicts.
 
         The reference-resolution counterpart of :meth:`render_binding_checks`:
@@ -1027,11 +1025,6 @@ class Materializer:
         Registry rows for every reference are resolved in two grouped queries
         (``get_rules_many`` + ``get_versions_many``) and shared across the
         per-reference renders — no per-reference round-trip.
-
-        A reference to a registry rule deleted since is skipped, so runs never
-        execute a deleted rule. With *include_deleted_rules* it renders from its
-        pinned snapshot instead, for comparisons that must show approved history
-        as it was (deleting a rule keeps its version snapshots).
         """
         resolvable = [a for a in applied_rules if a.id]
         if not resolvable:
@@ -1048,7 +1041,7 @@ class Materializer:
         checks: list[dict[str, Any]] = []
         for applied in resolvable:
             rendered = self._iter_rendered_checks(
-                table_fqn, applied, rules=rules, versions=versions, allow_deleted_rule=include_deleted_rules
+                table_fqn, applied, rules=rules, versions=versions, allow_deleted_rule=True
             )
             if rendered is None:
                 continue

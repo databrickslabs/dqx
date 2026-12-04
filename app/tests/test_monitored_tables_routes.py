@@ -662,9 +662,9 @@ class TestListImplementedRules:
         assert excinfo.value.status_code == 500
 
 
-def _collections(count: int = 0) -> MagicMock:
+def _collections(*names: str) -> MagicMock:
     collections = MagicMock()
-    collections.collection_count_containing.return_value = count
+    collections.collection_names_containing.return_value = list(names)
     return collections
 
 
@@ -708,7 +708,7 @@ class TestDelete:
             delete_monitored_table(
                 "b1",
                 svc=svc,
-                collections=_collections(2),
+                collections=_collections("Finance", "Sales"),
                 obo_ws=_mock_obo_ws(),
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
@@ -716,14 +716,14 @@ class TestDelete:
                 history=history,
             )
         assert excinfo.value.status_code == 409
-        assert "this table is in 2 collection(s)" in str(excinfo.value.detail)
+        assert "2 collection(s): Finance, Sales" in str(excinfo.value.detail)
         svc.delete.assert_not_called()
         history.record.assert_not_called()
 
     def test_permission_is_checked_before_the_collection_guard(self):
         perms = MagicMock()
         perms.require_object.side_effect = HTTPException(status_code=403, detail="forbidden")
-        collections = _collections(1)
+        collections = _collections("Sales")
         with pytest.raises(HTTPException) as excinfo:
             delete_monitored_table(
                 "b1",
@@ -736,7 +736,7 @@ class TestDelete:
                 history=MagicMock(),
             )
         assert excinfo.value.status_code == 403
-        collections.collection_count_containing.assert_not_called()
+        collections.collection_names_containing.assert_not_called()
 
 
 class TestUpdateOwner:

@@ -567,12 +567,12 @@ def delete_monitored_table(
         principal_email=user_email,
     )
     try:
-        member_of = collections.collection_count_containing(binding_id)
-        if member_of > 0:
+        member_of = collections.collection_names_containing(binding_id)
+        if member_of:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"Cannot delete: this table is in {member_of} collection(s). "
+                    f"Cannot delete: this table is in {len(member_of)} collection(s): {', '.join(member_of)}. "
                     "Remove it from those collections before deleting."
                 ),
             )
