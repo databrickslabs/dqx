@@ -840,6 +840,13 @@ class TestMemberTableFqns:
         assert service.member_table_fqns("p1") == ["c.s.t1"]
 
 
+class TestPinnedMemberVersions:
+    def test_lists_the_versions_members_pin(self, service, sql):
+        sql.query.return_value = [["b1", "2"], ["b2", None], ["b3", "0"]]  # b2 follows latest
+        assert service.pinned_member_versions() == {("b1", 2)}
+        assert _MEMBERS in sql.query.call_args.args[0]
+
+
 class TestCollectionNamesContaining:
     """The collections a monitored table belongs to (guards deleting it)."""
 

@@ -1167,6 +1167,20 @@ class DataProductService:
         """
         return self.table_fqns_of([row.binding_id for row in self._fetch_members(product_id)])
 
+    def pinned_member_versions(self) -> set[tuple[str, int]]:
+        """Every *(binding_id, version)* a collection member is pinned to.
+
+        A pinned member runs that table version, not the table's latest
+        approved one, so it still counts as served (see
+        :meth:`MonitoredTableVersionService.bindings_running_rule`).
+        """
+        rows = self._sql.select_rows(self._members_table, ["binding_id", "pinned_version"])
+        return {
+            (str(row[0]), version)
+            for row in rows
+            if row and row[0] and (version := self._parse_int(row[1])) is not None and version > 0
+        }
+
     def collection_names_containing(self, binding_id: str) -> list[str]:
         """The names of the collections *binding_id* is a member of, sorted (one query).
 
