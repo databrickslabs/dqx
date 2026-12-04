@@ -1734,7 +1734,7 @@ function SlotsPanel({
                       )}
                       aria-label={t("rulesRegistry.slotsPanelNameLabel")}
                     >
-                      <span className="text-muted-foreground select-none">{"{{"}</span>
+                      <span className="select-none">{"{{"}</span>
                       <input
                         value={slot.name}
                         onChange={(e) => setAt(i, { name: e.target.value })}
@@ -1744,7 +1744,7 @@ function SlotsPanel({
                         style={{ width: `${slot.name.length || 1}ch` }}
                         spellCheck={false}
                       />
-                      <span className="text-muted-foreground select-none">{"}}"}</span>
+                      <span className="select-none">{"}}"}</span>
                     </label>
                   )}
                   <SlotTagRegion
