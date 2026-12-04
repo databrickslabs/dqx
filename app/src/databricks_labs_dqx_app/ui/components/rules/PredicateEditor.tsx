@@ -165,8 +165,12 @@ export function PredicateEditor({
         ".cm-scroller": { minHeight: autoHeight ? "auto" : "132px" },
         ".cm-dqx-column-ref": { color: "#2563eb", fontWeight: "600" },
         ".cm-dqx-param-ref": { color: "#b45309", fontWeight: "600" },
-        "&.cm-dark .cm-dqx-column-ref": { color: "#60a5fa" },
-        "&.cm-dark .cm-dqx-param-ref": { color: "#fbbf24" },
+        "&dark .cm-dqx-column-ref": { color: "#60a5fa" },
+        "&dark .cm-dqx-param-ref": { color: "#fbbf24" },
+        // The SQL highlighter wraps the name inside a placeholder in its own token
+        // span, and the dark theme colours identifiers (red), so only the braces
+        // took the placeholder colour. The whole {{name}} keeps the mark's colour.
+        ".cm-dqx-column-ref *, .cm-dqx-param-ref *": { color: "inherit" },
       }),
     [autoHeight],
   );
