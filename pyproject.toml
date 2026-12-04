@@ -16,6 +16,9 @@ maintainers = [
     { name = "Marcin Wojtyczka", email = "marcin.wojtyczka@databricks.com" },
     { name = "Alex Ott", email = "alexey.ott@databricks.com" },
     { name = "Greg Hansen", email = "gregory.hansen@databricks.com" },
+    { name = "Varun Bhandary", email = "varun.bhandary@databricks.com" },
+    { name = "Tasha Yang", email = "tasha.yang@databricks.com" },
+    { name = "Oliver Gordon", email = "oliver.gordon@databricks.com" },
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
