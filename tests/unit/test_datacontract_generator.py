@@ -4433,10 +4433,6 @@ class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGenerator
                 contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
             )
 
-            # Should generate sql_expression rule for minItems
-            rule_functions = [rule["check"]["function"] for rule in rules]
-            assert "sql_expression" in rule_functions, "Should have sql_expression rule for minItems"
-
             # Verify the array size rule
             size_rule = next(r for r in rules if "too_few_items" in r["name"])
             assert size_rule["check"]["function"] == "sql_expression"
@@ -4468,10 +4464,6 @@ class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGenerator
             rules = generator.generate_rules_from_contract(
                 contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
             )
-
-            # Should generate sql_expression rule for maxItems
-            rule_functions = [rule["check"]["function"] for rule in rules]
-            assert "sql_expression" in rule_functions, "Should have sql_expression rule for maxItems"
 
             # Verify the array size rule
             size_rule = next(r for r in rules if "too_many_items" in r["name"])
@@ -4547,6 +4539,42 @@ class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGenerator
             assert size_rule["user_metadata"]["dimension"] == "validity"
             assert size_rule["check"]["arguments"]["expression"] == "coordinates IS NULL OR size(coordinates) = 2"
 
+        finally:
+            os.unlink(temp_path)
+
+    @pytest.mark.parametrize(
+        "options, reason",
+        [
+            ({"minItems": "2"}, "minItems must be an integer of 0 or more, got '2'"),
+            ({"maxItems": True}, "maxItems must be an integer of 0 or more, got 'True'"),
+            ({"minItems": -1}, "minItems must be an integer of 0 or more, got '-1'"),
+            ({"maxItems": 2.5}, "maxItems must be an integer of 0 or more, got '2.5'"),
+            ({"minItems": 3, "maxItems": 1}, "minItems 3 is greater than maxItems 1"),
+        ],
+    )
+    def test_invalid_items_bounds_are_skipped_with_warning(self, generator, caplog, options, reason):
+        """Test that minItems/maxItems that aren't integers of 0 or more, or are in reverse order, are skipped."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "tags",
+                    "physicalType": "ARRAY<STRING>",
+                    "logicalType": "array",
+                    "logicalTypeOptions": options,
+                }
+            ]
+        )
+
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+                )
+
+            assert not rules
+            assert f"Skipping array size on 'tags': {reason}." in caplog.messages
         finally:
             os.unlink(temp_path)
 

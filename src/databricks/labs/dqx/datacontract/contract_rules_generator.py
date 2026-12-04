@@ -1593,6 +1593,21 @@ class DataContractRulesGenerator(DQEngineBase):
         if min_items is None and max_items is None:
             return []
 
+        # ODCS defines both as integers of 0 or more; checking that keeps contract values out of the SQL.
+        for option, value in (("minItems", min_items), ("maxItems", max_items)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                logger.warning(
+                    f"Skipping array size on '{sanitize_for_logging(column)}': {option} must be an integer of 0 "
+                    f"or more, got '{sanitize_for_logging(str(value))}'."
+                )
+                return []
+        if min_items is not None and max_items is not None and min_items > max_items:
+            logger.warning(
+                f"Skipping array size on '{sanitize_for_logging(column)}': minItems {min_items} is greater than "
+                f"maxItems {max_items}."
+            )
+            return []
+
         if min_items is not None and max_items is not None:
             if min_items == max_items:
                 expression = f"{column} IS NULL OR size({column}) = {min_items}"
