@@ -735,34 +735,6 @@ This is different from a **skipped** check. A check is skipped, and reported wit
 
 The [summary metrics](/docs/guide/summary_metrics#per-check-metrics) report a `checked_count` for each check: the number of rows that matched its filter (all input rows when the check has no filter). The number of rows a check was not applied to is the input row count minus `checked_count`. This is reported per check, not per row.
 
-### Reporting rows a check was not applied to
-
-If you need a row-level entry when a conditional check doesn't apply, add a companion check with the opposite filter that always reports a message. Use `warn` criticality so the rows stay in the valid output, and wrap the condition in `coalesce(..., false)` so rows where the filter is `NULL` are reported too:
-
-```yaml
-# the conditional check
-- name: brand_allowed
-  criticality: error
-  filter: product_id = 1 AND quantity > 0
-  check:
-    function: is_in_list
-    arguments:
-      column: brand
-      allowed: ["'BRAND1'", "'BRAND2'"]
-
-# reports the rows the check above was not applied to
-- name: brand_allowed_not_applied
-  criticality: warn
-  filter: NOT coalesce(product_id = 1 AND quantity > 0, false)
-  check:
-    function: sql_expression
-    arguments:
-      expression: "false"
-      msg: "brand_allowed not applied: filter 'product_id = 1 AND quantity > 0' not met"
-```
-
-Each row the conditional check didn't apply to then has a `brand_allowed_not_applied` entry in the `_warnings` column. These entries count as warnings, including in the `warning_row_count` summary metric, so add companion checks only for the conditional checks you need to trace.
-
 ## Variable Substitution
 
 <FeatureTags>
