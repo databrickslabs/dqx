@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -45,7 +45,9 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import {
   AlertCircle,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Code2,
   ExternalLink,
   LineChart,
@@ -63,6 +65,7 @@ import {
 } from "lucide-react";
 import { useApprovalsMode } from "@/hooks/use-approvals-mode";
 import { LabelsEditor } from "@/components/Labels";
+import { addMissingRequiredTags, missingRequiredTags, seedTagDefaults } from "@/lib/rule-tag-defaults";
 import { HelpTooltip } from "@/components/HelpTooltip";
 import { TagPicker } from "@/components/apply-rules/TagPicker";
 import { PermissionsTab, type OwnerGrantIntent } from "@/components/permissions/PermissionsTab";
@@ -88,6 +91,7 @@ import {
   type ModeSwitchDirection,
 } from "@/components/rules/lowcode/ModeSwitchDialog";
 import { RuleTestPanel } from "@/components/rules/test/RuleTestPanel";
+import { ParameterValueInput } from "@/components/rules/ParameterValueInput";
 import { useJoinedColumns } from "@/hooks/useJoinedColumns";
 import {
   bodyGranularity,
@@ -118,6 +122,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import {
   collectAstColumnRefs,
+  renameParamInAst,
   EMPTY_LOWCODE_AST,
   isV2Ast,
   renameColumnInAst,
@@ -125,6 +130,7 @@ import {
   type LowcodeAstV2,
 } from "@/lib/lowcodeAst";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import selector from "@/lib/selector";
 import { stripSqlLineComments } from "@/lib/sqlComments";
 import { mergeCarriedSlotsIntoSignature } from "@/lib/slotCarry";
@@ -168,9 +174,18 @@ import {
 } from "@/components/RegistryRuleBadges";
 import { formatDateShort } from "@/lib/format-utils";
 import {
+  COLUMN_PLACEHOLDER_CLASS,
+  PARAM_PLACEHOLDER_CLASS,
+  SQL_PARAMETER_TYPES,
+  inferSqlParamType,
+  isUnboundParameterValue,
+  partitionPlaceholderSlots,
+} from "@/lib/apply-time-params";
+import {
   buildDqxCheckJson,
   COLUMN_KINDS,
   deriveSlotsAndParameters,
+  explicitOverridableParametersFromUserMetadata,
   fnSupportsNegate,
   listColumnArgKey,
   nativeArguments,
@@ -179,6 +194,7 @@ import {
   paramValueToRaw,
   severityValueCriticality,
   slotTagsFromUserMetadata,
+  userMetadataWithOverridableParameters,
   userMetadataWithSlotTags,
   type ParsedCheckDefinition,
 } from "@/lib/registry-rule-conversion";
@@ -1230,6 +1246,162 @@ function mergeAiDeclaredSlots(
   return merged;
 }
 
+const DND_SLOT = "dqx-slot:";
+const DND_PARAM = "dqx-param:";
+
+function readDndIndex(event: { dataTransfer: DataTransfer }, prefix: string): number | null {
+  const raw = event.dataTransfer.getData("text/plain");
+  if (!raw.startsWith(prefix)) return null;
+  const index = Number(raw.slice(prefix.length));
+  return Number.isInteger(index) ? index : null;
+}
+
+/**
+ * Positional renames between two versions of a name list: index *i* whose
+ * name changed to one that is brand new (not anywhere in *prev*) while the
+ * old name is gone from *next*. A pure reorder ([a, b] → [b, a]) yields none,
+ * so moving rows by drag and drop doesn't rewrite references.
+ */
+function detectRenames(prev: string[], next: string[]): Array<[string, string]> {
+  if (prev.length !== next.length) return [];
+  const prevSet = new Set(prev);
+  const nextSet = new Set(next);
+  return prev.flatMap((oldName, i): Array<[string, string]> => {
+    const newName = next[i];
+    return oldName !== newName && !prevSet.has(newName) && !nextSet.has(oldName) ? [[oldName, newName]] : [];
+  });
+}
+
+function reorderItems<T>(items: T[], from: number, to: number): T[] {
+  if (from === to || from < 0 || to < 0 || from >= items.length || to >= items.length) return items;
+  const next = items.slice();
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+/**
+ * Tracks an in-panel reorder drag so the panel can draw a drop line where the
+ * row will land. Positions are counted among the rows NOT being dragged:
+ * `insertAt` (0..count-1) is how many of those rows (`[data-reorder-row]`
+ * inside the `[data-reorder-panel]`) have their vertical midpoint above the
+ * pointer, i.e. the final index of the dragged row. Every gap between the
+ * other rows is a drop spot, and `insertAt === dragIndex` is the row's own
+ * spot ("put it back"), drawn in the gap just above the dragged row.
+ */
+function useReorderIndicator(count: number) {
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [insertAt, setInsertAt] = useState<number | null>(null);
+  // A row is only `draggable` once a press starts on its background: with
+  // draggable always on, the browser turns a click-and-drag inside the name
+  // input into a row drag, so text there couldn't be selected.
+  const [armedIndex, setArmedIndex] = useState<number | null>(null);
+  const reset = useCallback(() => {
+    setDragIndex(null);
+    setInsertAt(null);
+  }, []);
+  // A row dragged into the other panel is removed from this one before its
+  // own `dragend` fires (the event then goes to a detached node), so also
+  // clear on any drop / drag end in the document. Otherwise the stale index
+  // left the row now at that position faded and hid the convert hint.
+  // The reset is deferred to after the event: a real drop is a discrete event,
+  // and React flushes the reset before running the row's onDrop, which then
+  // saw no drag in progress and didn't reorder.
+  useEffect(() => {
+    if (dragIndex === null) return;
+    const resetAfterEvent = () => window.setTimeout(reset, 0);
+    document.addEventListener("drop", resetAfterEvent, true);
+    document.addEventListener("dragend", resetAfterEvent, true);
+    return () => {
+      document.removeEventListener("drop", resetAfterEvent, true);
+      document.removeEventListener("dragend", resetAfterEvent, true);
+    };
+  }, [dragIndex, reset]);
+  const trackOver = (event: DragEvent<HTMLElement>) => {
+    if (dragIndex === null) return;
+    const panel = event.currentTarget.closest("[data-reorder-panel]") ?? event.currentTarget;
+    let gap = 0;
+    panel.querySelectorAll("[data-reorder-row]").forEach((row, index) => {
+      if (index === dragIndex) return;
+      const rect = row.getBoundingClientRect();
+      if (event.clientY > rect.top + rect.height / 2) gap += 1;
+    });
+    if (gap !== insertAt) setInsertAt(gap);
+  };
+  const gap = dragIndex !== null ? insertAt : null;
+  const atOwnSpot = gap !== null && gap === dragIndex;
+  // Position of actual row `index` among the rows not being dragged.
+  const otherIndex = (index: number) => (dragIndex !== null && index > dragIndex ? index - 1 : index);
+  const lastOtherRow = dragIndex === count - 1 ? count - 2 : count - 1;
+  /** Final index for `reorderItems`, or null when the drop wouldn't move anything. */
+  const targetIndex = (): number | null => (gap === null || atOwnSpot ? null : gap);
+  return {
+    dragIndex,
+    reordering: dragIndex !== null,
+    start: (index: number) => setDragIndex(index),
+    /** Row `onMouseDown`: arm dragging unless the press is on a control. */
+    arm: (event: { target: EventTarget | null }, index: number) =>
+      setArmedIndex(isInteractiveDragTarget(event.target) ? null : index),
+    isArmed: (index: number) => armedIndex === index,
+    trackOver,
+    /** Hide the line while the pointer is outside the panel (the drag continues). */
+    clearGap: () => setInsertAt(null),
+    reset,
+    targetIndex,
+    lineBefore: (index: number) => !atOwnSpot && index !== dragIndex && gap === otherIndex(index),
+    lineAfter: (index: number) => !atOwnSpot && index === lastOtherRow && gap === count - 1,
+    /** Drop spot is the dragged row's own position: the line goes in the gap
+     *  just above it (below its previous neighbour, or at the top if first). */
+    lineOn: (index: number) => atOwnSpot && index === dragIndex,
+  };
+}
+
+/** Horizontal drop marker drawn in the 0.5rem gap above/below a row. */
+function ReorderLine({ position, className }: { position: "before" | "after"; className: string }) {
+  return (
+    <span
+      aria-hidden
+      data-reorder-line
+      className={cn(
+        "pointer-events-none absolute -left-1 -right-1 z-10 h-0.5 rounded-full",
+        position === "before" ? "-top-[5px]" : "-bottom-[5px]",
+        className,
+      )}
+    />
+  );
+}
+
+function isInteractiveDragTarget(target: EventTarget | null): boolean {
+  return Boolean(
+    (target as HTMLElement | null)?.closest?.(
+      "input, textarea, button, select, a, [role='combobox'], [role='listbox']",
+    ),
+  );
+}
+
+function startPlaceholderDrag(
+  event: DragEvent,
+  payload: string,
+): void {
+  if (isInteractiveDragTarget(event.target)) {
+    event.preventDefault();
+    return;
+  }
+  event.dataTransfer.setData("text/plain", payload);
+  event.dataTransfer.effectAllowed = "move";
+}
+
+function mergeAiDeclaredParameters(
+  existing: RuleParameter[],
+  aiParameters: RuleParameter[],
+): RuleParameter[] {
+  const byName = new Map(existing.map((p) => [p.name, p]));
+  return aiParameters.map((ai) => {
+    const prev = byName.get(ai.name);
+    return prev ? { ...ai, type: prev.type } : ai;
+  });
+}
+
 /**
  * "Variable Columns" slot-declaration panel, ported from the dqlake
  * `ColumnsUsedPanel`. Shared by all three authoring modes: SQL / Low-Code
@@ -1259,6 +1431,9 @@ function SlotsPanel({
   onSlotTagsChange,
   isSingleColumnFn = false,
   addDisabledReason,
+  onMoveToParameters,
+  onAcceptParameter,
+  colorPlaceholders = false,
 }: {
   value: RuleSlot[];
   onChange: (next: RuleSlot[]) => void;
@@ -1281,9 +1456,16 @@ function SlotsPanel({
   /** When set, "+ Add column" is disabled and shows this text as a tooltip —
    * used to gate adding columns until a rule condition/type is chosen. */
   addDisabledReason?: string;
+  /** SQL/low-code: drag a slot into Variable Parameters (keeps its name). */
+  onMoveToParameters?: (index: number) => void;
+  /** SQL/low-code: drop a parameter onto this panel to convert it into a column. */
+  onAcceptParameter?: (index: number) => void;
+  /** Colour {{tokens}} only when the rule also declares variable parameters. */
+  colorPlaceholders?: boolean;
 }) {
   const { t } = useTranslation();
   const [singleColPopoverOpen, setSingleColPopoverOpen] = useState(false);
+  const [dropActive, setDropActive] = useState(false);
 
   const familyLabel = (f: RuleSlotFamilyType): string =>
     ({
@@ -1369,9 +1551,57 @@ function SlotsPanel({
     add();
   };
 
+  const canDrag = Boolean(!disabled && onMoveToParameters);
+  const canDrop = Boolean(!disabled && (onAcceptParameter || onMoveToParameters));
+  const columnTokenClass = colorPlaceholders ? COLUMN_PLACEHOLDER_CLASS : "font-mono";
+  const reorder = useReorderIndicator(value.length);
+  // Highlight the panel only for a parameter dropped in from the other panel;
+  // reordering within the panel shows the drop line instead.
+  const acceptingParameter = dropActive && !reorder.reordering && Boolean(onAcceptParameter);
+
+  const handlePanelDrop = (event: DragEvent) => {
+    setDropActive(false);
+    const target = reorder.targetIndex();
+    reorder.reset();
+    if (disabled) return;
+    const paramIndex = readDndIndex(event, DND_PARAM);
+    if (paramIndex !== null) {
+      if (!onAcceptParameter) return;
+      event.preventDefault();
+      onAcceptParameter(paramIndex);
+      return;
+    }
+    const slotIndex = readDndIndex(event, DND_SLOT);
+    if (slotIndex === null || !onMoveToParameters) return;
+    event.preventDefault();
+    if (target === null) return;
+    onChange(reorderItems(value, slotIndex, target).map((s, idx) => ({ ...s, position: idx })));
+  };
+
   return (
-    <div className="space-y-2">
+    <div
+      className={cn("space-y-2 rounded-md", acceptingParameter && canDrop && "ring-2 ring-blue-400/70 ring-offset-2")}
+      data-reorder-panel
+      onDragOver={(event) => {
+        if (!canDrop) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        reorder.trackOver(event);
+      }}
+      onDragEnter={(event) => {
+        if (!canDrop) return;
+        event.preventDefault();
+        setDropActive(true);
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node)) return;
+        setDropActive(false);
+        reorder.clearGap();
+      }}
+      onDrop={(event) => handlePanelDrop(event)}
+    >
       <SectionHeader
+        className="min-h-7"
         tooltip={t("rulesRegistry.slotsPanelTooltip")}
         action={
           // Always reserve the add-button's footprint when the panel isn't
@@ -1446,86 +1676,477 @@ function SlotsPanel({
       </SectionHeader>
       <div className="space-y-2">
         {value.length === 0 && (
-          <p className="text-xs text-muted-foreground py-1">{t("rulesRegistry.slotsPanelEmpty")}</p>
+          <div className="border rounded-md bg-muted/30 px-3 py-2 min-h-[2.5rem] flex flex-col justify-center">
+            <p className="text-xs text-muted-foreground">{t("rulesRegistry.slotsPanelEmpty")}</p>
+            {acceptingParameter ? (
+              <p className="text-xs text-blue-700 dark:text-blue-400 mt-1">{t("rulesRegistry.swapParameterToColumn")}</p>
+            ) : null}
+          </div>
         )}
+        {acceptingParameter && value.length > 0 ? (
+          <p className="text-xs text-blue-700 dark:text-blue-400">{t("rulesRegistry.swapParameterToColumn")}</p>
+        ) : null}
         {value.map((slot, i) => {
           const nameOk = SLOT_NAME_PATTERN.test(slot.name);
           const removable = canRemoveSlot(slot, i);
           return (
-            <div
-              key={i}
-              className="border rounded-md bg-muted/30 px-3 py-2 min-h-[2.5rem] grid grid-cols-[1fr_auto_auto] items-center gap-3"
-            >
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
-                {/* Inline rename: click the name and type. Braces stay as
-                    chrome so the row still reads as a {{slot}} placeholder. */}
-                {disabled ? (
-                  <code className={cn("text-xs", !nameOk && "text-destructive")}>{`{{${slot.name}}}`}</code>
-                ) : (
-                  <label
-                    className={cn(
-                      "inline-flex items-center gap-0 font-mono text-xs rounded-md border border-transparent px-1.5 py-0.5 -mx-1.5 hover:border-input hover:bg-background focus-within:border-ring focus-within:bg-background focus-within:ring-1 focus-within:ring-ring",
-                      !nameOk && "text-destructive",
-                    )}
-                    aria-label={t("rulesRegistry.slotsPanelNameLabel")}
-                  >
-                    <span className="text-muted-foreground select-none">{"{{"}</span>
-                    <input
-                      value={slot.name}
-                      onChange={(e) => setAt(i, { name: e.target.value })}
-                      className="bg-transparent outline-none max-w-[14rem] p-0"
-                      // Monospace ch width tracks the text exactly, so the
-                      // closing }} sits flush with no trailing gap.
-                      style={{ width: `${slot.name.length || 1}ch` }}
-                      spellCheck={false}
-                    />
-                    <span className="text-muted-foreground select-none">{"}}"}</span>
-                  </label>
+            // Drop lines sit outside the row so they stay at full strength while
+            // the dragged row itself is faded.
+            <div key={i} className="relative">
+              {reorder.lineBefore(i) ? <ReorderLine position="before" className="bg-blue-500" /> : null}
+              {reorder.lineOn(i) ? <ReorderLine position="before" className="bg-blue-500" /> : null}
+              {reorder.lineAfter(i) ? <ReorderLine position="after" className="bg-blue-500" /> : null}
+              <div
+                data-reorder-row
+                draggable={canDrag && reorder.isArmed(i)}
+                onMouseDown={(event) => reorder.arm(event, i)}
+                onDragStart={(event) => {
+                  startPlaceholderDrag(event, `${DND_SLOT}${i}`);
+                  if (!event.defaultPrevented) reorder.start(i);
+                }}
+                onDragEnd={reorder.reset}
+                onDragOver={(event) => {
+                  if (!canDrop) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  reorder.trackOver(event);
+                }}
+                onDrop={(event) => {
+                  event.stopPropagation();
+                  handlePanelDrop(event);
+                }}
+                className={cn(
+                  "border rounded-md bg-muted/30 px-3 py-2 min-h-[2.5rem] grid grid-cols-[1fr_auto_auto] items-center gap-3",
+                  reorder.dragIndex === i && "border-dashed opacity-40",
                 )}
-                <SlotTagRegion
-                  tags={slotTags[slot.name] ?? []}
-                  disabled={disabled}
-                  onAddTag={(tag) => addTagToSlot(slot.name, tag)}
-                  onRemoveTag={(tag) => removeTagFromSlot(slot.name, tag)}
-                />
-              </div>
-              {disabled || lockFamily ? (
-                <div className="flex items-center gap-1.5">
-                  <Badge variant="outline" className="text-[10px] font-medium">
-                    {familyLabel(slot.family)}
-                  </Badge>
-                  {lockFamily && !disabled && <HelpTooltip text={t("rulesRegistry.slotFamilyLockedTooltip")} />}
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  {/* Inline rename: click the name and type. Braces stay as
+                      chrome so the row still reads as a {{slot}} placeholder. */}
+                  {disabled ? (
+                    <code className={cn(columnTokenClass, "text-xs", !nameOk && "text-destructive")}>{`{{${slot.name}}}`}</code>
+                  ) : (
+                    <label
+                      className={cn(
+                        columnTokenClass,
+                        "inline-flex items-center gap-0 text-xs rounded-md border border-transparent px-1.5 py-0.5 -mx-1.5 hover:border-input hover:bg-background focus-within:border-ring focus-within:bg-background focus-within:ring-1 focus-within:ring-ring",
+                        !nameOk && "text-destructive",
+                      )}
+                      aria-label={t("rulesRegistry.slotsPanelNameLabel")}
+                    >
+                      <span className="text-muted-foreground select-none">{"{{"}</span>
+                      <input
+                        value={slot.name}
+                        onChange={(e) => setAt(i, { name: e.target.value })}
+                        className="bg-transparent outline-none max-w-[14rem] p-0"
+                        // Monospace ch width tracks the text exactly, so the
+                        // closing }} sits flush with no trailing gap.
+                        style={{ width: `${slot.name.length || 1}ch` }}
+                        spellCheck={false}
+                      />
+                      <span className="text-muted-foreground select-none">{"}}"}</span>
+                    </label>
+                  )}
+                  <SlotTagRegion
+                    tags={slotTags[slot.name] ?? []}
+                    disabled={disabled}
+                    onAddTag={(tag) => addTagToSlot(slot.name, tag)}
+                    onRemoveTag={(tag) => removeTagFromSlot(slot.name, tag)}
+                  />
                 </div>
-              ) : (
-                <Select
-                  value={slot.family}
-                  onValueChange={(v) => setAt(i, { family: v as RuleSlotFamilyType })}
-                >
-                  <SelectTrigger className="h-6 text-[11px] w-[7.5rem]" aria-label={t("rulesRegistry.slotsPanelFamilyLabel")}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent position="popper">
-                    {SLOT_FAMILIES.map((f) => (
-                      <SelectItem key={f} value={f} className="text-xs">
-                        {familyLabel(f)}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
-              {!disabled && removable && (
-                <button
-                  type="button"
-                  aria-label={t("rulesRegistry.slotsPanelRemove")}
-                  className="text-muted-foreground hover:text-destructive transition-colors"
-                  onClick={() => removeAt(i)}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
+                {disabled || lockFamily ? (
+                  <div className="flex items-center gap-1.5">
+                    <Badge variant="outline" className="text-[10px] font-medium">
+                      {familyLabel(slot.family)}
+                    </Badge>
+                    {lockFamily && !disabled && <HelpTooltip text={t("rulesRegistry.slotFamilyLockedTooltip")} />}
+                  </div>
+                ) : (
+                  <Select
+                    value={slot.family}
+                    onValueChange={(v) => setAt(i, { family: v as RuleSlotFamilyType })}
+                  >
+                    <SelectTrigger className="h-6 text-[11px] w-[7.5rem]" aria-label={t("rulesRegistry.slotsPanelFamilyLabel")}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent position="popper">
+                      {SLOT_FAMILIES.map((f) => (
+                        <SelectItem key={f} value={f} className="text-xs">
+                          {familyLabel(f)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+                {!disabled && removable && (
+                  <button
+                    type="button"
+                    aria-label={t("rulesRegistry.slotsPanelRemove")}
+                    className="text-muted-foreground hover:text-destructive transition-colors"
+                    onClick={() => removeAt(i)}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           );
         })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * "Variable Parameters" — typed `{{name}}` values. Locked by default so the
+ * registry value is used as-is; unlocking lets Apply Rules override per check.
+ */
+function ParametersPanel({
+  value,
+  onChange,
+  disabled,
+  takenNames,
+  onAcceptSlot,
+  lockStructure = false,
+  colorPlaceholders = false,
+  addDisabledReason,
+  overridableNames,
+  onOverridableNamesChange,
+}: {
+  value: RuleParameter[];
+  onChange: (next: RuleParameter[]) => void;
+  disabled?: boolean;
+  takenNames: string[];
+  onAcceptSlot?: (index: number) => void;
+  /** Built-in DQX checks: names/types come from the function signature. */
+  lockStructure?: boolean;
+  colorPlaceholders?: boolean;
+  /** When set, "+ Add parameter" is disabled with the same tooltip as "+ Add column". */
+  addDisabledReason?: string;
+  overridableNames?: string[];
+  onOverridableNamesChange?: (names: string[]) => void;
+}) {
+  const { t } = useTranslation();
+  const [dropActive, setDropActive] = useState(false);
+  // Open when the rule has parameters, collapsed otherwise. Opens whenever the
+  // list goes from empty to non-empty (rule loaded, check picked, param added,
+  // column dropped in); a manual collapse sticks until then.
+  const [expanded, setExpanded] = useState(value.length > 0);
+  const hadParams = useRef(value.length > 0);
+  useEffect(() => {
+    const hasParams = value.length > 0;
+    if (hasParams && !hadParams.current) setExpanded(true);
+    hadParams.current = hasParams;
+  }, [value.length]);
+  // Sentence case, like the Variable Columns family badges. Legacy "regex"
+  // shows as String (same input, no separate type).
+  const typeLabel = (type: RuleParameter["type"]): string => {
+    const key = type === "regex" ? "string" : type;
+    return t(`rulesRegistry.parameterType_${key}`, { defaultValue: key });
+  };
+  const paramTokenClass = colorPlaceholders ? PARAM_PLACEHOLDER_CLASS : "font-mono";
+  const canDrag = Boolean(!disabled && !lockStructure && onAcceptSlot);
+  const canDrop = Boolean(!disabled && !lockStructure && onAcceptSlot);
+
+  // Explicit unlocks of *filled* defaults only. Empty params are always
+  // overridable at apply time (otherwise a blank locked value can never run).
+  const unlocked = overridableNames ?? [];
+  const setUnlocked = (names: string[]) => onOverridableNamesChange?.(names);
+  const setAt = (i: number, patch: Partial<RuleParameter>) => {
+    const current = value[i];
+    if (typeof patch.name === "string" && patch.name !== current.name) {
+      setUnlocked(unlocked.map((name) => (name === current.name ? patch.name! : name)));
+    }
+    if ("value" in patch) {
+      const nowUnbound = isUnboundParameterValue(patch.value);
+      const wasUnbound = isUnboundParameterValue(current.value);
+      if (nowUnbound) {
+        // Cleared → unlocked by default; drop any explicit unlock entry.
+        setUnlocked(unlocked.filter((name) => name !== current.name));
+      } else if (wasUnbound) {
+        // Just filled → locked by default (not in the unlock list).
+        setUnlocked(unlocked.filter((name) => name !== current.name));
+      }
+    }
+    const next = value.slice();
+    next[i] = { ...next[i], ...patch };
+    onChange(next);
+  };
+  const removeAt = (i: number) => {
+    setUnlocked(unlocked.filter((name) => name !== value[i].name));
+    onChange(value.filter((_, idx) => idx !== i));
+  };
+  const add = () => {
+    setExpanded(true);
+    onChange([
+      ...value,
+      {
+        name: nextSlotName([...takenNames, ...value.map((p) => p.name)], "param"),
+        type: "string",
+        value: null,
+      },
+    ]);
+  };
+  const taken = new Set(takenNames);
+
+  const reorder = useReorderIndicator(value.length);
+  // Highlight the panel only for a column dropped in from the other panel;
+  // reordering within the panel shows the drop line instead.
+  const acceptingSlot = dropActive && !reorder.reordering;
+
+  const handlePanelDrop = (event: DragEvent) => {
+    setDropActive(false);
+    const target = reorder.targetIndex();
+    reorder.reset();
+    if (!canDrop) return;
+    const slotIndex = readDndIndex(event, DND_SLOT);
+    if (slotIndex !== null) {
+      event.preventDefault();
+      setExpanded(true);
+      onAcceptSlot?.(slotIndex);
+      return;
+    }
+    const paramIndex = readDndIndex(event, DND_PARAM);
+    if (paramIndex === null) return;
+    event.preventDefault();
+    if (target === null) return;
+    onChange(reorderItems(value, paramIndex, target));
+  };
+
+  return (
+    <div
+      className={cn("space-y-2 rounded-md", acceptingSlot && canDrop && "ring-2 ring-amber-400/70 ring-offset-2")}
+      data-reorder-panel
+      onDragOver={(event) => {
+        if (!canDrop) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        reorder.trackOver(event);
+      }}
+      onDragEnter={(event) => {
+        if (!canDrop) return;
+        event.preventDefault();
+        setDropActive(true);
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node)) return;
+        setDropActive(false);
+        reorder.clearGap();
+      }}
+      onDrop={(event) => handlePanelDrop(event)}
+    >
+      <SectionHeader
+        className="min-h-7"
+        tooltip={t("rulesRegistry.parametersPanelTooltip", { example: "{{limit}}" })}
+        action={
+          !disabled ? (
+            lockStructure || addDisabledReason ? (
+              <CursorTooltip
+                text={
+                  lockStructure
+                    ? t("rulesRegistry.parametersPanelLockedTooltip")
+                    : (addDisabledReason ?? "")
+                }
+              >
+                <span className="inline-block">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled
+                    className="h-7 px-2.5 text-xs gap-1.5"
+                  >
+                    {t("rulesRegistry.parametersPanelAddButton")}
+                  </Button>
+                </span>
+              </CursorTooltip>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={add}
+                className="h-7 px-2.5 text-xs gap-1.5"
+              >
+                {t("rulesRegistry.parametersPanelAddButton")}
+              </Button>
+            )
+          ) : undefined
+        }
+      >
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="-ml-1 flex items-center gap-1 rounded-sm text-left hover:text-foreground/80"
+        >
+          <ChevronRight
+            className={cn("h-4 w-4 text-muted-foreground transition-transform duration-200", expanded && "rotate-90")}
+          />
+          {t("rulesRegistry.parametersPanelTitle")}
+        </button>
+      </SectionHeader>
+      {/* grid-rows transition — same pattern as AdvancedDisclosure — animates
+          both open and closed. Collapsed rows stay mounted but inert. */}
+      <div
+        className={cn(
+          "grid transition-[grid-template-rows] duration-200 ease-out",
+          expanded ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+        )}
+        inert={!expanded ? true : undefined}
+      >
+        <div className="overflow-hidden">
+          <div className="space-y-2">
+            {value.length === 0 && (
+              <div className="border rounded-md bg-muted/30 px-3 py-2 min-h-[2.5rem] flex flex-col justify-center">
+                <p className="text-xs text-muted-foreground">{t("rulesRegistry.parametersPanelEmpty")}</p>
+                {acceptingSlot && canDrop ? (
+                  <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">{t("rulesRegistry.swapColumnToParameter")}</p>
+                ) : null}
+              </div>
+            )}
+            {acceptingSlot && value.length > 0 && canDrop ? (
+              <p className="text-xs text-amber-700 dark:text-amber-400">{t("rulesRegistry.swapColumnToParameter")}</p>
+            ) : null}
+            {value.map((param, i) => {
+              const nameOk =
+                SLOT_NAME_PATTERN.test(param.name) &&
+                !taken.has(param.name) &&
+                value.findIndex((p) => p.name === param.name) === i;
+              const defaultRaw = paramValueToRaw(param.value);
+              return (
+                // Drop lines sit outside the row so they stay at full strength while
+                // the dragged row itself is faded.
+                <div key={i} className="relative">
+                  {reorder.lineBefore(i) ? <ReorderLine position="before" className="bg-amber-500" /> : null}
+                  {reorder.lineOn(i) ? <ReorderLine position="before" className="bg-amber-500" /> : null}
+                  {reorder.lineAfter(i) ? <ReorderLine position="after" className="bg-amber-500" /> : null}
+                  <div
+                    data-reorder-row
+                    draggable={canDrag && reorder.isArmed(i)}
+                    onMouseDown={(event) => reorder.arm(event, i)}
+                    onDragStart={(event) => {
+                      startPlaceholderDrag(event, `${DND_PARAM}${i}`);
+                      if (!event.defaultPrevented) reorder.start(i);
+                    }}
+                    onDragEnd={reorder.reset}
+                    onDragOver={(event) => {
+                      if (!canDrop) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      reorder.trackOver(event);
+                    }}
+                    onDrop={(event) => {
+                      event.stopPropagation();
+                      handlePanelDrop(event);
+                    }}
+                    className={cn(
+                      "border rounded-md bg-muted/30 px-3 py-2 min-h-[2.5rem] grid grid-cols-[1fr_auto_auto] items-center gap-3",
+                      reorder.dragIndex === i && "border-dashed opacity-40",
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      {disabled || lockStructure ? (
+                        <code className={cn(paramTokenClass, "text-xs", !nameOk && "text-destructive")}>
+                          {`{{${param.name}}}`}
+                        </code>
+                      ) : (
+                        <label
+                          className={cn(
+                            paramTokenClass,
+                            "inline-flex items-center gap-0 text-xs rounded-md border border-transparent px-1.5 py-0.5 -mx-1.5 hover:border-input hover:bg-background focus-within:border-ring focus-within:bg-background focus-within:ring-1 focus-within:ring-ring",
+                            !nameOk && "text-destructive",
+                          )}
+                          aria-label={t("rulesRegistry.parametersPanelNameLabel")}
+                        >
+                          <span className="select-none">{"{{"}</span>
+                          <input
+                            value={param.name}
+                            onChange={(e) => setAt(i, { name: e.target.value })}
+                            className="bg-transparent outline-none max-w-[14rem] p-0"
+                            style={{ width: `${param.name.length || 1}ch` }}
+                            spellCheck={false}
+                          />
+                          <span className="select-none">{"}}"}</span>
+                        </label>
+                      )}
+                      <ParameterValueInput
+                        type={param.type}
+                        value={defaultRaw}
+                        disabled={disabled}
+                        onChange={(raw) => setAt(i, { value: parseParamValue(param.type, raw) })}
+                        aria-label={param.name}
+                        lock={{
+                          // Empty → unlocked (must be fillable at apply). Filled → locked
+                          // unless the author explicitly unlocked it.
+                          locked:
+                            !isUnboundParameterValue(param.value) && !unlocked.includes(param.name),
+                          onToggle:
+                            disabled || isUnboundParameterValue(param.value)
+                              ? undefined
+                              : (locked) =>
+                                  setUnlocked(
+                                    locked
+                                      ? unlocked.filter((name) => name !== param.name)
+                                      : [...unlocked.filter((name) => name !== param.name), param.name],
+                                  ),
+                        }}
+                      />
+                    </div>
+                    {disabled || lockStructure ? (
+                      <Badge variant="outline" className="text-[10px] font-medium">
+                        {typeLabel(param.type)}
+                      </Badge>
+                    ) : (
+                      <Select
+                        // Legacy "regex" collapses to string — same input, no separate type.
+                        value={param.type === "regex" ? "string" : param.type}
+                        onValueChange={(v) =>
+                          setAt(i, { type: v as RuleParameter["type"], value: null })
+                        }
+                      >
+                        <SelectTrigger
+                          className="h-6 text-[11px] w-[7.5rem]"
+                          aria-label={t("rulesRegistry.parametersPanelTypeLabel")}
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent position="popper">
+                          {(SQL_PARAMETER_TYPES as readonly RuleParameter["type"][]).includes(
+                            param.type === "regex" ? "string" : param.type,
+                          )
+                            ? null
+                            : (
+                              <SelectItem value={param.type} className="text-xs">
+                                {typeLabel(param.type)}
+                              </SelectItem>
+                            )}
+                          {SQL_PARAMETER_TYPES.map((type) => (
+                            <SelectItem key={type} value={type} className="text-xs">
+                              {typeLabel(type)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                    {!disabled && !lockStructure ? (
+                      <button
+                        type="button"
+                        aria-label={t("rulesRegistry.parametersPanelRemove")}
+                        className="text-muted-foreground hover:text-destructive transition-colors"
+                        onClick={() => removeAt(i)}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </div>
   );
@@ -1576,13 +2197,26 @@ interface RegistryRuleFormDialogProps {
    */
   headerActions?: ReactNode;
   /**
-   * "page" variant only: the page's title block (name + status/version
+   * Called after a pending rule is saved (if dirty) so the parent can
+   * publish it. When set on a ``pending_approval`` edit, Save/Submit are
+   * replaced by "Edit and approve".
+   */
+  onApprove?: () => Promise<void>;
+  /**
+   * "page" variant only: the page's title block (name + status/version)
    * badges). Rendered on the LEFT of the single top-right header row so the
    * title and the Save/Submit + Approve/Reject + "…" actions share one line
    * (B2-78) — no dropped action row, no extra vertical gap above the tabs.
    * Ignored in the dialog variant (which renders its own DialogTitle).
    */
   headerTitle?: ReactNode;
+  /**
+   * "page" variant only: the pending-approval banner, rendered below the
+   * header row (as on the Monitored Table page). It receives the form's
+   * Approve / "Edit and approve" button, which then sits in the banner with
+   * the route's other review actions instead of in the header.
+   */
+  pendingBanner?: (approveAction: ReactNode) => ReactNode;
   /**
    * Optional AI proposal to apply once on mount (describe-a-rule handoff from
    * a monitored table). Cleared by the parent after pass; the form applies it
@@ -1633,10 +2267,14 @@ interface RuleEditSnapshot {
   paramRawValues: Record<string, string>;
   sqlPredicate: string;
   sqlSlots: RuleSlot[];
+  /** SQL/low-code: typed `{{name}}` values entered per column when the rule is applied. */
+  sqlParameters: RuleParameter[];
   nativeSlots: RuleSlot[];
   /** apply-on-tag: per-slot `class.*` tag map (slot name -> tags). Hydrated
    * from / persisted to `user_metadata.slot_tags`. */
   slotTags: Record<string, string[]>;
+  /** Parameter names that may be overridden at apply time. Empty = all fixed. */
+  overridableParameters: string[];
   lowcodeAst: LowcodeAstV2;
   groupBy: string;
   authorKind: CreateRegistryRuleInAuthorKind | undefined;
@@ -1651,6 +2289,19 @@ interface RuleEditSnapshot {
 function publishablePart(snapshot: RuleEditSnapshot): Omit<RuleEditSnapshot, "owner" | "authorKind"> {
   const { owner: _owner, authorKind: _authorKind, ...publishable } = snapshot;
   return publishable;
+}
+
+function sqlSlotsAndParameters(rule: RegistryRuleOut): { slots: RuleSlot[]; parameters: RuleParameter[] } {
+  if (rule.mode !== "sql" && rule.mode !== "lowcode") return { slots: [], parameters: [] };
+  return {
+    slots: rule.definition?.slots ?? [],
+    parameters: rule.definition?.parameters ?? [],
+  };
+}
+
+function withMissingRequiredTagRows(snapshot: RuleEditSnapshot, definitions: LabelDefinition[]): RuleEditSnapshot {
+  const tags = addMissingRequiredTags(snapshot.tags, definitions);
+  return tags === snapshot.tags ? snapshot : { ...snapshot, tags };
 }
 
 function snapshotFromRule(rule: RegistryRuleOut): RuleEditSnapshot {
@@ -1696,9 +2347,11 @@ function snapshotFromRule(rule: RegistryRuleOut): RuleEditSnapshot {
     functionName: isNative ? String((rule.definition?.body ?? {}).function ?? "") : "",
     paramRawValues,
     sqlPredicate,
-    sqlSlots: isNative ? [] : (rule.definition?.slots ?? []),
+    sqlSlots: isNative ? [] : sqlSlotsAndParameters(rule).slots,
+    sqlParameters: isNative ? [] : sqlSlotsAndParameters(rule).parameters,
     nativeSlots: isNative ? (rule.definition?.slots ?? []) : [],
     slotTags: slotTagsFromUserMetadata(md),
+    overridableParameters: [...explicitOverridableParametersFromUserMetadata(md)].sort(),
     lowcodeAst: rule.mode === "lowcode" && isV2Ast(storedAst) ? storedAst : EMPTY_LOWCODE_AST,
     groupBy: rule.mode === "lowcode" && typeof body.group_by === "string" ? body.group_by : "",
     authorKind: rule.author_kind ?? undefined,
@@ -1741,8 +2394,10 @@ const PRISTINE_NEW_SNAPSHOT: RuleEditSnapshot = {
   paramRawValues: {},
   sqlPredicate: "",
   sqlSlots: [seededFirstSlot()],
+  sqlParameters: [],
   nativeSlots: [],
   slotTags: {},
+  overridableParameters: [],
   lowcodeAst: EMPTY_LOWCODE_AST,
   groupBy: "",
   authorKind: "human",
@@ -1765,7 +2420,9 @@ export function RegistryRuleFormDialog({
   jsonDialogOpen: controlledJsonDialogOpen,
   onJsonDialogOpenChange,
   headerActions,
+  onApprove,
   headerTitle,
+  pendingBanner,
   initialAiProposal = null,
 }: RegistryRuleFormDialogProps) {
   const { t } = useTranslation();
@@ -1804,6 +2461,23 @@ export function RegistryRuleFormDialog({
     () => labelDefinitions.filter((d) => d.key !== RESERVED_DIMENSION_KEY && d.key !== RESERVED_SEVERITY_KEY),
     [labelDefinitions],
   );
+  // Default dimension/severity plus every defaulted or mandatory tag. This is
+  // also the create form's dirty-tracking baseline, so seeded values are clean.
+  const newRuleDefaults = useMemo(() => {
+    const defaultOf = (key: string) => {
+      const def = labelDefinitions.find((d) => d.key === key);
+      return def?.default_value && def.values.includes(def.default_value) ? def.default_value : "";
+    };
+    return {
+      dimension: defaultOf(RESERVED_DIMENSION_KEY),
+      severity: defaultOf(RESERVED_SEVERITY_KEY),
+      tags: seedTagDefaults({}, tagDefinitions),
+    };
+  }, [labelDefinitions, tagDefinitions]);
+  const requiredTagKeys = useMemo(
+    () => tagDefinitions.filter((d) => d.required).map((d) => d.key),
+    [tagDefinitions],
+  );
 
   const [mode, setMode] = useState<RegistryMode>("dqx_native");
   const [decisionPointChosen, setDecisionPointChosen] = useState(false);
@@ -1832,6 +2506,7 @@ export function RegistryRuleFormDialog({
    * one or more joins = cross-table SQL (sql_query) — derived at save time via
    * compileJoinsToSql, no separate body-type flag needed. */
   const [sqlSlots, setSqlSlots] = useState<RuleSlot[]>([]);
+  const [sqlParameters, setSqlParameters] = useState<RuleParameter[]>([]);
   // Low-Code authoring state (shares `sqlSlots` for its "Columns used"
   // placeholders — the row/aggregate pickers bind to the same declared
   // slots). `lowcodeAst` holds the row stack + joins; `groupBy` is the raw
@@ -1888,6 +2563,7 @@ export function RegistryRuleFormDialog({
   // all authoring modes' "Columns used" panel. Round-trips through
   // `user_metadata.slot_tags` (see buildUserMetadata / snapshotFromRule).
   const [slotTags, setSlotTags] = useState<Record<string, string[]>>({});
+  const [overridableParameters, setOverridableParameters] = useState<string[]>([]);
   const [errorMessage, setErrorMessage] = useState("");
   // The row filter's compiled SQL (persisted as definition.filter). For
   // native / low-code modes it's built visually (filterAst below) and this
@@ -1966,12 +2642,37 @@ export function RegistryRuleFormDialog({
   // different rule (or opens fresh for creation). Keyed on open + rule_id via
   // a ref so we don't re-run on every parent re-render that hands us a new
   // `sourceRule` object identity for the same underlying rule.
+  //
+  // The key also carries the rule's server revision. The routed page can render
+  // a cached copy first (e.g. coming back from the list right after a save)
+  // and the fresh one a moment later; reloading on the newer revision keeps a
+  // saved draft from reading as its pre-save state. A newer revision never
+  // replaces the author's own unsaved edits.
   const rehydrateKeyRef = useRef<string | null>(null);
+  const hydratedRuleIdRef = useRef<string | null>(null);
+  const loadedKeyRef = useRef<string | null>(null);
+  // Set each render below: whether the form still shows what it last loaded, and
+  // whether it already equals the rule as given (then a newer revision needs no reload).
+  const unchangedSinceLoadRef = useRef(true);
+  const matchesSourceRef = useRef(true);
   useEffect(() => {
     if (!open) return;
-    const key = `${open}:${sourceRule?.rule_id ?? "new"}`;
+    const ruleKey = `${open}:${sourceRule?.rule_id ?? "new"}`;
+    const revision = sourceRule ? `${sourceRule.status}:${sourceRule.version}:${sourceRule.updated_at ?? ""}` : "";
+    const key = `${ruleKey}:${revision}`;
     if (rehydrateKeyRef.current === key) return;
+    if (hydratedRuleIdRef.current === ruleKey) {
+      // Only the revision changed. Keep the author's unsaved edits; when the form
+      // already equals the newer copy (their own save), adopt it without reloading,
+      // which would reset tabs, the AI prompt and the builder's SQL tracking.
+      if (!unchangedSinceLoadRef.current) return;
+      if (matchesSourceRef.current) {
+        rehydrateKeyRef.current = key;
+        return;
+      }
+    }
     rehydrateKeyRef.current = key;
+    hydratedRuleIdRef.current = ruleKey;
     // Drop any Low-Code cache from a previous rule/session (item 5) so a
     // reopened dialog never restores conditions that belong to another rule.
     lowcodeCacheRef.current = null;
@@ -2020,6 +2721,9 @@ export function RegistryRuleFormDialog({
     // apply-on-tag: hydrate the slot -> tags map (nested object, ignored by the
     // string-only `freeTags` loop above). Empty for a brand-new rule.
     setSlotTags(sourceRule ? slotTagsFromUserMetadata(md) : {});
+    setOverridableParameters(
+      sourceRule ? explicitOverridableParametersFromUserMetadata(md) : [],
+    );
 
     if (sourceRule) {
       setDecisionPointChosen(true);
@@ -2040,6 +2744,7 @@ export function RegistryRuleFormDialog({
         setParamRawValues(raw);
         setSqlPredicate("");
         setSqlSlots([]);
+        setSqlParameters([]);
         setLowcodeAst(EMPTY_LOWCODE_AST);
         setGroupBy("");
         // Load the persisted slots as-authored (custom names/families
@@ -2087,7 +2792,11 @@ export function RegistryRuleFormDialog({
           setSqlMergeColumns("");
           setSqlPredicate(typeof body.predicate === "string" ? body.predicate : "");
         }
-        setSqlSlots(sourceRule.definition?.slots ?? []);
+        {
+          const { slots, parameters } = sqlSlotsAndParameters(sourceRule);
+          setSqlSlots(slots);
+          setSqlParameters(parameters);
+        }
         setFunctionName("");
         setParamRawValues({});
         // Low-Code rules rehydrate the exact row stack / joins / group-by the
@@ -2112,6 +2821,7 @@ export function RegistryRuleFormDialog({
       setSqlGranularity("row");
       setSqlMergeColumns("");
       setSqlSlots([seededFirstSlot()]);
+      setSqlParameters([]);
       setNativeSlots([]);
       setLowcodeAst(EMPTY_LOWCODE_AST);
       setGroupBy("");
@@ -2143,6 +2853,16 @@ export function RegistryRuleFormDialog({
     () => deriveSlotsAndParameters(selectedFn),
     [selectedFn],
   );
+  const nativeScalarParams = useMemo(
+    () => derivedParams.filter((p) => p.type !== "ref_table" && p.type !== "ref_column"),
+    [derivedParams],
+  );
+  const nativeRefParams = useMemo(
+    () => derivedParams.filter((p) => p.type === "ref_table" || p.type === "ref_column"),
+    [derivedParams],
+  );
+  const colorPlaceholders =
+    (mode === "sql" || mode === "lowcode" ? sqlParameters.length : nativeScalarParams.length) > 0;
 
   // After applying an AI proposal for a dqx_native function, we need the
   // function's real parameter list (derived above, once `checkFunctions`
@@ -2252,6 +2972,25 @@ export function RegistryRuleFormDialog({
   const resultsDisabled = !sourceRule || ruleScore === undefined || resultsNotApplied;
   const resultsNeedsApplyTooltip = !sourceRule || resultsNotApplied;
 
+  // Seed a new rule once per open, including when definitions arrive after the
+  // dialog opens. Existing author values always win over late-arriving defaults.
+  // An edited rule only gains blank rows for mandatory tags it lacks (a tag
+  // made mandatory after it was written), so Submit's gate is visible in the
+  // Tags editor; defaults are never applied to it.
+  const seededKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open || readOnly || labelDefinitions.length === 0) return;
+    if (seededKeyRef.current === rehydrateKeyRef.current) return;
+    seededKeyRef.current = rehydrateKeyRef.current;
+    if (sourceRule) {
+      setTags((prev) => addMissingRequiredTags(prev, tagDefinitions));
+      return;
+    }
+    setDimension((prev) => prev || newRuleDefaults.dimension);
+    setSeverity((prev) => prev || newRuleDefaults.severity);
+    setTags((prev) => seedTagDefaults(prev, tagDefinitions));
+  }, [open, readOnly, sourceRule, labelDefinitions, newRuleDefaults, tagDefinitions]);
+
   // -- Dirty (unsaved-changes) tracking -------------------------------------
   // Editing an existing rule diffs against the last-persisted rule (mirrors
   // dqlake's `useEditRuleState.isDirty`). Creating a new rule diffs against
@@ -2274,14 +3013,37 @@ export function RegistryRuleFormDialog({
     paramRawValues,
     sqlPredicate,
     sqlSlots,
+    sqlParameters,
     nativeSlots,
     slotTags,
+    overridableParameters: [...overridableParameters].sort(),
     lowcodeAst,
     groupBy,
     authorKind,
   };
-  const persistedSnapshot = editingRule ? snapshotFromRule(editingRule) : PRISTINE_NEW_SNAPSHOT;
+  // The blank mandatory-tag rows added to an edited rule are placeholders, not
+  // edits, so the baseline carries them too.
+  const persistedSnapshot = editingRule
+    ? withMissingRequiredTagRows(snapshotFromRule(editingRule), tagDefinitions)
+    : { ...PRISTINE_NEW_SNAPSHOT, ...newRuleDefaults };
   const isDirty = stableStringify(currentSnapshot) !== stableStringify(persistedSnapshot);
+  // What the form showed once it last loaded (the first render after each load),
+  // for the rehydrate effect: a newer server copy may only replace the form while
+  // it still shows exactly that.
+  // Also recorded: the loaded rule's own baseline (the dirty check's), so state the
+  // form normalises after loading (tag rows, Low-Code parsing) still counts as unedited.
+  const currentSignature = stableStringify(currentSnapshot);
+  const persistedSignature = stableStringify(persistedSnapshot);
+  const loadedSignatureRef = useRef<string | null>(null);
+  const loadedPersistedSignatureRef = useRef<string | null>(null);
+  if (loadedSignatureRef.current === null || rehydrateKeyRef.current !== loadedKeyRef.current) {
+    loadedKeyRef.current = rehydrateKeyRef.current;
+    loadedSignatureRef.current = currentSignature;
+    loadedPersistedSignatureRef.current = persistedSignature;
+  }
+  unchangedSinceLoadRef.current =
+    currentSignature === loadedSignatureRef.current || currentSignature === loadedPersistedSignatureRef.current;
+  matchesSourceRef.current = !isDirty;
   // Whether anything the APPROVAL GATE cares about changed, which is a strictly
   // narrower question than `isDirty`. A publish freezes mode / definition /
   // polarity / user_metadata into `dq_rule_versions`; owner and author_kind
@@ -2471,17 +3233,51 @@ export function RegistryRuleFormDialog({
     return [];
   }, [mode, functionName, nativeSlots, selectedFn, sqlSlots, sqlPredicate, lowcodeAst, groupBy, filter]);
 
+  const sqlParamsActive = mode === "sql" || mode === "lowcode";
+  // A declared parameter no condition references is a mistake in both SQL and
+  // the visual builder (whose compiled condition carries `{{param}}` for every
+  // parameter value), so it blocks saving the same way an unused column does.
+  const unusedParameters =
+    mode === "sql"
+      ? sqlParameters.filter((p) => !sqlPredicate.includes(`{{${p.name}}}`))
+      : mode === "lowcode"
+        ? sqlParameters.filter((p) => !lowcodePredicate.includes(`{{${p.name}}}`))
+        : [];
+  const slotNameSet = new Set(sqlSlots.map((s) => s.name));
+  const parameterNamesValid =
+    !sqlParamsActive ||
+    (sqlParameters.every((p) => SLOT_NAME_PATTERN.test(p.name)) &&
+      new Set(sqlParameters.map((p) => p.name)).size === sqlParameters.length);
+  const collidingParameters = sqlParamsActive
+    ? sqlParameters.filter((p) => slotNameSet.has(p.name))
+    : [];
+
   const structurallyValid =
     mode === "dqx_native"
       ? functionName.trim().length > 0 && slotsHaveValidNames(nativeSlots)
       : mode === "sql"
-        ? sqlPredicate.trim().length > 0 && sqlError === null && slotsHaveValidNames(sqlSlots)
-        : lowcodePredicate.length > 0 && slotsHaveValidNames(sqlSlots);
-  const canSaveDraft = name.trim().length > 0 && !nameError && structurallyValid && unusedSlots.length === 0;
+        ? sqlPredicate.trim().length > 0 &&
+          sqlError === null &&
+          slotsHaveValidNames(sqlSlots) &&
+          parameterNamesValid &&
+          collidingParameters.length === 0
+        : lowcodePredicate.length > 0 &&
+          slotsHaveValidNames(sqlSlots) &&
+          parameterNamesValid &&
+          collidingParameters.length === 0;
+  const canSaveDraft =
+    name.trim().length > 0 &&
+    !nameError &&
+    structurallyValid &&
+    unusedSlots.length === 0 &&
+    unusedParameters.length === 0;
+  // Mandatory tags gate submission, not draft saves, like severity/dimension.
+  const missingTags = missingRequiredTags(tags, tagDefinitions);
   const canSubmit =
     canSaveDraft &&
     severity.trim().length > 0 &&
     dimension.trim().length > 0 &&
+    missingTags.length === 0 &&
     (mode !== "dqx_native" || nativeRequiredParamsFilled);
   // An already-approved rule needs an actual REVISION to resubmit —
   // resubmitting anything else would only re-run the (already-passed) approval
@@ -2511,6 +3307,13 @@ export function RegistryRuleFormDialog({
   } else if (mode === "sql") {
     if (!sqlPredicate.trim() || sqlError) missingDraftFieldLabels.push(t("rulesRegistry.conditionLabel"));
     if (!slotsHaveValidNames(sqlSlots)) missingDraftFieldLabels.push(t("rulesRegistry.columnSlotsLabel"));
+    if (!parameterNamesValid) missingDraftFieldLabels.push(t("rulesRegistry.parametersPanelTitle"));
+    if (collidingParameters.length > 0)
+      missingDraftFieldLabels.push(
+        t("rulesRegistry.parameterNameCollision", {
+          names: collidingParameters.map((p) => `{{${p.name}}}`).join(", "),
+        }),
+      );
   } else if (mode === "lowcode") {
     if (!lowcodePredicate) missingDraftFieldLabels.push(t("rulesRegistry.lowcodeConditionsLabel"));
     if (!slotsHaveValidNames(sqlSlots)) missingDraftFieldLabels.push(t("rulesRegistry.columnSlotsLabel"));
@@ -2521,9 +3324,17 @@ export function RegistryRuleFormDialog({
         columns: unusedSlots.map((s) => `{{${s.name}}}`).join(", "),
       }),
     );
+  if (unusedParameters.length > 0)
+    missingDraftFieldLabels.push(
+      t("rulesRegistry.unusedParametersError", {
+        names: unusedParameters.map((p) => `{{${p.name}}}`).join(", "),
+      }),
+    );
   const missingSubmitFieldLabels: string[] = [...missingDraftFieldLabels];
   if (!severity.trim()) missingSubmitFieldLabels.push(t("rulesRegistry.severityLabel"));
   if (!dimension.trim()) missingSubmitFieldLabels.push(t("rulesRegistry.dimensionLabel"));
+  if (missingTags.length > 0)
+    missingSubmitFieldLabels.push(t("rulesRegistry.requiredTagsMissing", { tags: missingTags.join(", ") }));
   if (mode === "dqx_native" && functionName.trim() && !nativeRequiredParamsFilled)
     missingSubmitFieldLabels.push(t("rulesRegistry.requiredParametersLabel"));
 
@@ -2564,7 +3375,7 @@ export function RegistryRuleFormDialog({
       return {
         body: sqlBody as Record<string, unknown>,
         slots: sqlSlots,
-        parameters: [],
+        parameters: sqlParameters.map((p) => ({ name: p.name, type: p.type, value: p.value ?? null })),
         error_message: trimmedError || undefined,
         filter: trimmedFilter || undefined,
       };
@@ -2583,7 +3394,7 @@ export function RegistryRuleFormDialog({
       return {
         body,
         slots: sqlSlots,
-        parameters: [],
+        parameters: sqlParameters.map((p) => ({ name: p.name, type: p.type, value: p.value ?? null })),
         error_message: trimmedError || undefined,
         filter: trimmedFilter || undefined,
       };
@@ -2616,7 +3427,25 @@ export function RegistryRuleFormDialog({
     for (const [slot, slotTagList] of Object.entries(slotTags)) {
       if (currentSlotNames.has(slot)) prunedSlotTags[slot] = slotTagList;
     }
-    return userMetadataWithSlotTags(md, prunedSlotTags);
+    const withSlots = userMetadataWithSlotTags(md, prunedSlotTags);
+    // Only persist explicit unlocks of *filled* parameters. Empty ones are
+    // always overridable at apply time and must not appear as "locked".
+    const currentParams =
+      mode === "dqx_native"
+        ? derivedParams.map((p) => ({
+            name: p.name,
+            value: parseParamValue(p.type, paramRawValues[p.name] ?? ""),
+          }))
+        : sqlParameters;
+    const filledNames = new Set(
+      currentParams.filter((p) => !isUnboundParameterValue(p.value)).map((p) => p.name),
+    );
+    const explicitUnlocks = overridableParameters.filter((name) => filledNames.has(name));
+    return userMetadataWithOverridableParameters(
+      withSlots,
+      explicitUnlocks,
+      currentParams.map((p) => p.name),
+    );
   };
 
   // Write a parsed "As JSON" edit (item 11) back into the form state. Mirrors
@@ -2643,6 +3472,7 @@ export function RegistryRuleFormDialog({
       setNativeSlots(def.slots ?? []);
       setSqlPredicate("");
       setSqlSlots([]);
+      setSqlParameters([]);
       setLowcodeAst(EMPTY_LOWCODE_AST);
       setGroupBy("");
     } else {
@@ -2650,6 +3480,7 @@ export function RegistryRuleFormDialog({
       setParamRawValues({});
       setSqlPredicate(typeof body.predicate === "string" ? body.predicate : "");
       setSqlSlots(def.slots ?? []);
+      setSqlParameters(def.parameters ?? []);
       if (parsed.mode === "lowcode") {
         const storedAst = body.lowcode_ast;
         setLowcodeAst(isV2Ast(storedAst) ? storedAst : EMPTY_LOWCODE_AST);
@@ -2680,6 +3511,7 @@ export function RegistryRuleFormDialog({
     // values), so a JSON round-trip that omits `slot_tags` clears the map —
     // consistent with how the JSON surface treats any non-string metadata.
     setSlotTags(slotTagsFromUserMetadata(parsed.userMetadata));
+    setOverridableParameters(explicitOverridableParametersFromUserMetadata(parsed.userMetadata));
     // JSON is mostly the implementation body — land the owner there to review.
     setPageTab("implementation");
     toast.success(t("rulesRegistry.jsonAppliedToForm"));
@@ -2746,7 +3578,11 @@ export function RegistryRuleFormDialog({
       const storedAst = body.lowcode_ast;
       setLowcodeAst(isV2Ast(storedAst) ? storedAst : EMPTY_LOWCODE_AST);
       setGroupBy(typeof body.group_by === "string" ? body.group_by : "");
-      setSqlSlots(proposal.slots ?? []);
+      {
+        const partitioned = partitionPlaceholderSlots(proposal.slots ?? []);
+        setSqlSlots(partitioned.columns);
+        setSqlParameters(partitioned.parameters);
+      }
       setPolarity(proposal.polarity === "fail" ? "fail" : "pass");
       setSqlPredicate("");
       setFunctionName("");
@@ -2774,7 +3610,11 @@ export function RegistryRuleFormDialog({
       // two-column proposal read as "1 column used" and only one of its
       // placeholders could be mapped. The backend derives these from the
       // {{placeholder}}s in the predicate itself, so they always match.
-      setSqlSlots(proposal.slots ?? []);
+      {
+        const partitioned = partitionPlaceholderSlots(proposal.slots ?? []);
+        setSqlSlots(partitioned.columns);
+        setSqlParameters(partitioned.parameters);
+      }
       setPolarity(proposal.polarity === "fail" ? "fail" : "pass");
       setFunctionName("");
       setParamRawValues({});
@@ -2782,6 +3622,7 @@ export function RegistryRuleFormDialog({
       setPendingNativeSlots(null);
     } else {
       setFunctionName(nativeFn);
+      setSqlParameters([]);
       setSqlPredicate("");
       const args =
         body.arguments && typeof body.arguments === "object"
@@ -3079,6 +3920,85 @@ export function RegistryRuleFormDialog({
     }
   };
 
+  const handleEditAndApprove = async () => {
+    if (readOnly || !editingRule || !onApprove) return;
+    if (isDirty && (!validate() || !canSubmit)) return;
+    setSaving(true);
+    let didSave = false;
+    try {
+      if (isDirty) {
+        const definition = buildDefinition();
+        const userMetadata = buildUserMetadata();
+        try {
+          await updateMutation.mutateAsync({
+            ruleId: editingRule.rule_id,
+            data: {
+              mode,
+              definition,
+              polarity: polarityIsMeaningful ? polarity : null,
+              user_metadata: userMetadata,
+              owner: owner.trim() || null,
+              owner_display_name: ownerDisplayName.trim() || null,
+              author_kind: authorKind,
+            },
+          });
+          didSave = true;
+        } catch (err) {
+          toast.error(extractApiError(err, t("rulesRegistry.saveFailed")), {
+            duration: 6000,
+          });
+          return;
+        }
+        if (ownerGrantIntent) {
+          const capturedIntent = ownerGrantIntent;
+          setOwnerGrantIntent(null);
+          try {
+            await setGrantMut.mutateAsync({
+              objectType: "registry_rule",
+              objectId: editingRule.rule_id,
+              data: {
+                principal_id: capturedIntent.newPrincipalId,
+                principal_type: capturedIntent.newPrincipalType,
+                principal_name: capturedIntent.newPrincipalName,
+                privileges: ["SELECT", "MODIFY", "APPLY"],
+                inherit: false,
+              },
+            });
+            if (capturedIntent.removeOldPrincipalId) {
+              await removeGrantMut.mutateAsync({
+                objectType: "registry_rule",
+                objectId: editingRule.rule_id,
+                principalId: capturedIntent.removeOldPrincipalId,
+              });
+            }
+            queryClient.invalidateQueries({
+              queryKey: getListObjectGrantsQueryKey("registry_rule", editingRule.rule_id),
+            });
+          } catch (grantErr) {
+            toast.error(extractApiError(grantErr, t("permissions.ownerGrantFailed")), {
+              duration: 6000,
+            });
+          }
+        }
+      }
+      try {
+        await onApprove();
+        onSaved(editingRule.rule_id);
+        closeAndReset();
+      } catch (approveErr) {
+        if (didSave) onSaved(editingRule.rule_id);
+        toast.error(
+          t(didSave ? "rulesRegistry.toastSavedApproveFailed" : "rulesRegistry.toastApproveFailed", {
+            error: extractApiError(approveErr, t("rulesRegistry.saveFailed")),
+          }),
+          { duration: 8000 },
+        );
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
   // Submits an already-saved, unmodified draft for approval without a
   // redundant PATCH — mirrors dqlake's plain "Publish" button, shown in
   // place of "Save and Submit" once the draft has no pending edits.
@@ -3326,8 +4246,9 @@ export function RegistryRuleFormDialog({
         onChange={setTags}
         disabled={readOnly}
         title={t("rulesRegistry.tagsLabel")}
-        defaultOpen={Object.keys(tags).length > 0}
+        defaultOpen={Object.keys(tags).length > 0 || requiredTagKeys.length > 0}
         definitions={tagDefinitions}
+        requiredKeys={requiredTagKeys}
       />
       </div>
 
@@ -3558,20 +4479,38 @@ export function RegistryRuleFormDialog({
   //   2. If a family RETYPE would strand low-code conditions (LHS operator or
   //      RHS column-comparison family), defer behind a warning modal; otherwise
   //      apply immediately.
+  const moveSlotToParameters = (index: number) => {
+    const slot = sqlSlots[index];
+    if (!slot) return;
+    setSqlSlots(sqlSlots.filter((_, i) => i !== index).map((s, i) => ({ ...s, position: i })));
+    setSqlParameters([
+      ...sqlParameters,
+      { name: slot.name, type: inferSqlParamType(slot.name), value: null },
+    ]);
+  };
+  const moveParameterToColumns = (index: number) => {
+    const param = sqlParameters[index];
+    if (!param) return;
+    setSqlParameters(sqlParameters.filter((_, i) => i !== index));
+    setSqlSlots([
+      ...sqlSlots,
+      { name: param.name, family: "any", position: sqlSlots.length, cardinality: "one" },
+    ]);
+  };
+
   const handleSlotsChange = (next: RuleSlot[]) => {
     // Detect renames by pairing slots positionally (same index, name changed).
     // Length changes are adds/removes, not renames, so skip rename detection.
-    if (mode === "lowcode" && next.length === currentSlots.length) {
-      let renamedAst = lowcodeAst;
-      let didRename = false;
-      currentSlots.forEach((prevSlot, i) => {
-        const newName = next[i]?.name;
-        if (newName !== undefined && prevSlot.name !== newName) {
-          renamedAst = renameColumnInAst(renamedAst, prevSlot.name, newName);
-          didRename = true;
-        }
-      });
-      if (didRename) setLowcodeAst(renamedAst);
+    // A pure reorder (drag and drop) is not a rename: positional pairing
+    // would read [a, b] → [b, a] as a→b then b→a and corrupt the AST.
+    if (mode === "lowcode") {
+      const renames = detectRenames(
+        currentSlots.map((s) => s.name),
+        next.map((s) => s.name),
+      );
+      if (renames.length > 0) {
+        setLowcodeAst(renames.reduce((ast, [from, to]) => renameColumnInAst(ast, from, to), lowcodeAst));
+      }
     }
     if (mode === "lowcode") {
       const prevByName = new Map(currentSlots.map((s) => [s.name, s.family]));
@@ -3807,7 +4746,11 @@ export function RegistryRuleFormDialog({
       } else {
         lowcodeCacheRef.current = null;
         setGroupBy("");
-        const imported = parseSqlToLowcode(sqlPredicate, lowcodeColumns);
+        const imported = parseSqlToLowcode(
+          sqlPredicate,
+          lowcodeColumns,
+          sqlParameters.map((p) => p.name),
+        );
         const anchor = lowcodeColumns[0]?.name ?? currentSlots[0]?.name ?? "column_1";
         const rows = imported.rows.length > 0 ? imported.rows.slice() : [seededFirstLowcodeRow(anchor)];
         // An operator picked on the way in (the selector's drill-in) still wins
@@ -4015,6 +4958,7 @@ export function RegistryRuleFormDialog({
             value={filter}
             onChange={setFilter}
             declaredColumns={currentSlots}
+            declaredParameters={mode === "sql" || mode === "lowcode" ? sqlParameters : []}
             placeholder={t("rulesRegistry.filterPlaceholder")}
             disabled={readOnly}
             autoHeight
@@ -4057,6 +5001,55 @@ export function RegistryRuleFormDialog({
           onSlotTagsChange={setSlotTags}
           isSingleColumnFn={mode === "dqx_native" && fnDerivedSlots.length === 1 && !nativeExpandableArgKey}
           addDisabledReason={conditionChosen ? undefined : t("rulesRegistry.advancedGatedTooltip")}
+          onMoveToParameters={mode === "sql" || mode === "lowcode" ? moveSlotToParameters : undefined}
+          onAcceptParameter={mode === "sql" || mode === "lowcode" ? moveParameterToColumns : undefined}
+          colorPlaceholders={colorPlaceholders}
+        />
+      )}
+      {(mode === "sql" || mode === "lowcode") && (
+        <ParametersPanel
+          value={sqlParameters}
+          onChange={(next) => {
+            // Keep visual-builder `{{param}}` references on a renamed parameter.
+            if (mode === "lowcode") {
+              const renames = detectRenames(
+                sqlParameters.map((p) => p.name),
+                next.map((p) => p.name),
+              );
+              if (renames.length > 0) {
+                setLowcodeAst(renames.reduce((ast, [from, to]) => renameParamInAst(ast, from, to), lowcodeAst));
+              }
+            }
+            setSqlParameters(next);
+          }}
+          disabled={readOnly}
+          takenNames={sqlSlots.map((s) => s.name)}
+          onAcceptSlot={moveSlotToParameters}
+          colorPlaceholders={colorPlaceholders}
+          addDisabledReason={conditionChosen ? undefined : t("rulesRegistry.advancedGatedTooltip")}
+          overridableNames={overridableParameters}
+          onOverridableNamesChange={setOverridableParameters}
+        />
+      )}
+      {mode === "dqx_native" && (
+        <ParametersPanel
+          value={nativeScalarParams.map((p) => ({
+            ...p,
+            value: parseParamValue(p.type, paramRawValues[p.name] ?? ""),
+          }))}
+          onChange={(next) => {
+            setParamRawValues((prev) => {
+              const updated = { ...prev };
+              for (const param of next) updated[param.name] = paramValueToRaw(param.value);
+              return updated;
+            });
+          }}
+          disabled={readOnly}
+          takenNames={currentSlots.map((s) => s.name)}
+          lockStructure
+          colorPlaceholders={colorPlaceholders}
+          overridableNames={overridableParameters}
+          onOverridableNamesChange={setOverridableParameters}
         />
       )}
 
@@ -4217,6 +5210,7 @@ export function RegistryRuleFormDialog({
               setLowcodeAst(nextAst);
             }}
             declaredColumns={lowcodeColumns}
+            declaredParameters={sqlParameters}
             readOnly={readOnly}
             hasGroupBy={groupBy.trim().length > 0}
             renderOperator={({ family, value, onChange, isFirst }) =>
@@ -4285,7 +5279,11 @@ export function RegistryRuleFormDialog({
                 granularity={effectiveGranularity}
                 onPredicateReplace={setSqlPredicate}
                 onPolarityChange={setPolarity}
-                onSlotsDeclare={(aiSlots) => setSqlSlots((prev) => mergeAiDeclaredSlots(prev, aiSlots, filter))}
+                onSlotsDeclare={(aiSlots) => {
+                  const partitioned = partitionPlaceholderSlots(aiSlots);
+                  setSqlSlots((prev) => mergeAiDeclaredSlots(prev, partitioned.columns, filter));
+                  setSqlParameters((prev) => mergeAiDeclaredParameters(prev, partitioned.parameters));
+                }}
                 aiAvailability={aiAvailability}
                 disabled={readOnly}
               />
@@ -4322,6 +5320,7 @@ export function RegistryRuleFormDialog({
                 value={sqlPredicate}
                 onChange={setSqlPredicate}
                 declaredColumns={sqlSlots}
+                declaredParameters={sqlParameters}
                 placeholder={t("rulesRegistry.sqlPredicatePlaceholder")}
                 disabled={readOnly}
               />
@@ -4406,18 +5405,10 @@ export function RegistryRuleFormDialog({
           {/* The selected function is shown (and re-selected) via the
               persistent condition picker chip above — no separate function
               combobox here. Only the function's parameters render below. */}
-          {derivedParams.length > 0 && (
+          {nativeRefParams.length > 0 && (
             <div className="space-y-2 border-l pl-5 ml-3">
-              <Label className="text-xs">{t("rulesRegistry.parametersLabel")}</Label>
-              {/* Item 17: `flex-wrap` + a fixed narrow basis (rather than a
-                  2-column grid stretching each field to half the dialog's
-                  width) — DQX Native parameters are typically short scalars
-                  (thresholds, flags, small literals), so a half-dialog-wide
-                  input just wastes space and reads as over-emphasized.
-                  Reference-table/-column pickers still take the full row —
-                  they genuinely need it. */}
               <div className="flex flex-wrap gap-3">
-                {derivedParams.map((p) => {
+                {nativeRefParams.map((p) => {
                   if (p.type === "ref_table") {
                     return (
                       <div key={p.name} className="space-y-1 w-full">
@@ -4435,68 +5426,20 @@ export function RegistryRuleFormDialog({
                       </div>
                     );
                   }
-                  if (p.type === "ref_column") {
-                    return (
-                      <div key={p.name} className="space-y-1 w-full">
-                        <div className="flex items-center gap-1.5">
-                          <Label className="text-[11px] text-muted-foreground font-mono">
-                            {p.name} {requiredParamNames.has(p.name) && <span className="text-destructive">*</span>}
-                          </Label>
-                          <HelpTooltip text={t("rulesRegistry.refColumnsTooltip")} />
-                        </div>
-                        <ReferenceColumnsField
-                          refTableFqn={paramRawValues["ref_table"] ?? ""}
-                          value={paramRawValues[p.name] ?? ""}
-                          onChange={(csv) => setParamRawValues((prev) => ({ ...prev, [p.name]: csv }))}
-                          disabled={readOnly}
-                        />
-                      </div>
-                    );
-                  }
                   return (
-                    <div key={p.name} className="space-y-1 w-40">
-                      <Label className="text-[11px] text-muted-foreground font-mono">
-                        {p.name} {requiredParamNames.has(p.name) && <span className="text-destructive">*</span>}
-                      </Label>
-                      {p.type === "boolean" ? (
-                        <Select
-                          value={paramRawValues[p.name] || "false"}
-                          onValueChange={(v) => setParamRawValues((prev) => ({ ...prev, [p.name]: v }))}
-                          disabled={readOnly}
-                        >
-                          <SelectTrigger className="h-7 text-xs w-full">
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectItem value="true" className="text-xs">true</SelectItem>
-                            <SelectItem value="false" className="text-xs">false</SelectItem>
-                          </SelectContent>
-                        </Select>
-                      ) : p.type === "number" ? (
-                        <Input
-                          className="h-7 w-40 text-xs"
-                          type="number"
-                          value={paramRawValues[p.name] ?? ""}
-                          onChange={(e) => setParamRawValues((prev) => ({ ...prev, [p.name]: e.target.value }))}
-                          disabled={readOnly}
-                        />
-                      ) : (
-                        // Free-text params (string / list / regex) get a
-                        // resizable field (item 17) — a plain `Input` can't be
-                        // resized by the user, but a `Textarea` can (Tailwind's
-                        // base styles make it vertically resizable, and we
-                        // additionally allow horizontal resize since these
-                        // values are often single long tokens like a regex or
-                        // comma-separated list).
-                        <Textarea
-                          className="min-h-7 h-7 w-40 resize py-1 px-2 text-xs font-mono"
-                          rows={1}
-                          placeholder={p.type === "list" ? t("rulesRegistry.listPlaceholder") : undefined}
-                          value={paramRawValues[p.name] ?? ""}
-                          onChange={(e) => setParamRawValues((prev) => ({ ...prev, [p.name]: e.target.value }))}
-                          disabled={readOnly}
-                        />
-                      )}
+                    <div key={p.name} className="space-y-1 w-full">
+                      <div className="flex items-center gap-1.5">
+                        <Label className="text-[11px] text-muted-foreground font-mono">
+                          {p.name} {requiredParamNames.has(p.name) && <span className="text-destructive">*</span>}
+                        </Label>
+                        <HelpTooltip text={t("rulesRegistry.refColumnsTooltip")} />
+                      </div>
+                      <ReferenceColumnsField
+                        refTableFqn={paramRawValues["ref_table"] ?? ""}
+                        value={paramRawValues[p.name] ?? ""}
+                        onChange={(csv) => setParamRawValues((prev) => ({ ...prev, [p.name]: csv }))}
+                        disabled={readOnly}
+                      />
                     </div>
                   );
                 })}
@@ -4571,6 +5514,7 @@ export function RegistryRuleFormDialog({
                 value={filter}
                 onChange={setFilter}
                 declaredColumns={sqlSlots}
+                declaredParameters={sqlParameters}
                 placeholder={t("rulesRegistry.filterPlaceholder")}
                 disabled={readOnly}
                 autoHeight
@@ -4656,6 +5600,14 @@ export function RegistryRuleFormDialog({
           checkFunction={testCheckFunction}
           datasetLevel={effectiveGranularity === "dataset"}
           canTest={testCanRun}
+          parameters={
+            mode === "dqx_native"
+              ? nativeScalarParams.map((p) => ({
+                  ...p,
+                  value: parseParamValue(p.type, paramRawValues[p.name] ?? ""),
+                }))
+              : sqlParameters
+          }
         />
       )}
     </div>
@@ -4989,6 +5941,20 @@ export function RegistryRuleFormDialog({
   // submit-only branch, and the missing-fields tooltips) is preserved verbatim.
   const renderSaveSubmitButtons = (showSubmitIcon: boolean): ReactNode => {
     if (readOnly) return null;
+    const isPendingApproverEdit = editingRule?.status === "pending_approval" && !!onApprove;
+    if (isPendingApproverEdit) {
+      return (
+        <Button
+          variant="outline"
+          onClick={() => void handleEditAndApprove()}
+          disabled={saving || (isDirty && !canSubmit)}
+          className={lifecycleActionClass("approve")}
+        >
+          {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+          {isDirty ? t("rulesRegistry.actionEditAndApprove") : t("rulesRegistry.actionApprove")}
+        </Button>
+      );
+    }
     const submitIcon = showSubmitIcon ? <Send className="h-3.5 w-3.5" /> : null;
     return (
       <>
@@ -5078,7 +6044,9 @@ export function RegistryRuleFormDialog({
     // actions menu as `headerActions` so they render inline, immediately
     // after Save/Submit, in this same row (B2-7) instead of a separate row
     // in the page's own title header.
-    const saveSubmitButtons = renderSaveSubmitButtons(true);
+    // A pending rule's Approve goes in the banner with the other review actions.
+    const approveInBanner = !!pendingBanner && editingRule?.status === "pending_approval" && !!onApprove;
+    const saveSubmitButtons = approveInBanner ? null : renderSaveSubmitButtons(true);
     const hasHeaderActions = !!(saveSubmitButtons || headerActions);
     return (
       <div className="space-y-6">
@@ -5098,6 +6066,7 @@ export function RegistryRuleFormDialog({
             )}
           </div>
         )}
+        {pendingBanner?.(approveInBanner ? renderSaveSubmitButtons(true) : null)}
         {formBody}
       </div>
     );
