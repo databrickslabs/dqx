@@ -231,13 +231,21 @@ def test_ai_query_explanation_references_dominant_feature_within_word_caps(
 # ``databricks-gemma-3-12b``). The DQX parser must adapt to both. This test sweeps a
 # representative set and skips endpoints that aren't reachable in the current workspace, so
 # it doubles as a portability matrix for whichever endpoints are provisioned.
+#
+# ai_query over a DataFrame runs as batch inference, so every entry must be a model on the
+# ai_query supported models list, where it appears under its system.ai name (e.g.
+# system.ai.llama-4-maverick): https://docs.databricks.com/aws/en/large-language-models/ai-query#supported-models
+# Check the entries against that list in review whenever this list changes. Support also varies
+# by region, so the test skips an endpoint whose batch run the workspace rejects.
 _AI_QUERY_REGRESSION_ENDPOINTS = [
     "databricks-llama-4-maverick",
     "databricks-gemma-3-12b",
     "databricks-meta-llama-3-3-70b-instruct",
-    "databricks-claude-3-7-sonnet",
     "databricks-gpt-oss-20b",
 ]
+
+# Part of the error Databricks returns when an endpoint cannot serve ai_query batch inference.
+_BATCH_INFERENCE_REJECTION = "not supported for batch inference"
 
 
 @pytest.mark.slow
@@ -263,10 +271,17 @@ def test_ai_query_response_shape_portability(
         pytest.skip(f"ai_query endpoint {endpoint!r} not reachable: {exc!r}"[:200])
 
     test_df = _make_outlier_df(spark, test_df_factory)
-    result_df = _score_with_explanation(
-        anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(endpoint)
-    )
-    row = result_df.collect()[0]
+    try:
+        result_df = _score_with_explanation(
+            anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(endpoint)
+        )
+        row = result_df.collect()[0]
+    except Exception as exc:
+        # The probe above is a single call, so it can pass for an endpoint that then rejects the
+        # batch scoring run. Skip only on that rejection; any other error still fails the test.
+        if _BATCH_INFERENCE_REJECTION not in str(exc):
+            raise
+        pytest.skip(f"ai_query endpoint {endpoint!r} {_BATCH_INFERENCE_REJECTION}: {exc!r}"[:200])
     anomaly_info = row["_dq_info"][0]["anomaly"]
 
     assert anomaly_info["is_anomaly"] is True
