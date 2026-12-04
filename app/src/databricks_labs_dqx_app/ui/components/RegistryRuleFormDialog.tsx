@@ -130,6 +130,7 @@ import {
   type LowcodeAstV2,
 } from "@/lib/lowcodeAst";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import selector from "@/lib/selector";
 import { stripSqlLineComments } from "@/lib/sqlComments";
 import { mergeCarriedSlotsIntoSignature } from "@/lib/slotCarry";
@@ -2210,6 +2211,13 @@ interface RegistryRuleFormDialogProps {
    */
   headerTitle?: ReactNode;
   /**
+   * "page" variant only: the pending-approval banner, rendered below the
+   * header row (as on the Monitored Table page). It receives the form's
+   * Approve / "Edit and approve" button, which then sits in the banner with
+   * the route's other review actions instead of in the header.
+   */
+  pendingBanner?: (approveAction: ReactNode) => ReactNode;
+  /**
    * Optional AI proposal to apply once on mount (describe-a-rule handoff from
    * a monitored table). Cleared by the parent after pass; the form applies it
    * via the same path as Build-with-AI.
@@ -2414,6 +2422,7 @@ export function RegistryRuleFormDialog({
   headerActions,
   onApprove,
   headerTitle,
+  pendingBanner,
   initialAiProposal = null,
 }: RegistryRuleFormDialogProps) {
   const { t } = useTranslation();
@@ -2633,12 +2642,37 @@ export function RegistryRuleFormDialog({
   // different rule (or opens fresh for creation). Keyed on open + rule_id via
   // a ref so we don't re-run on every parent re-render that hands us a new
   // `sourceRule` object identity for the same underlying rule.
+  //
+  // The key also carries the rule's server revision. The routed page can render
+  // a cached copy first (e.g. coming back from the list right after a save)
+  // and the fresh one a moment later; reloading on the newer revision keeps a
+  // saved draft from reading as its pre-save state. A newer revision never
+  // replaces the author's own unsaved edits.
   const rehydrateKeyRef = useRef<string | null>(null);
+  const hydratedRuleIdRef = useRef<string | null>(null);
+  const loadedKeyRef = useRef<string | null>(null);
+  // Set each render below: whether the form still shows what it last loaded, and
+  // whether it already equals the rule as given (then a newer revision needs no reload).
+  const unchangedSinceLoadRef = useRef(true);
+  const matchesSourceRef = useRef(true);
   useEffect(() => {
     if (!open) return;
-    const key = `${open}:${sourceRule?.rule_id ?? "new"}`;
+    const ruleKey = `${open}:${sourceRule?.rule_id ?? "new"}`;
+    const revision = sourceRule ? `${sourceRule.status}:${sourceRule.version}:${sourceRule.updated_at ?? ""}` : "";
+    const key = `${ruleKey}:${revision}`;
     if (rehydrateKeyRef.current === key) return;
+    if (hydratedRuleIdRef.current === ruleKey) {
+      // Only the revision changed. Keep the author's unsaved edits; when the form
+      // already equals the newer copy (their own save), adopt it without reloading,
+      // which would reset tabs, the AI prompt and the builder's SQL tracking.
+      if (!unchangedSinceLoadRef.current) return;
+      if (matchesSourceRef.current) {
+        rehydrateKeyRef.current = key;
+        return;
+      }
+    }
     rehydrateKeyRef.current = key;
+    hydratedRuleIdRef.current = ruleKey;
     // Drop any Low-Code cache from a previous rule/session (item 5) so a
     // reopened dialog never restores conditions that belong to another rule.
     lowcodeCacheRef.current = null;
@@ -2993,6 +3027,23 @@ export function RegistryRuleFormDialog({
     ? withMissingRequiredTagRows(snapshotFromRule(editingRule), tagDefinitions)
     : { ...PRISTINE_NEW_SNAPSHOT, ...newRuleDefaults };
   const isDirty = stableStringify(currentSnapshot) !== stableStringify(persistedSnapshot);
+  // What the form showed once it last loaded (the first render after each load),
+  // for the rehydrate effect: a newer server copy may only replace the form while
+  // it still shows exactly that.
+  // Also recorded: the loaded rule's own baseline (the dirty check's), so state the
+  // form normalises after loading (tag rows, Low-Code parsing) still counts as unedited.
+  const currentSignature = stableStringify(currentSnapshot);
+  const persistedSignature = stableStringify(persistedSnapshot);
+  const loadedSignatureRef = useRef<string | null>(null);
+  const loadedPersistedSignatureRef = useRef<string | null>(null);
+  if (loadedSignatureRef.current === null || rehydrateKeyRef.current !== loadedKeyRef.current) {
+    loadedKeyRef.current = rehydrateKeyRef.current;
+    loadedSignatureRef.current = currentSignature;
+    loadedPersistedSignatureRef.current = persistedSignature;
+  }
+  unchangedSinceLoadRef.current =
+    currentSignature === loadedSignatureRef.current || currentSignature === loadedPersistedSignatureRef.current;
+  matchesSourceRef.current = !isDirty;
   // Whether anything the APPROVAL GATE cares about changed, which is a strictly
   // narrower question than `isDirty`. A publish freezes mode / definition /
   // polarity / user_metadata into `dq_rule_versions`; owner and author_kind
@@ -5894,9 +5945,10 @@ export function RegistryRuleFormDialog({
     if (isPendingApproverEdit) {
       return (
         <Button
+          variant="outline"
           onClick={() => void handleEditAndApprove()}
           disabled={saving || (isDirty && !canSubmit)}
-          className="gap-2"
+          className={lifecycleActionClass("approve")}
         >
           {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
           {isDirty ? t("rulesRegistry.actionEditAndApprove") : t("rulesRegistry.actionApprove")}
@@ -5992,7 +6044,9 @@ export function RegistryRuleFormDialog({
     // actions menu as `headerActions` so they render inline, immediately
     // after Save/Submit, in this same row (B2-7) instead of a separate row
     // in the page's own title header.
-    const saveSubmitButtons = renderSaveSubmitButtons(true);
+    // A pending rule's Approve goes in the banner with the other review actions.
+    const approveInBanner = !!pendingBanner && editingRule?.status === "pending_approval" && !!onApprove;
+    const saveSubmitButtons = approveInBanner ? null : renderSaveSubmitButtons(true);
     const hasHeaderActions = !!(saveSubmitButtons || headerActions);
     return (
       <div className="space-y-6">
@@ -6012,6 +6066,7 @@ export function RegistryRuleFormDialog({
             )}
           </div>
         )}
+        {pendingBanner?.(approveInBanner ? renderSaveSubmitButtons(true) : null)}
         {formBody}
       </div>
     );

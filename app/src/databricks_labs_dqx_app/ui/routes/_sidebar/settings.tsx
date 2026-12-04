@@ -817,6 +817,10 @@ export function AllowedValuesEditor({
     setExpanded(values.length);
   };
 
+  // The name column is as wide as the longest value (monospace, so in ch), so
+  // every description starts at the same x and no name is cut off.
+  const nameColumnCh = Math.max(1, ...values.map((value) => value.length));
+
   return (
     <div className="space-y-1.5">
       {displayIndices.map((i) => {
@@ -843,7 +847,9 @@ export function AllowedValuesEditor({
             >
               <ValueColorEditor value={v} color={color} onSetColor={(c) => patchValue(i, { color: c })} />
               <span className="flex items-center gap-2 min-w-0">
-                <span className="font-mono text-xs shrink-0">{v}</span>
+                <span className="font-mono text-xs shrink-0" style={{ width: `${nameColumnCh}ch` }}>
+                  {v}
+                </span>
                 <Badge
                   variant="secondary"
                   className={cn("h-4 px-1.5 text-[10px] font-normal shrink-0", !isDefault && "invisible")}
