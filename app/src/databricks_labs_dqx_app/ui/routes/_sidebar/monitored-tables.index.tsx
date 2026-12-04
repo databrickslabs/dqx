@@ -5,6 +5,8 @@ import { useTranslation } from "react-i18next";
 import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
 import { ErrorBoundary } from "react-error-boundary";
 import { toast } from "sonner";
+import { RunSplitButton } from "@/components/common/RunSplitButton";
+import { DEFAULT_RUN_SCAN_MODE, isNoChangesError, NO_CHANGES, type ScanMode } from "@/lib/scan-mode";
 import { PageBreadcrumb } from "@/components/layout/PageBreadcrumb";
 import { FadeIn } from "@/components/anim/FadeIn";
 import { Pagination } from "@/components/Pagination";
@@ -42,7 +44,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { AlertCircle, CheckCircle2, FileDown, GitCompare, Loader2, Play, Plus, RotateCcw, Search, Table2, Trash2, Undo2, Upload, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, FileDown, GitCompare, Loader2, Plus, RotateCcw, Search, Table2, Trash2, Undo2, Upload, XCircle } from "lucide-react";
 import {
   useListMonitoredTables,
   useDeleteMonitoredTable,
@@ -336,6 +338,7 @@ function MonitoredTablesPage() {
   const [bulkApproveOpen, setBulkApproveOpen] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
   const [bulkRunOpen, setBulkRunOpen] = useState(false);
+  const [bulkRunMode, setBulkRunMode] = useState<ScanMode>(DEFAULT_RUN_SCAN_MODE);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
 
@@ -402,10 +405,14 @@ function MonitoredTablesPage() {
       setBulkBusy(true);
       let ok = 0;
       let fail = 0;
+      let unchanged = 0;
       let lastDetail = "";
       for (const r of rowsToAct) {
         try {
-          await mutate(r.table.binding_id);
+          if ((await mutate(r.table.binding_id)) === NO_CHANGES) {
+            unchanged++;
+            continue;
+          }
           ok++;
           invalidateAfterMonitoredTableChange(queryClient, r.table.binding_id);
         } catch (err: unknown) {
@@ -416,6 +423,8 @@ function MonitoredTablesPage() {
       }
       setBulkBusy(false);
       setSelectedIds(new Set());
+      if (unchanged > 0) toast.info(t("scan.toastNoChangesCount", { count: unchanged }));
+      if (ok + fail === 0) return;
       if (fail === 0) {
         toast.success(t("monitoredTables.bulkSucceeded", { count: ok, msg: successMsg }));
       } else {
@@ -436,7 +445,13 @@ function MonitoredTablesPage() {
     const eligible = selectedRows.filter((r) => (r.table.version ?? 0) > 0 && perms.canRunRules);
     bulkAction(
       eligible,
-      (bindingId) => runMutation.mutateAsync({ bindingId, data: { source: "approved" } }),
+      (bindingId) =>
+        runMutation
+          .mutateAsync({ bindingId, data: { source: "approved", scan_mode: bulkRunMode } })
+          .catch((err: unknown) => {
+            if (bulkRunMode === "incremental" && isNoChangesError(err)) return NO_CHANGES;
+            throw err;
+          }),
       t("monitoredTables.bulkRunStarted"),
     );
   };
@@ -484,10 +499,13 @@ function MonitoredTablesPage() {
       clearLabel={t("monitoredTables.clearSelection")}
     >
       {perms.canRunRules && selectedRows.some((r) => (r.table.version ?? 0) > 0) && (
-        <Button size="sm" variant="outline" className="gap-1 h-7 text-xs" onClick={() => setBulkRunOpen(true)}>
-          <Play className="h-3 w-3" />
-          {t("monitoredTables.bulkRun")}
-        </Button>
+        <RunSplitButton
+          label={t("monitoredTables.bulkRun")}
+          onRun={(scanMode) => {
+            setBulkRunMode(scanMode);
+            setBulkRunOpen(true);
+          }}
+        />
       )}
       {perms.canApproveRules && selectedRows.some((r) => r.table.status === "pending_approval") && (
         <Button size="sm" variant="outline" className="gap-1 h-7 text-xs text-emerald-600" onClick={() => setBulkApproveOpen(true)}>
@@ -560,18 +578,30 @@ function MonitoredTablesPage() {
     );
 
   // Run the approved snapshot (item 76). Gated to tables that have an
-  // approved version (version > 0) below; `runRowAction` sets `pendingId`,
-  // which swaps this row's action cell to a spinner until the submit
+  // approved version (version > 0) below; `pendingId` swaps this row's
+  // action cell to a spinner until the submit
   // settles. A cross-session "already running" gate would need the same
   // per-row run-activity feed the far-left running cog needs — deferred
   // with it (see report), so the guard here is the in-flight pending state.
-  const handleRun = (summary: MonitoredTableSummaryOut) =>
-    runRowAction(
-      summary.table.binding_id,
-      () => runMutation.mutateAsync({ bindingId: summary.table.binding_id, data: { source: "approved" } }),
-      t("monitoredTables.toastRunStarted"),
-      t("monitoredTables.toastRunFailed"),
-    );
+  const handleRun = (summary: MonitoredTableSummaryOut, scanMode: ScanMode) => {
+    const bindingId = summary.table.binding_id;
+    if (pendingId) return;
+    setPendingId(bindingId);
+    runMutation
+      .mutateAsync({ bindingId, data: { source: "approved", scan_mode: scanMode } })
+      .then(() => {
+        toast.success(t("monitoredTables.toastRunStarted"));
+        invalidateAfterMonitoredTableChange(queryClient, bindingId);
+      })
+      .catch((err: unknown) => {
+        if (scanMode === "incremental" && isNoChangesError(err)) {
+          toast.info(t("scan.toastNoChanges"));
+          return;
+        }
+        toast.error(extractApiError(err, t("monitoredTables.toastRunFailed")), { duration: 6000 });
+      })
+      .finally(() => setPendingId(null));
+  };
 
   // Reject is destructive (moves the table out of the approval queue) so it
   // is gated behind a confirm dialog, mirroring the detail page's
@@ -760,20 +790,11 @@ function MonitoredTablesPage() {
             (summary) => (
                   <div className="flex items-center justify-end gap-1">
                     {perms.canRunRules && (summary.table.version ?? 0) > 0 && (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 w-7 p-0"
-                            aria-label={t("monitoredTables.runAction")}
-                            onClick={() => handleRun(summary)}
-                          >
-                            <Play className="h-3.5 w-3.5" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>{t("monitoredTables.runAction")}</TooltipContent>
-                      </Tooltip>
+                      <RunSplitButton
+                        compact
+                        label={t("monitoredTables.runAction")}
+                        onRun={(scanMode) => handleRun(summary, scanMode)}
+                      />
                     )}
                     {summary.table.status === "pending_approval" && perms.canApproveRules && (
                       <>

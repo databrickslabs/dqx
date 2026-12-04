@@ -13,7 +13,14 @@ import { ScheduleEditor, DEFAULT_SCHEDULE_KIND, type ScheduleKind } from "@/comp
 import { ScheduleGrantWarning } from "@/components/common/ScheduleGrantWarning";
 import { ScheduleTargetPickerDialog } from "@/components/schedules/ScheduleTargetPickerDialog";
 import { ScheduleTypeBadge } from "@/components/schedules/SchedulesTable";
-import { collectionTarget, tableTarget, type ScheduleTarget } from "@/components/schedules/schedule-target";
+import {
+  collectionTarget,
+  initialScan,
+  NEW_SCHEDULE_SCAN_MODE,
+  schedulePayload,
+  tableTarget,
+  type ScheduleTarget,
+} from "@/components/schedules/schedule-target";
 import { useScheduleGrantPreflight } from "@/components/schedules/useScheduleGrantPreflight";
 import { usePermissions } from "@/hooks/use-permissions";
 import {
@@ -27,6 +34,7 @@ import {
 } from "@/lib/api";
 import { cronHint, simpleToCron } from "@/lib/cron";
 import { invalidateAfterMonitoredTableChange } from "@/lib/monitored-table-invalidation";
+import type { ScanMode } from "@/lib/scan-mode";
 
 export const Route = createFileRoute("/_sidebar/schedules/new")({
   component: NewSchedulePage,
@@ -61,6 +69,7 @@ function NewScheduleForm() {
   const [scheduleKind, setScheduleKind] = useState<ScheduleKind>(DEFAULT_SCHEDULE_KIND);
   // 0 = scan the whole table.
   const [sampleSize, setSampleSize] = useState<number>(0);
+  const [scanMode, setScanMode] = useState<ScanMode>(NEW_SCHEDULE_SCAN_MODE);
   const [cronInvalid, setCronInvalid] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -86,24 +95,21 @@ function NewScheduleForm() {
   const chooseTarget = (next: ScheduleTarget) => {
     setTarget(next);
     // Seed from the target's current schedule so saving is an edit of it,
-    // not a blind overwrite; unscheduled targets keep what's been set here.
+    // not a blind overwrite; unscheduled targets keep the cadence set here.
+    const scan = initialScan(next);
+    setSampleSize(scan.sampleSize);
+    setScanMode(scan.scanMode);
     if (next.existing) {
       setCron(next.existing.cron);
       setTz(next.existing.timezone);
       setScheduleKind(next.existing.kind ?? DEFAULT_SCHEDULE_KIND);
-      setSampleSize(next.existing.sampleSize);
       setCronInvalid(false);
     }
   };
 
   const handleSave = () => {
     if (!target || !canSave) return;
-    const schedule = {
-      schedule_cron: cron,
-      schedule_tz: tz,
-      schedule_kind: scheduleKind,
-      schedule_sample_size: sampleSize,
-    };
+    const schedule = schedulePayload(cron, tz, scheduleKind, sampleSize, scanMode);
     setSaving(true);
     const request =
       target.kind === "table"
@@ -212,6 +218,8 @@ function NewScheduleForm() {
             }}
             onKindChange={setScheduleKind}
             onSampleSizeChange={setSampleSize}
+            scanMode={scanMode}
+            onScanModeChange={setScanMode}
             onRemove={() => undefined}
             onValidityChange={(valid) => setCronInvalid(!valid)}
             banner={

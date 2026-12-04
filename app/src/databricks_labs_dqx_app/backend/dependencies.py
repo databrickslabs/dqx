@@ -985,6 +985,7 @@ async def get_binding_run_service(
         run_set_service=run_set_service,
         settings_service=settings_service,
         runs_table=sp_sql.fqn("dq_validation_runs"),
+        runs_sql=sp_sql,
     )
 
 
@@ -1211,6 +1212,7 @@ async def get_demo_seed_service(
         run_set_service=run_set_service,
         settings_service=app_settings,
         runs_table=sp_sql.fqn("dq_validation_runs"),
+        runs_sql=sp_sql,
     )
     return DemoSeedService(
         demo_sql=demo_sql,

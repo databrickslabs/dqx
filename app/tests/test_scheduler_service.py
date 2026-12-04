@@ -822,7 +822,12 @@ class TestTickOneProduct:
         )
 
         dp_service.run.assert_called_once_with(
-            "prod1", source="approved", user_email="scheduler", trigger="scheduled", sample_size=None
+            "prod1",
+            source="approved",
+            user_email="scheduler",
+            trigger="scheduled",
+            sample_size=None,
+            scan_mode="full",
         )
         mocks.oltp.upsert.assert_called_once()
         kwargs = mocks.oltp.upsert.call_args.kwargs
@@ -1133,7 +1138,13 @@ class TestTickOneTable:
         )
 
         br_service.run_binding.assert_called_once_with(
-            "b1", source="approved", version=None, user_email="scheduler", trigger="scheduled", sample_size=None
+            "b1",
+            source="approved",
+            version=None,
+            user_email="scheduler",
+            trigger="scheduled",
+            sample_size=None,
+            scan_mode="full",
         )
         mocks.oltp.upsert.assert_called_once()
         kwargs = mocks.oltp.upsert.call_args.kwargs
