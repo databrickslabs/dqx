@@ -27,6 +27,7 @@ from databricks.labs.dqx.utils import (
     safe_filter_expr,
     normalize_col_str,
     normalize_column_expr,
+    quote_column_name,
     get_columns_as_strings,
     get_template_placeholders,
     replace_template,
@@ -3875,11 +3876,12 @@ def compare_datasets(
             for col, ref_col in zip(pk_column_names, ref_pk_column_names)
         ]
 
-        # make sure original columns + condition column are present in the output
+        # make sure original columns + condition column are present in the output; skipped (e.g. excluded) columns
+        # are never compared, so quote them to keep a dot in their name from breaking the check
         return results.select(
             *coalesced_pk_columns,
             *[F.col(f"df.{col}").alias(col) for col in compare_columns],
-            *[F.col(f"df.{col}").alias(col) for col in skipped_columns],
+            *[F.col(f"df.{quote_column_name(col)}").alias(col) for col in skipped_columns],
             F.col(condition_col),
         )
 
@@ -4272,7 +4274,11 @@ def has_valid_schema(
         if exclude_column_names:
             ignore_set = set(exclude_column_names)
             selected_column_names = [col for col in selected_column_names if col not in ignore_set]
-        actual_schema = source_df.select(*selected_column_names).schema
+        # Quote exact column names so a dot in a name is not read as a field path; leave anything else as given.
+        source_columns = set(source_df.columns)
+        actual_schema = source_df.select(
+            *[quote_column_name(col) if col in source_columns else col for col in selected_column_names]
+        ).schema
 
         if strict:
             errors = _get_strict_schema_comparison(actual_schema, _expected_schema)

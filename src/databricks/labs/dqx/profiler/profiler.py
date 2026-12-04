@@ -42,7 +42,7 @@ from databricks.labs.dqx.profiler.semantic import (
     SemanticRegistry,
 )
 from databricks.labs.dqx.telemetry import telemetry_logger
-from databricks.labs.dqx.utils import list_tables
+from databricks.labs.dqx.utils import list_tables, quote_column_name
 
 try:
     from databricks.labs.dqx.llm.llm_pk_engine import DQLLMPrimaryKeyEngine
@@ -123,7 +123,8 @@ class DQProfiler(DQEngineBase):
         """Shared private entry point for *.profile()* and *.profile_table()*."""
         columns = columns or df.columns
         df_columns = [f for f in df.schema.fields if f.name in columns]
-        df = df.select(*[f.name for f in df_columns])
+        # Quote the names: a raw name is parsed as a nested field path, so a dot in it (e.g. "a.b" or "x.") breaks.
+        df = df.select(*[F.col(quote_column_name(f.name)) for f in df_columns])
 
         options = options or {}
         options = {**DEFAULT_PROFILE_OPTIONS, **options}  # merge default options with user-provided options
@@ -421,6 +422,7 @@ class DQProfiler(DQEngineBase):
         """
         if sample_by_column not in df.columns:
             raise InvalidConfigError(f"sample_by_column '{sample_by_column}' is not a column of the input DataFrame.")
+        sample_by_col = F.col(quote_column_name(sample_by_column))
 
         if isinstance(sample_fraction, dict):
             sample_fractions = sample_fraction
@@ -430,14 +432,14 @@ class DQProfiler(DQEngineBase):
             # Order before limiting so that *which* strata are kept is deterministic; otherwise
             # ``distinct().limit()`` returns an arbitrary subset and the sample would not be
             # reproducible across runs even when ``sample_seed`` is set.
-            distinct_values = df.select(sample_by_column).distinct().orderBy(sample_by_column)
+            distinct_values = df.select(sample_by_col).distinct().orderBy(sample_by_col)
             if sample_by_values_limit is not None:
                 distinct_values = distinct_values.limit(sample_by_values_limit)
             slice_values = [row[0] for row in distinct_values.toLocalIterator()]
             sample_fractions = {slice_value: sample_fraction for slice_value in slice_values}
 
         logger.info(f"Stratified sampling on column '{sample_by_column}'")
-        return df.sampleBy(sample_by_column, fractions=sample_fractions, seed=sample_seed)
+        return df.sampleBy(sample_by_col, fractions=sample_fractions, seed=sample_seed)
 
     def _profile(
         self,
@@ -479,10 +481,13 @@ class DQProfiler(DQEngineBase):
         field_name = field.name
         field_type = field.dataType
 
-        column_df = df.select(field_name).dropna()
+        # A top-level name is quoted so dots in it are not read as a field path; a nested field from
+        # get_columns_or_fields is already a dotted path ("struct.field") and is selected as one.
+        column_ref = quote_column_name(field_name) if field_name in df.columns else field_name
+        column_df = df.select(F.col(column_ref)).dropna()
         column_label = column_df.columns[0]
         if is_text(field_type) and trim_strings:
-            column_df = column_df.select(F.trim(F.col(column_label)).alias(column_label))
+            column_df = column_df.select(F.trim(F.col(quote_column_name(column_label))).alias(column_label))
         return column_df, column_label
 
     @staticmethod
@@ -498,7 +503,7 @@ class DQProfiler(DQEngineBase):
         # reserved keys as defence-in-depth so a colliding entry injected directly into the registry
         # can never shadow the inline alias via Row.asDict().
         count_non_null_alias = "count_non_null"
-        field_metric_aggregations = [F.count(column_label).alias(count_non_null_alias)]
+        field_metric_aggregations = [F.count(F.col(quote_column_name(column_label))).alias(count_non_null_alias)]
         field_metric_aggregations.extend(build_registered_metric_aggregations(field, column_label))
 
         field_aggregation_stats: dict[str, Any] = {}
@@ -711,13 +716,16 @@ class DQProfiler(DQEngineBase):
         summary_fields = [f.name for f in df.schema.fields if not is_geospatial(f.dataType)]
         if not summary_fields:
             return sm_dict
-        summary_df = df.select(*summary_fields)
+        # summary() parses the column names itself, so a name containing a dot breaks it even when quoted here.
+        # Summarize positional aliases instead and map the statistics back to the real column names.
+        aliases = {f"__dqx_summary_col_{index}": name for index, name in enumerate(summary_fields)}
+        summary_df = df.select(*[F.col(quote_column_name(name)).alias(alias) for alias, name in aliases.items()])
         field_types = {f.name: f.dataType for f in summary_df.schema.fields}
         for row in summary_df.summary().collect():
             row_dict = row.asDict()
             metric = row_dict["summary"]
             self._process_row(row_dict, metric, sm_dict, field_types)
-        return sm_dict
+        return {aliases[alias]: stats for alias, stats in sm_dict.items()}
 
     def _process_row(self, row_dict: dict, metric: str, sm_dict: dict, field_types: dict):
         """
