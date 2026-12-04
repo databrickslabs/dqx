@@ -999,25 +999,53 @@ class AppSettingsService:
             raise ValueError("label_definitions setting contains non-object entries")
         return definitions
 
+    def add_label_definitions_if_absent(
+        self,
+        definitions: list[dict[str, object]],
+        *,
+        user_email: str | None = None,
+    ) -> list[str]:
+        """Add the label definitions whose key is not stored yet.
+
+        Idempotent and non-destructive: reads the current ``label_definitions``
+        list, appends only the entries whose ``key`` is not already present, and
+        leaves every existing entry (admin-authored or seeded earlier) untouched.
+        A key that appears twice in *definitions* is added once, from its first
+        entry. Writes at most once, and only when something is new.
+
+        Args:
+            definitions: Raw definition dicts in the stored ``LabelDefinition``
+                shape, each with a ``key``.
+            user_email: Recorded as the updater of the setting.
+
+        Returns:
+            The keys that were added, in input order. Empty when nothing was written.
+        """
+        existing = self.get_label_definitions()
+        seen_keys = {item.get("key") for item in existing}
+        missing: list[dict[str, object]] = []
+        for definition in definitions:
+            key = definition["key"]
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            missing.append(definition)
+        if not missing:
+            return []
+
+        updated = existing + [json.loads(json.dumps(definition)) for definition in missing]
+        self.save_setting(self._LABEL_DEFINITIONS_KEY, json.dumps(updated), user_email=user_email)
+        added = [str(definition["key"]) for definition in missing]
+        logger.info("Added label definition(s): %s", added)
+        return added
+
     def seed_reserved_label_definitions_if_absent(self, *, user_email: str | None = None) -> bool:
         """Ensure the reserved ``dimension``/``severity`` label keys exist.
 
-        Idempotent and non-destructive: reads the current
-        ``label_definitions`` list, adds only the reserved seed entries
-        whose ``key`` is not already present, and leaves every existing
-        entry (admin-edited or not) untouched. Returns ``True`` iff a
-        write happened.
+        Idempotent and non-destructive (see :meth:`add_label_definitions_if_absent`).
+        Returns ``True`` iff a write happened.
         """
-        existing = self.get_label_definitions()
-        existing_keys = {item.get("key") for item in existing}
-        missing = [seed for seed in self._RESERVED_LABEL_DEFINITION_SEEDS if seed["key"] not in existing_keys]
-        if not missing:
-            return False
-
-        updated = existing + [json.loads(json.dumps(seed)) for seed in missing]
-        self.save_setting(self._LABEL_DEFINITIONS_KEY, json.dumps(updated), user_email=user_email)
-        logger.info("Seeded reserved label definition(s): %s", [s["key"] for s in missing])
-        return True
+        return bool(self.add_label_definitions_if_absent(self._RESERVED_LABEL_DEFINITION_SEEDS, user_email=user_email))
 
     def backfill_reserved_value_descriptions_if_missing(self, *, user_email: str | None = None) -> bool:
         """Fill in seed ``value_descriptions`` for already-seeded reserved keys.

@@ -1,4 +1,5 @@
 from databricks_labs_dqx_app.backend.demo import manifest as m
+from databricks_labs_dqx_app.backend.registry_models import RESERVED_RULE_METADATA_KEYS
 
 
 def test_every_rule_has_contract_compliant_name_and_description():
@@ -49,6 +50,18 @@ def test_slot_tags_are_class_namespaced_and_reference_real_slots():
     assert rules_with_tags >= 2, "expected >=2 rules with slot_tags for the tag showcase"
 
 
+def test_rule_tags_use_free_text_keys_and_cover_overlap_and_untagged_cases():
+    for r in m.RULES:
+        for key, value in r.tags.items():
+            assert key not in RESERVED_RULE_METADATA_KEYS, f"{r.key}: tag key {key!r} is reserved"
+            assert key and value, f"{r.key}: tag key and value must be non-empty"
+    bound_keys = {rule_key for b in m.BINDINGS for rule_key in b.mappings}
+    bound = [r for r in m.RULES if r.key in bound_keys]
+    # Results by tag must show a check counted under two tags and checks with no tag.
+    assert any(len(r.tags) >= 2 for r in bound), "expected a bound rule with two tags"
+    assert any(not r.tags for r in bound), "expected a bound rule with no tags"
+
+
 def test_no_email_validation_rule_is_seeded():
     # Email validation is reserved for a separate user-led demo flow.
     for r in m.RULES:
@@ -57,6 +70,18 @@ def test_no_email_validation_rule_is_seeded():
             assert "class.email_address" not in tags, f"{r.key}: email tag must not be seeded"
     for ct in m.COLUMN_TAGS:
         assert ct.tag != "class.email_address", f"{ct.column}: email tag must not be seeded"
+
+
+def test_object_tags_cover_every_level_and_target_real_tables_and_columns():
+    assert {tag.level for tag in m.OBJECT_TAGS} == {"catalog", "schema", "table", "column"}
+    tables = {table.name: table for table in m.TABLES}
+    table_tags = [tag for tag in m.OBJECT_TAGS if tag.level == "table"]
+    assert {tag.table for tag in table_tags} == set(tables)
+    assert len({tag.value for tag in table_tags}) > 1
+    for tag in m.OBJECT_TAGS:
+        assert tag.key and tag.value and not tag.key.startswith("class.")
+        if tag.level == "column":
+            assert tag.column in tables[tag.table].columns
 
 
 def test_column_tags_target_real_columns():
@@ -176,3 +201,65 @@ def test_active_mapping_honours_lifecycle_windows():
     start, end = m.RULE_LIFECYCLE[("shipments", "min_len")]
     assert "min_len" not in m.active_mapping(ship, start - 1)
     assert "min_len" in m.active_mapping(ship, start)
+
+
+def test_tag_definitions_cover_every_demo_rule_tag_key():
+    # Each tag a demo rule carries has an admin label definition, so the rule
+    # editor shows a dropdown or toggle for it instead of free text.
+    defined = {d.key: d for d in m.TAG_DEFINITIONS}
+    used = {key for r in m.RULES for key in r.tags}
+    assert used, "expected demo rules with tags"
+    assert used <= set(defined), f"tag keys without a label definition: {used - set(defined)}"
+
+
+def test_domain_definition_is_a_closed_dropdown_covering_every_demo_domain():
+    domain = next(d for d in m.TAG_DEFINITIONS if d.key == "domain")
+    assert domain.description.endswith(".")
+    assert set(domain.values) == {"customer", "finance", "fulfillment"}
+    assert domain.allow_custom_values is False
+    for r in m.RULES:
+        if "domain" in r.tags:
+            assert r.tags["domain"] in domain.values, f"{r.key}: domain {r.tags['domain']!r} not in dropdown"
+
+
+def test_pii_definition_is_a_boolean_toggle_matching_the_stored_value():
+    # A definition with no values and no custom values is the editor's
+    # true/false toggle, which writes the string "true" or "false".
+    pii = next(d for d in m.TAG_DEFINITIONS if d.key == "pii")
+    assert pii.values == ()
+    assert pii.allow_custom_values is False
+    # Both values occur, so a chart of pii has a line for each.
+    pii_values = {r.tags["pii"] for r in m.RULES if "pii" in r.tags}
+    assert pii_values == {"true", "false"}
+    # Every rule with a domain says whether it checks personal data.
+    assert all("pii" in r.tags for r in m.RULES if "domain" in r.tags)
+
+
+def test_tag_definition_keys_are_unique():
+    keys = [d.key for d in m.TAG_DEFINITIONS]
+    assert len(keys) == len(set(keys))
+
+
+def test_demo_tables_carry_the_certification_tag_and_a_domain():
+    system_tags = [tag for tag in m.OBJECT_TAGS if tag.key.startswith("system.")]
+    assert all(tag.level == "table" for tag in system_tags)
+    certified = {tag.table for tag in system_tags if tag.key == "system.certification_status"}
+    assert certified == {"customers", "orders", "payments"}
+    assert {tag.value for tag in system_tags if tag.key == "system.certification_status"} == {"certified"}
+
+    domains = {tag.table: tag.value for tag in m.OBJECT_TAGS if tag.level == "table" and tag.key == "domain"}
+    assert domains == {
+        "customers": "sales",
+        "orders": "sales",
+        "payments": "finance",
+        "shipments": "supply_chain",
+        "products": "operations",
+    }
+
+
+def test_plain_object_tags_are_kept_alongside_the_governed_system_tags():
+    plain = {(tag.level, tag.table, tag.column, tag.key) for tag in m.OBJECT_TAGS if not tag.key.startswith("system.")}
+    assert ("catalog", "", "", "environment") in plain
+    assert ("schema", "", "", "owner_team") in plain
+    assert ("table", "customers", "", "layer") in plain
+    assert ("column", "customers", "phone", "personal_data") in plain

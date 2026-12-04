@@ -20,6 +20,7 @@ import {
   useGetTableColumns,
   useListRegistryRules,
   getDqResultsFailedRows,
+  SavedViewPage,
   type EntityResultsOut,
   type RunsOut,
   type TrendPointOut,
@@ -49,6 +50,22 @@ import { DownloadFailedRecordsMenu } from "@/components/results/DownloadFailedRe
 import { collectFailedRowPages, toFailingRecords } from "@/components/results/failedRecordsExport";
 import { toCountSeries } from "@/components/results/countSeries";
 import { computeSchemaDriftSummary } from "@/components/apply-rules/schemaDrift";
+import { FilterToolbar } from "@/components/data-table/FilterToolbar";
+import { stringArrayValue } from "@/components/data-table/saved-views";
+import {
+  ALL_RESULTS_ELEMENTS,
+  OVER_TIME_ELEMENTS,
+  TABLE_RESULTS_ELEMENT_ORDER,
+  TABLE_RESULTS_FILTER_KEYS,
+  buildScopedResultsViewDefs,
+  type ResultsElementKey,
+} from "@/components/results/global-results-view";
+import { PairGrid } from "@/components/results/PairGrid";
+import { TagBreakdown } from "@/components/results/TagBreakdown";
+import { narrowToTag, shownTagTrend, tagChartLabels, tagOptionsFromHistory } from "@/components/results/tag-results";
+import { useResultsView } from "@/components/results/useResultsView";
+import { TagFilter, useShortTagSourceNames, useTagLabels } from "@/components/tags/TagFilter";
+import { selectionFromTokens, selectionToTokens, tagTokenLabel, tokensOfOptions } from "@/components/tags/tag-filter";
 
 // Ported from dqlake's `components/bindings/BindingIssuesTab.tsx` (the spec —
 // keep structure/section order/interactions aligned with it). Deviations are
@@ -65,7 +82,7 @@ import { computeSchemaDriftSummary } from "@/components/apply-rules/schemaDrift"
  *  surfaces (product/global/rule — see MultiTableResults); this single-table
  *  tab never toggles it (a table facet is meaningless on a one-table scope),
  *  so its `filters.table` stays empty and the param is never sent. */
-export type Facet = "dimension" | "severity" | "rule" | "column" | "table" | "catalog" | "schema" | "outcome";
+export type Facet = "dimension" | "severity" | "rule" | "column" | "table" | "catalog" | "schema" | "outcome" | "tag";
 
 /** Help text shown behind the "?" icon on the two count charts. The rule /
  *  check / test terms are bold so the distinction reads at a glance. */
@@ -96,6 +113,9 @@ export type MultiFilters = {
   schema: string[];
   /** "passed" / "failed" check outcome (Global Results only). */
   outcome: string[];
+  /** Tag filter tokens (the API's `tag` param, see components/tags/tag-filter.ts). A
+   *  check matching any of them matches. */
+  tag: string[];
   /** Table owners (monitoredTableOwner identity) — Global Results only. */
   owner: string[];
   /** Collection (data product) ids — Global Results only. */
@@ -114,6 +134,7 @@ export const EMPTY_FILTERS: MultiFilters = {
   catalog: [],
   schema: [],
   outcome: [],
+  tag: [],
   owner: [],
   collection: [],
   scoreBucket: "all",
@@ -383,6 +404,7 @@ const CHIP_LABEL_KEYS: Record<Facet, string> = {
   catalog: "resultsUi.chipCatalog",
   schema: "resultsUi.chipSchema",
   outcome: "resultsUi.chipOutcome",
+  tag: "resultsUi.chipTag",
 };
 
 function ResultsBody({
@@ -509,22 +531,6 @@ function ResultsBody({
   // stale chart up with isPending false.
   const trendsLoading = trendQuery.isFetching;
 
-  // The FILTERED breakdown: run-scoped AND cross-filtered by the active facet
-  // chips. This is the live result in both modes — the numbers always reflect
-  // the active filter.
-  const filteredTableQuery = useGetTableResults(
-    tableFqn,
-    {
-      ...facetQueryParams(filters),
-      run_id: effectiveRunId,
-      axes: "breakdown",
-      include_drafts: draftsParam,
-    },
-    {
-      query: { placeholderData: keepPreviousData, ...RESULTS_QUERY_OPTIONS },
-    },
-  );
-  const filteredTable = filteredTableQuery.data?.data;
   // The BASE (applicable) breakdown: run-scoped only, NO facet filter. Drives
   // the row set in "All" mode — rows absent from the filtered result show
   // greyed. In "Applicable" mode it's unused beyond being the same set.
@@ -536,6 +542,44 @@ function ResultsBody({
     },
   );
   const baseTable = baseTableQuery.data?.data;
+
+  // Saved views (Edit View): the elements to show and the tag filter bubble.
+  // The tag filter lives in the view; the other facets are set by clicking
+  // breakdown rows and stay local.
+  const viewDefs = useMemo(
+    () =>
+      buildScopedResultsViewDefs(TABLE_RESULTS_FILTER_KEYS, TABLE_RESULTS_ELEMENT_ORDER, {
+        tag: baseTable ? tokensOfOptions(tagOptionsFromHistory(baseTable.tag_options)) : null,
+      }),
+    [baseTable],
+  );
+  const { views, visibleElements, editViewSlot } = useResultsView(SavedViewPage.table_results, viewDefs);
+  const shows = (element: ResultsElementKey) => (visibleElements ?? ALL_RESULTS_ELEMENTS).has(element);
+  const tagTokens = stringArrayValue(views.values.tag);
+  const tagSelection = selectionFromTokens(tagTokens);
+  const tagLabels = useTagLabels();
+  const setTagTokens = (tokens: string[]) => views.setValue("tag", tokens);
+  const tagParam = tagTokens.length ? { tag: tagTokens } : {};
+  const hasTags = Object.keys(baseTable?.tag_options ?? {}).length > 0;
+  const shortTagSources = useShortTagSourceNames();
+
+  // The FILTERED breakdown: run-scoped AND cross-filtered by the active facet
+  // chips. This is the live result in both modes — the numbers always reflect
+  // the active filter.
+  const filteredTableQuery = useGetTableResults(
+    tableFqn,
+    {
+      ...facetQueryParams(filters),
+      ...tagParam,
+      run_id: effectiveRunId,
+      axes: "breakdown",
+      include_drafts: draftsParam,
+    },
+    {
+      query: { placeholderData: keepPreviousData, ...RESULTS_QUERY_OPTIONS },
+    },
+  );
+  const filteredTable = filteredTableQuery.data?.data;
   // Background refetch (filter change) vs first load: only the former gets the
   // per-box spinner — the first load has no data to keep showing.
   const breakdownRefetching =
@@ -575,7 +619,8 @@ function ResultsBody({
     filters.dimension.length > 0 ||
     filters.severity.length > 0 ||
     filters.rule.length > 0 ||
-    filters.column.length > 0;
+    filters.column.length > 0 ||
+    tagTokens.length > 0;
 
   // Dimension / severity registries (colors + ranks). NON-suspense (B2-23) —
   // they load independently; until they arrive the color maps are empty and the
@@ -592,6 +637,7 @@ function ResultsBody({
   // Failing records: NON-suspense so filter changes refetch only this section.
   const failedRowsParams = {
     ...facetQueryParams(filters),
+    ...tagParam,
     run_id: failedRowsRunId,
     include_drafts: draftsParam,
   };
@@ -800,19 +846,26 @@ function ResultsBody({
   // Rule chips may carry a registry rule_id as their value — show the
   // matching by_rule row's (newest-run) label instead of the opaque id.
   const ruleChipRows = [...base.by_rule, ...filtered.by_rule];
-  const chips = (["dimension", "severity", "rule", "column"] as const).flatMap(
-    (facet) =>
+  const chips = [
+    ...(["dimension", "severity", "rule", "column"] as const).flatMap((facet) =>
       filters[facet].map((value) => ({
         key: `${facet}:${value}`,
         label: t(CHIP_LABEL_KEYS[facet], {
           value: facet === "rule" ? ruleChipDisplay(value, ruleChipRows) : value,
         }),
       })),
-  );
+    ),
+    ...tagTokens.map((token) => ({
+      key: `tag:${token}`,
+      // The label already says it is a tag ("Table tag · layer: gold").
+      label: tagTokenLabel(token, tagLabels),
+    })),
+  ];
 
   const onRemoveChip = (key: string) => {
-    const [facet, value] = key.split(/:(.+)/) as [Facet, string];
-    setFilters((f) => toggleFacet(f, facet, value));
+    const [facet, value] = key.split(/:(.+)/) as [Facet | "tag", string];
+    if (facet === "tag") setTagTokens(tagTokens.filter((token) => token !== value));
+    else setFilters((f) => toggleFacet(f, facet, value));
   };
 
   const onRowToggle = (facet: Facet, label: string) =>
@@ -924,6 +977,21 @@ function ResultsBody({
         </div>
       </div>
 
+      {/* Saved views: the tag bubble (when shown) and the Edit View menu. */}
+      <FilterToolbar
+        filters={views.filterLayout.visibleKeys.map((key) =>
+          key === "tag" ? (
+            <TagFilter
+              key={key}
+              options={tagOptionsFromHistory(baseTable?.tag_options)}
+              selected={tagSelection}
+              onChange={(next) => setTagTokens(selectionToTokens(next))}
+            />
+          ) : null,
+        )}
+        editColumns={editViewSlot}
+      />
+
       {/* B2-8: the selected run's review status in its own full-width card
           between the score and the over-time trend, INTERACTABLE (the same
           editable RunReviewStatusPanel used in Runs History — dropdown +
@@ -961,8 +1029,10 @@ function ResultsBody({
         </div>
       )}
 
+      {OVER_TIME_ELEMENTS.some(shows) && (
       <CollapsibleSection title={t("resultsUi.overTimeSection")} defaultOpen>
         <div className="space-y-6">
+          {shows("scoreTrend") && (
           <ChartFrame loading={trendsLoading}>
             <ScoreTrendChart
               data={toTrend(trend?.trend)}
@@ -971,8 +1041,11 @@ function ResultsBody({
               breachMarkers={breachMarkers}
             />
           </ChartFrame>
-          <div className="grid gap-6 md:grid-cols-2">
-            <ChartFrame loading={trendsLoading}>
+          )}
+          <PairGrid
+            items={[
+              shows("scoreByDimension") && (
+            <ChartFrame key="scoreByDimension" loading={trendsLoading}>
               <ScoreTrendChart
                 data={toTrendSeries(trend?.trend_by_dimension)}
                 colorMap={dimColors}
@@ -981,7 +1054,9 @@ function ResultsBody({
                 onToggleCollapse={() => setScoreBreakdownOpen((o) => !o)}
               />
             </ChartFrame>
-            <ChartFrame loading={trendsLoading}>
+              ),
+              shows("scoreBySeverity") && (
+            <ChartFrame key="scoreBySeverity" loading={trendsLoading}>
               <ScoreTrendChart
                 data={toTrendSeries(trend?.trend_by_severity)}
                 colorMap={sevColors}
@@ -990,9 +1065,39 @@ function ResultsBody({
                 onToggleCollapse={() => setScoreBreakdownOpen((o) => !o)}
               />
             </ChartFrame>
-          </div>
-          <div className="grid gap-6 md:grid-cols-2">
-            <ChartFrame loading={trendsLoading}>
+              ),
+            ]}
+          />
+          {/* Score by tag: one series per picked tag value, or per value of
+              the default tag (a domain tag) when none is picked. */}
+          {shows("scoreByTag") && hasTags && (() => {
+            const tagTrend = shownTagTrend(trend?.trend_by_tag, tagSelection, baseTable?.tag_options);
+            const tagChart = tagChartLabels(
+              [...new Set(tagTrend.map((p) => p.series ?? ""))],
+              tagLabels,
+              shortTagSources,
+            );
+            return (
+              <ChartFrame loading={trendsLoading}>
+                <ScoreTrendChart
+                  data={toTrendSeries(tagTrend)}
+                  title={
+                    tagChart.heading
+                      ? t("resultsUi.scoreByTagTitleFor", { tag: tagChart.heading })
+                      : t("resultsUi.scoreByTagTitle")
+                  }
+                  onSeriesClick={(token) => setTagTokens(narrowToTag(tagSelection, token))}
+                  seriesLabel={tagChart.seriesLabel}
+                  legend
+                  emptyText={t("resultsUi.scoreByTagPickTags")}
+                />
+              </ChartFrame>
+            );
+          })()}
+          <PairGrid
+            items={[
+              shows("appliedCounts") && (
+            <ChartFrame key="appliedCounts" loading={trendsLoading}>
               <ScoreTrendChart
                 mode="count"
                 countData={rulesChecksTestsSeries}
@@ -1001,7 +1106,9 @@ function ResultsBody({
                 onToggleCollapse={() => setCountChartsOpen((o) => !o)}
               />
             </ChartFrame>
-            <ChartFrame loading={trendsLoading}>
+              ),
+              shows("failedCounts") && (
+            <ChartFrame key="failedCounts" loading={trendsLoading}>
               <ScoreTrendChart
                 mode="count"
                 countData={failuresSeries}
@@ -1010,9 +1117,12 @@ function ResultsBody({
                 onToggleCollapse={() => setCountChartsOpen((o) => !o)}
               />
             </ChartFrame>
-          </div>
+              ),
+            ]}
+          />
         </div>
       </CollapsibleSection>
+      )}
 
       <CollapsibleSection
         title={t("resultsUi.drilldownSection")}
@@ -1028,6 +1138,8 @@ function ResultsBody({
           <FilterChips filters={chips} onRemove={onRemoveChip} />
 
           <div className="grid gap-6 md:grid-cols-2">
+            {shows("byDimension") && (
+            <div className={cn(!shows("bySeverity") && "md:col-span-2")}>
             <DimensionBreakdown
               title={t("resultsUi.byDimensionTitle")}
               valueHeader={t("resultsUi.dimensionHeader")}
@@ -1039,6 +1151,10 @@ function ResultsBody({
               onSelect={(label) => onRowToggle("dimension", label)}
               breachEnabled={thresholdEnabled}
             />
+            </div>
+            )}
+            {shows("bySeverity") && (
+            <div className={cn(!shows("byDimension") && "md:col-span-2")}>
             <DimensionBreakdown
               title={t("resultsUi.bySeverityTitle")}
               valueHeader={t("resultsUi.severityHeader")}
@@ -1050,6 +1166,22 @@ function ResultsBody({
               onSelect={(label) => onRowToggle("severity", label)}
               breachEnabled={thresholdEnabled}
             />
+            </div>
+            )}
+            {shows("byTag") && hasTags && (
+              <div className="md:col-span-2">
+                <TagBreakdown
+                  rows={filteredTable?.by_tag}
+                  baseRows={applicableOnly || !hasActiveFilter ? undefined : baseTable?.by_tag}
+                  selection={tagSelection}
+                  onSelect={(token) => setTagTokens(narrowToTag(tagSelection, token))}
+                  loading={breakdownRefetching}
+                  breachEnabled={thresholdEnabled}
+                />
+              </div>
+            )}
+            {shows("byRule") && (
+            <div className={cn(!shows("byColumn") && "md:col-span-2")}>
             <DimensionBreakdown
               title={t("resultsUi.byRuleTitle")}
               valueHeader={t("resultsUi.ruleHeader")}
@@ -1073,6 +1205,10 @@ function ResultsBody({
                 />
               }
             />
+            </div>
+            )}
+            {shows("byColumn") && (
+            <div className={cn(!shows("byRule") && "md:col-span-2")}>
             <DimensionBreakdown
               title={t("resultsUi.byColumnTitle")}
               valueHeader={t("resultsUi.columnHeader")}
@@ -1093,6 +1229,8 @@ function ResultsBody({
                 />
               }
             />
+            </div>
+            )}
           </div>
 
           <div className="space-y-2">

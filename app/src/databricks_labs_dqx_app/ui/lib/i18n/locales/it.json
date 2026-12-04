@@ -1559,18 +1559,33 @@
     "clickToToggle": "clicca per alternare",
     "requiredTag": "Obbligatorio"
   },
-  "labelFilter": {
-    "allLabels": "Tutte le Etichette",
-    "labelsCount": "{{count}} etichette",
-    "searchLabels": "Cerca etichette…",
-    "noLabelsFound": "Nessuna etichetta trovata nella vista corrente.",
-    "noMatches": "Nessuna corrispondenza per \"{{query}}\".",
-    "selectedSuffix": "selezionate",
+  "tagFilter": {
+    "allTags": "Tutti i tag",
+    "searchTags": "Cerca tag…",
+    "noTags": "Nessun tag trovato",
+    "untagged": "<senza tag>",
+    "noValue": "<nessun valore>",
+    "selectedCount_one": "{{count}} tag",
+    "selectedCount_other": "{{count}} tag",
+    "keyValuesCount_one": "{{key}}: {{count}} valore",
+    "keyValuesCount_other": "{{key}}: {{count}} valori",
+    "showValues": "Mostra i valori di {{key}}",
+    "sourceCatalog": "Cataloghi",
+    "sourceSchema": "Schemi",
+    "sourceTable": "Tabelle",
+    "sourceRule": "Regole",
     "clear": "Cancella",
-    "anyValue": "Qualsiasi",
-    "toggleValues": "Mostra/nascondi valori",
-    "valuesSelected_one": "{{count}} valore selezionato",
-    "valuesSelected_other": "{{count}} valori selezionati"
+    "sourceColumn": "Colonne",
+    "sourceNameRule": "Tag della regola",
+    "sourceNameColumn": "Tag della colonna",
+    "sourceNameTable": "Tag della tabella",
+    "sourceNameSchema": "Tag dello schema",
+    "sourceNameCatalog": "Tag del catalogo",
+    "sourceShortRule": "Regola",
+    "sourceShortColumn": "Colonna",
+    "sourceShortTable": "Tabella",
+    "sourceShortSchema": "Schema",
+    "sourceShortCatalog": "Catalogo"
   },
   "roleManagement": {
     "title": "Autorizzazioni",
@@ -2136,6 +2151,7 @@
     "filterSeverities": "Gravità",
     "filterOwners": "Proprietari",
     "filterLabels": "Etichette",
+    "colTags": "Tag",
     "actionEditAndApprove": "Modifica e approva"
   },
   "monitoredTables": {
@@ -2628,7 +2644,9 @@
     "groupByCatalog": "Catalogo",
     "groupBySchema": "Schema",
     "groupUnknown": "Sconosciuto",
-    "filterSearch": "Ricerca"
+    "filterSearch": "Ricerca",
+    "filterTags": "Tag",
+    "colTags": "Tag"
   },
   "dataProducts": {
     "title": "Raccolte",
@@ -2862,7 +2880,8 @@
     "bulkSucceeded_one": "{{msg}} ({{count}} raccolta)",
     "bulkSucceeded_other": "{{msg}} ({{count}} raccolte)",
     "bulkPartial": "{{ok}} riusciti, {{fail}} falliti{{reason}}",
-    "filterSearch": "Ricerca"
+    "filterSearch": "Ricerca",
+    "filterTags": "Tag"
   },
   "permissions": {
     "title": "Autorizzazioni",
@@ -3140,7 +3159,17 @@
     "filterLabelRule": "Regola",
     "filterLabelAlerts": "Avvisi",
     "filterLabelDimension": "Dimensione",
-    "filterLabelSeverity": "Severità"
+    "filterLabelSeverity": "Severità",
+    "chipTag": "Tag: {{value}}",
+    "filterLabelTag": "Tag",
+    "scoreByTagTitle": "Punteggio per tag",
+    "byTagTitle": "Per tag",
+    "editViewElements": "Elementi",
+    "tagHeader": "Tag",
+    "scoreByTagPickTags": "Scegli i tag nel filtro Tag, o fai clic sulle righe di Per tag, per visualizzarli.",
+    "tagTreeExpand": "Mostra i tag di {{name}}",
+    "tagTreeCollapse": "Nascondi i tag di {{name}}",
+    "scoreByTagTitleFor": "Punteggio per tag: {{tag}}"
   },
   "genie": {
     "iconTitle": "Databricks Genie",

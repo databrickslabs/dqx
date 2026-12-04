@@ -44,6 +44,7 @@ from databricks_labs_dqx_app.backend.models import (
     TrendPointOut,
 )
 from databricks_labs_dqx_app.backend.services.score_view_service import RUN_MODE_DRAFT
+from databricks_labs_dqx_app.backend.tag_ids import RULE_TAG_SOURCE, CurrentTableTags, tag_id
 
 VALID_AXES = ("all", "trend", "breakdown")
 
@@ -154,6 +155,14 @@ class CheckResultRow:
     # admin/rule/registry setting change can never re-judge it. None for legacy
     # runs predating the stamp, which fall back to the live resolver chain.
     pass_threshold: int | None = None
+    # Tags by tag id (see tag_ids): the free-text rule tags frozen with the run
+    # (``rule:<key>``, minus the keys Studio writes itself, see
+    # score_view_service.STUDIO_CHECK_METADATA_KEYS), plus the table's current
+    # Unity Catalog catalog, schema and table tags and the current tags of the
+    # columns the check maps (merged by with_current_tags). Each id holds its
+    # sorted distinct values: one, except a column tag whose checked columns
+    # carry different values. "" is a key-only tag.
+    tags: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -173,6 +182,11 @@ class ResultFacets:
     catalogs stays distinct.
 
     *outcomes* keeps only ``passed`` (no failing rows) or ``failed`` checks.
+
+    *tags* holds (tag id, value) pairs, with None selecting checks missing that
+    tag; *tags_any* holds tag ids where any value matches. They form ONE facet,
+    so a check matching any pick matches (rule:domain=finance OR
+    table:layer=gold), ANDed with the other facets.
     """
 
     dimensions: tuple[str, ...] = ()
@@ -183,6 +197,8 @@ class ResultFacets:
     catalogs: tuple[str, ...] = ()
     schemas: tuple[str, ...] = ()
     outcomes: tuple[str, ...] = ()
+    tags: tuple[tuple[str, str | None], ...] = ()
+    tags_any: tuple[str, ...] = ()
 
     def any_active(self) -> bool:
         return bool(
@@ -194,6 +210,8 @@ class ResultFacets:
             or self.catalogs
             or self.schemas
             or self.outcomes
+            or self.tags
+            or self.tags_any
         )
 
 
@@ -208,6 +226,57 @@ def _parse_columns_json(raw: str | None) -> tuple[str, ...]:
     if not isinstance(parsed, list):
         return ()
     return tuple(str(c) for c in parsed if c is not None)
+
+
+def _parse_tags_json(raw: str | None) -> dict[str, tuple[str, ...]]:
+    """Parse the view's ``to_json(tags)`` rule-tag object into ``rule:<key>`` ids.
+
+    Empty on absent or corrupt JSON; non-string or empty entries are dropped.
+    """
+    if not raw or raw == "null":
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        tag_id(RULE_TAG_SOURCE, k): (v,)
+        for k, v in parsed.items()
+        if isinstance(k, str) and k and isinstance(v, str) and v
+    }
+
+
+def with_current_tags(rows: list[CheckResultRow], tags_by_table: dict[str, CurrentTableTags]) -> list[CheckResultRow]:
+    """Add each table's current Unity Catalog tags to its rows.
+
+    Every row gets its table's catalog, schema and table tags, and the
+    ``column:`` tags of the columns it maps (a check over several columns
+    carries every value they have). The tags are read as they are today, so
+    history is attributed to the CURRENT tags. Rows with nothing to add are
+    returned as is.
+    """
+    if not tags_by_table:
+        return rows
+    out: list[CheckResultRow] = []
+    for row in rows:
+        table_tags = tags_by_table.get(row.table_fqn)
+        if table_tags is None:
+            out.append(row)
+            continue
+        extra: dict[str, set[str]] = defaultdict(set)
+        for tag, value in table_tags.object_tags.items():
+            extra[tag].add(value)
+        for column in row.columns:
+            for tag, value in table_tags.column_tags.get(column, {}).items():
+                extra[tag].add(value)
+        if not extra:
+            out.append(row)
+            continue
+        merged = {tag: tuple(sorted(values)) for tag, values in extra.items()}
+        out.append(replace(row, tags={**merged, **row.tags}))
+    return out
 
 
 def parse_check_rows(raw_rows: list[dict[str, str | None]]) -> list[CheckResultRow]:
@@ -246,6 +315,7 @@ def parse_check_rows(raw_rows: list[dict[str, str | None]]) -> list[CheckResultR
                 warning_count=warning_count,
                 criticality=row.get("criticality"),
                 pass_threshold=safe_int(row.get("pass_threshold")),
+                tags=_parse_tags_json(row.get("tags_json")),
             )
         )
     return out
@@ -287,7 +357,23 @@ def row_matches_facets(row: CheckResultRow, facets: ResultFacets) -> bool:
         return False
     if facets.outcomes and ("failed" if row.failed > 0 else "passed") not in facets.outcomes:
         return False
+    if (facets.tags or facets.tags_any) and not tags_match_facet(row.tags, facets.tags, facets.tags_any):
+        return False
     return True
+
+
+def tags_match_facet(
+    tags: dict[str, tuple[str, ...]],
+    selected: tuple[tuple[str, str | None], ...],
+    any_value: tuple[str, ...] = (),
+) -> bool:
+    """True when the check matches ANY pick: a tag id in *any_value* it carries, or a selected (id, value).
+
+    A None value matches the checks without that tag id.
+    """
+    if any(key in tags for key in any_value):
+        return True
+    return any((key not in tags) if value is None else value in tags.get(key, ()) for key, value in selected)
 
 
 @dataclass
@@ -627,6 +713,79 @@ def _trend_grouped(
     ]
 
 
+def _tag_keys(rows: list[CheckResultRow]) -> list[str]:
+    """Distinct tag keys carried by *rows*, sorted."""
+    return sorted({key for row in rows for key in row.tags})
+
+
+def _tag_options(rows: list[CheckResultRow]) -> dict[str, list[str | None]]:
+    """All tag values in the run history, including missing values per key."""
+    return {
+        key: sorted({value for row in rows for value in row.tags.get(key, ())})
+        + ([None] if any(key not in row.tags for row in rows) else [])
+        for key in _tag_keys(rows)
+    }
+
+
+def _explode_tag(rows: list[CheckResultRow], key: str) -> list[CheckResultRow]:
+    """One row per value of *key* a check carries (its tags narrowed to that value); checks without it kept as is."""
+    out: list[CheckResultRow] = []
+    for row in rows:
+        values = row.tags.get(key)
+        if values is None:
+            out.append(row)
+        else:
+            out.extend(replace(row, tags={key: (value,)}) for value in values)
+    return out
+
+
+def _tag_value_of(key: str) -> Callable[[CheckResultRow], str | None]:
+    """Grouping key for one tag key over :func:`_explode_tag` rows: the value, or None (untagged)."""
+    return lambda row: row.tags[key][0] if key in row.tags else None
+
+
+def _by_tag_rows(
+    rows: list[CheckResultRow],
+    keys: list[str],
+    resolve_threshold: ThresholdResolver | None = None,
+) -> list[GroupRowOut]:
+    """By-tag breakdown: for EACH tag key in scope, a total row and one group per value.
+
+    Every group carries its *tag_key*. The total row (*tag_any_value* True,
+    *label* None) holds every check carrying the key. The value groups have
+    the value as *label*, and the None group holds the checks without that
+    key. A check over columns with different values of a column tag counts
+    under each value (like the By column breakdown); otherwise the value
+    groups of one key partition the scope. A check tagged under two keys
+    appears under each key.
+    """
+    out: list[GroupRowOut] = []
+    for key in keys:
+        tagged = [row for row in rows if key in row.tags]
+        for total in _group_rows(tagged, lambda _row: None, resolve_threshold=resolve_threshold):
+            total.tag_key = key
+            total.tag_any_value = True
+            out.append(total)
+        for group in _group_rows(_explode_tag(rows, key), _tag_value_of(key), resolve_threshold=resolve_threshold):
+            group.tag_key = key
+            out.append(group)
+    return out
+
+
+def _trend_by_tag(
+    rows: list[CheckResultRow],
+    keys: list[str],
+    resolve_threshold: ThresholdResolver | None = None,
+) -> list[TrendPointOut]:
+    """Per-instant series per tag value, for EACH tag key (see :func:`_by_tag_rows`)."""
+    out: list[TrendPointOut] = []
+    for key in keys:
+        for point in _trend_grouped(_explode_tag(rows, key), _tag_value_of(key), resolve_threshold=resolve_threshold):
+            point.tag_key = key
+            out.append(point)
+    return out
+
+
 def _trend_counts(rows: list[CheckResultRow]) -> list[TrendCountPointOut]:
     groups: dict[str | None, _GroupAcc] = defaultdict(_GroupAcc)
     for row in rows:
@@ -822,7 +981,7 @@ def compute_entity_results(
     matched = [row for row in capped_rows if row_matches_facets(row, facets)]
     failure_rows = capped_rows if failures_ignore_facets else matched
 
-    result = EntityResultsOut()
+    result = EntityResultsOut(tag_options=_tag_options(capped_rows))
     records_by_run = failed_records_by_run or {}
     if axes in ("all", "breakdown"):
         # Multi-table scopes (product/global/rule): the breakdown TABLES
@@ -860,6 +1019,7 @@ def compute_entity_results(
         result.by_severity = _group_rows(breakdown_rows, lambda row: row.severity, resolve_threshold=resolve_threshold)
         result.by_rule = _by_rule_rows(breakdown_rows, resolve_threshold)
         result.by_column = _by_column_rows(breakdown_rows, resolve_threshold)
+        result.by_tag = _by_tag_rows(breakdown_rows, list(result.tag_options), resolve_threshold)
         table_groups = _group_rows(table_box_rows, lambda row: row.table_fqn, resolve_threshold=resolve_threshold)
         if table_axis == "by_table":
             if binding_ids_by_table:
@@ -899,6 +1059,7 @@ def compute_entity_results(
         result.trend_by_severity = _trend_grouped(
             expansion, lambda row: row.severity, resolve_threshold=resolve_threshold
         )
+        result.trend_by_tag = _trend_by_tag(expansion, list(result.tag_options), resolve_threshold)
         if table_axis == "by_table":
             # Per-table markers plotted at their RUN-BATCH instant so every
             # member of one Table-Space run shares the Average point's x —

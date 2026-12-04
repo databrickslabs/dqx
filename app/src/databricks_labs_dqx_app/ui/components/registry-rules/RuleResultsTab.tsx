@@ -6,7 +6,7 @@ import { AlertCircle, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { FadeIn } from "@/components/anim/FadeIn";
-import { useGetRuleResults, useGetRuleScoreSuspense } from "@/lib/api";
+import { SavedViewPage, useGetRuleResults, useGetRuleScoreSuspense } from "@/lib/api";
 import { RESULTS_QUERY_OPTIONS } from "@/lib/results-invalidation";
 import { ruleResultsState } from "@/lib/results-display";
 import { includeDraftsParam } from "@/components/results/RunModeSelect";
@@ -15,6 +15,8 @@ import {
   MultiTableResultsSection,
   type UseEntityResults,
 } from "@/components/results/MultiTableResults";
+import { RULE_RESULTS_ELEMENT_ORDER, RULE_RESULTS_FILTER_KEYS } from "@/components/results/global-results-view";
+import { useScopedResultsView } from "@/components/results/useScopedResultsView";
 
 /**
  * Results tab content for the registry-rule detail page: the full multi-table
@@ -75,6 +77,13 @@ function RuleResultsContent({ ruleId }: { ruleId: string }) {
   // (same pattern as the product tab).
   const useEntityResults: UseEntityResults = (params, queryOptions) =>
     useGetRuleResults(ruleId, params, { query: queryOptions });
+  // Saved views (Edit View): the elements and filter bubbles of this tab.
+  const savedView = useScopedResultsView(
+    SavedViewPage.rule_results,
+    RULE_RESULTS_FILTER_KEYS,
+    RULE_RESULTS_ELEMENT_ORDER,
+    useEntityResults,
+  );
 
   if (state === "not-applied") {
     return <p className="text-sm text-muted-foreground">{t("rulesRegistry.resultsNotApplied")}</p>;
@@ -114,6 +123,7 @@ function RuleResultsContent({ ruleId }: { ruleId: string }) {
           // Rule results are published-only: drafts are per-authoring-surface,
           // not a coherent cross-table universe for a single rule.
           hideRunMode
+          {...savedView}
         />
       </FadeIn>
     </GenieChatProvider>

@@ -79,6 +79,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
     RESERVED_DESCRIPTION_KEY,
     RESERVED_DIMENSION_KEY,
     RESERVED_NAME_KEY,
+    RESERVED_RULE_METADATA_KEYS,
     RESERVED_SEVERITY_KEY,
     AuthorKind,
     ParamType,
@@ -96,6 +97,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks_labs_dqx_app.backend.profiler_options import sample_profile_options
 from databricks_labs_dqx_app.backend.services.app_settings_service import (
     PROFILER_SAMPLE_KIND_RECORDS,
+    AppSettingsService,
     ProfilerSample,
 )
 from databricks_labs_dqx_app.backend.services.apply_rules_service import ApplyRulesService, DesiredAppliedRule
@@ -127,7 +129,7 @@ from databricks_labs_dqx_app.backend.services.schedule_grant_service import Sche
 from databricks_labs_dqx_app.backend.services.score_cache_service import ScoreCacheService
 from databricks_labs_dqx_app.backend.services.view_service import ViewService
 from databricks_labs_dqx_app.backend.sql_executor import OltpExecutorProtocol, SqlExecutor
-from databricks_labs_dqx_app.backend.sql_utils import escape_sql_string, quote_object_fqn
+from databricks_labs_dqx_app.backend.sql_utils import escape_sql_string, quote_ident, quote_object_fqn
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +255,7 @@ class DemoSeedService:
         schedule_config: ScheduleConfigService | None = None,
         schedule_grants: ScheduleGrantService | None = None,
         saved_views: SavedViewsService | None = None,
+        app_settings: AppSettingsService | None = None,
         catalog: str = "dqx",
         schema: str,
     ) -> None:
@@ -310,6 +313,10 @@ class DemoSeedService:
         # views (Tables, Results, Rules, Collections); without it (minimal test
         # graph) that phase is a logged no-op. Best-effort: never fails the seed.
         self._saved_views = saved_views
+        # Optional settings service for the demo's label definitions (the
+        # dropdown/toggle catalog behind the `domain` and `pii` rule tags). None
+        # (minimal test graph) skips that phase; the rules still seed.
+        self._app_settings = app_settings
         self._catalog = catalog
         self._schema = schema
         self._started_at = ""
@@ -367,6 +374,7 @@ class DemoSeedService:
             self._run_profiling(user_email)
 
             self._set_status("running", "rules", "Publishing reusable rule set", user_email)
+            self._seed_tag_definitions(user_email)
             rule_map = self._build_rules(user_email)
 
             self._set_status("running", "bindings", "Applying and approving bindings", user_email)
@@ -426,7 +434,7 @@ class DemoSeedService:
     # ------------------------------------------------------------------
 
     def _build_source_data(self) -> None:
-        """Create the demo schema, source tables, ownership tag, and governed column tags."""
+        """Create the demo schema, source tables, ownership tag, plain object tags, and governed column tags."""
         self._demo_sql.execute(datagen.create_schema_sql(self._catalog, self._schema))
         for table in manifest.TABLES:
             self._demo_sql.execute(datagen.build_create_table_sql(table.name, self._catalog, self._schema))
@@ -458,6 +466,49 @@ class DemoSeedService:
                     tag.column,
                     self._sanitize(str(exc)),
                 )
+        # Plain object tags are a best-effort showcase too: a tag policy on the
+        # key or a missing APPLY TAG grant must not abort the seed.
+        for object_tag in manifest.OBJECT_TAGS:
+            try:
+                self._assign_object_tag(object_tag)
+            except Exception as exc:
+                logger.warning(
+                    "Skipped %s tag %s: %s",
+                    object_tag.level,
+                    object_tag.key,
+                    self._sanitize(str(exc)),
+                )
+
+    def _assign_object_tag(self, tag: manifest.ObjectTagSpec) -> None:
+        """Set one plain Unity Catalog tag on the demo catalog, schema, a table or a column.
+
+        The app SP owns the demo schema and tables, so it sets their tags. A
+        governed key (such as ``system.certification_status``) also needs ASSIGN
+        on its tag policy, which the SP usually lacks, so when the SP's statement
+        fails it is retried through the caller's OBO SqlExecutor, if the route
+        supplied one. The catalog is the deployer's, so its tag runs through the
+        OBO executor first, falling back to the SP.
+
+        Args:
+            tag: the object tag specification to assign.
+        """
+        tags = f"SET TAGS ('{escape_sql_string(tag.key)}' = '{escape_sql_string(tag.value)}')"
+        if tag.level == "catalog":
+            (self._tagging_sql or self._demo_sql).execute(f"ALTER CATALOG {quote_ident(self._catalog)} {tags}")
+            return
+        if tag.level == "schema":
+            statement = f"ALTER SCHEMA {quote_ident(self._catalog)}.{quote_ident(self._schema)} {tags}"
+        elif tag.level == "column":
+            table_fqn = quote_object_fqn(self._catalog, self._schema, tag.table)
+            statement = f"ALTER TABLE {table_fqn} ALTER COLUMN {quote_ident(tag.column)} {tags}"
+        else:
+            statement = f"ALTER TABLE {quote_object_fqn(self._catalog, self._schema, tag.table)} {tags}"
+        try:
+            self._demo_sql.execute(statement)
+        except Exception:
+            if self._tagging_sql is None:
+                raise
+            self._tagging_sql.execute(statement)
 
     def _assign_column_tag(self, tag: manifest.ColumnTagSpec) -> None:
         """Assign one governed ``class.*`` column tag via ``SET TAG ON COLUMN`` SQL.
@@ -665,6 +716,42 @@ class DemoSeedService:
     # Phase: rules
     # ------------------------------------------------------------------
 
+    def _seed_tag_definitions(self, user_email: str) -> list[str]:
+        """Add the demo label definitions (``domain``, ``pii``) to the admin label catalog.
+
+        Runs before the rules are published, so the rule editor offers the
+        demo's tag values as a dropdown and a toggle. Idempotent and
+        non-destructive: a key that already has a definition is left alone.
+        Best-effort like the other optional phases: a failure is logged and
+        the seed continues.
+
+        Args:
+            user_email: The admin triggering the seed, recorded as the updater.
+
+        Returns:
+            The keys that were added. Empty when nothing was written, when no
+            settings service is wired, or when the write failed.
+        """
+        if self._app_settings is None:
+            logger.info("Skipped demo label definitions: no app settings service")
+            return []
+        payloads: list[dict[str, object]] = [
+            {
+                "key": spec.key,
+                "description": spec.description,
+                "values": list(spec.values),
+                "allow_custom_values": spec.allow_custom_values,
+            }
+            for spec in manifest.TAG_DEFINITIONS
+        ]
+        try:
+            return self._app_settings.add_label_definitions_if_absent(payloads, user_email=user_email)
+        except Exception as exc:
+            # Broad except by design: label definitions only drive the editor's
+            # pickers. A failed write must not abort the ~30min seed.
+            logger.warning("Skipped demo label definitions: %s", self._sanitize(str(exc)))
+            return []
+
     def _build_rules(self, user_email: str) -> dict[str, str]:
         """Create + submit + approve every manifest rule; return ``rule_key -> rule_id``.
 
@@ -852,7 +939,12 @@ class DemoSeedService:
 
     @staticmethod
     def _metadata_for(spec: RuleSpec) -> dict[str, Any]:
-        """Build a rule's reserved-tag ``user_metadata`` from a manifest :class:`RuleSpec`."""
+        """Build a rule's ``user_metadata`` from a manifest :class:`RuleSpec`.
+
+        Reserved tags (name, description, dimension, severity, slot tags) come
+        first; the spec's free-text tags are added after them and never replace
+        a reserved key.
+        """
         metadata: dict[str, Any] = {}
         metadata = set_reserved_tag(metadata, RESERVED_NAME_KEY, spec.name)
         metadata = set_reserved_tag(metadata, RESERVED_DESCRIPTION_KEY, spec.description)
@@ -860,6 +952,9 @@ class DemoSeedService:
         metadata = set_reserved_tag(metadata, RESERVED_SEVERITY_KEY, spec.severity)
         if spec.slot_tags:
             metadata = set_slot_tags(metadata, {slot: list(tags) for slot, tags in spec.slot_tags.items()})
+        for key, value in spec.tags.items():
+            if key not in RESERVED_RULE_METADATA_KEYS:
+                metadata[key] = value
         return metadata
 
     # ------------------------------------------------------------------
