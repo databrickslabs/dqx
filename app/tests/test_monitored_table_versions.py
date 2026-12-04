@@ -440,6 +440,36 @@ class TestListVersions:
         assert versions[1].refrozen_at is None
 
 
+class TestBindingsRunningRule:
+    """Which tables' served approved versions (current, or pinned by a collection) still run a rule."""
+
+    def test_current_and_pinned_versions_that_reference_the_rule(self, service, sql):
+        sql.query.side_effect = [
+            # Each table's current version; b3 was never approved.
+            [["b1", "2"], ["b2", "1"], ["b3", "0"]],
+            # The served versions' snapshots.
+            [
+                ["b1", "2", json.dumps({"rule_refs": [{"rule_id": "r1"}, {"rule_id": "r2"}]})],
+                ["b2", "1", json.dumps({"rule_refs": [{"rule_id": "r2"}]})],
+                ["b4", "1", json.dumps({"rule_refs": [{"rule_id": "r1"}]})],  # pinned by a collection
+            ],
+        ]
+
+        assert service.bindings_running_rule("r1", {("b4", 1)}) == ["b1", "b4"]
+
+        tables_stmt, states_stmt = (c.args[0] for c in sql.query.call_args_list)
+        assert f"FROM {_TABLES}" in tables_stmt
+        assert "(binding_id = 'b1' AND version = 2)" in states_stmt
+        assert "(binding_id = 'b4' AND version = 1)" in states_stmt
+        # Only served versions are read: never-approved b3 isn't.
+        assert "binding_id = 'b3'" not in states_stmt
+
+    def test_no_served_versions_reads_no_snapshots(self, service, sql):
+        sql.query.side_effect = [[]]
+        assert service.bindings_running_rule("r1", set()) == []
+        assert sql.query.call_count == 1
+
+
 class TestSnapshotCountsMany:
     def test_resolves_all_pins_in_one_query(self, service, sql):
         sql.query.return_value = [

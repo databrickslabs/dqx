@@ -534,6 +534,47 @@ class MonitoredTableVersionService:
         version-pinned product member reports the counts of the PINNED
         snapshot rather than the binding's current (possibly newer) live state.
         """
+        result: dict[tuple[str, int], tuple[int, int]] = {}
+        for pin, state in self._states_for(pins).items():
+            refs = state.get("rule_refs")
+            rules_count = len(refs) if isinstance(refs, list) else 0
+            check_count = state.get("check_count")
+            checks_total = int(check_count) if isinstance(check_count, int) else rules_count
+            result[pin] = (rules_count, checks_total)
+        return result
+
+    def bindings_running_rule(self, rule_id: str, pinned: set[tuple[str, int]]) -> list[str]:
+        """Monitored tables whose served approved version still runs registry rule *rule_id*.
+
+        A served version is a table's current approved version (what its approved
+        and scheduled runs use) or one of *pinned*, the versions collection members
+        pin (what those collections' runs use). Older versions don't count: they no
+        longer run. Guards deleting a rule: an author can remove a rule in an
+        unapproved draft, and deleting the rule then would change what the approved
+        version runs without a review.
+
+        Returns:
+            The binding ids, sorted.
+        """
+        current = {
+            (str(row[0]), int(row[1]))
+            for row in self._sql.select_rows(self._tables, ["binding_id", "version"])
+            if row and row[0] and row[1] not in (None, "") and int(row[1]) > 0
+        }
+        served = self._states_for(sorted(current | pinned))
+        return sorted(
+            {
+                binding_id
+                for (binding_id, _version), state in served.items()
+                if any(isinstance(ref, dict) and ref.get("rule_id") == rule_id for ref in state.get("rule_refs") or [])
+            }
+        )
+
+    def _states_for(self, pins: list[tuple[str, int]]) -> dict[tuple[str, int], dict[str, Any]]:
+        """The frozen ``state_json`` of each *(binding_id, version)* pin, in ONE query.
+
+        A pin with no snapshot row is absent from the result.
+        """
         if not pins:
             return {}
         state_text = self._sql.select_json_text("state_json")
@@ -542,20 +583,13 @@ class MonitoredTableVersionService:
             for binding_id, version in sorted(set(pins))
         )
         sql = (
-            f"SELECT binding_id, version, {state_text} AS state_json "  # noqa: S608
-            f"FROM {self._versions_table} WHERE {predicates}"
+            f"SELECT binding_id, version, {state_text} AS state_json " f"FROM {self._versions_table} WHERE {predicates}"
         )
-        rows = self._sql.query(sql)
-        result: dict[tuple[str, int], tuple[int, int]] = {}
-        for row in rows:
-            state = self._parse_state(row[2])
-            refs = state.get("rule_refs")
-            rules_count = len(refs) if isinstance(refs, list) else 0
-            check_count = state.get("check_count")
-            checks_total = int(check_count) if isinstance(check_count, int) else rules_count
+        states: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in self._sql.query(sql):
             version = int(row[1]) if row[1] not in (None, "") else 0
-            result[(row[0], version)] = (rules_count, checks_total)
-        return result
+            states[(row[0], version)] = self._parse_state(row[2])
+        return states
 
     # ------------------------------------------------------------------
     # Internal helpers
