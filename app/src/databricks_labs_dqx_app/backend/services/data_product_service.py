@@ -1167,6 +1167,22 @@ class DataProductService:
         """
         return self.table_fqns_of([row.binding_id for row in self._fetch_members(product_id)])
 
+    def collection_names_containing(self, binding_id: str) -> list[str]:
+        """The names of the collections *binding_id* is a member of, sorted (one query).
+
+        A monitored table can't be deleted while it is in a collection: its
+        membership would be left behind, pointing at a table that no longer
+        exists. Removing it from a collection first is an edit the collection's
+        review approves, and its versions keep the table's name.
+        """
+        e = escape_sql_string(binding_id)
+        rows = self._sql.query(
+            f"SELECT p.name FROM {self._products_table} p "  # noqa: S608
+            f"JOIN {self._members_table} m ON m.product_id = p.product_id "
+            f"WHERE m.binding_id = '{e}' ORDER BY p.name"
+        )
+        return [str(row[0]) for row in rows if row and row[0] is not None]
+
     def table_fqns_of(self, binding_ids: list[str]) -> list[str]:
         """The distinct real source table FQNs of *binding_ids*, as :meth:`member_table_fqns` returns them.
 
