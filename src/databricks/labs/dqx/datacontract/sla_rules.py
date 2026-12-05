@@ -17,7 +17,7 @@ import re
 from collections.abc import Callable
 from typing import NamedTuple
 
-from open_data_contract_standard.model import (  # type: ignore
+from open_data_contract_standard.model import (
     OpenDataContractStandard,
     SchemaObject,
     SchemaProperty,
@@ -74,8 +74,8 @@ _DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\s*$", re.IGNORECASE)
 _TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP(_NTZ|_LTZ)?\s*$", re.IGNORECASE)
 _WHOLE_NUMBER = re.compile(r"^\s*[0-9]+\s*$")
 
-# Builds the final rule dict from the check, rule name, schema name, field path and SLA metadata.
-SlaRuleFactory = Callable[[dict, str, str, str, dict[str, str]], dict]
+# Builds the final rule dict from the check, rule name, schema name, field path, SLA metadata and message expression.
+SlaRuleFactory = Callable[[dict, str, str, str, dict[str, str], str | None], dict]
 
 
 class _Element(NamedTuple):
@@ -169,6 +169,7 @@ class SlaRulesBuilder:
         # A date is measured from today's midnight, so a date exactly N days old meets an N-day SLA.
         now = "current_date()" if element.temporal_kind == "date" else "current_timestamp()"
         field = ".".join(element.path)
+        message_expr = None
         if mode == "full_table":
             check = {
                 "function": "is_aggr_not_less_than",
@@ -178,6 +179,10 @@ class SlaRulesBuilder:
                     "limit": f"{now} - INTERVAL {latency.minutes} MINUTES",
                 },
             }
+            # The default message names the newest value and the limit; this one says which SLA failed. A static
+            # literal, as an expression such as max(...) over () would move every row into one partition.
+            message = f"No data in {field} within the last {latency.value} {latency.unit} (ODCS latency SLA)"
+            message_expr = f"'{escape_sql_string_literal(message)}'"
         else:
             arguments: dict[str, object] = {"column": column, "max_age_minutes": latency.minutes}
             if element.temporal_kind == "date":
@@ -191,18 +196,12 @@ class SlaRulesBuilder:
             "sla_property": "latency",
             "sla_value": str(latency.value),
             "sla_unit": latency.unit,
-            "sla_checks": mode,
+            "sla_checks_mode": mode,
         }
         for key, value in (("sla_id", sla.id), ("driver", sla.driver), ("description", sla.description)):
             if isinstance(value, str) and value.strip():
                 metadata[key] = value.strip()
-        rule = self._rule_factory(check, f"{field}_latency", element.schema_name, field, metadata)
-        if mode == "full_table":
-            # The default message names the newest value and the limit; this one says which SLA failed. A static
-            # literal, as an expression such as max(...) over () would move every row into one partition.
-            message = f"No data in {field} within the last {latency.value} {latency.unit} (ODCS latency SLA)"
-            rule["message_expr"] = f"'{escape_sql_string_literal(message)}'"
-        return rule
+        return self._rule_factory(check, f"{field}_latency", element.schema_name, field, metadata, message_expr)
 
 
 def _positive_whole_number(value: object) -> int | None:
@@ -219,28 +218,33 @@ def _positive_whole_number(value: object) -> int | None:
 def _resolve_element(element: str, schemas: list[SchemaObject]) -> _Element | str:
     """Resolve an ODCS *object.element* reference to a date or timestamp property.
 
-    ODCS: "If there is only one object in the contract, the object name is not required."
+    ODCS: "If there is only one object in the contract, the object name is not required." A property name may itself
+    contain dots, so the name is tried whole before it is read as a nested path.
 
     Returns:
         The resolved element, or the reason it can't be used.
     """
     head, _, rest = element.partition(".")
     by_name = {schema.name: schema for schema in schemas if schema.name}
+    candidates = []
     if rest and head in by_name:
-        schema, path = by_name[head], tuple(rest.split("."))
-    elif len(schemas) == 1:
-        schema, path = schemas[0], tuple(element.split("."))
-    else:
+        candidates.append((by_name[head], rest))
+    if len(schemas) == 1:
+        candidates.append((schemas[0], element))
+    if not candidates:
         return "it must start with the name of a schema object in the contract"
 
-    schema_name = schema.name or "unknown_schema"
-    prop = _find_property(schema.properties, path)
-    if prop is None:
-        return f"it is not a property of schema '{sanitize_for_logging(schema_name)}'"
-    kind = _temporal_kind(prop)
-    if kind is None:
-        return "it must be a date or timestamp property"
-    return _Element(schema_name, path, kind)
+    for schema, name in candidates:
+        for path in dict.fromkeys([(name,), tuple(name.split("."))]):
+            prop = _find_property(schema.properties, path)
+            if prop is None:
+                continue
+            kind = _temporal_kind(prop)
+            if kind is None:
+                return "it must have a DATE or TIMESTAMP physicalType"
+            return _Element(schema.name or "unknown_schema", path, kind)
+    schema_name = candidates[0][0].name or "unknown_schema"
+    return f"it is not a property of schema '{sanitize_for_logging(schema_name)}'"
 
 
 def _find_property(properties: list[SchemaProperty] | None, path: tuple[str, ...]) -> SchemaProperty | None:
@@ -254,14 +258,15 @@ def _find_property(properties: list[SchemaProperty] | None, path: tuple[str, ...
 
 
 def _temporal_kind(prop: SchemaProperty) -> str | None:
-    """Whether a property holds dates or timestamps: from its physicalType, else its logicalType."""
+    """Whether a property holds dates or timestamps, from its physicalType.
+
+    The logicalType can't tell: ODCS v3.0 has no timestamp logical type, so its *date* covers timestamps too.
+    """
     physical_type = prop.physicalType or ""
     if _DATE_PHYSICAL_TYPE.match(physical_type):
         return "date"
     if _TIMESTAMP_PHYSICAL_TYPE.match(physical_type):
         return "timestamp"
-    if not physical_type.strip() and prop.logicalType in {"date", "timestamp"}:
-        return prop.logicalType
     return None
 
 

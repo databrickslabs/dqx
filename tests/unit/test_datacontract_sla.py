@@ -75,7 +75,7 @@ def test_latency_is_an_incremental_row_level_check_by_default(generator, tmp_pat
             "criticality": "error",
             "user_metadata": {
                 **_METADATA,
-                "sla_checks": "incremental",
+                "sla_checks_mode": "incremental",
                 "sla_id": "latency_4_days",
                 "driver": "regulatory",
                 "description": "Loaded within 4 days",
@@ -87,7 +87,7 @@ def test_latency_is_an_incremental_row_level_check_by_default(generator, tmp_pat
 
 
 def test_full_table_checks_the_newest_value(generator, tmp_path):
-    rules = _generate(generator, tmp_path, _contract([_latency()]), sla_checks="full_table")
+    rules = _generate(generator, tmp_path, _contract([_latency()]), sla_checks_mode="full_table")
 
     assert rules == [
         {
@@ -101,7 +101,7 @@ def test_full_table_checks_the_newest_value(generator, tmp_path):
             },
             "name": "txn_ref_dt_latency",
             "criticality": "error",
-            "user_metadata": {**_METADATA, "sla_checks": "full_table"},
+            "user_metadata": {**_METADATA, "sla_checks_mode": "full_table"},
             "message_expr": "'No data in txn_ref_dt within the last 4 d (ODCS latency SLA)'",
         }
     ]
@@ -115,7 +115,7 @@ def test_full_table_message_escapes_the_field_name(generator, tmp_path):
         generator,
         tmp_path,
         _contract([_latency(element="tab1.it's \\ loaded")], _schema(prop)),
-        sla_checks="full_table",
+        sla_checks_mode="full_table",
     )
 
     assert rules[0]["message_expr"] == "'No data in it\\'s \\\\ loaded within the last 4 d (ODCS latency SLA)'"
@@ -124,14 +124,14 @@ def test_full_table_message_escapes_the_field_name(generator, tmp_path):
 def test_sla_checks_none_generates_no_sla_rules(generator, tmp_path, caplog):
     contract = _contract([_latency(), {"property": "retention", "value": 3, "unit": "y"}])
 
-    assert not _generate(generator, tmp_path, contract, sla_checks=None)
+    assert not _generate(generator, tmp_path, contract, sla_checks_mode=None)
     assert not _warnings(caplog)
 
 
 @pytest.mark.parametrize("mode", ["full"])
 def test_unknown_sla_checks_mode_raises(generator, tmp_path, mode):
-    with pytest.raises(ParameterError, match="sla_checks must be one of incremental, full_table or None"):
-        _generate(generator, tmp_path, _contract([_latency()]), sla_checks=mode)
+    with pytest.raises(ParameterError, match="sla_checks_mode must be one of incremental, full_table or None"):
+        _generate(generator, tmp_path, _contract([_latency()]), sla_checks_mode=mode)
 
 
 @pytest.mark.parametrize("prop", ["latency", "LATENCY", "Latency", "ly", "LY"])
@@ -162,7 +162,7 @@ def test_latency_units(generator, tmp_path, unit, minutes):
     sla = _latency(value=5, unit=unit)
 
     incremental = _generate(generator, tmp_path, _contract([sla]))
-    full_table = _generate(generator, tmp_path, _contract([sla]), sla_checks="full_table")
+    full_table = _generate(generator, tmp_path, _contract([sla]), sla_checks_mode="full_table")
 
     assert incremental[0]["check"]["arguments"]["max_age_minutes"] == minutes
     assert full_table[0]["check"]["arguments"]["limit"] == f"current_timestamp() - INTERVAL {minutes} MINUTES"
@@ -309,18 +309,29 @@ def test_missing_element_is_skipped_and_sla_default_element_is_ignored(generator
         (
             "tab1.code",
             _schema({"name": "code", "logicalType": "date", "physicalType": "DATETIME"}),
-            "it must be a date or timestamp property",
+            "it must have a DATE or TIMESTAMP physicalType",
         ),
         ("tab9.txn_ref_dt", _schema(_TXN), "it is not a property of schema 'tab1'"),
         (
             "tab1.code",
             _schema({"name": "code", "logicalType": "string", "physicalType": "STRING"}),
-            "it must be a date or timestamp property",
+            "it must have a DATE or TIMESTAMP physicalType",
         ),
         (
             "tab1.code",
             _schema({"name": "code", "logicalType": "date", "physicalType": "STRING"}),
-            "it must be a date or timestamp property",
+            "it must have a DATE or TIMESTAMP physicalType",
+        ),
+        # ODCS v3.0 has no timestamp logical type, so a logicalType alone can't tell a date from a timestamp.
+        (
+            "tab1.code",
+            _schema({"name": "code", "logicalType": "date"}),
+            "it must have a DATE or TIMESTAMP physicalType",
+        ),
+        (
+            "tab1.code",
+            _schema({"name": "code", "logicalType": "timestamp"}),
+            "it must have a DATE or TIMESTAMP physicalType",
         ),
     ],
 )
@@ -341,12 +352,11 @@ def test_skipped_element_does_not_drop_the_other_elements(generator, tmp_path, c
     [
         {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "DATE"},
         {"name": "txn_ref_dt", "logicalType": "date", "physicalType": "date"},
-        {"name": "txn_ref_dt", "logicalType": "date"},
     ],
 )
 def test_date_element_is_measured_from_today(generator, tmp_path, prop):
     incremental = _generate(generator, tmp_path, _contract([_latency()], _schema(prop)))
-    full_table = _generate(generator, tmp_path, _contract([_latency()], _schema(prop)), sla_checks="full_table")
+    full_table = _generate(generator, tmp_path, _contract([_latency()], _schema(prop)), sla_checks_mode="full_table")
 
     assert incremental[0]["check"]["arguments"] == {
         "column": "txn_ref_dt",
@@ -356,11 +366,10 @@ def test_date_element_is_measured_from_today(generator, tmp_path, prop):
     assert full_table[0]["check"]["arguments"]["limit"] == "current_date() - INTERVAL 5760 MINUTES"
 
 
-@pytest.mark.parametrize("physical_type", ["TIMESTAMP", "timestamp_ntz", "TIMESTAMP_LTZ", None])
+@pytest.mark.parametrize("physical_type", ["TIMESTAMP", "timestamp_ntz", "TIMESTAMP_LTZ"])
 def test_timestamp_physical_types(generator, tmp_path, physical_type):
-    prop = {"name": "txn_ref_dt", "logicalType": "timestamp"}
-    if physical_type is not None:
-        prop["physicalType"] = physical_type
+    # ODCS v3.0 declares timestamps as logicalType date; the physicalType decides.
+    prop = {"name": "txn_ref_dt", "logicalType": "date", "physicalType": physical_type}
 
     rules = _generate(generator, tmp_path, _contract([_latency()], _schema(prop)))
 
@@ -473,6 +482,30 @@ def test_contract_rules_generator_is_incremental_by_default(mock_workspace_clien
 
 @pytest.mark.parametrize("mode", ["incremental", "full_table"])
 def test_sla_rule_uses_the_default_criticality(generator, tmp_path, mode):
-    rules = _generate(generator, tmp_path, _contract([_latency()]), sla_checks=mode, default_criticality="warn")
+    rules = _generate(generator, tmp_path, _contract([_latency()]), sla_checks_mode=mode, default_criticality="warn")
 
     assert rules[0]["criticality"] == "warn"
+
+
+@pytest.mark.parametrize("element", ["tab1.event.ts", "event.ts"])
+def test_property_name_with_a_dot(generator, tmp_path, element):
+    prop = {"name": "event.ts", "logicalType": "timestamp", "physicalType": "TIMESTAMP"}
+
+    rules = _generate(generator, tmp_path, _contract([_latency(element=element)], _schema(prop)))
+
+    assert rules[0]["check"]["arguments"]["column"] == "`event.ts`"
+    assert rules[0]["user_metadata"]["field"] == "event.ts"
+
+
+def test_single_object_named_like_a_property_path(generator, tmp_path):
+    # In a single-object contract, "tab1.txn" can also mean property tab1 -> txn, as the object name is optional.
+    struct = {
+        "name": "tab1",
+        "logicalType": "object",
+        "physicalType": "STRUCT<txn: TIMESTAMP>",
+        "properties": [{"name": "txn", "logicalType": "timestamp", "physicalType": "TIMESTAMP"}],
+    }
+
+    rules = _generate(generator, tmp_path, _contract([_latency(element="tab1.txn")], _schema(struct)))
+
+    assert rules[0]["check"]["arguments"]["column"] == "tab1.txn"

@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from open_data_contract_standard.model import DataQuality, SchemaObject  # type: ignore
+from open_data_contract_standard.model import DataQuality, SchemaObject
 
 from databricks.labs.dqx.utils import (
     escape_sql_string_literal,
