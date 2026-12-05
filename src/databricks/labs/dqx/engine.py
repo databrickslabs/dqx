@@ -77,7 +77,7 @@ from databricks.labs.dqx.actions.evaluator import ActionEvaluator
 from databricks.labs.dqx.actions.serializer import ActionSerializer
 from databricks.labs.dqx.actions.state import ActionStateStore
 from databricks.labs.dqx.actions.event_storage import ActionEventStoreFactory
-from databricks.labs.dqx.actions.secrets import SecretResolver
+from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidator, ChecksSemanticValidationMode

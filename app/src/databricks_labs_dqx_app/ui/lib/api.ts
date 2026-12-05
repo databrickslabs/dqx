@@ -1343,12 +1343,33 @@ export interface ExtraParams {
 }
 
 /**
+ * A reference to a Databricks secret stored in a secret scope.
+ *
+ * Provides a canonical *scope/key* string representation that can be passed as
+ * a credential reference in DQX configuration without embedding the secret
+ * value in plain text.
+ *
+ * Resolves against **classic Databricks workspace secret scopes** (the
+ * *dbutils.secrets* / Secrets API), **not** Unity Catalog secrets. The value is
+ * read at delivery time from the workspace that the engine's *WorkspaceClient*
+ * targets, so the scope and key must exist in that same workspace.
+ *
+ * Args:
+ *     scope: The Databricks secret scope name.
+ *     key: The key within the secret scope.
+ */
+export interface DQSecret {
+  scope: string;
+  key: string;
+}
+
+/**
  * Configuration for LLM model
  */
 export interface LLMModelConfig {
   model_name?: string;
-  api_key?: string;
-  api_base?: string;
+  api_key?: string | DQSecret;
+  api_base?: string | DQSecret;
   max_tokens?: number;
   temperature?: number;
   timeout?: number;
