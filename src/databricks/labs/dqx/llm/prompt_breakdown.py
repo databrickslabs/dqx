@@ -48,8 +48,8 @@ class PromptSource:
             source name — or *None* for scalar kinds.
         depth: Hop distance from the seed table for *upstream_table* entries;
             *None* otherwise.
-        detail: Optional sub-field breakdown, e.g.
-            ``{"columns": 4120, "table_tags": 310, "comment": 55}`` for a table block.
+        detail: Optional sub-field breakdown mapping each sub-field to its character count,
+            e.g. *columns*, *table_tags* and *comment* for a table block.
             *None* when no sub-fields are tracked.
     """
 

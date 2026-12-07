@@ -303,8 +303,9 @@ def collect_table_tags(spark: SparkSession, table: str) -> TableTags:
     inlined into a SQL string (SQL-injection safe by construction).
 
     Returns:
-        ``{"table_tags": [{"key","value"}], "column_tags": {"<col>": [{"key","value"}]}}``.
-        An empty structure is returned on any read error.
+        A *TableTags* dict with *table_tags* (a list of tags, each with *key* and *value*) and
+        *column_tags* (column name mapped to its list of tags). An empty structure is returned on
+        any read error.
     """
     empty: TableTags = {"table_tags": [], "column_tags": {}}
     try:
