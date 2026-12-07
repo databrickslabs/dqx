@@ -154,3 +154,20 @@ class TestMakeDeployVariables:
         command = _deploy_command()
         assert "studio_" not in command
         assert "prefix" not in command
+
+
+def test_app_binds_lakebase_instead_of_declaring_a_postgres_role(bundle: dict) -> None:
+    # A bundle-declared postgres role keys its immutable role_id on the app SP's
+    # client ID. The CLI can't resolve that while it plans an app update, so every
+    # deploy that ships new app source would drop and recreate the role, and the
+    # new role can't touch the tables the old one created.
+    assert "postgres_roles" not in bundle["resources"]
+    bindings = {item["name"]: item for item in bundle["resources"]["apps"]["dqx-studio"]["resources"]}
+    lakebase = bindings["dqx-lakebase"]["postgres"]
+    branch = "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
+    assert lakebase == {
+        "branch": branch,
+        "database": f"{branch}/databases/${{var.lakebase_database_id}}",
+        "permission": "CAN_CONNECT_AND_CREATE",
+    }
+    assert bundle["variables"]["lakebase_database_id"]["default"] == "databricks-postgres"

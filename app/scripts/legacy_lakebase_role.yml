@@ -1,0 +1,18 @@
+# Studio 0.1.2 and earlier declared the app SP's Lakebase role as a bundle resource.
+# 0.1.3 binds Lakebase to the app instead, so the Apps platform owns the role. A
+# deploy that still had the role in bundle state would delete it, and with it the
+# role that owns Studio's Lakebase tables.
+#
+# `make app-deploy` copies this file to app/target.legacy-lakebase-role.yml (picked
+# up by the bundle's `include: target.*.yml`), runs
+# `databricks bundle deployment unbind app_sp` so the bundle forgets the role
+# without dropping it, and removes the copy before deploying. Unbinding a key that
+# isn't in state is a no-op, so this is safe on fresh installs.
+resources:
+  postgres_roles:
+    app_sp:
+      parent: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
+      role_id: "sp-${resources.apps.dqx-studio.service_principal_client_id}"
+      postgres_role: ${resources.apps.dqx-studio.service_principal_client_id}
+      identity_type: SERVICE_PRINCIPAL
+      auth_method: LAKEBASE_OAUTH_V1

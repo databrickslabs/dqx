@@ -62,6 +62,17 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'DQX Studio build failed.' }
     }
 
+    # One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2): forget it
+    # without dropping it. See app/scripts/legacy_lakebase_role.yml.
+    Copy-Item -Path 'scripts/legacy_lakebase_role.yml' -Destination 'target.legacy-lakebase-role.yml'
+    try {
+        & databricks bundle deployment unbind app_sp @bundleArgs @variableArgs
+        if ($LASTEXITCODE -ne 0) { throw 'DQX Studio Lakebase role unbind failed.' }
+    }
+    finally {
+        Remove-Item -Path 'target.legacy-lakebase-role.yml' -ErrorAction SilentlyContinue
+    }
+
     $deployArgs = @('bundle', 'deploy') + $bundleArgs
     if ($Force) { $deployArgs += '--force' }
     $deployArgs += $variableArgs

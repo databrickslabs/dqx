@@ -10,6 +10,7 @@ Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB a
 - The next `bundle deploy` deletes the unused `[<target>] DQX Quality Overview` dashboard and revokes the deployer's schema grant that only the dashboard needed. Copy the dashboard first if you've customised it ([#1670](https://github.com/databrickslabs/dqx/pull/1670)).
 - Batch import now requires a `severity` when the workspace has a severity vocabulary. This changes the API for Marketplace and direct callers ([#1662](https://github.com/databrickslabs/dqx/pull/1662)).
 - A rule filter that's unsafe or can't be analysed now fails the run. Before, the filter was skipped silently ([#1611](https://github.com/databrickslabs/dqx/pull/1611)).
+- DAB installs: the app SP's Postgres role is no longer a bundle resource. The app binds Lakebase instead, and Databricks Apps keeps the role. `make app-deploy` unbinds the old role automatically, without dropping it. If you deploy with the Databricks CLI directly, run `databricks bundle deployment unbind app_sp -t <target>` from your old (0.1.2 or earlier) checkout before you deploy 0.1.3. Marketplace installs are unaffected.
 
 ### Features
 
@@ -26,6 +27,7 @@ Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB a
 
 ### Fixes
 
+- Redeploying with the bundle no longer recreates the app's Lakebase role. That recreation locked Studio out of its own tables (`lakebase_migration_failed`, SQLSTATE 42501) on every deploy that shipped new app source.
 - An older Studio install in the same workspace can no longer adopt this install's task-runner job, which used to fail its setup with `task_runner_reconciliation_failed`. The runner job is now tagged only `app=dqx-studio`, and `CAN_VIEW` on it goes to the Studio audience instead of every workspace user ([#1769](https://github.com/databrickslabs/dqx/pull/1769)).
 - Runs on tables with GEOMETRY or GEOGRAPHY columns no longer fail when sampling invalid rows ([#1621](https://github.com/databrickslabs/dqx/pull/1621), [#1619](https://github.com/databrickslabs/dqx/issues/1619)).
 - Two rules that differ only in `filter` are no longer merged into one on submit or batch import ([#1611](https://github.com/databrickslabs/dqx/pull/1611)).

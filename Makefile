@@ -377,9 +377,9 @@ mcp-destroy: ## Tear down the MCP server (app, job, schema, volumes). Requires P
 
 ##@ App deploy (require PROFILE=<databricks-profile>; most also need TARGET=<bundle-target>)
 
-# Minimum Databricks CLI version required to deploy. The ``postgres_roles``
-# resource in ``app/databricks.yml`` (one-button Lakebase provisioning) was
-# added in CLI v1.4.0 (https://github.com/databricks/cli/pull/5467); older
+# Minimum Databricks CLI version required to deploy. The Lakebase resources in
+# ``app/databricks.yml`` (``postgres_projects``, one-button Lakebase provisioning)
+# need CLI v1.4.0 (https://github.com/databricks/cli/pull/5467); older
 # CLIs reject the unknown field at ``bundle validate`` with a confusing
 # error deep inside the deploy. Fail fast here with an actionable message.
 DATABRICKS_MIN_VERSION := 1.4.0
@@ -397,7 +397,7 @@ app-check-cli: ## Verify the Databricks CLI meets the minimum version for deploy
 	  fi; \
 	  if [ "$$(printf '%s\n%s\n' "$(DATABRICKS_MIN_VERSION)" "$$ver" | sort -V | head -1)" != "$(DATABRICKS_MIN_VERSION)" ]; then \
 	    echo "ERROR: Databricks CLI v$$ver is too old; v$(DATABRICKS_MIN_VERSION)+ is required to deploy DQX Studio."; \
-	    echo "       app/databricks.yml uses the 'postgres_roles' resource (one-button Lakebase),"; \
+	    echo "       app/databricks.yml uses the 'postgres_projects' resource (Lakebase),"; \
 	    echo "       which older CLIs reject at 'bundle validate' with an unknown-field error."; \
 	    echo "       Upgrade:  brew upgrade databricks   (or https://docs.databricks.com/dev-tools/cli/install.html)"; \
 	    exit 1; \
@@ -405,8 +405,8 @@ app-check-cli: ## Verify the Databricks CLI meets the minimum version for deploy
 	  echo "✓ Databricks CLI v$$ver (>= $(DATABRICKS_MIN_VERSION))"
 
 # Full deploy: build, bundle deploy, and start the app. ``bundle deploy``
-# creates the SQL warehouse, schemas, volume, Lakebase project + endpoint +
-# app-SP Postgres role, and applies all Unity Catalog grants natively — there
+# creates the SQL warehouse, schemas, volume, Lakebase project + endpoint (bound
+# to the app), and applies all Unity Catalog grants natively — there
 # is no post-deploy grant script and no one-time bind step.
 #
 # ONE-TIME prerequisite per catalog (the bundle does not manage the pre-existing
@@ -436,6 +436,11 @@ app-check-cli: ## Verify the Databricks CLI meets the minimum version for deploy
 app-deploy: app-check-cli $(if $(filter release,$(TARGET)),,app-build) ## Deploy and start app; release target uses prebuilt tag (FORCE=1 to overwrite remote edits)
 	@test -n "$(PROFILE)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
 	@test -n "$(TARGET)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
+	@# One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2): forget it
+	@# without dropping it. See app/scripts/legacy_lakebase_role.yml.
+	cd app && cp scripts/legacy_lakebase_role.yml target.legacy-lakebase-role.yml && \
+	  trap 'rm -f target.legacy-lakebase-role.yml' EXIT && \
+	  databricks bundle deployment unbind app_sp -p $(PROFILE) -t $(TARGET) $(STUDIO_BUNDLE_VARS)
 	cd app && databricks bundle deploy -p $(PROFILE) -t $(TARGET) $(if $(FORCE),--force) $(STUDIO_BUNDLE_VARS)
 	cd app && databricks bundle run $(APP_NAME) -p $(PROFILE) -t $(TARGET) $(STUDIO_BUNDLE_VARS)
 
