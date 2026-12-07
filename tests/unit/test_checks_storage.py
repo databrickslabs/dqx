@@ -411,25 +411,24 @@ def test_lakebase_connection_url_raises_when_autoscaling_endpoint_is_not_usable(
         _lakebase_handler(ws)._get_connection_url(config)
 
 
-@pytest.mark.parametrize(
-    "user_name, user_id, expected_user",
-    [("user@example.com", "123", "user@example.com"), (None, "123", "123"), ("", "123", "123")],
-)
-def test_lakebase_connection_url_falls_back_to_identity_id(user_name, user_id, expected_user):
+def test_lakebase_connection_url_uses_the_identity_user_name():
     ws = _lakebase_ws()
     ws.postgres.get_endpoint.return_value = _endpoint("ep-primary.database.example.com")
-    ws.current_user.me.return_value = User(user_name=user_name, id=user_id)
+    ws.current_user.me.return_value = User(user_name="user@example.com", id="123")
     config = LakebaseChecksStorageConfig(location="db.schema.table", endpoint=_LAKEBASE_ENDPOINT)
 
     url = _lakebase_handler(ws)._get_connection_url(config)
 
-    assert url.startswith(f"postgresql+psycopg2://{expected_user}@ep-primary.database.example.com:")
+    assert url.startswith("postgresql+psycopg2://user@example.com@ep-primary.database.example.com:")
 
 
-def test_lakebase_connection_url_raises_when_identity_is_unknown():
+@pytest.mark.parametrize("user_name", [None, ""])
+def test_lakebase_connection_url_raises_when_identity_has_no_user_name(user_name):
+    """Postgres roles are named after a user's email or a service principal's application ID (its user_name), never
+    the numeric SCIM id, so an identity with no user_name gets a clear error rather than a login as a missing role."""
     ws = _lakebase_ws()
     ws.postgres.get_endpoint.return_value = _endpoint("ep-primary.database.example.com")
-    ws.current_user.me.return_value = User(user_name=None, id=None)
+    ws.current_user.me.return_value = User(user_name=user_name, id="123")
     config = LakebaseChecksStorageConfig(location="db.schema.table", endpoint=_LAKEBASE_ENDPOINT)
 
     with pytest.raises(InvalidConfigError, match="Could not determine the workspace identity"):

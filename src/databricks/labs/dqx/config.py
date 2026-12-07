@@ -434,7 +434,9 @@ def is_table_location(location: str) -> bool:
     )
 
 
-_LAKEBASE_ENDPOINT_PATTERN = re.compile(r"projects/[^/]+/branches/[^/]+/endpoints/[^/]+")
+# Each id is limited to the resource-id characters, so the value can't change the REST path it is put into (no "..",
+# "?" or "#") or forge log lines (no whitespace or control characters).
+_LAKEBASE_ENDPOINT_PATTERN = re.compile(r"projects/[A-Za-z0-9_-]+/branches/[A-Za-z0-9_-]+/endpoints/[A-Za-z0-9_-]+")
 
 
 def validate_lakebase_connection(instance_name: str | None, endpoint: str | None) -> None:
@@ -453,7 +455,8 @@ def validate_lakebase_connection(instance_name: str | None, endpoint: str | None
 
     if endpoint and not _LAKEBASE_ENDPOINT_PATTERN.fullmatch(endpoint):
         raise InvalidParameterError(
-            f"Invalid Lakebase endpoint '{endpoint}'. "
+            # !r escapes newlines and control characters in the rejected value.
+            f"Invalid Lakebase endpoint {endpoint!r}. "
             "Must be in the format 'projects/<project>/branches/<branch>/endpoints/<endpoint>'."
         )
 

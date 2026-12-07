@@ -558,8 +558,9 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
         if config.client_id:
             user = config.client_id
         else:
-            identity = self.ws.current_user.me()
-            user = identity.user_name or identity.id or ""
+            # Lakebase names a user's Postgres role after its email and a service principal's after its application
+            # ID; both are the identity's user_name. The numeric SCIM id is never a role name.
+            user = self.ws.current_user.me().user_name or ""
             if not user:
                 raise InvalidConfigError("Could not determine the workspace identity for the Lakebase connection.")
 

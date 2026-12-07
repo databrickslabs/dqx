@@ -353,8 +353,29 @@ def test_lakebase_config_requires_instance_name_or_endpoint():
         "projects/dqx-studio-db/branches/production",
         "projects/dqx-studio-db/branches/production/endpoints/",
         "projects/dqx-studio-db/branches/production/endpoints/primary/extra",
+        # Each id is a resource id: nothing that changes the REST path or query, and no whitespace or control
+        # characters that could forge log lines.
+        "projects/../branches/production/endpoints/primary",
+        "projects/dqx-studio-db/branches/production?x=1/endpoints/primary",
+        "projects/dqx-studio-db/branches/production/endpoints/primary#frag",
+        "projects/dqx studio/branches/production/endpoints/primary",
+        "projects/dqx-studio-db/branches/production/endpoints/primary\nFAKE LOG LINE",
+        "projects/dqx.studio/branches/production/endpoints/primary",
     ],
 )
 def test_lakebase_config_rejects_invalid_endpoint(endpoint):
-    with pytest.raises(InvalidParameterError, match="Invalid Lakebase endpoint"):
+    with pytest.raises(InvalidParameterError, match="Invalid Lakebase endpoint") as error:
         LakebaseChecksStorageConfig(location="db.schema.table", endpoint=endpoint)
+    assert "\n" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "projects/dqx-studio-db/branches/production/endpoints/primary",
+        "projects/p1/branches/br-cool-42/endpoints/ep-misty-9_a",
+        "projects/My_Project/branches/Main/endpoints/EP1",
+    ],
+)
+def test_lakebase_config_accepts_endpoint_resource_names(endpoint):
+    assert LakebaseChecksStorageConfig(location="db.schema.table", endpoint=endpoint).endpoint == endpoint
