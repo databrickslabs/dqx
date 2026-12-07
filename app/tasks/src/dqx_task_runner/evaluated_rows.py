@@ -139,7 +139,8 @@ _UNKNOWN_ERROR_CLASS = "UNKNOWN"
 def _error_class(exc: PySparkException) -> str | None:
     # PySpark 4 renamed getErrorClass to getCondition (and deprecated the old name).
     get_condition = getattr(exc, "getCondition", None)
-    return get_condition() if callable(get_condition) else exc.getErrorClass()
+    error_class = get_condition() if callable(get_condition) else exc.getErrorClass()
+    return error_class if isinstance(error_class, str) else None
 
 
 def _analysis_failure(df: DataFrame, *cols: Column) -> str | None:
