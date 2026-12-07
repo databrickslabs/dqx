@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   NOTHING,
+  historyOpenTarget,
   historyPoints,
   pickerPoints,
   parseRefKey,
@@ -97,5 +98,44 @@ describe("selectionFor", () => {
     const submit: TimelineStep = { action: "submitted", at: "2026-09-05T11:07:00Z", historyId: 2, hasSnapshot: true };
     const pts = historyPoints([], [created, submit]);
     expect(key(selectionFor({ kind: "step", ...submit }, pts))).toBe("v0→s1");
+  });
+});
+
+describe("historyOpenTarget", () => {
+  const untouched = { isDefault: true, picked: null, base: versionRef(1), target: versionRef(2) };
+  // Approved v1, edited, then approved again as v2: v2 is the newest state.
+  const approvedAgain = historyPoints(versions, steps.slice(0, 3));
+
+  test("opens on the newest state once the whole timeline has loaded", () => {
+    expect(historyOpenTarget(approvedAgain, false, untouched, null)).toEqual(versionRef(2));
+  });
+
+  test("waits while the timeline is loading, so the steps alone don't pick an older draft", () => {
+    const stepsOnly = historyPoints([], steps.slice(0, 3));
+    expect(pickerPoints(stepsOnly)[0]?.ref).toEqual(stepRef(2));
+    expect(historyOpenTarget(stepsOnly, true, untouched, null)).toBeNull();
+  });
+
+  test("moves to a new version after a refetch when it was opened automatically", () => {
+    const openedOnDraft = { isDefault: false, picked: null, base: NOTHING, target: stepRef(2) };
+    expect(historyOpenTarget(approvedAgain, false, openedOnDraft, "s2")).toEqual(versionRef(2));
+  });
+
+  test("stays once it shows the newest state", () => {
+    const onNewest = { isDefault: false, picked: null, base: NOTHING, target: versionRef(2) };
+    expect(historyOpenTarget(approvedAgain, false, onNewest, "v2")).toBeNull();
+  });
+
+  test("leaves a comparison the user picked alone", () => {
+    const pickedEntry = { isDefault: false, picked: "e2", base: NOTHING, target: stepRef(2) };
+    const pickedPair = { isDefault: false, picked: null, base: versionRef(1), target: stepRef(2) };
+    const pickedTarget = { isDefault: false, picked: null, base: NOTHING, target: versionRef(1) };
+    expect(historyOpenTarget(approvedAgain, false, pickedEntry, "s2")).toBeNull();
+    expect(historyOpenTarget(approvedAgain, false, pickedPair, "s2")).toBeNull();
+    expect(historyOpenTarget(approvedAgain, false, pickedTarget, "s2")).toBeNull();
+  });
+
+  test("has nothing to open on an object with no saved states", () => {
+    expect(historyOpenTarget([], false, untouched, null)).toBeNull();
   });
 });
