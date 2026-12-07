@@ -92,23 +92,23 @@ def test_engine_core_suppress_skipped_enabled():
     assert engine_core.suppress_skipped is True
 
 
-def test_engine_core_skip_invalid_checks_default():
+def test_engine_core_eagerly_validate_checks_default():
     spark_mock = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
 
     engine_core = DQEngineCore(spark=spark_mock, workspace_client=ws)
 
-    assert engine_core.skip_invalid_checks is True
+    assert engine_core.eagerly_validate_checks is True
 
 
-def test_engine_core_skip_invalid_checks_disabled():
+def test_engine_core_eagerly_validate_checks_disabled():
     spark_mock = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
-    extra_params = ExtraParams(skip_invalid_checks=False)
+    extra_params = ExtraParams(eagerly_validate_checks=False)
 
     engine_core = DQEngineCore(spark=spark_mock, workspace_client=ws, extra_params=extra_params)
 
-    assert engine_core.skip_invalid_checks is False
+    assert engine_core.eagerly_validate_checks is False
 
 
 def test_engine_creation_no_workspace_connection(mock_workspace_client, mock_spark):

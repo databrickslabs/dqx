@@ -590,7 +590,7 @@ def test_known_input_cache_without_facts_never_returns_any():
     assert KnownInputSchemaCache(None).get(input_df, input_df) is None
 
 
-def _make_manager_without_skipping(df: DataFrame, check: DQRowRule) -> DQRuleManager:
+def _make_manager_without_validation(df: DataFrame, check: DQRowRule) -> DQRuleManager:
     spark_mock = create_autospec(SparkSession)
     return DQRuleManager(
         check=check,
@@ -599,12 +599,12 @@ def _make_manager_without_skipping(df: DataFrame, check: DQRowRule) -> DQRuleMan
         engine_user_metadata={},
         run_time_overwrite=None,
         run_id="test-run",
-        skip_invalid_checks=False,
+        eagerly_validate_checks=False,
     )
 
 
-def test_rule_manager_without_skipping_does_not_validate_check():
-    """With skipping disabled an unresolvable check is neither validated nor skipped; Spark rejects it later."""
+def test_rule_manager_without_validation_does_not_validate_check():
+    """With eager validation disabled an unresolvable check is neither validated nor skipped; Spark rejects it later."""
     df_mock = create_autospec(DataFrame)
     columns = PropertyMock(return_value=["id"])
     type(df_mock).columns = columns
@@ -613,7 +613,7 @@ def test_rule_manager_without_skipping_does_not_validate_check():
         check_func=check_funcs.is_not_null, column="missing_col", filter="other_missing > 0", message_expr="nope"
     )
 
-    manager = _make_manager_without_skipping(df_mock, check)
+    manager = _make_manager_without_validation(df_mock, check)
 
     assert manager.is_skipped is False
     assert manager.skip_message == ""
@@ -621,11 +621,11 @@ def test_rule_manager_without_skipping_does_not_validate_check():
     df_mock.select.assert_not_called()
 
 
-def test_rule_manager_without_skipping_raises_for_unsafe_filter():
+def test_rule_manager_without_validation_raises_for_unsafe_filter():
     df_mock = create_autospec(DataFrame)
     check = DQRowRule(check_func=check_funcs.is_not_null, column="id", filter="1=1; DROP TABLE t")
 
-    manager = _make_manager_without_skipping(df_mock, check)
+    manager = _make_manager_without_validation(df_mock, check)
 
     with pytest.raises(UnsafeSqlQueryError):
         manager.process()

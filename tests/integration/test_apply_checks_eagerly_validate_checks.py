@@ -12,14 +12,14 @@ SCHEMA = "a: int, b: int, c: int"
 
 
 @pytest.fixture
-def engine_without_skipping(ws):
+def engine_without_validation(ws):
     extra_params = ExtraParams(
-        run_time_overwrite=RUN_TIME.isoformat(), run_id_overwrite=RUN_ID, skip_invalid_checks=False
+        run_time_overwrite=RUN_TIME.isoformat(), run_id_overwrite=RUN_ID, eagerly_validate_checks=False
     )
     return DQEngine(workspace_client=ws, extra_params=extra_params)
 
 
-def test_apply_checks_without_skipping_matches_default_results_for_valid_checks(ws, spark, engine_without_skipping):
+def test_apply_checks_without_validation_matches_default_results_for_valid_checks(ws, spark, engine_without_validation):
     default_engine = DQEngine(
         workspace_client=ws, extra_params=ExtraParams(run_time_overwrite=RUN_TIME.isoformat(), run_id_overwrite=RUN_ID)
     )
@@ -36,7 +36,7 @@ def test_apply_checks_without_skipping_matches_default_results_for_valid_checks(
     ]
 
     expected = default_engine.apply_checks(test_df, checks).orderBy("c", "a").collect()
-    actual = engine_without_skipping.apply_checks(test_df, checks).orderBy("c", "a").collect()
+    actual = engine_without_validation.apply_checks(test_df, checks).orderBy("c", "a").collect()
 
     assert actual == expected
 
@@ -52,20 +52,34 @@ def test_apply_checks_without_skipping_matches_default_results_for_valid_checks(
             column="a",
             filter="missing_col > 0",
         ),
+        DQRowRule(
+            name="invalid_filter_syntax",
+            criticality="error",
+            check_func=check_funcs.is_not_null,
+            column="a",
+            filter="a >",
+        ),
+        DQRowRule(
+            name="missing_message_col",
+            criticality="error",
+            check_func=check_funcs.is_not_null,
+            column="a",
+            message_expr="concat('invalid: ', missing_col)",
+        ),
         DQDatasetRule(
             name="missing_unique_col", criticality="error", check_func=check_funcs.is_unique, columns=["missing_col"]
         ),
     ],
-    ids=["row_check_column", "filter", "dataset_check_column"],
+    ids=["row_check_column", "filter", "filter_syntax", "message", "dataset_check_column"],
 )
-def test_apply_checks_without_skipping_lets_spark_reject_invalid_check(spark, engine_without_skipping, check):
+def test_apply_checks_without_validation_lets_spark_reject_invalid_check(spark, engine_without_validation, check):
     test_df = spark.createDataFrame([[1, 2, 3]], SCHEMA)
 
     with pytest.raises(AnalysisException):
-        engine_without_skipping.apply_checks(test_df, [check]).collect()
+        engine_without_validation.apply_checks(test_df, [check]).collect()
 
 
-def test_apply_checks_without_skipping_raises_for_unsafe_filter(spark, engine_without_skipping):
+def test_apply_checks_without_validation_raises_for_unsafe_filter(spark, engine_without_validation):
     test_df = spark.createDataFrame([[1, 2, 3]], SCHEMA)
     check = DQRowRule(
         name="unsafe_filter",
@@ -76,4 +90,4 @@ def test_apply_checks_without_skipping_raises_for_unsafe_filter(spark, engine_wi
     )
 
     with pytest.raises(UnsafeSqlQueryError):
-        engine_without_skipping.apply_checks(test_df, [check])
+        engine_without_validation.apply_checks(test_df, [check])
