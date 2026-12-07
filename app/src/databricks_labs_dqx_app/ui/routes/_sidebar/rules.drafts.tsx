@@ -286,7 +286,7 @@ function RegistryApprovalsSection({
                 <div className="flex items-center justify-end gap-1">
                   <Button
                     size="sm"
-                    variant="ghost"
+                    variant="outline"
                     onClick={() =>
                       setDiffTarget({
                         ruleId: rule.rule_id,
@@ -306,7 +306,7 @@ function RegistryApprovalsSection({
                       variant="outline"
                       disabled={busy}
                       onClick={() => confirmRevoke(rule)}
-                      className="gap-1 h-7 text-xs text-amber-700 border-amber-400 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950"
+                      className="gap-1 h-7 text-xs text-amber-600"
                     >
                       <Undo2 className="h-3 w-3" />
                       {busy ? t("rulesDrafts.ellipsis") : t("rulesDrafts.revokeAction")}
@@ -490,7 +490,7 @@ function MonitoredTablesApprovalsSection({
                 <div className="flex items-center justify-end gap-1">
                   <Button
                     size="sm"
-                    variant="ghost"
+                    variant="outline"
                     onClick={() =>
                       setDiffTarget({
                         bindingId: tbl.binding_id,
@@ -684,7 +684,7 @@ function TableSpacesApprovalsSection({ canApproveRules }: { canApproveRules: boo
                 <div className="flex items-center justify-end gap-1">
                   <Button
                     size="sm"
-                    variant="ghost"
+                    variant="outline"
                     onClick={() => setDiffTarget({ productId: p.product_id, name: p.name })}
                     className="gap-1 h-7 text-xs"
                   >
