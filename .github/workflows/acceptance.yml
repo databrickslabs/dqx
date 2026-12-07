@@ -149,7 +149,7 @@ jobs:
   # Also runs on anomaly changes: tests/e2e/test_anomaly_distributed_scoring.py covers anomaly code.
   e2e:
     needs: [not-a-fork, changes]
-    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.anomaly == 'true'
+    if: needs.changes.outputs.skills_and_demos == 'true' || needs.changes.outputs.anomaly == 'true' || needs.changes.outputs.core == 'true'
     environment: tool
     runs-on:
       group: larger-runners
@@ -187,7 +187,7 @@ jobs:
 
   e2e_serverless:
     needs: [not-a-fork, changes]
-    if: needs.changes.outputs.docs == 'true' || needs.changes.outputs.anomaly == 'true'
+    if: needs.changes.outputs.skills_and_demos == 'true' || needs.changes.outputs.anomaly == 'true' || needs.changes.outputs.core == 'true'
     environment: tool
     runs-on:
       group: larger-runners

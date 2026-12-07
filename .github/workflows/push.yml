@@ -112,8 +112,7 @@ jobs:
         run: git diff --exit-code
 
   docs:
-    needs: [not-a-fork, changes]
-    if: needs.changes.outputs.docs == 'true'
+    needs: not-a-fork
     name: Build Docusaurus
     runs-on:
       group: databrickslabs-protected-runner-group
@@ -220,8 +219,7 @@ jobs:
   # Single stable check for branch protection: passes when every job above passed or was
   # skipped because its boundary did not change.
   summary:
-    needs: [changes, ci, fmt, docs, app, mcp]
-    if: always()
+    needs: [not-a-fork, changes, ci, fmt, docs, app, mcp]
     runs-on:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest

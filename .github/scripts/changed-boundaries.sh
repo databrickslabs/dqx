@@ -19,8 +19,8 @@ boundary_of() {
     app/* | make.ps1) echo studio ;;
     mcp-server/* | tests/integration_mcp/*) echo mcp ;;
     src/databricks/labs/dqx/anomaly/* | tests/integration_anomaly/*) echo anomaly ;;
-    docs/* | demos/* | skills/* | .claude-plugin/*) echo docs ;;
-    src/* | tests/* | labs.yml | README.md | .codegen.json | .coveragerc | .python-version) echo core ;;
+    src/* | tests/* | labs.yml | README.md | .codegen.json | .coveragerc | .python-version | docs/dqx/sync_versions.py) echo core ;;
+    demos/* | skills/* | .claude-plugin/*) echo skills_and_demos ;;
   esac
 }
 
