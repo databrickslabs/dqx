@@ -219,7 +219,9 @@ def _resolve_element(element: str, schemas: list[SchemaObject]) -> _Element | st
     """Resolve an ODCS *object.element* reference to a date or timestamp property.
 
     ODCS: "If there is only one object in the contract, the object name is not required." A property name may itself
-    contain dots, so the name is tried whole before it is read as a nested path.
+    contain dots, so the name is tried whole before it is read as a nested path. The first match with a date or
+    timestamp physicalType is used; a match of another type doesn't stop the search, so e.g. a STRING property
+    named *audit.loaded_at* doesn't hide the TIMESTAMP *loaded_at* in the *audit* struct.
 
     Returns:
         The resolved element, or the reason it can't be used.
@@ -234,6 +236,7 @@ def _resolve_element(element: str, schemas: list[SchemaObject]) -> _Element | st
     if not candidates:
         return "it must start with the name of a schema object in the contract"
 
+    found_non_temporal = False
     for schema, name in candidates:
         for path in dict.fromkeys([(name,), tuple(name.split("."))]):
             prop = _find_property(schema.properties, path)
@@ -241,8 +244,11 @@ def _resolve_element(element: str, schemas: list[SchemaObject]) -> _Element | st
                 continue
             kind = _temporal_kind(prop)
             if kind is None:
-                return "it must have a DATE or TIMESTAMP physicalType"
+                found_non_temporal = True
+                continue
             return _Element(schema.name or "unknown_schema", path, kind)
+    if found_non_temporal:
+        return "it must have a DATE or TIMESTAMP physicalType"
     schema_name = candidates[0][0].name or "unknown_schema"
     return f"it is not a property of schema '{sanitize_for_logging(schema_name)}'"
 

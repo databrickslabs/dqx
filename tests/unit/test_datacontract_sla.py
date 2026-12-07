@@ -497,6 +497,36 @@ def test_property_name_with_a_dot(generator, tmp_path, element):
     assert rules[0]["user_metadata"]["field"] == "event.ts"
 
 
+def test_dotted_property_of_another_type_does_not_hide_the_nested_element(generator, tmp_path):
+    # The whole name matches first but isn't a date or timestamp, so the nested path is used.
+    dotted = {"name": "audit.loaded_at", "logicalType": "string", "physicalType": "STRING"}
+    audit = {
+        "name": "audit",
+        "logicalType": "object",
+        "physicalType": "STRUCT<loaded_at: TIMESTAMP>",
+        "properties": [{"name": "loaded_at", "logicalType": "timestamp", "physicalType": "TIMESTAMP"}],
+    }
+    schemas = [{"name": "tab1", "properties": [dotted, audit]}]
+
+    rules = _generate(generator, tmp_path, _contract([_latency(element="tab1.audit.loaded_at")], schemas))
+
+    assert rules[0]["check"]["arguments"]["column"] == "audit.loaded_at"
+    assert rules[0]["user_metadata"]["field"] == "audit.loaded_at"
+
+
+def test_object_prefixed_match_of_another_type_falls_back_to_the_whole_element(generator, tmp_path):
+    # In a single-object contract, "tab1.x" is first read as property x of tab1; x isn't a date or timestamp, so the
+    # element is tried as the whole property name "tab1.x".
+    other = {"name": "x", "logicalType": "string", "physicalType": "STRING"}
+    dotted = {"name": "tab1.x", "logicalType": "timestamp", "physicalType": "TIMESTAMP"}
+    schemas = [{"name": "tab1", "properties": [other, dotted]}]
+
+    rules = _generate(generator, tmp_path, _contract([_latency(element="tab1.x")], schemas))
+
+    assert rules[0]["check"]["arguments"]["column"] == "`tab1.x`"
+    assert rules[0]["user_metadata"]["field"] == "tab1.x"
+
+
 def test_single_object_named_like_a_property_path(generator, tmp_path):
     # In a single-object contract, "tab1.txn" can also mean property tab1 -> txn, as the object name is optional.
     struct = {
