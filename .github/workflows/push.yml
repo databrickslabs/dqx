@@ -214,6 +214,9 @@ jobs:
       - name: Run MCP server tests
         run: make mcp-test
 
+      - name: Run mocked MCP runner tests with DQX dependencies
+        run: make mcp-runner-test
+
   # Single stable check for branch protection: passes when every job above passed or was
   # skipped because its boundary did not change.
   summary:

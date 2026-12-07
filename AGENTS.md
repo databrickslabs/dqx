@@ -27,7 +27,7 @@ git verify-commit <hash>   # verify after first commit
 
 The Studio is a separate uv sub-project with its own pyproject + lockfile under `app/`. Use these targets — never invoke `uv` / `yarn` / `bun` directly unless you know why:
 
-**Prerequisites:** before `make app-install` / `app-build` / `app-check` / `app-deploy` (deploy builds the wheel first), install the JS toolchain — Node.js 18+ (provides `npm`; `brew install node` / nvm / nodejs.org), **yarn** classic v1 (`npm install -g yarn`), and **bun** (`curl -fsSL https://bun.sh/install | bash`). See [`app/DEVELOPMENT.md`](app/DEVELOPMENT.md#prerequisites).
+**Prerequisites:** before `make app-install` / `app-build` / `app-check` / `app-deploy` (deploy builds the wheel first), install the JS toolchain — Node.js 22.18+ (provides `npm`; `brew install node` / nvm / nodejs.org), **yarn** classic v1 (`npm install -g yarn`), and **bun** (`curl -fsSL https://bun.sh/install | bash`). See [`app/DEVELOPMENT.md`](app/DEVELOPMENT.md#prerequisites).
 
 ```bash
 make app-install              # yarn install --frozen-lockfile
@@ -48,7 +48,7 @@ App docs (read these before touching `app/`): [`app/AGENTS.md`](app/AGENTS.md) (
 
 - **Code** lives under [`app/`](app/) (its own `pyproject.toml` / lockfiles). Prefer `make app-*` targets from the repo root.
 - **User docs** live under [`docs/dqx/docs/studio/`](docs/dqx/docs/studio/) (published at `/docs/studio/`). Do not bury Studio how-tos in Core guide pages — link to `/docs/studio/` instead. See [Authoring Documentation](https://databrickslabs.github.io/dqx/docs/dev/docs_authoring/).
-- **Issues / PRs** that touch Studio should use the GitHub label **`DQX App`** (use **`DQX Core`** for the Python library under `src/`). See [Contributing](https://databrickslabs.github.io/dqx/docs/dev/contributing/).
+- **Issues / PRs** that touch Studio should use the GitHub label **`DQX Studio`** (use **`DQX Core`** for the Python library under `src/`). See [CONTRIBUTING.md](./CONTRIBUTING.md).
 - **What's new:** major, user-facing Studio features are summarized in the pull request that ships them (for release notes). There is no in-docs "What's new" page.
 
 ### Dependency installs and lock files
@@ -141,6 +141,16 @@ tests/
 - Provide **production-grade solutions**, not prototype or demo code.
 - Avoid speculative or unrequested changes.
 - Align with the project's coding conventions and testing standards above.
+
+## Contribution Workflow
+
+Follow [CONTRIBUTING.md](./CONTRIBUTING.md). Before opening a pull request for a contributor:
+
+1. **Search existing issues** (open and closed), e.g. `gh issue list --repo databrickslabs/dqx --state all --search "<keywords>"`.
+   If a matching issue is **assigned to someone else**, stop and tell the contributor. Don't open a competing pull request.
+2. **If no issue exists, open one** with the matching template in `.github/ISSUE_TEMPLATE/` (same title prefix and sections).
+3. **Make sure the contributor is assigned** to the issue. If not, ask them to request assignment on the issue first.
+4. **Follow the [pull request rules](./CONTRIBUTING.md#pull-requests)**: one `Resolves #N`, every section of the PR template, and a component prefix in the title (e.g. `[CORE]: Add new check function`).
 
 ## Critical Rules
 
@@ -508,7 +518,8 @@ discoverable, tested end-to-end, and covered by the repo's consistency guards:
 ## Documentation
 
 - **[README.md](./README.md)** — Project description
-- **[docs/](./docs/)** — Full site including contribution workflow (Docusaurus): [https://databrickslabs.github.io/dqx/](https://databrickslabs.github.io/dqx/)
+- **[CONTRIBUTING.md](./CONTRIBUTING.md)** — Contribution process: issues, assignment, pull request rules, Definition of Done
+- **[docs/](./docs/)** — Full site including the development guide (Docusaurus): [https://databrickslabs.github.io/dqx/](https://databrickslabs.github.io/dqx/)
 - **[CHANGELOG.md](./CHANGELOG.md)** — Release history
 
 ### Authoring documentation (`docs/dqx/docs/`)

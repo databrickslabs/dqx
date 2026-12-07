@@ -21,9 +21,10 @@ DQX enables the generation of data quality rules directly from data contracts th
 The data contract-based quality rules generation is available via the `DQGenerator` class and supports generation of the following rule types:
 
 - **Schema Validation**: One dataset-level `has_valid_schema` rule per ODCS schema when `generate_schema_validation=True` (default), derived from the contract's schema definition. Use `strict_schema_validation=True` (default) for exact column set, order, and types; set to `False` for permissive validation (expected columns with compatible types, extra columns allowed).
-- **Predefined Rules**: Automatically derived from schema properties and constraints (required, unique, pattern, min/max, enum, format).
+- **Predefined Rules**: Automatically derived from schema properties and constraints (required, unique, pattern, min/max, length, format).
 - **Explicit Rules**: Custom DQX rules embedded directly in the contract's quality section using DQX native format.
 - **Text-Based Rules**: Natural language quality expectations that are processed using AI/LLM to generate appropriate checks (requires `[llm]` extra).
+- **SLA Rules**: freshness checks from the contract's `slaProperties` `latency` entries, see [SLA Rule Generation](#sla-rule-generation).
 
 This approach is beneficial when you want to:
 - Implement standardised data contracts across your organisation
@@ -50,9 +51,9 @@ DQX natively supports Open Data Contract Standard (ODCS) v3.x contracts. ODCS is
 **Key Features:**
 - **Native Processing**: DQX processes ODCS v3.x contracts directly without conversion
 - **Schema Validation**: Generates one `has_valid_schema` rule per schema when enabled (default strict; optional permissive)
-- **Full Support**: Extracts constraints from `logicalTypeOptions` (pattern, minimum, maximum, minLength, maxLength)
+- **Property Constraints**: Extracts constraints from `logicalTypeOptions` (pattern, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minLength, maxLength, format); other options such as `multipleOf` or `maxItems` are ignored
 - **Quality Sections**: Handles explicit DQX rules via `implementation` blocks in quality sections
-- **Version Compatibility**: Supports ODCS v3.0.x and above (no backward compatibility with older versions)
+- **Version Compatibility**: Loads ODCS v3.x contracts (v3.0.x and later); versions before v3.0 are not supported
 
 DQX leverages the `datacontract-cli` library to parse and validate contracts, ensuring full compatibility with the ODCS ecosystem.
 
@@ -173,25 +174,71 @@ Predefined rules are automatically derived from schema field constraints defined
 
 ### Supported ODCS v3.x Property Constraints
 
-| Constraint | Location | Generated DQX Rule | Example |
-|------------|----------|-------------------|---------|
-| `required: true` | Direct property attribute | `is_not_null` | All mandatory properties |
-| `unique: true` | Direct property attribute | `is_unique` | Primary keys, identifiers |
-| `pattern` | `logicalTypeOptions` | `regex_match` | Email, phone, ID formats |
-| `minimum` + `maximum` | `logicalTypeOptions` | `is_in_range` or `sql_expression` (floats) | Age, amount limits |
-| `minimum` only | `logicalTypeOptions` | `is_aggr_not_less_than` | Positive amounts |
-| `maximum` only | `logicalTypeOptions` | `is_aggr_not_greater_than` | Upper bounds |
-| `minLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &gt;= N) | Minimum code length |
-| `maxLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &lt;= N) | Maximum field size |
-| `minLength` + `maxLength` | `logicalTypeOptions` | `sql_expression` (both checks) | Fixed-length codes |
-| `format` | `logicalTypeOptions` | `is_valid_date` (date) or `is_valid_timestamp` (timestamp; `datetime` is also accepted for compatibility) | Date/timestamp formats such as `yyyy-MM-dd` |
-| `enum` | Not supported directly | None; use `pattern` or a `type: library` quality rule | Status codes, categories |
+| Constraint | Location | Generated DQX Rule | Example | Notes |
+|------------|----------|-------------------|---------|-------|
+| `required: true` | Direct property attribute | `is_not_null` | All mandatory properties | |
+| `unique: true` | Direct property attribute | `is_unique` | Primary keys, identifiers | |
+| `pattern` | `logicalTypeOptions` | `regex_match` | Email, phone, ID formats | |
+| `minimum` + `maximum` | `logicalTypeOptions` | `is_in_range` | Age, amount limits | |
+| `minimum` only | `logicalTypeOptions` | `is_not_less_than` | Positive amounts | |
+| `maximum` only | `logicalTypeOptions` | `is_not_greater_than` | Upper bounds | |
+| `exclusiveMinimum` / `exclusiveMaximum` | `logicalTypeOptions` | `is_greater_than` / `is_less_than`; see [Exclusive bounds](#exclusive-bounds) | Strictly positive amounts, percentages below 100 | |
+| `minLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &gt;= N) | Minimum code length | |
+| `maxLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &lt;= N) | Maximum field size | |
+| `minLength` + `maxLength` | `logicalTypeOptions` | `sql_expression` (both checks) | Fixed-length codes | |
+| `format` (date, time, timestamp) | `logicalTypeOptions` | `is_valid_date` (date) or `is_valid_timestamp` (timestamp or time; `datetime` is also accepted for compatibility) | `yyyy-MM-dd`, `HH:mm:ss` | ODCS defines `format` as a Java `DateTimeFormatter` pattern (e.g. `"yyyy-MM-dd'T'HH:mm:ss"`), which is passed to the check unchanged. It must be one of Spark's [datetime patterns](https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html). A Python `strftime` pattern (e.g. `"%Y-%m-%d"`) generates no rule and logs a warning. Any other invalid pattern (e.g. `"YYYY"`) will fail when checks run. |
+| `format` (string) | `logicalTypeOptions` | `is_valid_email`, `is_valid_uuid`, `is_valid_url`, `is_valid_ipv4_address` or `is_valid_ipv6_address` | Email addresses, identifiers, links, IP addresses | The format selects the check: `email`, `uuid`, `uri`, `ipv4` or `ipv6`. Any other format generates no rule and logs a warning. `email` needs a domain with a dot and a top-level domain of two or more letters, so `user@localhost` fails. `ipv6` runs a pandas UDF, so it's slower than the other checks on large tables. In DQX v0.17.2 and earlier, string formats generated no rule; regenerate checks saved from a contract to get them. |
+| `enum` | Not supported directly | None; use `pattern` or a `type: library` quality rule | Status codes, categories | |
 
-<Admonition type="info" title="Formatting date and time values">
-`format` is defined by ODCS as a Java `DateTimeFormatter` pattern (e.g. `"yyyy-MM-dd'T'HH:mm:ss"`) and is passed to the generated 
-check unchanged. It must be one of Spark's [datetime patterns](https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html).
-A Python `strftime` pattern (e.g. `"%Y-%m-%d"`) generates no rule and logs a warning. Any other invalid pattern (e.g. `"YYYY"`)
-will fail when checks run.
+A required object gets its own `is_not_null` check even when it defines child properties. Optional objects rely on their child checks and receive no object-level check. Regenerate saved rules from the contract if you generated them with DQX 0.17.2 or earlier.
+
+#### Range constraints
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+ODCS defines `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum` for each value, so DQX generates row-level checks that flag only the rows outside the bounds. An `integer` or `number` field takes number bounds, and a `date` or `timestamp` field (`timestamp` from ODCS v3.1.0) takes date or timestamp bounds. A field without a logical type takes the kind of bound its physical type holds: numbers for numeric types (including aliases such as `LONG` or `NUMERIC`, and `DECFLOAT`), dates or timestamps for `DATE` and the `TIMESTAMP` types, or either kind for other types. ODCS types date and timestamp bounds as plain strings; DQX reads them in ISO 8601: `2020-01-01`, `2020-01-01T10:00:00`, `2020-01-01T10:00:00.5` or `2020-01-01T10:00:00+00:00`, with 1 to 6 fractional second digits (a `Z` offset is passed as `+00:00`). Integer bounds must fit in 64 bits.
+
+**Number bounds** are passed as written. On a `DECIMAL` or `DECFLOAT` column, a bound with decimals is passed as decimal text, such as `"0.1"`, which the check reads as an exact SQL decimal literal; as a double, `0.100000000000000001` would equal `0.1`.
+
+**Date and timestamp bounds.** A date bound is passed as ISO text. ODCS reads a timestamp without an offset in the field's `defaultTimezone`, UTC by default, so DQX adds that offset to timestamp bounds, following daylight saving time (a time a spring-forward change skips, such as `02:30`, takes the offset from before the change, so it means `03:30`). A date bound on a timestamp field, or on a date field stored in a `TIMESTAMP` column, is midnight at the start of that day. Every bound then means the same instant whatever the Spark session or client time zone is. A `TIMESTAMP_NTZ` column holds wall-clock time with no time zone, so its bounds are passed as `TIMESTAMP_NTZ` literals of their wall-clock time in `defaultTimezone` (e.g. `TIMESTAMP_NTZ '2024-01-01 12:00:00'`); a bound without an offset is already a wall-clock time and is kept as written.
+
+**Text columns.** A column stored as text (`STRING`, `VARCHAR`, `CHAR`) is read as its logical type first, so a malformed value becomes NULL instead of failing the run under ANSI mode. The range check passes it, so use `format` or `pattern` to flag it. Text is read as `DATE` for `date`, `DECIMAL(38, 6)` for `integer` (exact for integers of up to 32 digits, keeping 6 decimal places), and `DOUBLE` for `number` (exact for integers up to 2<sup>53</sup>); without a logical type, it follows the bounds, with `DECIMAL(38, 6)` when every number bound is an integer. Text in the field's `format` (e.g. `dd/MM/yyyy`) is parsed with it. A text timestamp with an offset or zone keeps it (`Z`, `±HH:MM` or `±HHMM` after the time, or a zone such as `UTC`, `GMT+05:00`, `Europe/Paris` or `Etc/GMT+5`), and one without is read in `defaultTimezone`, whatever the session time zone. Checking each value for an offset roughly doubles the cost of reading the column; if every value has an offset, `timezone: true` skips that check, and with `timezone: false`, values are wall-clock times, compared like a `TIMESTAMP_NTZ` column. The check's `column` is then that SQL expression, which appears in saved rules and violation messages; the rule name keeps the field's name.
+
+These are skipped with a warning, so a contract value is never evaluated as a SQL expression:
+- a bound of another kind, such as `minimum: "5"` on an `integer` field, `minimum: other_column`, `.inf`, an integer beyond 64 bits, or a date written without dashes (`20240101`);
+- bounds on logical types ODCS gives no range (`string`, `boolean`, `object`, `array`, `map` and `vector`);
+- bounds the column's physical type can't hold, such as `logicalType: integer` on a `DATE` column, which would fail the run;
+- bounds on a column of a physical type Spark can't compare with a range (`BOOLEAN`, `BINARY`, `VARIANT`, `OBJECT`, `ARRAY`, `MAP`, `STRUCT`, `FILE`, `GEOMETRY`, `GEOGRAPHY`, `INTERVAL` and `VOID`), which would fail the run;
+- timestamp bounds on a column compared as dates (a `DATE` column, or text read as `date`): a bound with a time of day, or any bound on a `timestamp` field stored as `DATE`, which Spark would compare with the dates at midnight in the session time zone;
+- bounds on `time` fields, or on a `TIME` column: ODCS allows them from v3.1.0, but DQX doesn't support them yet ([#1638](https://github.com/databrickslabs/dqx/issues/1638), [#1713](https://github.com/databrickslabs/dqx/issues/1713));
+- bounds on a timestamp field whose `defaultTimezone` isn't an exact time zone name (e.g. `asia/tokyo` instead of `Asia/Tokyo`);
+- timestamp bounds whose UTC time falls outside the years 1 to 9999, such as `minimum: 0001-01-01` in `Asia/Tokyo`;
+- bounds that mix a number with a date or timestamp, such as `minimum: 1` with `maximum: "2024-01-01"` on a field without a logical type;
+- bounds that no value could satisfy, such as a `minimum` greater than its `maximum`, `exclusiveMinimum: 5` with `exclusiveMaximum: 5`, strict bounds with no whole value between them on an integer or date field (`exclusiveMinimum: 5` with `exclusiveMaximum: 6`; without a logical type, an integer column or a `DECIMAL` with a precision and scale 0, such as `DECIMAL(10,0)`), or wall-clock times that a daylight saving change puts in reverse order.
+
+<Admonition type="note" title="Previous behavior">
+In DQX v0.17.2 and earlier, a `minimum` or `maximum` on its own generated a dataset-level aggregate check (`is_aggr_not_less_than` / `is_aggr_not_greater_than`) for integers and dates, so one out-of-range value flagged every row, and float bounds generated `sql_expression` checks. The rule names are unchanged, except with a v3.0.x exclusive flag (see [Exclusive bounds](#exclusive-bounds)); regenerate checks saved from a contract to get the row-level checks. Timestamp bounds without an offset were passed without one, so Spark read them in the session or client time zone.
+</Admonition>
+
+##### Exclusive bounds
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+`exclusiveMinimum` and `exclusiveMaximum` have two forms, and DQX reads both, whatever the contract's `apiVersion`:
+
+| ODCS version | Form | Example | Generated rules |
+|---|---|---|---|
+| v3.0.x | A flag that makes `minimum` / `maximum` exclusive | `minimum: 0` with `exclusiveMinimum: true` | `<column>_at_or_below_exclusive_minimum` (value &gt; 0), instead of `<column>_below_minimum` |
+| v3.1.0 and later | A bound of its own | `exclusiveMaximum: 100` | `<column>_at_or_above_exclusive_maximum` (value &lt; 100) |
+
+Each exclusive bound gets its own rule, with `is_greater_than` or `is_less_than`. In the v3.0.x form, the flag replaces the inclusive check on that side, so `minimum: 18`, `maximum: 100` and `exclusiveMaximum: true` give `<column>_below_minimum` (value &gt;= 18) and `<column>_at_or_above_exclusive_maximum` (value &lt; 100). `exclusiveMinimum: true` without a `minimum` is skipped with a warning. From v3.1.0, `minimum` and `exclusiveMinimum` (or the maximums) can both be set; each gets its own rule.
+
+<Admonition type="note" title="Previous behavior">
+In DQX v0.17.2 and earlier, `exclusiveMinimum` and `exclusiveMaximum` were ignored. So a v3.0.x flag such as `minimum: 18` with `exclusiveMinimum: true` generated `<column>_below_minimum` (value &gt;= 18), and it now generates `<column>_at_or_below_exclusive_minimum` (value &gt; 18) instead. With both `minimum` and `maximum`, the flag splits `<column>_out_of_range` in two: `minimum: 18`, `maximum: 100` and `exclusiveMaximum: true` give `<column>_below_minimum` and `<column>_at_or_above_exclusive_maximum`. Regenerate checks saved from a contract to pick up the exclusive rules.
 </Admonition>
 
 ### Example Contract with Predefined Rules
@@ -232,8 +279,8 @@ will fail when checks run.
             physicalType: decimal(10,2)
             required: true              # → is_not_null
             logicalTypeOptions:
-              minimum: 0.01               # → sql_expression (floats)
-              maximum: 100000.00          # → sql_expression (floats)
+              minimum: 0.01               # with maximum → is_in_range
+              maximum: 100000.00
           
           - name: order_status
             logicalType: string
@@ -261,7 +308,7 @@ will fail when checks run.
     # - is_unique for order_id
     # - regex_match for order_id (pattern validation)
     # - regex_match for customer_email (email validation)
-    # - sql_expression for order_total (float range: 0.01 to 100000.00)
+    # - is_in_range for order_total (range: 0.01 to 100000.00)
     # - regex_match for order_status (pattern validation)
     ```
   </TabItem>
@@ -538,7 +585,7 @@ If you don't have LLM dependencies installed or want to skip text processing:
         process_text_rules=False  # Skip LLM processing
     )
 
-    # Text expectations will be logged as warnings and skipped
+    # Text expectations are skipped with a logged message
     ```
   </TabItem>
 </Tabs>
@@ -554,12 +601,12 @@ ODCS quality entries with `type: library` (or, per the spec, no `type` at all as
 <Admonition type="note" title="A fast on-ramp, not the long-term home for your checks">
 Library metrics are for teams who are already ODCS-native, or who have existing ODCS contracts and want DQX enforcing them straight away. Point DQX at a contract you already have and you get checks immediately, with no rewrite — and the same five-metric vocabulary is understood by any other ODCS-compliant tool.
 
-Treat that as a starting point. The five metrics cover the common cases, but not the rest of what DQX can check: no outlier detection, freshness, foreign keys, schema validation, or dataset comparison. Longer term you will get more out of defining checks natively, either as [explicit rules](#explicit-rule-generation) with `type: custom` and `engine: dqx` or as [text-based expectations](#text-based-rule-generation) — both give you the full DQX check surface and far more flexibility than a fixed metric vocabulary.
+Treat that as a starting point. The five metrics cover the common cases, but not the rest of what DQX can check: no outlier detection, freshness (see [SLA Rule Generation](#sla-rule-generation)), foreign keys, schema validation, or dataset comparison. Longer term you will get more out of defining checks natively, either as [explicit rules](#explicit-rule-generation) with `type: custom` and `engine: dqx` or as [text-based expectations](#text-based-rule-generation) — both give you the full DQX check surface and far more flexibility than a fixed metric vocabulary.
 
 This five-metric surface is intentionally closed: DQX does not plan to grow this mapping into a general ODCS interpreter for arbitrary quality vocabularies.
 </Admonition>
 
-Every `type: library` entry is processed whenever `generate_rules_from_contract` runs, unless disabled with `process_library_rules=False` (default `True`), matching the `generate_predefined_rules`/`process_text_rules` opt-out pattern used elsewhere. An entry that DQX cannot map is skipped with a logged warning instead of failing the whole contract (see [Malformed and Unrecognized Entries](#malformed-and-unrecognized-entries)).
+Every `type: library` entry is processed whenever `generate_rules_from_contract` runs, unless disabled with `process_library_rules=False` (default `True`), matching the `generate_predefined_rules`/`process_text_rules` opt-out pattern used elsewhere. When disabled, library entries are skipped and logged with their count. An entry that DQX cannot map is skipped with a logged warning instead of failing the whole contract (see [Malformed and Unrecognized Entries](#malformed-and-unrecognized-entries)).
 
 <Admonition type="note" title="Where the ODCS spec is silent">
 Several of the mapping decisions below are not settled by the ODCS spec text. Where that's the case, DQX follows the interpretation already established by other ODCS-compliant tooling rather than inventing its own reading, so a contract produces the same verdict regardless of which tool evaluates it. Each judgment call is called out explicitly where it applies: `duplicateValues`'s counting unit and `invalidValues`'s combined-condition handling of `validValues` + `pattern`. Bound inclusivity for `mustBeBetween`/`mustNotBeBetween` is a different case — the spec is inconsistent rather than silent — and is covered under [Threshold Fields and the SQL Fallback](#threshold-fields-and-the-sql-fallback).
@@ -599,7 +646,7 @@ Every metric shares the same **threshold fields** (one of which must be set) and
 Every library metric is evaluated against the eight ODCS threshold fields: `mustBe`, `mustNotBe`, `mustBeGreaterOrEqualTo`, `mustBeLessOrEqualTo`, `mustBeGreaterThan`, `mustBeLessThan`, `mustBeBetween`, `mustNotBeBetween`. Each field set on an entry produces its own rule, so a range written as two fields on one entry (e.g. `mustBeGreaterOrEqualTo: 10` and `mustBeLessOrEqualTo: 1000`) enforces both bounds.
 
 - **`mustBe: 0`** is special-cased for `nullValues`, `missingValues`, `invalidValues`, and `duplicateValues`: it maps onto a cheap **row-level** check (`is_not_null`, `is_not_in_list`, `is_in_list`/`regex_match`, or `is_unique`) that pinpoints the offending rows, rather than a dataset-level count.
-- **`mustBe`, `mustNotBe`, `mustBeGreaterOrEqualTo`, `mustBeLessOrEqualTo`** (including `mustBe` with a non-zero value) map onto exact-fit **dataset-level aggregate checks** — `is_aggr_equal`, `is_aggr_not_equal`, `is_aggr_not_less_than`, `is_aggr_not_greater_than` — over the metric's count or percentage, for `rowCount`, `nullValues`, `missingValues`, and `invalidValues`.
+- **`mustBe`, `mustNotBe`, `mustBeGreaterOrEqualTo`, `mustBeLessOrEqualTo`** (including `mustBe` with a non-zero value) map onto exact-fit **dataset-level aggregate checks** — `is_aggr_equal`, `is_aggr_not_equal`, `is_aggr_not_less_than`, `is_aggr_not_greater_than` — over the metric's count or percentage, for `rowCount`, `nullValues`, `missingValues`, and `invalidValues`. They are dataset-level by design, because a library metric describes the whole dataset; `logicalTypeOptions` bounds such as `minimum` apply to each value and generate row-level checks (see [Range constraints](#range-constraints)).
 - **`mustBeGreaterThan`, `mustBeLessThan`, `mustBeBetween`, `mustNotBeBetween`** have no strict-inequality or range equivalent among DQX's aggregate checks, so they fall back to a dataset-level [`sql_query`](/docs/reference/quality_checks#using-sql-query) check. For `mustBeBetween`/`mustNotBeBetween`, **both bounds are inclusive** — a value exactly equal to either bound counts as being "between" them. The ODCS spec is inconsistent here: its operator table writes `mustBeBetween: [0, 100]` as `∈` (a closed interval), while a note calls it equivalent to `mustBeGreaterThan` + `mustBeLessThan`. DQX follows SQL `BETWEEN`, so `mustBeBetween: [0, 5]` passes a column with no nulls.
 - **`duplicateValues` is the one exception**: every non-`mustBe: 0` threshold falls back to `sql_query`, not just the four above. See [duplicateValues](#duplicatevalues) below for exactly what it counts.
 
@@ -806,11 +853,81 @@ If a contract's `type: library` entries misbehave, or you'd rather express quali
     # Skip type: library processing, generate only predefined/explicit/text rules
     rules = generator.generate_rules_from_contract(
         contract_file="contract.yaml",
-        process_library_rules=False  # Skip library metric mapping
+        process_library_rules=False  # Skip library metric mapping; logs an info line
     )
     ```
   </TabItem>
 </Tabs>
+
+## SLA Rule Generation
+
+<FeatureTags>
+  <AvailableSinceVersion version="0.18.0" heading={false} />
+</FeatureTags>
+
+An ODCS contract can declare service-level agreements in its top-level `slaProperties`. The approved ODCS [RFC 0025](https://github.com/bitol-io/tsc/blob/main/rfcs/approved/odcs-v3.1.0/0025-scheduling-sla-checks.md) defines `latency` as "the elapsed time between the generation of a data element and the point at which it becomes available for consumption by downstream systems or users". DQX generates a rule for each element of a `latency` entry:
+
+```yaml
+slaProperties:
+  - id: latency_4_days
+    property: latency   # or ly; case-insensitive
+    value: 4
+    unit: d
+    element: tab1.txn_ref_dt
+```
+
+SLA rules are generated by default. Pick how they check the data with `sla_checks_mode`:
+
+| `sla_checks_mode` | Use it when | Generated check | Flags |
+|---|---|---|---|
+| `"incremental"` (default) | you check each new batch or stream as it arrives | `is_data_fresh` with `max_age_minutes: 5760` (and `base_timestamp: current_date()` for a `DATE` element) | each row whose element is older than 4 days |
+| `"full_table"` | you check the whole table, e.g. on a schedule | `is_aggr_not_less_than` with `aggr_type: max` and `limit: current_timestamp() - INTERVAL 5760 MINUTES` (`current_date()` for a `DATE` element) | every row, when the table's newest element is older than 4 days |
+| `None` | you don't want SLA rules | none | |
+
+<Tabs>
+  <TabItem value="Python" label="Python" default>
+    ```python
+    rules = generator.generate_rules_from_contract(
+        contract_file="contract.yaml",
+        sla_checks_mode="full_table",  # "incremental" (default), "full_table", or None
+    )
+    ```
+  </TabItem>
+</Tabs>
+
+<Admonition type="warning" title="Checking whole tables in incremental mode">
+`incremental` checks every row it's given. Applied to a whole table, it flags every historical row older than the SLA. Use `sla_checks_mode="full_table"` for whole-table checks. A `filter` on a `full_table` rule narrows the table too: the check then looks at the newest of the filtered rows.
+</Admonition>
+
+The `full_table` rule says which SLA failed, with a `message_expr` such as `No data in txn_ref_dt within the last 4 d (ODCS latency SLA)`. As with any dataset-level check, a failing `full_table` rule flags every row, so `apply_checks_and_split` sends the whole table to quarantine.
+
+Both modes name the rule `<field>_latency` (suffixed `_2`, `_3`, ... if the name is taken) and record the SLA in `user_metadata`. Two `latency` entries on the same element, e.g. for different `driver`s, give two rules, which `DQEngine`'s check validation reports as conflicting (a warning by default):
+
+```yaml
+user_metadata:
+  rule_type: sla
+  dimension: timeliness   # a DQX default; ODCS SLA properties have no dimension
+  sla_property: latency
+  sla_value: "4"
+  sla_unit: d
+  sla_checks_mode: incremental
+  sla_id: latency_4_days  # when set, like driver and description
+  # ... plus contract_id, contract_version, odcs_version, schema and field
+```
+
+- **`element`**: ODCS's `object.element` notation. "If there is only one object in the contract, the object name is not required." Separate several elements with commas to get one rule each. The element must be a property of the contract's schema with a `DATE` or `TIMESTAMP` (`TIMESTAMP_NTZ`, `TIMESTAMP_LTZ`) `physicalType`; the `logicalType` can't tell, as ODCS v3.0 has no `timestamp` logical type. Nested properties use dotted paths, e.g. `tab1.audit.loaded_at`, and a property whose name contains a dot is matched by its whole name first; if that property isn't a `DATE` or `TIMESTAMP`, the dotted path is tried as well. The deprecated `slaDefaultElement` is not used.
+- **`value`**: a positive whole number.
+- **`unit`** (case-insensitive): ODCS lists "**d**, day, days for days; **y**, yr, years for years, etc. Units use the ISO standard". DQX accepts those, plus the UCUM time codes `min`, `h`, `wk`, `mo` and `a` proposed for ODCS units in [RFC-0069](https://github.com/bitol-io/tsc/pull/151). A month is 30.4375 days and a year 365.25 days, as in UCUM. Units under a minute aren't supported, as `is_data_fresh` takes whole minutes. On a `DATE` element the age is measured from today's midnight, so a date exactly 4 days old meets a 4-day SLA.
+
+DQX **skips** every other SLA entry:
+
+- `retention` (`re`), `frequency` (`fy`), `errorRate` (`er`), `timeOfAvailability` and unrecognized properties, with one warning each. ODCS doesn't define how these are measured from the data.
+- `availability` (`av`), `throughput` (`th`), `generalAvailability` (`ga`), `endOfSupport` (`es`), `endOfLife` (`el`), `timeToDetect` (`td`), `timeToNotify` (`tn`) and `timeToRepair` (`tr`), which are about the product's lifecycle or service rather than the data's values, with one info line for all of them.
+- A `latency` entry whose value, unit or element can't be used, with a warning naming the reason. A skipped element doesn't stop the entry's other elements from producing rules.
+
+<Admonition type="note" title="Streaming, empty data and NULLs">
+`full_table` uses a dataset-level check, so on a streaming DataFrame apply it inside `foreachBatch`. A `NULL` element is never flagged, and if the element is `NULL` in every row there is no newest value, so `full_table` flags nothing either; mark the property `required: true` to also generate an `is_not_null` rule.
+</Admonition>
 
 ## Complete Usage Example
 
@@ -820,6 +937,7 @@ Here's a complete example showing contract-based rule generation with every rule
 - **Explicit** (`rule_type: "explicit"`): DQX-native checks declared as `type: custom` with `engine: dqx`.
 - **Text** (`rule_type: "text_llm"`): `type: text` expectations translated into checks by the LLM (requires `process_text_rules=True`).
 - **Metric** (`rule_type: "metric"`): ODCS `type: library` metrics such as `rowCount` or `nullValues`, see [Metric Rule Generation](#metric-rule-generation).
+- **SLA** (`rule_type: "sla"`): the contract's `slaProperties` `latency` entries, see [SLA Rule Generation](#sla-rule-generation).
 - **Schema validation** (`rule_type: "schema_validation"`): one `has_valid_schema` rule per schema (disable with `generate_schema_validation=False`).
 
 <Tabs>
@@ -884,8 +1002,8 @@ Here's a complete example showing contract-based rule generation with every rule
             physicalType: decimal(5,2)
             required: true           # Predefined: is_not_null
             logicalTypeOptions:
-              minimum: -40.0           # Predefined: sql_expression (range check)
-              maximum: 125.0           # Predefined: sql_expression (range check)
+              minimum: -40.0           # Predefined: is_in_range (range check)
+              maximum: 125.0           # Predefined: is_in_range (range check)
             quality:
               # Text (rule_type: text_llm): property-level expectation
               - type: text
@@ -909,6 +1027,18 @@ Here's a complete example showing contract-based rule generation with every rule
                 metric: nullValues
                 mustBeLessOrEqualTo: 5
                 unit: percent
+
+          - name: reading_timestamp
+            logicalType: date
+            physicalType: timestamp
+            required: true           # Predefined: is_not_null
+
+    # SLA (rule_type: sla): readings at most 1 hour old (checked as full_table below)
+    slaProperties:
+      - property: latency
+        value: 1
+        unit: h
+        element: sensor_readings.reading_timestamp
     ```
   </TabItem>
   <TabItem value="Python" label="Python Code">
@@ -928,6 +1058,7 @@ Here's a complete example showing contract-based rule generation with every rule
         process_text_rules=True,          # Text (rule_type: text_llm): LLM-processed expectations
         process_library_rules=True,       # Metric (rule_type: metric): ODCS library metrics
         generate_schema_validation=True,  # Schema validation (rule_type: schema_validation): has_valid_schema
+        sla_checks_mode="full_table",          # SLA (rule_type: sla): the rules below check the whole table
         default_criticality="error"       # Default for predefined rules
     )
 
@@ -939,12 +1070,14 @@ Here's a complete example showing contract-based rule generation with every rule
     text_rules = [r for r in rules if r['user_metadata']['rule_type'] == 'text_llm']
     metric_rules = [r for r in rules if r['user_metadata']['rule_type'] == 'metric']
     schema_rules = [r for r in rules if r['user_metadata']['rule_type'] == 'schema_validation']
+    sla_rules = [r for r in rules if r['user_metadata']['rule_type'] == 'sla']
 
     print(f"  - {len(predefined_rules)} predefined (from schema properties)")
     print(f"  - {len(explicit_rules)} explicit (DQX native)")
     print(f"  - {len(text_rules)} text_llm (LLM-generated)")
     print(f"  - {len(metric_rules)} metric (ODCS library metrics)")
     print(f"  - {len(schema_rules)} schema_validation (has_valid_schema)")
+    print(f"  - {len(sla_rules)} sla (ODCS slaProperties)")
 
     # Apply rules to data
     engine = DQEngine(ws)
@@ -982,7 +1115,7 @@ All generated rules include rich metadata that traces them back to the source co
     "odcs_version": "v3.0.2",
     "schema": "sensor_readings",
     "field": "sensor_id",
-    "rule_type": "predefined"  # or "explicit", "text_llm", "metric" or "schema_validation"
+    "rule_type": "predefined"  # or "explicit", "text_llm", "metric", "sla" or "schema_validation"
   }
 }
 ```
@@ -1215,7 +1348,7 @@ pip install 'databricks-labs-dqx[datacontract]'
   ```bash
   datacontract lint /path/to/contract.yaml
   ```
-- Ensure your contract follows ODCS v3.x specification (`kind: DataContract`, `apiVersion: v3.0.x`)
+- Ensure your contract follows ODCS v3.x specification (`kind: DataContract`, `apiVersion: v3.x`)
 - Check that constraints are in `logicalTypeOptions` for ODCS v3.x
 - Review the [ODCS specification](https://bitol-io.github.io/open-data-contract-standard/)
 
@@ -1237,7 +1370,7 @@ pip install 'databricks-labs-dqx[datacontract]'
 - Verify field constraints are properly defined in the contract
 - Check that `generate_predefined_rules=True` (default)
 - Review supported constraint types in the [Predefined Rule Generation](#predefined-rule-generation) section
-- `format` must be a Spark datetime pattern (e.g., `format: 'yyyy-MM-dd'`). A Python `strftime` pattern such as `'%Y-%m-%d'` generates no rule and logs a warning
+- `format` on a `string` field must be one of `email`, `uuid`, `uri`, `ipv4` or `ipv6`; on a `date`, `time` or `timestamp` field it must be a Spark datetime pattern (e.g., `format: 'yyyy-MM-dd'`). Any other value on a string field, or a Python `strftime` pattern such as `'%Y-%m-%d'`, generates no rule and logs a warning
 
 ### Explicit Rules Not Recognized
 
@@ -1262,9 +1395,20 @@ pip install 'databricks-labs-dqx[datacontract]'
 
 - The data contract feature requires the `datacontract-cli` library which increases package size.
 - Text-based rule generation requires LLM dependencies and network access to the model endpoint.
-- Only ODCS v3.0.x format is currently supported (earlier versions are not supported).
-- Dataset-level checks beyond the `rowCount` and `duplicateValues` library metrics must be defined as explicit DQX rules (custom quality checks).
+- `type: sql` quality entries are not supported yet. They are skipped with a warning, as is any other quality entry that does not become a rule (e.g. `type: custom` with an engine other than `dqx`, or `type: text` without the LLM dependencies).
+- Quality entries on nested properties (e.g. `addr.zip` inside an `object` property) do not become rules yet. Each one is skipped with a warning naming its dotted path.
+- Entries skipped because of `process_library_rules=False` or `process_text_rules=False` are not warned about; an info line per option reports how many were skipped.
+- Dataset-level checks beyond the `rowCount` and `duplicateValues` library metrics and `full_table` SLA rules must be defined as explicit DQX rules (custom quality checks).
 - Generated rules quality depends on the completeness and correctness of the contract definition.
 - Complex business logic (text based rules) may still require manual rule definition or refinement.
 - `type: library` covers five metrics only (see [Metric Rule Generation](#metric-rule-generation)) and is not intended to grow into a general ODCS interpreter; use `type: custom` with `engine: dqx` for anything beyond simple row-count/null/duplicate/allowlist checks.
 
+## Frequently Asked Questions
+
+<details>
+<summary><strong>Q: How exactly are number bounds compared?</strong></summary>
+
+A bound with decimals on a `DECIMAL` or `DECFLOAT` column, such as `maximum: 0.1`, is passed as decimal text, so Spark compares it exactly. On other numeric columns it's a double, as the column is. A check written by hand with a float limit still compares a `DECIMAL` column as two doubles ([#1745](https://github.com/databrickslabs/dqx/issues/1745)). Generated `exclusiveMinimum` and `exclusiveMaximum` bounds are passed the same exact way.
+
+Integer text is compared as `DECIMAL(38, 6)`: a fraction is kept to 6 decimal places (`10.4` is above a maximum of 10, while `0.4999996` rounds to `0.5`), and text with more than 32 digits before the point doesn't count as a number and passes. Use `pattern` to flag such values. A `FLOAT` column is compared as a double, so a stored `0.1` reads as `0.10000000149` and is above `maximum: 0.1`; use `DOUBLE` or `DECIMAL` for values compared with decimal bounds.
+</details>

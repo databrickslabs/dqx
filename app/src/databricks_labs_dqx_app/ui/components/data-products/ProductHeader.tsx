@@ -55,12 +55,13 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { CheckCircle2, Clock, Download, GitCompare, History, Loader2, MoreVertical, Play, Save, Send, Trash2, Undo2, XCircle } from "lucide-react";
-import { TableSpaceDiffDialog, type TableSpaceDiffTarget } from "@/components/drafts/ChangeDiffDialog";
+import { CollectionChangesDialog, type CollectionChangesTarget } from "@/components/changes/CollectionChangesDialog";
 import { ExportDialog } from "@/components/ExportDialog";
 import {
   LifecycleDecisionNote,
 } from "@/components/LifecycleRationaleDialog";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
 import type { EditProductState } from "@/components/data-products/useEditProductState";
 
 /**
@@ -327,7 +328,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
   // Reject discards the author's pending submission, so it keeps a plain
   // yes/no confirm (no rationale textarea). Submit and approve fire directly.
   const [rejectConfirmOpen, setRejectConfirmOpen] = useState(false);
-  const [diffTarget, setDiffTarget] = useState<TableSpaceDiffTarget | null>(null);
+  const [diffTarget, setDiffTarget] = useState<CollectionChangesTarget | null>(null);
   const [busyRun, setBusyRun] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   // Bridges the gap between a successful submit and the next 4s poll
@@ -714,7 +715,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
                 size="sm"
                 disabled={lifecycleBusy}
                 onClick={() => setDiffTarget({ productId: product.product_id, name: product.name })}
-                className="gap-1.5 h-7 text-xs text-purple-700 border-purple-300 hover:bg-purple-50 dark:text-purple-300 dark:border-purple-700 dark:hover:bg-purple-950"
+                className={lifecycleActionClass("view")}
               >
                 <GitCompare className="h-3.5 w-3.5" />
                 {t("rulesDrafts.diff.viewChanges")}
@@ -727,7 +728,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
                   size="sm"
                   disabled={lifecycleBusy}
                   onClick={() => void handleRevert()}
-                  className="gap-1.5 h-7 text-xs text-amber-700 border-amber-400 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900"
+                  className={lifecycleActionClass("revert")}
                 >
                   {revertMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Undo2 className="h-3.5 w-3.5" />}
                   {t("dataProducts.revertAction")}
@@ -740,7 +741,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
                     size="sm"
                     disabled={lifecycleBusy}
                     onClick={() => void handleApprove(null)}
-                    className="gap-1.5 h-7 text-xs text-emerald-700 border-emerald-400 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                    className={lifecycleActionClass("approve")}
                   >
                     {approveMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
                     {t("dataProducts.approveAction")}
@@ -750,7 +751,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
                     size="sm"
                     disabled={lifecycleBusy}
                     onClick={() => setRejectConfirmOpen(true)}
-                    className="gap-1.5 h-7 text-xs text-red-700 border-red-400 hover:bg-red-50 dark:text-red-300 dark:hover:bg-red-950"
+                    className={lifecycleActionClass("reject")}
                   >
                     {rejectMut.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <XCircle className="h-3.5 w-3.5" />}
                     {t("dataProducts.rejectAction")}
@@ -810,7 +811,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
         </AlertDialogContent>
       </AlertDialog>
 
-      <TableSpaceDiffDialog target={diffTarget} onClose={() => setDiffTarget(null)} />
+      <CollectionChangesDialog target={diffTarget} onClose={() => setDiffTarget(null)} />
     </div>
   );
 }

@@ -163,18 +163,28 @@ app-release-marketplace: ## Create and verify a local signed Marketplace release
 	@test -n "$(TAG)" || (echo "Usage: make app-release-marketplace TAG=studio-vX.Y.Z"; exit 1)
 	app/scripts/release_marketplace.sh $(TAG)
 
-# tests/integration/backend authenticates from the environment like the library's integration
-# tests (DATABRICKS_HOST, DATABRICKS_WAREHOUSE_ID, ...), not from PROFILE. CI runs it through the
-# acceptance action (app_integration in acceptance.yml), which prepares its env with app-integration-env.
 app-integration: ## Run opt-in Studio setup integration tests (requires PROFILE=<databricks-profile>)
 	@test -n "$(PROFILE)" || (echo "Usage: make app-integration PROFILE=<databricks-profile>"; exit 1)
 	cd app && DATABRICKS_CONFIG_PROFILE=$(PROFILE) uv run --exact --group test --with "databricks-labs-pytester~=0.7.4" pytest tests/integration/ --ignore=tests/integration/backend --studio-integration -v
 
-# pytester and pytest-xdist (the acceptance runner passes ``-n 10``) are not in app/uv.lock, so they
-# are installed on top of the locked test env, as app-integration does with ``--with``.
 app-integration-env: ## Prepare app/.venv for the backend integration suite run by the acceptance action
 	cd app && uv sync --group test
 	cd app && uv pip install "databricks-labs-pytester~=0.7.4" "pytest-xdist~=3.5.0"
+
+# Browser tests against a running Studio deployment — a manual pre-release step
+# (see app/DEVELOPMENT.md). The target must be a real DQX Studio instance;
+# there is no mocked backend. A fresh deployment is fine: the setup project runs
+# first and completes the setup wizard, and every other project depends on it.
+# The app URL is looked up from PROFILE + APP (default dqx-studio); BASE_URL
+# overrides it, e.g. BASE_URL=http://localhost:9001 for app-start-dev.
+# SUITE=setup runs only setup; SUITE=smoke runs setup and the read-only checks;
+# the default also runs the journeys, which create and delete real objects.
+# Extra Playwright flags go through ARGS, e.g. ARGS="--headed".
+app-e2e: ## Run Playwright e2e tests against a deployed app (PROFILE=<p> [APP=<name>] [SUITE=setup|smoke] [ARGS=...])
+	@test -n "$(PROFILE)$(BASE_URL)" || (echo "Usage: make app-e2e PROFILE=<databricks-profile> [APP=<app-name>] [SUITE=setup|smoke]"; exit 1)
+	cd app && node_modules/.bin/playwright install chromium
+	cd app && DQX_E2E_PROFILE=$(PROFILE) DQX_E2E_APP=$(APP) DQX_E2E_BASE_URL=$(BASE_URL) \
+	  node_modules/.bin/playwright test -c e2e/playwright.config.ts $(if $(SUITE),--project=$(SUITE)) $(ARGS)
 
 # Start the local dev loop (foreground). ``scripts/dev.py`` spawns
 # uvicorn (FastAPI, port 9002) and vite (port 9001) and wires vite's
@@ -216,6 +226,7 @@ open('.build/openapi.json', 'w').write(json.dumps(app.openapi(), indent=2))"
 app-check: ## Type-check app: tsc -b (TypeScript) + basedpyright (Python) + bun UI unit tests
 	@echo "🔍 Checking TypeScript..."
 	cd app && bun run tsc -b --incremental
+	cd app && bun run tsc -p e2e
 	@echo "🔍 Checking Python..."
 	# basedpyright lives in the app ``dev`` dependency group — do not use
 	# root ``UV_RUN`` (``--all-extras``) here; the app has no extras and that
@@ -292,6 +303,13 @@ mcp-test: ## Run MCP server pytest suite (K=<expr> filter)
 # + ``--level error`` config lives in mcp-server/pyproject.toml [tool.basedpyright].
 mcp-check: ## Type-check the MCP server with basedpyright (standard mode, errors only)
 	cd mcp-server && uv run --with basedpyright basedpyright --level error server
+
+# The lean server environment has no Spark/DQX imports. Use the root test environment
+# for the runner tests; they inject mocks and never start Spark or call a workspace. The tests
+# skip when runner imports are unavailable, so import them first: a broken dependency fails here.
+mcp-runner-test: ## Test runner reference handling and cleanup without a live Spark session
+	PYTHONPATH=mcp-server/runner/src $(UV_RUN) python -c "import dqx_mcp_runner.runner, databricks.labs.dqx.engine, pyspark.sql"
+	$(UV_RUN) pytest -c mcp-server/pyproject.toml mcp-server/tests/test_runner_reference_views.py -q
 
 # One-command MCP server deploy (parity with app-deploy). Ensures the runner-wheel volume
 # exists, deploys the bundle (app + runner job + setup job), runs the one-time setup job (UC
@@ -429,10 +447,10 @@ app-check-cli: ## Verify the Databricks CLI meets the minimum version for deploy
 #
 # FORCE=1 appends ``--force`` to ``bundle deploy``. Use it when the deploy
 # aborts because a resource was modified in the workspace UI since the last
-# deploy (e.g. "dashboard ... has been modified remotely") — ``--force``
-# overwrites the remote copy with the bundle's local definition. This DROPS
-# any in-UI edits, so only set it once you've confirmed the local version is
-# the one you want to ship.
+# deploy (e.g. "job ... has been modified remotely") — ``--force``overwrites
+# the remote copy with the bundle's local definition. This DROPS any in-UI
+# edits, so only set it once you've confirmed the local version is the one
+# you want to ship.
 app-deploy: app-check-cli $(if $(filter release,$(TARGET)),,app-build) ## Deploy and start app; release target uses prebuilt tag (FORCE=1 to overwrite remote edits)
 	@test -n "$(PROFILE)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
 	@test -n "$(TARGET)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
@@ -517,4 +535,4 @@ fork-sync: ## Mirror a fork PR to a branch in the main repo for full CI (PR=<num
 	./.github/scripts/fork-sync-pr.sh $(PR)
 
 .DEFAULT: all
-.PHONY: help all clean dev lint fmt test integration e2e perf anomaly test-skills test-boundary coverage combine-coverage docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-integration-env app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies
+.PHONY: help all clean dev lint fmt test integration e2e perf anomaly test-skills test-boundary coverage combine-coverage docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-integration-env app-e2e app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies

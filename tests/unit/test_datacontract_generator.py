@@ -1,6 +1,8 @@
+import datetime
 import json
 import logging
 import os
+from pathlib import Path
 import tempfile
 from unittest.mock import Mock
 
@@ -14,6 +16,7 @@ from open_data_contract_standard.model import OpenDataContractStandard
 from databricks.sdk.errors import NotFound
 import databricks.labs.dqx.profiler.generator as generator_module
 from databricks.labs.dqx.check_funcs import make_condition, register_rule
+from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidationMode
 import databricks.labs.dqx.datacontract.contract_rules_generator as contract_rules_generator_module
 from databricks.labs.dqx.datacontract.contract_rules_generator import DataContractRulesGenerator
 from databricks.labs.dqx.engine import DQEngine
@@ -25,6 +28,27 @@ from databricks.labs.dqx.errors import (
 )
 from databricks.labs.dqx.profiler.generator import DQGenerator
 from tests.conftest import get_schema_validation_rules
+
+# How a text timestamp column is read when its values may or may not carry an offset: one with an offset keeps it,
+# one without is a wall-clock time in defaultTimezone.
+_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*(Z|z|[+-][0-9]{2}(:?[0-9]{2})?|[A-Za-z]+(/[A-Za-z0-9_+-]+)*([+-][0-9]{1,2}(:?[0-9]{2})?)?)[ ]*$"
+
+
+def per_value_timestamp(column: str, zone: str = "UTC") -> str:
+    """Return the expression the generator reads a text timestamp column with, offset or not."""
+    return (
+        f"CASE WHEN {column} RLIKE '{_TEXT_TIMESTAMP_WITH_OFFSET}' THEN try_cast({column} AS TIMESTAMP_LTZ) "
+        f"ELSE convert_timezone('{zone}', current_timezone(), try_cast({column} AS TIMESTAMP_NTZ)) END"
+    )
+
+
+_RANGE_RULE_NAME_SUFFIXES = (
+    "_below_minimum",
+    "_above_maximum",
+    "_out_of_range",
+    "_at_or_below_exclusive_minimum",
+    "_at_or_above_exclusive_maximum",
+)
 
 
 class DataContractGeneratorTestBase:
@@ -237,11 +261,8 @@ class DataContractGeneratorTestBase:
             },
             {
                 'check': {
-                    'function': 'sql_expression',
-                    'arguments': {
-                        'expression': 'temperature_celsius >= -273.15 AND temperature_celsius <= 200.0',
-                        'columns': ['temperature_celsius'],
-                    },
+                    'function': 'is_in_range',
+                    'arguments': {'column': 'temperature_celsius', 'min_limit': '-273.15', 'max_limit': '200.0'},
                 },
                 'name': 'temperature_celsius_out_of_range',
                 'criticality': 'error',
@@ -271,11 +292,8 @@ class DataContractGeneratorTestBase:
             },
             {
                 'check': {
-                    'function': 'sql_expression',
-                    'arguments': {
-                        'expression': 'humidity_percentage >= 0.0 AND humidity_percentage <= 100.0',
-                        'columns': ['humidity_percentage'],
-                    },
+                    'function': 'is_in_range',
+                    'arguments': {'column': 'humidity_percentage', 'min_limit': '0.0', 'max_limit': '100.0'},
                 },
                 'name': 'humidity_percentage_out_of_range',
                 'criticality': 'error',
@@ -291,11 +309,8 @@ class DataContractGeneratorTestBase:
             },
             {
                 'check': {
-                    'function': 'sql_expression',
-                    'arguments': {
-                        'expression': 'pressure_bar >= 0.1 AND pressure_bar <= 10.0',
-                        'columns': ['pressure_bar'],
-                    },
+                    'function': 'is_in_range',
+                    'arguments': {'column': 'pressure_bar', 'min_limit': '0.1', 'max_limit': '10.0'},
                 },
                 'name': 'pressure_bar_out_of_range',
                 'criticality': 'error',
@@ -849,6 +864,22 @@ class DataContractGeneratorTestBase:
         assert "`col name` STRING" in ddl
         assert "`123col` STRING" in ddl, "Identifiers starting with digit must be backtick-escaped"
         assert "normal_col STRING" in ddl
+
+    def _generate_range_rules(self, generator, prop: dict, api_version: str = "v3.0.2") -> list[dict]:
+        """Generate predefined rules for a single property and return those for its range bounds."""
+        contract_dict = self.create_basic_contract(properties=[prop])
+        contract_dict["apiVersion"] = api_version
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+        try:
+            rules = generator.generate_rules_from_contract(
+                contract_file=temp_path,
+                generate_predefined_rules=True,
+                process_text_rules=False,
+                generate_schema_validation=False,
+            )
+        finally:
+            os.unlink(temp_path)
+        return [r for r in rules if r["name"].endswith(_RANGE_RULE_NAME_SUFFIXES)]
 
 
 class TestDataContractGeneratorBasic(DataContractGeneratorTestBase):
@@ -1964,6 +1995,86 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
         finally:
             os.unlink(temp_path)
 
+    @pytest.mark.parametrize(
+        "string_format, expected_function",
+        [
+            ("email", "is_valid_email"),
+            ("uuid", "is_valid_uuid"),
+            ("uri", "is_valid_url"),
+            ("ipv4", "is_valid_ipv4_address"),
+            ("ipv6", "is_valid_ipv6_address"),
+        ],
+    )
+    def test_format_on_string_type_generates_validity_check(self, generator, caplog, string_format, expected_function):
+        """Test that a supported format on a string field generates the matching validity check."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "contact",
+                    "physicalType": "STRING",
+                    "logicalType": "string",
+                    "logicalTypeOptions": {"format": string_format},
+                }
+            ]
+        )
+
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+                )
+
+            assert [r["check"] for r in rules] == [{"function": expected_function, "arguments": {"column": "contact"}}]
+            assert rules[0]["name"] == f"contact_valid_{string_format}_format"
+            assert rules[0]["criticality"] == "error"
+            assert rules[0]["user_metadata"].items() >= {"dimension": "validity", "rule_type": "predefined"}.items()
+            assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+        finally:
+            os.unlink(temp_path)
+
+    @pytest.mark.parametrize(
+        "string_format, logged_format",
+        [
+            ("hostname", "hostname"),
+            ("yyyy-MM-dd", "yyyy-MM-dd"),
+            ("EMAIL", "EMAIL"),
+            (["email"], "['email']"),
+        ],
+    )
+    def test_unsupported_format_on_string_type_is_skipped_with_warning(
+        self, generator, caplog, string_format, logged_format
+    ):
+        """Test that an unsupported format on a string field generates no rule and logs a warning."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "status",
+                    "physicalType": "STRING",
+                    "logicalType": "string",
+                    "required": True,
+                    "logicalTypeOptions": {"format": string_format},
+                }
+            ]
+        )
+
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+                )
+
+            assert [r["check"]["function"] for r in rules] == ["is_not_null"]
+            assert (
+                f"Format '{logged_format}' isn't supported for string field 'status'; skipping it. "
+                "Supported formats: email, uuid, uri, ipv4, ipv6." in caplog.messages
+            )
+        finally:
+            os.unlink(temp_path)
+
     def test_metadata_contains_contract_info(self, generator, sample_contract_path):
         """Test that generated rules contain contract metadata."""
         rules = generator.generate_rules_from_contract(contract_file=sample_contract_path, process_text_rules=False)
@@ -2005,6 +2116,15 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
                             "logicalTypeOptions": {"pattern": "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"},
                         },
                         {
+                            "name": "billing",
+                            "physicalType": "BINARY",
+                            "logicalType": "object",
+                            "required": True,
+                            "properties": [
+                                {"name": "note", "physicalType": "STRING", "logicalType": "string"},
+                            ],
+                        },
+                        {
                             "name": "address",
                             "physicalType": "BINARY",
                             "logicalType": "object",
@@ -2031,10 +2151,73 @@ class TestDataContractGeneratorPredefinedRules(DataContractGeneratorTestBase):
         finally:
             os.unlink(temp_path)
 
+    def test_predefined_rules_quote_dotted_property_names(self, generator: DQGenerator, tmp_path: Path) -> None:
+        contract = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "customer.info",
+                    "logicalType": "object",
+                    "required": True,
+                    "properties": [
+                        {
+                            "name": "note",
+                            "logicalType": "string",
+                            "logicalTypeOptions": {"minLength": 2},
+                        }
+                    ],
+                },
+                {"name": "customer.id", "logicalType": "string", "unique": True},
+            ]
+        )
+        contract_file = tmp_path / "contract.yaml"
+        contract_file.write_text(yaml.safe_dump(contract), encoding="utf-8")
+        rules = generator.generate_rules_from_contract(
+            contract_file=str(contract_file),
+            generate_schema_validation=False,
+            process_text_rules=False,
+            default_criticality="warn",
+        )
+
+        by_name = {rule["name"]: rule for rule in rules}
+        object_rule = by_name["customer.info_is_null"]
+        assert object_rule["check"] == {"function": "is_not_null", "arguments": {"column": "`customer.info`"}}
+        assert object_rule["criticality"] == "warn"
+        assert object_rule["user_metadata"] == {
+            "contract_id": "test",
+            "contract_version": "1.0.0",
+            "odcs_version": "v3.0.2",
+            "schema": "test_table",
+            "field": "customer.info",
+            "dimension": "completeness",
+            "rule_type": "predefined",
+        }
+        assert by_name["customer.info.note_too_short"]["check"] == {
+            "function": "sql_expression",
+            "arguments": {"expression": "LENGTH(`customer.info`.note) >= 2", "columns": ["`customer.info`.note"]},
+        }
+        assert by_name["customer.id_not_unique"]["check"] == {
+            "function": "is_unique",
+            "arguments": {"columns": ["`customer.id`"]},
+        }
+
     def _verify_nested_field_rules(self, generator, contract_file):
         """Helper to verify nested field rule generation."""
         rules = generator.generate_rules_from_contract(
             contract_file=contract_file, generate_predefined_rules=True, process_text_rules=False
+        )
+
+        null_columns = [
+            rule["check"]["arguments"]["column"] for rule in rules if rule["check"]["function"] == "is_not_null"
+        ]
+        assert sorted(null_columns) == sorted(
+            [
+                "customer",
+                "customer.billing",
+                "customer.name",
+                "customer.email",
+                "customer.address.street",
+                "customer.address.city",
+            ]
         )
 
         # Verify nested column paths are generated correctly
@@ -2341,170 +2524,1587 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
     """Test constraint-specific predefined rule generation."""
 
     def test_field_with_only_minimum_constraint(self, generator):
-        """Test that field with only minimum (no maximum) generates sql_expression rule for float."""
-        contract_dict = self.create_basic_contract(
-            properties=[
-                {
-                    "name": "temperature",
-                    "physicalType": "DOUBLE",
-                    "logicalType": "number",
-                    "logicalTypeOptions": {
-                        "minimum": -273.15,  # Float minimum, should use sql_expression
-                    },
-                }
-            ]
+        """Test that a float minimum generates a row-level is_not_less_than rule."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "temperature",
+                "physicalType": "DOUBLE",
+                "logicalType": "number",
+                "logicalTypeOptions": {"minimum": -273.15},
+            },
         )
 
-        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
-
-        try:
-            rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
-            )
-
-            # Should generate sql_expression rule for float minimum
-            rule_functions = [rule["check"]["function"] for rule in rules]
-            assert "sql_expression" in rule_functions, "Should have sql_expression rule for float minimum"
-
-            # Verify the expression is correct
-            min_rule = next(r for r in rules if r["check"]["function"] == "sql_expression")
-            assert min_rule["check"]["arguments"]["expression"] == "temperature >= -273.15"
-            assert min_rule["check"]["arguments"]["columns"] == ["temperature"]
-
-        finally:
-            os.unlink(temp_path)
+        assert len(rules) == 1
+        assert rules[0]["name"] == "temperature_below_minimum"
+        assert rules[0]["check"] == {
+            "function": "is_not_less_than",
+            "arguments": {"column": "temperature", "limit": -273.15},
+        }
 
     def test_field_with_only_maximum_constraint(self, generator):
-        """Test that field with only maximum (no minimum) generates sql_expression rule for float."""
+        """Test that a float maximum generates a row-level is_not_greater_than rule."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "humidity",
+                "physicalType": "DOUBLE",
+                "logicalType": "number",
+                "logicalTypeOptions": {"maximum": 100.0},
+            },
+        )
+
+        assert len(rules) == 1
+        assert rules[0]["name"] == "humidity_above_maximum"
+        assert rules[0]["check"] == {
+            "function": "is_not_greater_than",
+            "arguments": {"column": "humidity", "limit": 100.0},
+        }
+
+    def test_range_rule_escapes_column_requiring_escaping(self, generator):
+        """Test that a column name that requires SQL escaping is back-quoted in the range check, as in every rule."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "Päivämäärä",
+                "physicalType": "DOUBLE",
+                "logicalType": "number",
+                "logicalTypeOptions": {"minimum": 0.0, "maximum": 100.0},
+            },
+        )
+
+        assert len(rules) == 1
+        assert rules[0]["check"] == {
+            "function": "is_in_range",
+            "arguments": {"column": "`Päivämäärä`", "min_limit": 0.0, "max_limit": 100.0},
+        }
+        assert rules[0]["name"] == "Päivämäärä_out_of_range"
+        assert rules[0]["user_metadata"]["field"] == "Päivämäärä"
+
+    def test_range_rule_on_nested_field_quotes_only_the_segment_needing_it(self, generator):
+        """Test that a nested text field's range check back-quotes only the path segment that needs it."""
         contract_dict = self.create_basic_contract(
             properties=[
                 {
-                    "name": "humidity",
-                    "physicalType": "DOUBLE",
-                    "logicalType": "number",
-                    "logicalTypeOptions": {
-                        "maximum": 100.0,  # Float maximum, should use sql_expression
-                    },
+                    "name": "order",
+                    "logicalType": "object",
+                    "physicalType": "STRUCT<`gross margin`: STRING>",
+                    "properties": [
+                        {
+                            "name": "gross margin",
+                            "logicalType": "number",
+                            "physicalType": "STRING",
+                            "logicalTypeOptions": {"maximum": 1.0},
+                        }
+                    ],
                 }
             ]
         )
-
         temp_path = self.create_test_contract_file(custom_contract=contract_dict)
-
         try:
             rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+                contract_file=temp_path, process_text_rules=False, generate_schema_validation=False
             )
-
-            # Should generate sql_expression rule for float maximum
-            rule_functions = [rule["check"]["function"] for rule in rules]
-            assert "sql_expression" in rule_functions, "Should have sql_expression rule for float maximum"
-
-            # Verify the expression is correct
-            max_rule = next(r for r in rules if r["check"]["function"] == "sql_expression")
-            assert max_rule["check"]["arguments"]["expression"] == "humidity <= 100.0"
-            assert max_rule["check"]["arguments"]["columns"] == ["humidity"]
-
         finally:
             os.unlink(temp_path)
 
-    def test_sql_expression_back_quotes_column_requiring_escaping(self, generator):
-        """Tests that rules parse correctly for columns that require SQL escaping."""
-        contract_dict = self.create_basic_contract(
-            properties=[
+        range_rules = [rule for rule in rules if rule["name"].endswith("_above_maximum")]
+        assert [(rule["name"], rule["check"], rule["user_metadata"]["field"]) for rule in range_rules] == [
+            (
+                "order.gross margin_above_maximum",
                 {
-                    "name": "Päivämäärä",
-                    "physicalType": "DOUBLE",
-                    "logicalType": "number",
-                    "logicalTypeOptions": {"minimum": 0.0, "maximum": 100.0},
-                }
-            ]
-        )
-
-        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
-
-        try:
-            rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+                    "function": "is_not_greater_than",
+                    "arguments": {"column": "try_cast(`order`.`gross margin` AS DOUBLE)", "limit": 1.0},
+                },
+                "order.gross margin",
             )
-
-            range_rule = next(r for r in rules if r["check"]["function"] == "sql_expression")
-            assert range_rule["check"]["arguments"]["expression"] == "`Päivämäärä` >= 0.0 AND `Päivämäärä` <= 100.0"
-            # The columns list keeps the raw name (used for resolution / skip messaging).
-            assert range_rule["check"]["arguments"]["columns"] == ["Päivämäärä"]
-
-        finally:
-            os.unlink(temp_path)
+        ]
 
     def test_field_with_only_integer_maximum_constraint(self, generator):
-        """Test that field with only integer maximum generates is_aggr_not_greater_than rule."""
-        contract_dict = self.create_basic_contract(
-            properties=[
-                {
-                    "name": "age",
-                    "physicalType": "INT",
-                    "logicalType": "integer",
-                    "logicalTypeOptions": {
-                        "maximum": 150,  # Integer maximum
-                    },
-                }
-            ]
+        """Test that an integer maximum generates a row-level is_not_greater_than rule, not an aggregate check."""
+        rules = self._generate_range_rules(
+            generator,
+            {"name": "age", "physicalType": "INT", "logicalType": "integer", "logicalTypeOptions": {"maximum": 150}},
         )
 
-        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
-
-        try:
-            rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
-            )
-
-            # Should generate is_aggr_not_greater_than rule for integer maximum
-            rule_functions = [rule["check"]["function"] for rule in rules]
-            assert "is_aggr_not_greater_than" in rule_functions
-
-            # Verify the rule details
-            max_rule = next(r for r in rules if r["check"]["function"] == "is_aggr_not_greater_than")
-            assert max_rule["check"]["arguments"]["column"] == "age"
-            assert max_rule["check"]["arguments"]["limit"] == 150
-            assert max_rule["check"]["arguments"]["aggr_type"] == "max"
-
-        finally:
-            os.unlink(temp_path)
+        assert len(rules) == 1
+        assert rules[0]["name"] == "age_above_maximum"
+        assert rules[0]["check"] == {"function": "is_not_greater_than", "arguments": {"column": "age", "limit": 150}}
 
     def test_field_with_only_integer_minimum_constraint(self, generator):
-        """Test that field with only integer minimum generates is_aggr_not_less_than rule."""
-        contract_dict = self.create_basic_contract(
-            properties=[
-                {
-                    "name": "quantity",
-                    "physicalType": "INT",
-                    "logicalType": "integer",
-                    "logicalTypeOptions": {
-                        "minimum": 0,  # Integer minimum
-                    },
-                }
-            ]
+        """Test that an integer minimum generates a row-level is_not_less_than rule, not an aggregate check."""
+        rules = self._generate_range_rules(
+            generator,
+            {"name": "quantity", "physicalType": "INT", "logicalType": "integer", "logicalTypeOptions": {"minimum": 0}},
         )
 
-        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+        assert len(rules) == 1
+        assert rules[0]["name"] == "quantity_below_minimum"
+        assert rules[0]["check"] == {"function": "is_not_less_than", "arguments": {"column": "quantity", "limit": 0}}
 
-        try:
-            rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options, function, limits, name_suffix",
+        [
+            ("integer", "INT", {"minimum": 0}, "is_not_less_than", {"limit": 0}, "below_minimum"),
+            ("integer", "INT", {"maximum": 10}, "is_not_greater_than", {"limit": 10}, "above_maximum"),
+            ("number", "DOUBLE", {"maximum": 99.5}, "is_not_greater_than", {"limit": 99.5}, "above_maximum"),
+            (
+                "number",
+                "DOUBLE",
+                {"minimum": 0.0, "maximum": 1.0},
+                "is_in_range",
+                {"min_limit": 0.0, "max_limit": 1.0},
+                "out_of_range",
+            ),
+            (
+                "date",
+                "DATE",
+                {"minimum": datetime.date(2020, 1, 1)},
+                "is_not_less_than",
+                {"limit": "2020-01-01"},
+                "below_minimum",
+            ),
+            (
+                "date",
+                "DATE",
+                {"minimum": "2020-01-01", "maximum": "2030-12-31"},
+                "is_in_range",
+                {"min_limit": "2020-01-01", "max_limit": "2030-12-31"},
+                "out_of_range",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": datetime.datetime(2024, 1, 1, 10, 30)},
+                "is_not_less_than",
+                {"limit": "2024-01-01T10:30:00+00:00"},
+                "below_minimum",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T10:00:00+00:00"},
+                "is_not_less_than",
+                {"limit": "2024-01-01T10:00:00+00:00"},
+                "below_minimum",
+            ),
+            (None, "INT", {"minimum": 1}, "is_not_less_than", {"limit": 1}, "below_minimum"),
+            (
+                "integer",
+                "INT",
+                {"minimum": 5, "maximum": 5},
+                "is_in_range",
+                {"min_limit": 5, "max_limit": 5},
+                "out_of_range",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T10:00:00Z"},
+                "is_not_less_than",
+                {"limit": "2024-01-01T10:00:00+00:00"},
+                "below_minimum",
+            ),
+            (
+                "datetime",
+                "TIMESTAMP",
+                {"maximum": "2024-01-01 10:00"},
+                "is_not_greater_than",
+                {"limit": "2024-01-01T10:00:00+00:00"},
+                "above_maximum",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T00:00:00", "maximum": "2024-12-31T00:00:00+00:00"},
+                "is_in_range",
+                {"min_limit": "2024-01-01T00:00:00+00:00", "max_limit": "2024-12-31T00:00:00+00:00"},
+                "out_of_range",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T12:00:00.1Z"},
+                "is_not_less_than",
+                {"limit": "2024-01-01T12:00:00.100000+00:00"},
+                "below_minimum",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T12:00:00.12+01:00"},
+                "is_not_less_than",
+                {"limit": "2024-01-01T12:00:00.120000+01:00"},
+                "below_minimum",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"maximum": "2024-01-01T12:00:00.1234"},
+                "is_not_greater_than",
+                {"limit": "2024-01-01T12:00:00.123400+00:00"},
+                "above_maximum",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"maximum": "2024-01-01 12:00:00.12345Z"},
+                "is_not_greater_than",
+                {"limit": "2024-01-01 12:00:00.123450+00:00"},
+                "above_maximum",
+            ),
+        ],
+    )
+    def test_range_bounds_generate_row_level_checks(
+        self, generator, caplog, logical_type, physical_type, options, function, limits, name_suffix
+    ):
+        """Test that range bounds of every supported kind generate one row-level check, without warnings."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert rules == [
+            {
+                "check": {"function": function, "arguments": {"column": "value", **limits}},
+                "name": f"value_{name_suffix}",
+                "criticality": "error",
+                "user_metadata": {
+                    "contract_id": "test",
+                    "contract_version": "1.0.0",
+                    "odcs_version": "v3.0.2",
+                    "schema": "test_table",
+                    "field": "value",
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
+        assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options, warning",
+        [
+            ("integer", "INT", {"minimum": "abc"}, "Skipping minimum on 'value': 'abc' is not a number."),
+            ("integer", "INT", {"minimum": "10"}, "Skipping minimum on 'value': '10' is not a number."),
+            ("integer", "INT", {"exclusiveMinimum": "5"}, "Skipping exclusiveMinimum on 'value': '5' is not a number."),
+            ("integer", "INT", {"minimum": True}, "Skipping minimum on 'value': 'True' is not a number."),
+            ("integer", "INT", {"minimum": [1, 2]}, "Skipping minimum on 'value': '[1, 2]' is not a number."),
+            ("number", "DOUBLE", {"maximum": float("inf")}, "Skipping maximum on 'value': 'inf' is not a number."),
+            (
+                "number",
+                "DOUBLE",
+                {"maximum": "2020-01-01"},
+                "Skipping maximum on 'value': '2020-01-01' is not a number.",
+            ),
+            (
+                "date",
+                "DATE",
+                {"maximum": "next week"},
+                "Skipping maximum on 'value': 'next week' is not a date or timestamp.",
+            ),
+            ("date", "DATE", {"minimum": 5}, "Skipping minimum on 'value': '5' is not a date or timestamp."),
+            (
+                None,
+                "INT",
+                {"minimum": float("nan")},
+                "Skipping minimum on 'value': 'nan' is not a number.",
+            ),
+            (
+                None,
+                "STRING",
+                {"minimum": "other_column"},
+                "Skipping minimum on 'value': 'other_column' is not a number, date or timestamp.",
+            ),
+            (
+                "integer",
+                "INT",
+                {"exclusiveMinimum": True},
+                "Skipping exclusiveMinimum on 'value': it is true, but there is no minimum to make exclusive.",
+            ),
+            (
+                "number",
+                "DOUBLE",
+                {"exclusiveMaximum": float("inf")},
+                "Skipping exclusiveMaximum on 'value': 'inf' is not a number.",
+            ),
+            (
+                "number",
+                "DOUBLE",
+                {"maximum": float("nan")},
+                "Skipping maximum on 'value': 'nan' is not a number.",
+            ),
+            (
+                "date",
+                "DATE",
+                {"minimum": "20240101"},
+                "Skipping minimum on 'value': '20240101' is not a date or timestamp.",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2020-01-01T10"},
+                "Skipping minimum on 'value': '2020-01-01T10' is not a date or timestamp.",
+            ),
+            (
+                "date",
+                "DATE",
+                {"maximum": "2024-02-30"},
+                "Skipping maximum on 'value': '2024-02-30' is not a date or timestamp.",
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T12:00:00.1234567Z"},
+                "Skipping minimum on 'value': '2024-01-01T12:00:00.1234567Z' is not a date or timestamp.",
+            ),
+            (
+                "string",
+                "STRING",
+                {"minimum": 5},
+                "Skipping range bounds on 'value': ODCS defines no range bounds for logical type 'string'.",
+            ),
+            (
+                "boolean",
+                "BOOLEAN",
+                {"minimum": 0},
+                "Skipping range bounds on 'value': ODCS defines no range bounds for logical type 'boolean'.",
+            ),
+            (
+                "time",
+                "STRING",
+                {"minimum": "08:00:00"},
+                "Skipping range bounds on 'value': range bounds on time fields aren't supported yet.",
+            ),
+        ],
+    )
+    def test_invalid_range_bound_is_skipped_with_warning(
+        self, generator, caplog, logical_type, physical_type, options, warning
+    ):
+        """Test that a bound that would be evaluated as a SQL expression generates no rule and logs why."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert warning in caplog.messages
+
+    def test_valid_bound_is_kept_when_the_other_is_skipped(self, generator, caplog):
+        """Test that an invalid maximum is skipped while the valid minimum still generates its rule."""
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(
+                generator,
+                {
+                    "name": "value",
+                    "physicalType": "INT",
+                    "logicalType": "integer",
+                    "logicalTypeOptions": {"minimum": 0, "maximum": "abc"},
+                },
             )
 
-            # Should generate is_aggr_not_less_than rule for integer minimum
-            rule_functions = [rule["check"]["function"] for rule in rules]
-            assert "is_aggr_not_less_than" in rule_functions
+        assert [r["check"] for r in rules] == [
+            {"function": "is_not_less_than", "arguments": {"column": "value", "limit": 0}}
+        ]
+        assert "Skipping maximum on 'value': 'abc' is not a number." in caplog.messages
 
-            # Verify the rule details
-            min_rule = next(r for r in rules if r["check"]["function"] == "is_aggr_not_less_than")
-            assert min_rule["check"]["arguments"]["column"] == "quantity"
-            assert min_rule["check"]["arguments"]["limit"] == 0
-            assert min_rule["check"]["arguments"]["aggr_type"] == "min"
+    @pytest.mark.parametrize(
+        "logical_type, options, reason",
+        [
+            ("integer", {"minimum": 10, "maximum": 1}, "no value is at least 10 and at most 1"),
+            (
+                "date",
+                {"minimum": "2030-01-01", "maximum": "2020-01-01"},
+                "no value is at least 2030-01-01 and at most 2020-01-01",
+            ),
+            (None, {"minimum": 1, "maximum": "2020-01-01"}, "the bounds mix numbers with dates or timestamps"),
+            (None, {"minimum": 5, "exclusiveMaximum": "2024-01-01"}, "the bounds mix numbers with dates or timestamps"),
+            ("integer", {"minimum": 10, "exclusiveMaximum": 5}, "no value is at least 10 and less than 5"),
+            ("integer", {"exclusiveMinimum": 5, "exclusiveMaximum": 5}, "no value is greater than 5 and less than 5"),
+            # Strict bounds can leave no whole value between them on integer and date fields
+            ("integer", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6"),
+            ("integer", {"exclusiveMinimum": 5, "maximum": 5.5}, "no integer is greater than 5 and at most 5.5"),
+            ("integer", {"minimum": 5.2, "maximum": 5.8}, "no integer is at least 5.2 and at most 5.8"),
+            (
+                "date",
+                {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"},
+                "no date is greater than 2024-01-01 and less than 2024-01-02",
+            ),
+            (
+                "integer",
+                {"minimum": 5, "maximum": 5, "exclusiveMinimum": True},
+                "no value is greater than 5 and at most 5",
+            ),
+            (
+                "integer",
+                {"minimum": 10, "maximum": 1, "exclusiveMinimum": True},
+                "no value is greater than 10 and at most 1",
+            ),
+            (
+                "timestamp",
+                {"exclusiveMinimum": "2024-01-01T10:00:00+05:00", "exclusiveMaximum": "2024-01-01T05:00:00Z"},
+                "no value is greater than 2024-01-01T10:00:00+05:00 and less than 2024-01-01T05:00:00+00:00",
+            ),
+            (
+                None,
+                {"minimum": 1, "maximum": "2024-01-01T12:00:00"},
+                "the bounds mix numbers with dates or timestamps",
+            ),
+            (
+                None,
+                {"minimum": "2024-01-01T12:00:00Z", "maximum": 10},
+                "the bounds mix numbers with dates or timestamps",
+            ),
+        ],
+    )
+    def test_unusable_range_is_skipped_with_warning(self, generator, caplog, logical_type, options, reason):
+        """Test that a minimum and maximum no value could satisfy generate no rule and log why."""
+        prop = {"name": "value", "physicalType": "STRING", "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
 
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert f"Skipping range bounds on 'value': {reason}." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "physical_type, options, reason",
+        [
+            ("INT", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6"),
+            *[
+                (alias, {"exclusiveMinimum": 5, "exclusiveMaximum": 6}, "no integer is greater than 5 and less than 6")
+                for alias in ("INTEGER", "LONG", "SHORT", "BYTE")
+            ],
+            ("DECIMAL(10,0)", {"minimum": 0.5, "maximum": 0.9}, "no integer is at least 0.5 and at most 0.9"),
+            (
+                "DECIMAL(10)",
+                {"exclusiveMinimum": 0, "exclusiveMaximum": 1},
+                "no integer is greater than 0 and less than 1",
+            ),
+            (
+                "DATE",
+                {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"},
+                "no date is greater than 2024-01-01 and less than 2024-01-02",
+            ),
+        ],
+    )
+    def test_range_with_no_whole_value_is_skipped_by_physical_type(
+        self, generator, caplog, physical_type, options, reason
+    ):
+        """Test that a field without a logical type holds whole values by its physical type."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop, api_version="v3.1.0")
+
+        assert not rules
+        assert f"Skipping range bounds on 'value': {reason}." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            ("integer", "INT", {"exclusiveMinimum": 5, "exclusiveMaximum": 7}),
+            ("integer", "INT", {"minimum": 5.5, "maximum": 6}),
+            # A strict upper bound with a fraction leaves 5 in range
+            ("integer", "INT", {"minimum": 5, "exclusiveMaximum": 5.5}),
+            # A DECIMAL with a scale holds fractions
+            (None, "DECIMAL(10,2)", {"minimum": 0.5, "maximum": 0.9}),
+            # A bare NUMERIC can be another platform's type that holds any scale
+            (None, "numeric", {"exclusiveMinimum": 0, "exclusiveMaximum": 1}),
+            (None, "DECIMAL", {"exclusiveMinimum": 0, "exclusiveMaximum": 1}),
+            ("number", "DOUBLE", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}),
+            ("date", "DATE", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-03"}),
+            ("timestamp", "TIMESTAMP", {"exclusiveMinimum": "2024-01-01", "exclusiveMaximum": "2024-01-02"}),
+            (None, "DOUBLE", {"exclusiveMinimum": 5, "exclusiveMaximum": 6}),
+        ],
+    )
+    def test_range_with_room_for_a_value_generates_rules(self, generator, caplog, logical_type, physical_type, options):
+        """Test that bounds with a whole value between them, or on fields holding fractions or times, are kept."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop, api_version="v3.1.0")
+
+        assert rules
+        assert not [message for message in caplog.messages if message.startswith("Skipping range bounds")]
+
+    @pytest.mark.parametrize("api_version", ["v3.0.2", "v3.1.0", "v3.2.0"])
+    def test_range_bounds_are_the_same_in_every_odcs_version(self, generator, api_version):
+        """Test that minimum and maximum mean the same in every supported ODCS version."""
+        rules = self._generate_range_rules(
+            generator,
+            {"name": "qty", "physicalType": "INT", "logicalType": "integer", "logicalTypeOptions": {"minimum": 1}},
+            api_version=api_version,
+        )
+
+        assert [r["check"] for r in rules] == [
+            {"function": "is_not_less_than", "arguments": {"column": "qty", "limit": 1}}
+        ]
+
+    @pytest.mark.parametrize(
+        "name, logical_type, physical_type, options, column, function, limits",
+        [
+            (
+                "value",
+                "date",
+                "STRING",
+                {"minimum": "2020-01-01"},
+                "try_cast(value AS DATE)",
+                "is_not_less_than",
+                {"limit": "2020-01-01"},
+            ),
+            (
+                "value",
+                "date",
+                "VARCHAR(10)",
+                {"minimum": "2020-01-01", "maximum": "2030-12-31"},
+                "try_cast(value AS DATE)",
+                "is_in_range",
+                {"min_limit": "2020-01-01", "max_limit": "2030-12-31"},
+            ),
+            (
+                "value",
+                "timestamp",
+                "STRING",
+                {"maximum": "2030-01-01"},
+                per_value_timestamp("value"),
+                "is_not_greater_than",
+                {"limit": "2030-01-01T00:00:00+00:00"},
+            ),
+            (
+                "value",
+                "integer",
+                "STRING",
+                {"minimum": 0},
+                "try_cast(value AS DECIMAL(38, 6))",
+                "is_not_less_than",
+                {"limit": 0},
+            ),
+            (
+                "value",
+                "number",
+                "string",
+                {"maximum": 1.5},
+                "try_cast(value AS DOUBLE)",
+                "is_not_greater_than",
+                {"limit": 1.5},
+            ),
+            (
+                "value",
+                None,
+                "CHAR(8)",
+                {"minimum": "2020-01-01"},
+                "try_cast(value AS DATE)",
+                "is_not_less_than",
+                {"limit": "2020-01-01"},
+            ),
+            (
+                "value",
+                None,
+                "STRING",
+                {"maximum": "2020-01-01T10:00:00"},
+                per_value_timestamp("value"),
+                "is_not_greater_than",
+                {"limit": "2020-01-01T10:00:00+00:00"},
+            ),
+            (
+                "value",
+                None,
+                "STRING",
+                {"minimum": 0},
+                "try_cast(value AS DECIMAL(38, 6))",
+                "is_not_less_than",
+                {"limit": 0},
+            ),
+            (
+                "value",
+                None,
+                "STRING",
+                {"maximum": 1.5},
+                "try_cast(value AS DOUBLE)",
+                "is_not_greater_than",
+                {"limit": 1.5},
+            ),
+            (
+                "value",
+                "datetime",
+                "STRING",
+                {"minimum": "2020-01-01"},
+                per_value_timestamp("value"),
+                "is_not_less_than",
+                {"limit": "2020-01-01T00:00:00+00:00"},
+            ),
+            ("value", "date", "DATE", {"minimum": "2020-01-01"}, "value", "is_not_less_than", {"limit": "2020-01-01"}),
+            (
+                "Päivämäärä",
+                "date",
+                "STRING",
+                {"minimum": "2020-01-01"},
+                "try_cast(`Päivämäärä` AS DATE)",
+                "is_not_less_than",
+                {"limit": "2020-01-01"},
+            ),
+            (
+                "amount (usd)",
+                "integer",
+                "STRING",
+                {"minimum": 0},
+                "try_cast(`amount (usd)` AS DECIMAL(38, 6))",
+                "is_not_less_than",
+                {"limit": 0},
+            ),
+            (
+                "v - (SELECT 1000)",
+                "integer",
+                "STRING",
+                {"minimum": 0},
+                "try_cast(`v - (SELECT 1000)` AS DECIMAL(38, 6))",
+                "is_not_less_than",
+                {"limit": 0},
+            ),
+        ],
+    )
+    def test_range_check_on_text_column_compares_try_cast(
+        self, generator, name, logical_type, physical_type, options, column, function, limits
+    ):
+        """Test that a column stored as text is compared through try_cast, so a malformed value can't fail the run."""
+        prop = {"name": name, "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        rules = self._generate_range_rules(generator, prop)
+
+        name_suffix = {
+            "is_not_less_than": "below_minimum",
+            "is_not_greater_than": "above_maximum",
+            "is_in_range": "out_of_range",
+        }[function]
+        assert [(rule["check"], rule["name"]) for rule in rules] == [
+            ({"function": function, "arguments": {"column": column, **limits}}, f"{name}_{name_suffix}")
+        ]
+
+
+class TestDataContractGeneratorRangeBoundValues(DataContractGeneratorTestBase):
+    """Test how range bound values are read: integer limits, time zones and the kind a field takes."""
+
+    @pytest.mark.parametrize(
+        "value, warning",
+        [
+            (2**63, "Skipping maximum on 'value': '9223372036854775808' is outside the 64-bit integer range."),
+            (-(2**63) - 1, "Skipping maximum on 'value': '-9223372036854775809' is outside the 64-bit integer range."),
+            (
+                10**309,
+                "Skipping maximum on 'value': '10000000000000000000... (310 digits)' is outside the 64-bit integer range.",
+            ),
+        ],
+    )
+    def test_integer_bound_outside_64_bits_is_skipped_with_warning(self, generator, caplog, value, warning):
+        """Test that an integer bound Spark can't take as a literal generates no rule and logs why."""
+        prop = {
+            "name": "value",
+            "physicalType": "BIGINT",
+            "logicalType": "integer",
+            "logicalTypeOptions": {"maximum": value},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert warning in caplog.messages
+
+    def test_largest_64_bit_integer_bound_is_kept(self, generator):
+        """Test that the 64-bit integer limits themselves are valid bounds."""
+        prop = {
+            "name": "value",
+            "physicalType": "BIGINT",
+            "logicalType": "integer",
+            "logicalTypeOptions": {"minimum": -(2**63), "maximum": 2**63 - 1},
+        }
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == [
+            {
+                "function": "is_in_range",
+                "arguments": {"column": "value", "min_limit": -(2**63), "max_limit": 2**63 - 1},
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        "physical_type, options, limits",
+        [
+            (
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T10:00:00", "maximum": datetime.datetime(2024, 6, 30, 18, 0)},
+                {
+                    "min_limit": "2024-01-01T10:00:00+00:00",
+                    "max_limit": "2024-06-30T18:00:00+00:00",
+                },
+            ),
+            (
+                "TIMESTAMP",
+                {
+                    "minimum": "2024-01-01T10:00:00",
+                    "maximum": "2024-07-01T10:00:00",
+                    "defaultTimezone": "Australia/Sydney",
+                },
+                {"min_limit": "2024-01-01T10:00:00+11:00", "max_limit": "2024-07-01T10:00:00+10:00"},
+            ),
+            (
+                "TIMESTAMP",
+                {"minimum": datetime.date(2024, 1, 1), "maximum": "2024-12-31"},
+                {
+                    "min_limit": "2024-01-01T00:00:00+00:00",
+                    "max_limit": "2024-12-31T00:00:00+00:00",
+                },
+            ),
+            (
+                "TIMESTAMP",
+                {"minimum": "2024-01-01T10:00:00+05:00", "maximum": "2024-01-01T06:00:00+00:00"},
+                {"min_limit": "2024-01-01T10:00:00+05:00", "max_limit": "2024-01-01T06:00:00+00:00"},
+            ),
+            (
+                "STRING",
+                {"minimum": datetime.date(2024, 1, 1), "maximum": "2024-01-01T12:00:00"},
+                {
+                    "min_limit": "2024-01-01T00:00:00+00:00",
+                    "max_limit": "2024-01-01T12:00:00+00:00",
+                },
+            ),
+        ],
+    )
+    def test_timestamp_bounds_get_the_default_timezone_offset(self, generator, caplog, physical_type, options, limits):
+        """Test that timestamp bounds without an offset are read in defaultTimezone (UTC by default), as ODCS says.
+
+        A date bound becomes midnight in that zone, and bounds with different offsets are ordered as instants.
+        """
+        prop = {
+            "name": "value",
+            "physicalType": physical_type,
+            "logicalType": "timestamp",
+            "logicalTypeOptions": options,
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        column = per_value_timestamp("value") if physical_type == "STRING" else "value"
+        assert [rule["check"] for rule in rules] == [
+            {"function": "is_in_range", "arguments": {"column": column, **limits}}
+        ]
+        assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+
+    @pytest.mark.parametrize(
+        "options, reason",
+        [
+            (
+                {"minimum": "2024-01-01T12:00:00", "maximum": datetime.date(2024, 1, 1)},
+                "no value is at least 2024-01-01T12:00:00+00:00 and at most 2024-01-01T00:00:00+00:00",
+            ),
+            (
+                {"minimum": "2024-01-01T10:00:00+00:00", "maximum": "2024-01-01T12:00:00+05:00"},
+                "no value is at least 2024-01-01T10:00:00+00:00 and at most 2024-01-01T12:00:00+05:00",
+            ),
+        ],
+    )
+    def test_reversed_timestamp_bounds_are_found_across_kinds_and_offsets(self, generator, caplog, options, reason):
+        """Test that a reversed range is found when it mixes a date with a timestamp, or two offsets."""
+        prop = {"name": "value", "physicalType": "TIMESTAMP", "logicalType": "timestamp", "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert f"Skipping range bounds on 'value': {reason}." in caplog.messages
+
+    def test_unknown_default_timezone_skips_bounds_with_warning(self, generator, caplog):
+        """Test that bounds whose defaultTimezone isn't a known time zone generate no rule and log why."""
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {"minimum": "2024-01-01T00:00:00", "defaultTimezone": "Mars/Olympus_Mons"},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert "Skipping range bounds on 'value': unknown defaultTimezone 'Mars/Olympus_Mons'." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "physical_type, options, check, warning",
+        [
+            ("DATE", {"minimum": 0}, None, "Skipping minimum on 'value': '0' is not a date or timestamp."),
+            ("INT", {"minimum": "2024-01-01"}, None, "Skipping minimum on 'value': '2024-01-01' is not a number."),
+            (
+                "DECIMAL(10,2)",
+                {"maximum": 9.99},
+                {"function": "is_not_greater_than", "arguments": {"column": "value", "limit": "9.99"}},
+                None,
+            ),
+            (
+                "TIMESTAMP_NTZ",
+                {"minimum": "2024-01-01"},
+                {
+                    "function": "is_not_less_than",
+                    "arguments": {"column": "value", "limit": "TIMESTAMP_NTZ '2024-01-01 00:00:00'"},
+                },
+                None,
+            ),
+        ],
+    )
+    def test_field_without_logical_type_takes_bounds_of_its_physical_type(
+        self, generator, caplog, physical_type, options, check, warning
+    ):
+        """Test that without a logical type, a bound of the wrong kind for the physical type is skipped with a warning.
+
+        Spark can't compare a number with a DATE column (or a date with a numeric one), so such a rule would fail the run.
+        """
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == ([check] if check else [])
+        if warning:
+            assert warning in caplog.messages
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            (None, "BOOLEAN", {"minimum": 0}),
+            (None, "BINARY", {"maximum": 10}),
+            (None, "VARIANT", {"maximum": 5}),
+            (None, "ARRAY<INT>", {"minimum": 0}),
+            (None, "MAP<STRING,INT>", {"maximum": 1}),
+            (None, "STRUCT<a:INT>", {"minimum": 0}),
+            ("integer", "GEOMETRY(4326)", {"minimum": 0}),
+            (None, "FILE MANAGED", {"minimum": 0}),
+            (None, "OBJECT", {"maximum": 1}),
+            (None, "INTERVAL DAY", {"minimum": 0}),
+            (None, "VOID", {"maximum": 1}),
+        ],
+    )
+    def test_bounds_on_physical_type_without_order_are_skipped_with_warning(
+        self, generator, caplog, logical_type, physical_type, options
+    ):
+        """Test that bounds on a column Spark can't compare with a range generate no rule, which would fail the run."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert (
+            f"Skipping range bounds on 'value': physical type '{physical_type}' can't be compared with a range."
+            in caplog.messages
+        )
+
+    @pytest.mark.parametrize(
+        "physical_type, options, check",
+        [
+            ("INTEGER", {"minimum": 0}, {"function": "is_not_less_than", "arguments": {"column": "value", "limit": 0}}),
+            (
+                "NUMBER(10,2)",
+                {"maximum": 9.5},
+                {"function": "is_not_greater_than", "arguments": {"column": "value", "limit": 9.5}},
+            ),
+            (
+                "TIMESTAMPTZ",
+                {"minimum": "2024-01-01T00:00:00"},
+                {
+                    "function": "is_not_less_than",
+                    "arguments": {"column": "value", "limit": "2024-01-01T00:00:00+00:00"},
+                },
+            ),
+        ],
+    )
+    def test_bounds_on_another_platforms_physical_type_are_kept(self, generator, physical_type, options, check):
+        """Test that a physical type DQX doesn't know, such as another platform's type name, keeps its bounds."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == [check]
+
+    @pytest.mark.parametrize(
+        "prop, check",
+        [
+            # A timestamp written with a space instead of 'T' still has a time, so text compares as timestamps
+            (
+                {"physicalType": "STRING", "logicalTypeOptions": {"minimum": "2024-01-01 10:00:00"}},
+                {
+                    "function": "is_not_less_than",
+                    "arguments": {"column": per_value_timestamp("value"), "limit": "2024-01-01T10:00:00+00:00"},
+                },
+            ),
+            # Date bounds on a DATE column stay dates, without an offset
+            (
+                {"physicalType": "DATE", "logicalTypeOptions": {"minimum": "2024-01-01", "maximum": "2024-12-31"}},
+                {
+                    "function": "is_in_range",
+                    "arguments": {"column": "value", "min_limit": "2024-01-01", "max_limit": "2024-12-31"},
+                },
+            ),
+            # Equal inclusive bounds leave one value, so they aren't an empty range
+            (
+                {
+                    "physicalType": "DATE",
+                    "logicalType": "date",
+                    "logicalTypeOptions": {"minimum": "2024-01-01", "maximum": "2024-01-01"},
+                },
+                {
+                    "function": "is_in_range",
+                    "arguments": {"column": "value", "min_limit": "2024-01-01", "max_limit": "2024-01-01"},
+                },
+            ),
+        ],
+    )
+    def test_date_and_timestamp_bounds_keep_their_kind(self, generator, prop, check):
+        """Test that a bound is a date or a timestamp by its value and column, and equal bounds still make a rule."""
+        rules = self._generate_range_rules(generator, {"name": "value", **prop})
+
+        assert [rule["check"] for rule in rules] == [check]
+
+    def test_default_timezone_that_is_not_a_zone_name_skips_bounds_with_warning(self, generator, caplog):
+        """Test that a defaultTimezone zoneinfo rejects outright, such as a path, is skipped like an unknown zone."""
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {"minimum": "2024-01-01T00:00:00", "defaultTimezone": "../Europe/Paris"},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert "Skipping range bounds on 'value': unknown defaultTimezone '../Europe/Paris'." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "physical_type, options",
+        [
+            ("TIMESTAMP", {"minimum": "0001-01-01", "defaultTimezone": "Asia/Tokyo"}),
+            ("TIMESTAMP", {"maximum": "9999-12-31T23:00:00", "defaultTimezone": "America/Los_Angeles"}),
+            ("TIMESTAMP_NTZ", {"minimum": "0001-01-01T00:00:00+05:00", "defaultTimezone": "Europe/Berlin"}),
+        ],
+    )
+    def test_bounds_outside_the_utc_timestamp_range_are_skipped_with_warning(
+        self, generator, caplog, physical_type, options
+    ):
+        """Test that a bound at the edge of the date range, outside it once read in UTC, skips the range, not the run."""
+        prop = {
+            "name": "value",
+            "physicalType": physical_type,
+            "logicalType": "timestamp",
+            "logicalTypeOptions": options,
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert "Skipping range bounds on 'value': a bound's UTC time is outside the years 1 to 9999." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "physical_type, logical_type, options, column, limits",
+        [
+            ("BIGINT", "integer", {"maximum": 9007199254740993}, "value", {"limit": 9007199254740993}),
+            # Integer text is compared as DECIMAL(38, 6), exact past 2^53, unlike DOUBLE
+            (
+                "STRING",
+                "integer",
+                {"maximum": 9007199254740992},
+                "try_cast(value AS DECIMAL(38, 6))",
+                {"limit": 9007199254740992},
+            ),
+            (
+                "DECIMAL(20,18)",
+                "number",
+                {"minimum": -0.5, "maximum": 0.1},
+                "value",
+                {"min_limit": "-0.5", "max_limit": "0.1"},
+            ),
+        ],
+    )
+    def test_number_bounds_are_passed_as_written(self, generator, physical_type, logical_type, options, column, limits):
+        """Test that number bounds keep their type, so the generated checks stay plain JSON."""
+        prop = {
+            "name": "value",
+            "physicalType": physical_type,
+            "logicalType": logical_type,
+            "logicalTypeOptions": options,
+        }
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert len(rules) == 1
+        assert {key: repr(value) for key, value in rules[0]["check"]["arguments"].items()} == {
+            key: repr(value) for key, value in {"column": column, **limits}.items()
+        }
+        assert json.loads(json.dumps(rules)) == rules
+
+    @pytest.mark.parametrize(
+        "options, function, limits",
+        [
+            ({"minimum": "2024-01-01T12:00:00"}, "is_not_less_than", {"limit": "TIMESTAMP_NTZ '2024-01-01 12:00:00'"}),
+            (
+                {"minimum": "2024-01-01T12:00:00+05:00"},
+                "is_not_less_than",
+                {"limit": "TIMESTAMP_NTZ '2024-01-01 07:00:00'"},
+            ),
+            (
+                {
+                    "minimum": "2024-01-01T09:00:00Z",
+                    "maximum": "2024-07-01T18:00:00",
+                    "defaultTimezone": "Australia/Sydney",
+                },
+                "is_in_range",
+                {
+                    "min_limit": "TIMESTAMP_NTZ '2024-01-01 20:00:00'",
+                    "max_limit": "TIMESTAMP_NTZ '2024-07-01 18:00:00'",
+                },
+            ),
+            (
+                {"maximum": datetime.date(2024, 12, 31)},
+                "is_not_greater_than",
+                {"limit": "TIMESTAMP_NTZ '2024-12-31 00:00:00'"},
+            ),
+            (
+                {"maximum": datetime.datetime(2024, 1, 1, 12, 0, 0, 123456)},
+                "is_not_greater_than",
+                {"limit": "TIMESTAMP_NTZ '2024-01-01 12:00:00.123456'"},
+            ),
+            (
+                {"maximum": "2024-01-01T12:00:00.1"},
+                "is_not_greater_than",
+                {"limit": "TIMESTAMP_NTZ '2024-01-01 12:00:00.100000'"},
+            ),
+            (
+                {"minimum": "2024-01-01T09:00:00.12Z", "defaultTimezone": "Australia/Sydney"},
+                "is_not_less_than",
+                {"limit": "TIMESTAMP_NTZ '2024-01-01 20:00:00.120000'"},
+            ),
+            # A wall-clock bound in a daylight saving gap is kept as written, not moved to 03:30
+            (
+                {"minimum": "2024-03-10T02:30:00", "defaultTimezone": "America/New_York"},
+                "is_not_less_than",
+                {"limit": "TIMESTAMP_NTZ '2024-03-10 02:30:00'"},
+            ),
+        ],
+    )
+    def test_timestamp_ntz_bounds_are_wall_clock_literals(self, generator, caplog, options, function, limits):
+        """Test that a TIMESTAMP_NTZ column's bounds are TIMESTAMP_NTZ literals of their wall-clock time in defaultTimezone.
+
+        Spark compares a TIMESTAMP_NTZ column with such a limit as wall-clock time, so the session time zone doesn't
+        change the result, as it does with a timestamp limit.
+        """
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP_NTZ",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": options,
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == [{"function": function, "arguments": {"column": "value", **limits}}]
+        assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+
+    def test_reversed_timestamp_ntz_bounds_are_skipped_with_warning(self, generator, caplog):
+        """Test that reversed bounds on a TIMESTAMP_NTZ column are found before they become literals."""
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP_NTZ",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {"minimum": "2024-01-01T12:00:00", "maximum": "2024-01-01T10:00:00"},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert (
+            "Skipping range bounds on 'value': "
+            "no value is at least 2024-01-01 12:00:00 and at most 2024-01-01 10:00:00." in caplog.messages
+        )
+
+    def test_timestamp_ntz_bounds_reversed_by_daylight_saving_are_skipped_with_warning(self, generator, caplog):
+        """Test that bounds in order as instants but reversed as wall-clock times (a DST fall-back) are skipped."""
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP_NTZ",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {
+                # 05:30 UTC and 06:15 UTC, but 01:30 and 01:15 on the New York wall clock
+                "minimum": "2024-11-03T01:30:00-04:00",
+                "maximum": "2024-11-03T01:15:00-05:00",
+                "defaultTimezone": "America/New_York",
+            },
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert (
+            "Skipping range bounds on 'value': "
+            "no value is at least 2024-11-03 01:30:00 and at most 2024-11-03 01:15:00." in caplog.messages
+        )
+
+    @pytest.mark.parametrize(
+        "options, column, limits",
+        [
+            (
+                {"minimum": "2024-01-01T12:00:00", "timezone": False, "defaultTimezone": "America/New_York"},
+                "try_cast(value AS TIMESTAMP_NTZ)",
+                {"limit": "TIMESTAMP_NTZ '2024-01-01 12:00:00'"},
+            ),
+            (
+                {"minimum": "2024-01-01T12:00:00+00:00", "timezone": False, "defaultTimezone": "America/New_York"},
+                "try_cast(value AS TIMESTAMP_NTZ)",
+                {"limit": "TIMESTAMP_NTZ '2024-01-01 07:00:00'"},
+            ),
+            (
+                {"minimum": "2024-01-01T12:00:00", "timezone": True},
+                "try_cast(value AS TIMESTAMP_LTZ)",
+                {"limit": "2024-01-01T12:00:00+00:00"},
+            ),
+            (
+                {"minimum": "2024-01-01T12:00:00"},
+                per_value_timestamp("value"),
+                {"limit": "2024-01-01T12:00:00+00:00"},
+            ),
+            (
+                {"minimum": "2024-01-01T12:00:00", "defaultTimezone": "Asia/Tokyo"},
+                per_value_timestamp("value", "Asia/Tokyo"),
+                {"limit": "2024-01-01T12:00:00+09:00"},
+            ),
+        ],
+    )
+    def test_text_timestamps_without_time_zone_compare_as_wall_clock(self, generator, options, column, limits):
+        """Test that text timestamps the contract says have no time zone are cast to TIMESTAMP_NTZ.
+
+        They are wall-clock times in defaultTimezone, like a TIMESTAMP_NTZ column, so they compare with wall-clock
+        literals. Otherwise TIMESTAMP_LTZ reads an offset in the value.
+        """
+        prop = {"name": "value", "physicalType": "STRING", "logicalType": "timestamp", "logicalTypeOptions": options}
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == [
+            {"function": "is_not_less_than", "arguments": {"column": column, **limits}}
+        ]
+
+    def test_unquoted_yaml_bounds_load_as_dates_timestamps_and_numbers(self, generator):
+        """Test bounds written unquoted in a YAML contract, as the loader types them: date, datetime and number."""
+        contract_yaml = """
+apiVersion: v3.1.0
+kind: DataContract
+id: unquoted-bounds
+name: Unquoted bounds
+version: 1.0.0
+status: active
+schema:
+  - name: events
+    physicalType: table
+    properties:
+      - name: event_date
+        logicalType: date
+        physicalType: DATE
+        logicalTypeOptions:
+          minimum: 2020-01-01
+      - name: event_ts
+        logicalType: timestamp
+        physicalType: TIMESTAMP
+        logicalTypeOptions:
+          minimum: 2020-01-01
+          maximum: 2030-01-01T00:00:00Z
+      - name: amount
+        logicalType: number
+        physicalType: DOUBLE
+        logicalTypeOptions:
+          minimum: 0
+          maximum: 1500.5
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as contract_file:
+            contract_file.write(contract_yaml)
+        try:
+            rules = generator.generate_rules_from_contract(
+                contract_file=contract_file.name, process_text_rules=False, generate_schema_validation=False
+            )
         finally:
-            os.unlink(temp_path)
+            os.unlink(contract_file.name)
+
+        assert json.loads(json.dumps(rules)) == rules  # YAML dates are passed as ISO text, so the rules stay JSON
+        assert [(rule["name"], rule["check"]) for rule in rules] == [
+            (
+                "event_date_below_minimum",
+                {
+                    "function": "is_not_less_than",
+                    "arguments": {"column": "event_date", "limit": "2020-01-01"},
+                },
+            ),
+            (
+                "event_ts_out_of_range",
+                {
+                    "function": "is_in_range",
+                    "arguments": {
+                        "column": "event_ts",
+                        "min_limit": "2020-01-01T00:00:00+00:00",
+                        "max_limit": "2030-01-01T00:00:00+00:00",
+                    },
+                },
+            ),
+            (
+                "amount_out_of_range",
+                {"function": "is_in_range", "arguments": {"column": "amount", "min_limit": 0, "max_limit": 1500.5}},
+            ),
+        ]
+
+
+class TestDataContractGeneratorRangeBoundTypes(DataContractGeneratorTestBase):
+    """Test how range checks read a field's types: formats, type aliases, mismatches and decimal columns."""
+
+    @pytest.mark.parametrize(
+        "logical_type, options, column",
+        [
+            ("date", {"format": "dd/MM/yyyy"}, "CAST(try_to_timestamp(value, 'dd/MM/yyyy') AS DATE)"),
+            (
+                "timestamp",
+                {"format": "yyyy-MM-dd HH:mm"},
+                "convert_timezone('UTC', current_timezone(), "
+                "CAST(try_to_timestamp(value, 'yyyy-MM-dd HH:mm') AS TIMESTAMP_NTZ))",
+            ),
+            (
+                "timestamp",
+                {"format": "yyyy-MM-dd'T'HH:mmXXX"},
+                "try_to_timestamp(value, 'yyyy-MM-dd\\'T\\'HH:mmXXX')",
+            ),
+            (
+                "timestamp",
+                {"format": "yyyy-MM-dd'Z'HH:mm", "defaultTimezone": "Asia/Tokyo"},
+                "convert_timezone('Asia/Tokyo', current_timezone(), "
+                "CAST(try_to_timestamp(value, 'yyyy-MM-dd\\'Z\\'HH:mm') AS TIMESTAMP_NTZ))",
+            ),
+            (
+                "timestamp",
+                {"format": "yyyy-MM-dd HH:mm", "timezone": False},
+                "CAST(try_to_timestamp(value, 'yyyy-MM-dd HH:mm') AS TIMESTAMP_NTZ)",
+            ),
+            (
+                "timestamp",
+                {"format": "yyyy-MM-dd HH:mm", "timezone": True},
+                "try_to_timestamp(value, 'yyyy-MM-dd HH:mm')",
+            ),
+            ("date", {"format": "%d/%m/%Y"}, "try_cast(value AS DATE)"),
+            *[
+                (
+                    "timestamp",
+                    {"format": f"yyyy-MM-dd HH:mm {letter}"},
+                    f"try_to_timestamp(value, 'yyyy-MM-dd HH:mm {letter}')",
+                )
+                for letter in ("X", "x", "Z", "O", "VV", "z")
+            ],
+        ],
+    )
+    def test_text_dates_and_timestamps_are_parsed_with_their_format(self, generator, logical_type, options, column):
+        """Test that text in the field's format is parsed with it, so the bound applies to those values too.
+
+        A quoted literal in the pattern (e.g. 'Z') isn't an offset, and a strftime pattern is ignored, as for the format
+        rule.
+        """
+        prop = {
+            "name": "value",
+            "physicalType": "STRING",
+            "logicalType": logical_type,
+            "logicalTypeOptions": {"minimum": "2020-01-01", **options},
+        }
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"]["arguments"]["column"] for rule in rules] == [column]
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options, warning",
+        [
+            (
+                "integer",
+                "DATE",
+                {"minimum": 0},
+                "Skipping range bounds on 'value': logical type 'integer' takes number bounds, "
+                "but physical type 'DATE' holds dates or timestamps.",
+            ),
+            (
+                "date",
+                "INT",
+                {"minimum": "2020-01-01"},
+                "Skipping range bounds on 'value': logical type 'date' takes date or timestamp bounds, "
+                "but physical type 'INT' holds numbers.",
+            ),
+            *[
+                (
+                    "date",
+                    physical_type,
+                    {"minimum": "2020-01-01"},
+                    "Skipping range bounds on 'value': logical type 'date' takes date or timestamp bounds, "
+                    f"but physical type '{physical_type}' holds numbers.",
+                )
+                for physical_type in ("NUMERIC(10,2)", "DEC(10,2)", "LONG", "DECFLOAT")
+            ],
+            (
+                "integer",
+                "TIMESTAMP_LTZ",
+                {"minimum": 0},
+                "Skipping range bounds on 'value': logical type 'integer' takes number bounds, "
+                "but physical type 'TIMESTAMP_LTZ' holds dates or timestamps.",
+            ),
+        ],
+    )
+    def test_logical_and_physical_types_that_disagree_are_skipped_with_warning(
+        self, generator, caplog, logical_type, physical_type, options, warning
+    ):
+        """Test that a bound Spark can't compare with the column, whatever the logical type says, generates no rule."""
+        prop = {
+            "name": "value",
+            "physicalType": physical_type,
+            "logicalType": logical_type,
+            "logicalTypeOptions": options,
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert warning in caplog.messages
+
+    @pytest.mark.parametrize(
+        "physical_type, options, check, warning",
+        [
+            ("LONG", {"minimum": "2024-01-01"}, None, "Skipping minimum on 'value': '2024-01-01' is not a number."),
+            ("TIMESTAMP_LTZ", {"minimum": 5}, None, "Skipping minimum on 'value': '5' is not a date or timestamp."),
+            (
+                "TIMESTAMP_LTZ",
+                {"minimum": "2024-01-01"},
+                {
+                    "function": "is_not_less_than",
+                    "arguments": {"column": "value", "limit": "2024-01-01T00:00:00+00:00"},
+                },
+                None,
+            ),
+            *[
+                (
+                    alias,
+                    {"minimum": 0},
+                    {"function": "is_not_less_than", "arguments": {"column": "value", "limit": 0}},
+                    None,
+                )
+                for alias in ("INTEGER", "SHORT", "BYTE", "REAL")
+            ],
+        ],
+    )
+    def test_databricks_type_aliases_take_the_bounds_of_their_type(
+        self, generator, caplog, physical_type, options, check, warning
+    ):
+        """Test that without a logical type, TIMESTAMP_LTZ and the type aliases (LONG, INTEGER, ...) are recognised."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == ([check] if check else [])
+        if warning:
+            assert warning in caplog.messages
+
+    def test_date_field_on_a_timestamp_column_gets_an_offset(self, generator):
+        """Test that a date field stored in a TIMESTAMP column compares as timestamps, whatever the session time zone."""
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP",
+            "logicalType": "date",
+            "logicalTypeOptions": {"minimum": "2024-01-01"},
+        }
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"] for rule in rules] == [
+            {"function": "is_not_less_than", "arguments": {"column": "value", "limit": "2024-01-01T00:00:00+00:00"}}
+        ]
+
+    @pytest.mark.parametrize(
+        "physical_type, options, limits",
+        [
+            ("NUMERIC(20,18)", {"maximum": 0.1}, {"limit": "0.1"}),
+            ("DEC(10,2)", {"minimum": -2.5, "maximum": 99.99}, {"min_limit": "-2.5", "max_limit": "99.99"}),
+            ("DECIMAL(20,10)", {"maximum": 1e-07}, {"limit": "0.0000001"}),
+            ("DECIMAL(10,0)", {"minimum": 5}, {"limit": 5}),
+            ("DECIMAL(38,0)", {"maximum": 1e40}, {"limit": 1e40}),
+            # Beyond 38 digits with the column's own, Spark would round the literal, so it stays a float
+            ("DECIMAL(10,2)", {"minimum": 1e-35}, {"limit": 1e-35}),
+            ("DECIMAL(38,37)", {"maximum": 1e-37}, {"limit": "0.0000000000000000000000000000000000001"}),
+            ("DECIMAL(38,38)", {"maximum": 1e-38}, {"limit": 1e-38}),
+            ("DOUBLE", {"maximum": 0.1}, {"limit": 0.1}),
+            # DECFLOAT (Beta) is compared with a float limit as a double too; it holds up to 34 significant digits
+            ("DECFLOAT", {"maximum": 0.1}, {"limit": "0.1"}),
+            ("DECFLOAT(16)", {"minimum": 1e-35}, {"limit": "0.00000000000000000000000000000000001"}),
+            # Beyond a decimal literal's 38 digits, a DECFLOAT bound is a DECFLOAT literal, still exact
+            ("DECFLOAT", {"maximum": 1e40}, {"limit": "CAST('1e+40' AS DECFLOAT)"}),
+            # A bare DECIMAL is DECIMAL(10, 0)
+            ("DECIMAL", {"maximum": 0.1}, {"limit": "0.1"}),
+        ],
+    )
+    def test_float_bounds_on_decimal_columns_are_exact_decimal_text(self, generator, physical_type, options, limits):
+        """Test that a float bound on a DECIMAL column is passed as decimal text, which Spark compares exactly.
+
+        As a float limit, Spark compares the column as a double, so 0.100000000000000001 would equal 0.1. Integers and
+        numbers beyond 38 digits stay as they are, and other columns keep float bounds.
+        """
+        prop = {"name": "value", "physicalType": physical_type, "logicalType": "number", "logicalTypeOptions": options}
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"]["arguments"] for rule in rules] == [{"column": "value", **limits}]
+
+    @pytest.mark.parametrize("zone", ["America", "utc", "Factory", "posix/Europe/London", "A" * 5000])
+    def test_default_timezone_must_be_an_exact_zone_name(self, generator, caplog, zone):
+        """Test that a defaultTimezone Spark wouldn't accept is skipped with one warning instead of failing.
+
+        A directory of the time zone database (America), a name a case-insensitive file system accepts (utc), or a
+        very long name must not stop rule generation, and the rules mustn't depend on the host's file system.
+        """
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {"minimum": "2024-01-01T00:00:00", "defaultTimezone": zone},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        shown = zone if len(zone) <= 60 else f"{zone[:57]}..."
+        assert f"Skipping range bounds on 'value': unknown defaultTimezone '{shown}'." in caplog.messages
+
+    def test_reserved_word_column_is_back_quoted(self, generator):
+        """Test that a column named like a SQL keyword is back-quoted, so the text cast parses."""
+        prop = {
+            "name": "order",
+            "physicalType": "STRING",
+            "logicalType": "integer",
+            "logicalTypeOptions": {"minimum": 0},
+        }
+
+        rules = self._generate_range_rules(generator, prop)
+
+        assert [(rule["name"], rule["check"]["arguments"]["column"]) for rule in rules] == [
+            ("order_below_minimum", "try_cast(`order` AS DECIMAL(38, 6))")
+        ]
+
+    @pytest.mark.parametrize("physical_type", ["TIME", "TIME(3)"])
+    @pytest.mark.parametrize("options", [{"minimum": 0}, {"minimum": "2024-01-01T08:00:00"}])
+    def test_bounds_on_a_time_column_are_skipped_with_warning(self, generator, caplog, physical_type, options):
+        """Test that bounds on a TIME column are skipped, as for logicalType time: Spark can't compare TIME with a
+        number or a timestamp, so the rule would fail the run."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert "Skipping range bounds on 'value': range bounds on time fields aren't supported yet." in caplog.messages
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            ("date", "DATE", {"minimum": "2024-01-01T10:00:00"}),
+            ("timestamp", "DATE", {"maximum": "2024-01-01T10:00:00Z"}),
+            ("date", "STRING", {"minimum": "2024-01-01T10:00"}),
+            (None, "DATE", {"minimum": "2024-01-01 10:00:00"}),
+            # A date-only bound on a timestamp field becomes a timestamp, compared with the dates at session midnight
+            ("timestamp", "DATE", {"minimum": "2024-01-01"}),
+            ("datetime", "DATE", {"maximum": "2024-12-31"}),
+        ],
+    )
+    def test_time_of_day_bounds_on_a_date_column_are_skipped_with_warning(
+        self, generator, caplog, logical_type, physical_type, options
+    ):
+        """Test that bounds with a time of day on a column compared as dates are skipped.
+
+        Spark would compare the dates as midnight in the session time zone, so the result would depend on it.
+        """
+        prop = {"name": "value", "physicalType": physical_type, "logicalTypeOptions": options}
+        if logical_type:
+            prop["logicalType"] = logical_type
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert not rules
+        assert (
+            "Skipping range bounds on 'value': the column holds dates, but the bounds compare as timestamps."
+            in caplog.messages
+        )
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options",
+        [
+            ("string", "STRING", {"minLength": 1}),
+            ("time", "STRING", {"format": "HH:mm:ss"}),
+            ("boolean", "BOOLEAN", {}),
+        ],
+    )
+    def test_fields_without_range_bounds_log_no_range_warning(
+        self, generator, caplog, logical_type, physical_type, options
+    ):
+        """Test that a field whose logicalTypeOptions have no range bounds logs nothing about range bounds."""
+        prop = {"name": "value", "physicalType": physical_type, "logicalType": logical_type}
+        if options:
+            prop["logicalTypeOptions"] = options
+
+        with caplog.at_level(logging.WARNING):
+            self._generate_range_rules(generator, prop)
+
+        assert not [message for message in caplog.messages if "range bounds" in message]
+
+    def test_utc_default_needs_no_time_zone_database(self, generator, caplog, monkeypatch):
+        """Test that timestamp bounds without defaultTimezone work on a host without a time zone database (tzdata)."""
+
+        def no_time_zone_database(key):
+            raise contract_rules_generator_module.zoneinfo.ZoneInfoNotFoundError(key)
+
+        monkeypatch.setattr(contract_rules_generator_module.zoneinfo, "ZoneInfo", no_time_zone_database)
+        prop = {
+            "name": "value",
+            "physicalType": "TIMESTAMP",
+            "logicalType": "timestamp",
+            "logicalTypeOptions": {"minimum": "2024-01-01T10:00:00"},
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert [rule["check"]["arguments"] for rule in rules] == [
+            {"column": "value", "limit": "2024-01-01T10:00:00+00:00"}
+        ]
+        assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+
+
+class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGeneratorTestBase):
+    """Test explicit quality checks and length constraints."""
 
     def test_explicit_dqx_quality_check_detection(self, generator):
         """Test that explicit DQX quality checks are correctly identified."""
@@ -2937,6 +4537,227 @@ class TestDataContractGeneratorConstraints(DataContractGeneratorTestBase):
             os.unlink(temp_path)
 
 
+class TestDataContractGeneratorExclusiveBounds(DataContractGeneratorTestBase):
+    """Test strict rules generated from exclusiveMinimum/exclusiveMaximum."""
+
+    @staticmethod
+    def _check(function: str, limit: object, column: str = "value") -> dict:
+        return {"function": function, "arguments": {"column": column, "limit": limit}}
+
+    @pytest.mark.parametrize(
+        "logical_type, physical_type, options, expected",
+        [
+            # ODCS v3.0.x: a flag that makes minimum/maximum exclusive, replacing that side's inclusive check
+            (
+                "integer",
+                "INT",
+                {"minimum": 0, "exclusiveMinimum": True},
+                [("at_or_below_exclusive_minimum", "is_greater_than", 0)],
+            ),
+            (
+                "integer",
+                "INT",
+                {"maximum": 10, "exclusiveMaximum": True},
+                [("at_or_above_exclusive_maximum", "is_less_than", 10)],
+            ),
+            (
+                "integer",
+                "INT",
+                {"minimum": 18, "maximum": 100, "exclusiveMaximum": True},  # the ODCS v3.0.2 all-data-types example
+                [("below_minimum", "is_not_less_than", 18), ("at_or_above_exclusive_maximum", "is_less_than", 100)],
+            ),
+            (
+                "integer",
+                "INT",
+                {"maximum": 10, "exclusiveMaximum": False},
+                [("above_maximum", "is_not_greater_than", 10)],
+            ),
+            # ODCS v3.1.0+: a bound of its own
+            (
+                "number",
+                "DOUBLE",
+                {"exclusiveMinimum": 0.5},
+                [("at_or_below_exclusive_minimum", "is_greater_than", 0.5)],
+            ),
+            ("integer", "INT", {"exclusiveMaximum": 5.5}, [("at_or_above_exclusive_maximum", "is_less_than", 5.5)]),
+            (
+                "integer",
+                "INT",
+                {"minimum": 1, "exclusiveMaximum": 100},
+                [("below_minimum", "is_not_less_than", 1), ("at_or_above_exclusive_maximum", "is_less_than", 100)],
+            ),
+            # Inclusive checks come first, whichever side they are on
+            (
+                "integer",
+                "INT",
+                {"exclusiveMinimum": 0, "maximum": 100},
+                [
+                    ("above_maximum", "is_not_greater_than", 100),
+                    ("at_or_below_exclusive_minimum", "is_greater_than", 0),
+                ],
+            ),
+            (
+                "integer",
+                "INT",
+                {"exclusiveMinimum": 0, "exclusiveMaximum": 100},
+                [
+                    ("at_or_below_exclusive_minimum", "is_greater_than", 0),
+                    ("at_or_above_exclusive_maximum", "is_less_than", 100),
+                ],
+            ),
+            (
+                "date",
+                "DATE",
+                {"exclusiveMaximum": "2030-01-01"},
+                [("at_or_above_exclusive_maximum", "is_less_than", "2030-01-01")],
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"exclusiveMinimum": datetime.datetime(2024, 1, 1, 10)},
+                [
+                    (
+                        "at_or_below_exclusive_minimum",
+                        "is_greater_than",
+                        "2024-01-01T10:00:00+00:00",
+                    )
+                ],
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP",
+                {"exclusiveMinimum": "2024-01-01T10:00:00+00:00"},
+                [("at_or_below_exclusive_minimum", "is_greater_than", "2024-01-01T10:00:00+00:00")],
+            ),
+            (
+                "timestamp",
+                "TIMESTAMP_NTZ",
+                {"exclusiveMaximum": "2024-01-01T18:00:00+02:00"},
+                [("at_or_above_exclusive_maximum", "is_less_than", "TIMESTAMP_NTZ '2024-01-01 16:00:00'")],
+            ),
+        ],
+    )
+    def test_exclusive_bounds_generate_strict_checks(
+        self, generator, caplog, logical_type, physical_type, options, expected
+    ):
+        """Test that exclusive bounds in either ODCS form add a strict is_greater_than / is_less_than rule."""
+        prop = {
+            "name": "value",
+            "physicalType": physical_type,
+            "logicalType": logical_type,
+            "logicalTypeOptions": options,
+        }
+
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(generator, prop)
+
+        assert [(r["name"], r["check"]) for r in rules] == [
+            (f"value_{name_suffix}", self._check(function, limit)) for name_suffix, function, limit in expected
+        ]
+        assert not [r for r in caplog.records if r.name == contract_rules_generator_module.__name__]
+
+    def test_exclusive_bound_on_text_column_compares_try_cast(self, generator):
+        """Test that a strict rule on a column stored as text compares it through try_cast, like the inclusive ones."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "value",
+                "physicalType": "STRING",
+                "logicalType": "timestamp",
+                "logicalTypeOptions": {"exclusiveMinimum": "2024-01-01T00:00:00"},
+            },
+        )
+
+        assert [r["check"] for r in rules] == [
+            self._check("is_greater_than", "2024-01-01T00:00:00+00:00", column=per_value_timestamp("value"))
+        ]
+
+    def test_exclusive_bound_rule_carries_contract_metadata(self, generator):
+        """Test that a strict rule carries the same metadata as the other range rules."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "qty",
+                "physicalType": "INT",
+                "logicalType": "integer",
+                "logicalTypeOptions": {"exclusiveMinimum": 0},
+            },
+        )
+
+        assert rules == [
+            {
+                "check": self._check("is_greater_than", 0, column="qty"),
+                "name": "qty_at_or_below_exclusive_minimum",
+                "criticality": "error",
+                "user_metadata": {
+                    "contract_id": "test",
+                    "contract_version": "1.0.0",
+                    "odcs_version": "v3.0.2",
+                    "schema": "test_table",
+                    "field": "qty",
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
+
+    def test_all_range_bounds_on_one_column_do_not_conflict(self, generator):
+        """Test that inclusive and exclusive bounds on one column pass the semantic validator in fail mode."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "value",
+                "physicalType": "INT",
+                "logicalType": "integer",
+                "logicalTypeOptions": {"minimum": 1, "maximum": 99, "exclusiveMinimum": 0, "exclusiveMaximum": 100},
+            },
+        )
+
+        assert [r["name"] for r in rules] == [
+            "value_out_of_range",
+            "value_at_or_below_exclusive_minimum",
+            "value_at_or_above_exclusive_maximum",
+        ]
+        assert not DQEngine.validate_checks(rules, semantic_validation_mode=ChecksSemanticValidationMode.FAIL).errors
+
+    @pytest.mark.parametrize("api_version", ["v3.0.2", "v3.1.0", "v3.2.0"])
+    def test_exclusive_bounds_are_read_in_every_odcs_version(self, generator, api_version):
+        """Test that both exclusive forms are read by the value's type, whatever the contract's apiVersion."""
+        rules = self._generate_range_rules(
+            generator,
+            {
+                "name": "value",
+                "physicalType": "INT",
+                "logicalType": "integer",
+                "logicalTypeOptions": {"minimum": 0, "exclusiveMinimum": True, "exclusiveMaximum": 100},
+            },
+            api_version=api_version,
+        )
+
+        assert [(r["name"], r["check"]) for r in rules] == [
+            ("value_at_or_below_exclusive_minimum", self._check("is_greater_than", 0)),
+            ("value_at_or_above_exclusive_maximum", self._check("is_less_than", 100)),
+        ]
+
+    def test_flag_with_invalid_bound_warns_once(self, generator, caplog):
+        """Test that exclusiveMinimum: true reuses the validated minimum, so an invalid one is reported once."""
+        with caplog.at_level(logging.WARNING):
+            rules = self._generate_range_rules(
+                generator,
+                {
+                    "name": "value",
+                    "physicalType": "INT",
+                    "logicalType": "integer",
+                    "logicalTypeOptions": {"minimum": "other_column", "exclusiveMinimum": True},
+                },
+            )
+
+        assert not rules
+        assert [r.getMessage() for r in caplog.records if r.name == contract_rules_generator_module.__name__] == [
+            "Skipping minimum on 'value': 'other_column' is not a number."
+        ]
+
+
 class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
     """Test LLM-based text rule generation with mocked LLM output."""
 
@@ -3244,35 +5065,65 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
         finally:
             os.unlink(temp_path)
 
-    def test_format_on_string_type_ignored(self, generator):
-        """Test that format on non-date type doesn't generate format validation rules."""
+    def test_format_generates_time_validation(self, generator):
+        """Test that format on a time field generates an is_valid_timestamp rule."""
         contract_dict = self.create_basic_contract(
             properties=[
                 {
-                    "name": "status",
+                    "name": "start_time",
                     "physicalType": "STRING",
-                    "logicalType": "string",  # Not date/timestamp
-                    "logicalTypeOptions": {"format": "yyyy-MM-dd"},  # Format should be ignored
+                    "logicalType": "time",
+                    "logicalTypeOptions": {"format": "HH:mm:ss"},
                 }
             ]
         )
-
+        contract_dict["apiVersion"] = "v3.1.0"
         temp_path = self.create_test_contract_file(custom_contract=contract_dict)
 
         try:
             rules = generator.generate_rules_from_contract(
-                contract_file=temp_path, generate_predefined_rules=True, process_text_rules=False
+                contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
             )
 
-            # Should not generate format validation rules for string type
-            format_rules = [
-                r
-                for r in rules
-                if "valid_date" in r["check"]["function"] or "valid_timestamp" in r["check"]["function"]
+            assert len(rules) == 1
+            assert rules[0]["check"] == {
+                "function": "is_valid_timestamp",
+                "arguments": {"column": "start_time", "timestamp_format": "HH:mm:ss"},
+            }
+        finally:
+            os.unlink(temp_path)
+
+    def test_time_bounds_are_skipped_with_warning(self, generator, caplog):
+        """Test that time bounds are skipped with a warning while the time format rule is still generated."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "start_time",
+                    "physicalType": "STRING",
+                    "logicalType": "time",
+                    "logicalTypeOptions": {"format": "HH:mm:ss", "minimum": "08:00:00", "maximum": "18:00:00"},
+                }
             ]
+        )
+        contract_dict["apiVersion"] = "v3.1.0"
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+                )
+
+            assert len(rules) == 1
+            assert rules[0]["name"] == "start_time_valid_time_format"
+            assert rules[0]["check"] == {
+                "function": "is_valid_timestamp",
+                "arguments": {"column": "start_time", "timestamp_format": "HH:mm:ss"},
+            }
             assert (
-                len(format_rules) == 0
-            ), "Format validation rules should not be generated for non-date/timestamp types"
+                "Skipping range bounds on 'start_time': range bounds on time fields aren't supported yet."
+                in caplog.messages
+            )
         finally:
             os.unlink(temp_path)
 
@@ -3677,6 +5528,308 @@ class TestDataContractGeneratorLLM(DataContractGeneratorTestBase):
             assert len(rules) == 0
         finally:
             os.unlink(temp_path)
+
+
+class TestDataContractGeneratorSkippedQuality(DataContractGeneratorTestBase):
+    """Test that quality entries which do not become rules are logged."""
+
+    _QTY = "property 'qty' in schema 'test_table'"
+    _SODA = {"type": "custom", "engine": "soda", "description": "soda check"}
+
+    def _qty_contract(self, quality_checks):
+        return self.create_contract_with_quality(
+            property_name="qty", logical_type="integer", quality_checks=quality_checks
+        )
+
+    def _generate(self, generator, caplog, contract_dict, **kwargs):
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+        try:
+            with caplog.at_level(logging.INFO):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_predefined_rules=False, generate_schema_validation=False, **kwargs
+                )
+        finally:
+            os.unlink(temp_path)
+        return rules
+
+    def _generate_with_warnings(self, generator, caplog, contract_dict, **kwargs):
+        rules = self._generate(generator, caplog, contract_dict, **kwargs)
+        return rules, [rec.message for rec in caplog.records if rec.levelno == logging.WARNING]
+
+    @staticmethod
+    def _info_messages(caplog):
+        return [
+            rec.message for rec in caplog.records if rec.levelno == logging.INFO and "is False; skipped" in rec.message
+        ]
+
+    @pytest.mark.parametrize(
+        "quality, expected",
+        [
+            (
+                {"type": "sql", "description": "no negatives", "query": "SELECT COUNT(*) FROM {object}", "mustBe": 0},
+                f"Skipping type 'sql' quality entry on {_QTY} (description: 'no negatives'): "
+                "type: sql rules are not supported yet.",
+            ),
+            (
+                {"type": "custom", "engine": "soda", "description": "soda check"},
+                f"Skipping type 'custom' quality entry on {_QTY} (description: 'soda check'): "
+                "engine 'soda' is not supported; only engine: dqx is supported.",
+            ),
+            (
+                {"type": "custom", "description": "no engine"},
+                f"Skipping type 'custom' quality entry on {_QTY} (description: 'no engine'): "
+                "type: custom needs engine: dqx.",
+            ),
+            (
+                {"type": "custom", "engine": "dqx", "description": "no check"},
+                f"Skipping type 'custom' quality entry on {_QTY} (description: 'no check'): "
+                "engine: dqx rules need an implementation with a 'check'.",
+            ),
+            (
+                {"type": "great_expectations", "description": "unknown type"},
+                f"Skipping type 'great_expectations' quality entry on {_QTY} (description: 'unknown type'): "
+                "this quality type is not supported; use library, custom (engine: dqx) or text.",
+            ),
+            (
+                {"description": "no type or metric"},
+                f"Skipping quality entry with no type on {_QTY} (description: 'no type or metric'): "
+                "quality entries need a type (library, custom or text) or a metric.",
+            ),
+        ],
+        ids=[
+            "sql",
+            "custom_other_engine",
+            "custom_no_engine",
+            "custom_dqx_without_check",
+            "unknown_type",
+            "no_type_no_metric",
+        ],
+    )
+    def test_quality_entry_is_skipped_with_warning(self, generator, caplog, quality, expected):
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert rules == []
+        assert warnings == [expected]
+
+    def test_text_quality_entry_is_skipped_with_warning_without_llm_extras(
+        self, mock_workspace_client, mock_spark, caplog, monkeypatch
+    ):
+        monkeypatch.setattr(generator_module, "LLM_ENABLED", False)
+        generator = DQGenerator(workspace_client=mock_workspace_client, spark=mock_spark)
+
+        rules, warnings = self._generate_with_warnings(
+            generator, caplog, self._qty_contract([{"type": "text", "description": "Quantity should be positive"}])
+        )
+
+        assert rules == []
+        assert warnings == [
+            f"Skipping type 'text' quality entry on {self._QTY} (description: 'Quantity should be positive'): "
+            "text rules need an LLM engine; install the LLM extras with pip install 'databricks-labs-dqx[llm]'."
+        ]
+
+    def test_text_quality_entry_without_description_is_skipped_with_warning(self, generator, caplog):
+        generator.llm_engine = Mock()
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([{"type": "text"}]))
+
+        assert rules == []
+        assert warnings == [
+            f"Skipping type 'text' quality entry on {self._QTY} (description: ''): text rules need a description."
+        ]
+
+    def test_library_opt_out_logs_one_info_line_and_no_warning(self, generator, caplog):
+        contract_dict = self._qty_contract(
+            [{"type": "library", "metric": "nullValues", "mustBe": 0}, {"metric": "nullValues", "mustBe": 0}]
+        )
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, contract_dict, process_library_rules=False)
+
+        assert rules == []
+        assert warnings == []
+        assert self._info_messages(caplog) == ["process_library_rules is False; skipped library quality entries: 2."]
+
+    def test_text_opt_out_logs_one_info_line_and_no_warning(self, generator, caplog):
+        quality = [{"type": "text", "description": "positive"}, {"type": "text"}]
+
+        rules, warnings = self._generate_with_warnings(
+            generator, caplog, self._qty_contract(quality), process_text_rules=False
+        )
+
+        assert rules == []
+        assert warnings == []
+        assert self._info_messages(caplog) == ["process_text_rules is False; skipped text quality entries: 2."]
+
+    def test_both_opt_outs_log_one_info_line_each(self, generator, caplog):
+        contract_dict = self._qty_contract(
+            [
+                {"type": "text", "description": "positive"},
+                {"type": "library", "metric": "nullValues", "mustBe": 0},
+                {"type": "sql", "description": "no negatives", "query": "SELECT COUNT(*) FROM {object}", "mustBe": 0},
+            ]
+        )
+        contract_dict["schema"][0]["quality"] = [{"type": "text", "description": "has rows"}]
+
+        _, warnings = self._generate_with_warnings(
+            generator, caplog, contract_dict, process_text_rules=False, process_library_rules=False
+        )
+
+        assert warnings == [
+            f"Skipping type 'sql' quality entry on {self._QTY} (description: 'no negatives'): "
+            "type: sql rules are not supported yet."
+        ]
+        assert sorted(self._info_messages(caplog)) == [
+            "process_library_rules is False; skipped library quality entries: 1.",
+            "process_text_rules is False; skipped text quality entries: 2.",
+        ]
+
+    def test_malformed_library_entry_is_warned_once(self, generator, caplog):
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([{"type": "library"}]))
+
+        assert rules == []
+        assert len(warnings) == 1
+        assert "Missing 'metric' on type: library quality entry" in warnings[0]
+
+    @pytest.mark.parametrize(
+        "quality",
+        [
+            {"type": "library", "metric": "nullValues", "mustBe": 0},
+            {
+                "type": "custom",
+                "engine": "dqx",
+                "implementation": {"check": {"function": "is_not_null", "arguments": {"column": "qty"}}},
+            },
+        ],
+        ids=["library", "custom_dqx_with_check"],
+    )
+    def test_quality_entry_that_becomes_a_rule_is_not_warned(self, generator, caplog, quality):
+        rules, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert len(rules) == 1
+        assert warnings == []
+
+    def test_text_quality_entry_with_llm_engine_and_description_is_not_warned(self, generator, caplog):
+        prediction = Mock()
+        prediction.quality_rules = json.dumps([{"check": {"function": "is_not_null", "arguments": {"column": "qty"}}}])
+        generator.llm_engine = Mock()
+        generator.llm_engine.detect_business_rules_with_llm.return_value = prediction
+
+        rules, warnings = self._generate_with_warnings(
+            generator, caplog, self._qty_contract([{"type": "text", "description": "Quantity should be positive"}])
+        )
+
+        assert len(rules) == 1
+        assert warnings == []
+
+    def test_schema_level_quality_entry_warning_omits_property(self, generator, caplog):
+        contract_dict = self.create_basic_contract(
+            schema_name="orders", properties=[{"name": "order_id", "physicalType": "STRING"}]
+        )
+        contract_dict["schema"][0]["quality"] = [self._SODA]
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert rules == []
+        assert warnings == [
+            "Skipping type 'custom' quality entry on schema 'orders' (description: 'soda check'): "
+            "engine 'soda' is not supported; only engine: dqx is supported."
+        ]
+
+    def test_unnamed_property_quality_entry_warning_names_unnamed_property(self, generator, caplog):
+        contract_dict = self.create_basic_contract(
+            schema_name="orders", properties=[{"physicalType": "STRING", "quality": [self._SODA]}]
+        )
+
+        _, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert warnings == [
+            "Skipping type 'custom' quality entry on an unnamed property in schema 'orders' "
+            "(description: 'soda check'): engine 'soda' is not supported; only engine: dqx is supported."
+        ]
+
+    @pytest.mark.parametrize(
+        "quality",
+        [
+            {
+                "type": "custom",
+                "engine": "dqx",
+                "implementation": {"check": {"function": "is_not_null", "arguments": {"column": "addr.zip"}}},
+            },
+            {"type": "sql", "query": "SELECT COUNT(*) FROM {object}", "mustBe": 0},
+        ],
+        ids=["custom_dqx_with_check", "sql"],
+    )
+    def test_nested_property_quality_entry_is_skipped_with_warning(self, generator, caplog, quality):
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "addr",
+                    "logicalType": "object",
+                    "physicalType": "STRUCT<zip: STRING>",
+                    "properties": [
+                        {"name": "zip", "logicalType": "string", "physicalType": "STRING", "quality": [quality]}
+                    ],
+                }
+            ]
+        )
+
+        rules, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert rules == []
+        assert warnings == [
+            f"Skipping type '{quality['type']}' quality entry on property 'addr.zip' in schema 'test_table' "
+            "(description: ''): quality entries on nested properties are not supported yet."
+        ]
+
+    def test_each_warning_names_its_schema(self, generator, caplog):
+        contract_dict = self.create_basic_contract(
+            schema_name="orders", properties=[{"name": "order_id", "physicalType": "STRING", "quality": [self._SODA]}]
+        )
+        contract_dict["schema"].append(
+            {
+                "name": "customers",
+                "physicalType": "table",
+                "properties": [{"name": "customer_id", "physicalType": "STRING", "quality": [self._SODA]}],
+            }
+        )
+
+        _, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert [message.split(" (description")[0] for message in warnings] == [
+            "Skipping type 'custom' quality entry on property 'order_id' in schema 'orders'",
+            "Skipping type 'custom' quality entry on property 'customer_id' in schema 'customers'",
+        ]
+
+    def test_each_skipped_entry_is_warned_once(self, generator, caplog):
+        contract_dict = self._qty_contract(
+            [
+                {"type": "custom", "engine": "soda", "description": "first"},
+                {"type": "great_expectations", "description": "second"},
+            ]
+        )
+        contract_dict["schema"][0]["quality"] = [{"type": "custom", "engine": "soda", "description": "third"}]
+
+        _, warnings = self._generate_with_warnings(generator, caplog, contract_dict)
+
+        assert len(warnings) == 3
+        assert all(f"'{desc}'" in message for desc, message in zip(["first", "second", "third"], warnings))
+        assert "schema 'test_table' (description" in warnings[2]
+
+    def test_description_control_characters_are_escaped_in_warning(self, generator, caplog):
+        quality = {"type": "custom", "engine": "soda", "description": "line one\nline two\r"}
+
+        _, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert len(warnings) == 1
+        assert "(description: 'line one\\nline two\\r')" in warnings[0]
+        assert "\n" not in warnings[0] and "\r" not in warnings[0]
+
+    def test_long_description_is_trimmed_in_warning(self, generator, caplog):
+        quality = {"type": "custom", "engine": "soda", "description": "x" * 200}
+
+        _, warnings = self._generate_with_warnings(generator, caplog, self._qty_contract([quality]))
+
+        assert len(warnings) == 1
+        assert f"(description: '{'x' * 117}...')" in warnings[0]
 
 
 class TestDataContractGeneratorLibraryRules(DataContractGeneratorTestBase):

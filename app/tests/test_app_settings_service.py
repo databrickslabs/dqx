@@ -44,6 +44,33 @@ class TestRunReviewStatusReadIsSideEffectFree:
         sql_executor_mock.upsert.assert_not_called()
 
 
+@pytest.mark.parametrize(("stored", "expected"), [("42", 42), (None, None), ("", None), ("0", None), ("x1", None)])
+def test_saved_task_runner_job_id_ignores_missing_or_unusable_values(settings_service, stored, expected) -> None:
+    service, sql_executor_mock = settings_service
+    sql_executor_mock.query.return_value = [] if stored is None else [[stored]]
+
+    assert service.saved_task_runner_job_id() == expected
+
+
+def test_save_task_runner_job_id_writes_the_setup_job_key(settings_service) -> None:
+    service, sql_executor_mock = settings_service
+
+    service.save_task_runner_job_id(42)
+
+    write = sql_executor_mock.upsert.call_args.kwargs
+    assert write["key_cols"] == {"setting_key": "setup_task_runner_job_id"}
+    assert write["value_cols"]["setting_value"] == "42"
+
+
+def test_forget_task_runner_job_id_deletes_the_setup_job_key(settings_service) -> None:
+    service, sql_executor_mock = settings_service
+
+    service.forget_task_runner_job_id()
+
+    (statement,) = sql_executor_mock.execute.call_args.args
+    assert "setting_key = 'setup_task_runner_job_id'" in statement
+
+
 def test_record_setup_completion_persists_fixed_sanitized_audit_keys(settings_service) -> None:
     service, sql_executor_mock = settings_service
 
@@ -526,3 +553,31 @@ class TestPassThresholdEnabled:
         _, kwargs = sql_executor_mock.upsert.call_args
         assert kwargs["key_cols"] == {"setting_key": "pass_threshold_enabled"}
         assert kwargs["value_cols"]["setting_value"] == "false"
+
+
+class TestLabelDefinitionsStrictRead:
+    @pytest.mark.parametrize(
+        "stored",
+        ["not json", '{"key": "team"}', '[{"key": "team"}, "stray"]'],
+        ids=["invalid-json", "not-a-list", "non-object-entry"],
+    )
+    def test_malformed_value_degrades_by_default_and_raises_when_strict(self, settings_service, stored):
+        svc, sql_executor_mock = settings_service
+        sql_executor_mock.query.return_value = [[stored]]
+
+        assert svc.get_label_definitions() == ([{"key": "team"}] if stored.startswith("[") else [])
+        with pytest.raises(ValueError, match="label_definitions"):
+            svc.get_label_definitions(strict=True)
+
+    @pytest.mark.parametrize("rows", [[], [[""]]], ids=["unset", "empty"])
+    def test_unset_value_is_empty_even_when_strict(self, settings_service, rows):
+        svc, sql_executor_mock = settings_service
+        sql_executor_mock.query.return_value = rows
+
+        assert svc.get_label_definitions(strict=True) == []
+
+    def test_valid_value_is_returned_when_strict(self, settings_service):
+        svc, sql_executor_mock = settings_service
+        sql_executor_mock.query.return_value = [['[{"key": "team", "required": true}]']]
+
+        assert svc.get_label_definitions(strict=True) == [{"key": "team", "required": True}]

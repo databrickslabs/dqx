@@ -4,7 +4,7 @@ import asyncio
 import dataclasses
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -53,7 +53,30 @@ from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
 
 logger = logging.getLogger(__name__)
 
-_STEP_ORDER = tuple(SetupStepId)
+# The order *_run_steps* reports results in. Lakebase reports three results (connection,
+# schema, migrations) and the task runner two (the job, then the runner's access). Keep
+# this in step with *_run_steps* so progress highlights the step that actually runs next,
+# never one that already finished.
+_RUN_SEQUENCE = (
+    SetupStepId.IDENTITY,
+    SetupStepId.LAKEBASE,
+    SetupStepId.LAKEBASE,
+    SetupStepId.LAKEBASE,
+    SetupStepId.CONFIGURATION,
+    SetupStepId.UNITY_CATALOG,
+    SetupStepId.STORAGE,
+    SetupStepId.WAREHOUSE,
+    SetupStepId.TASK_RUNNER,
+    SetupStepId.WHEELS,
+    SetupStepId.MIGRATIONS,
+    SetupStepId.TASK_RUNNER,
+    SetupStepId.ACTIVATION,
+    SetupStepId.ACCESS,
+    SetupStepId.AI,
+    SetupStepId.APP_SHARING,
+)
+# The AI check only runs when AI is configured, so progress must not name it otherwise.
+_RUN_SEQUENCE_WITHOUT_AI = tuple(step_id for step_id in _RUN_SEQUENCE if step_id != SetupStepId.AI)
 _BLOCKING_STATES = frozenset({StepState.ACTION_REQUIRED, StepState.FAILED})
 _OVERRIDE_STATES = frozenset({StepState.ACTION_REQUIRED, StepState.WARNING})
 _CONFIGURED_SUMMARY = "Studio's catalog, storage prefix and default user group are set."
@@ -147,6 +170,10 @@ class SetupJobs(Protocol):
 
     def grant_setup_admin(self, job_id: int, user_name: str) -> None: ...
 
+    def grant_audience_view(self, job_id: int, groups: Sequence[str]) -> None: ...
+
+    def remove_legacy_discovery_tags(self, job_id: int) -> None: ...
+
     def validate_run_as(self, job_id: int, app_sp_id: str, *, managed_by_deployment: bool = False) -> SetupStep: ...
 
     def configure(self, job_id: int, wheel_paths: list[str]) -> None: ...
@@ -163,7 +190,13 @@ class SetupMigrations(Protocol):
 
 
 class SetupCompletionStore(Protocol):
-    """Post-migration setup completion persistence surface."""
+    """Setup state saved in Lakebase: the task-runner job ID and the completion audit."""
+
+    def saved_task_runner_job_id(self) -> int | None: ...
+
+    def save_task_runner_job_id(self, job_id: int) -> None: ...
+
+    def forget_task_runner_job_id(self) -> None: ...
 
     def record_setup_completion(
         self,
@@ -665,9 +698,13 @@ class SetupOrchestrator:
         progress: bool,
     ) -> SetupReport:
         steps: list[SetupStep] = []
+        position = 0
+        sequence = _RUN_SEQUENCE
 
         def advance(step: SetupStep) -> SetupReport | None:
-            return self._record(steps, step, progress=progress)
+            nonlocal position
+            position, upcoming = _upcoming_step(sequence, position, step.id)
+            return self._record(steps, step, progress=progress, upcoming=upcoming)
 
         async def advance_bound(step: SetupStep) -> SetupReport | None:
             return advance(await asyncio.to_thread(self._apply_override, step))
@@ -684,9 +721,12 @@ class SetupOrchestrator:
             return stopped
 
         resolved, step = await self._resolve_configuration()
+        bound = self.bound
+        if bound is not None and bound.ai is None:
+            # AI comes after this point in the sequence, so dropping it keeps *position* valid.
+            sequence = _RUN_SEQUENCE_WITHOUT_AI
         if stopped := advance(step):
             return stopped
-        bound = self.bound
         if resolved is None or bound is None:
             raise RuntimeError("Unreachable setup configuration state")
         if reader_sql is None and reader_sql_factory is not None:
@@ -921,13 +961,54 @@ class SetupOrchestrator:
         reader_ws: WorkspaceClient | None,
         reader_sql: SqlExecutor | None,
     ) -> SetupStep:
-        configured = str(self.runtime.job_id) if self.runtime.job_id is not None else self.bootstrap.job_id
         try:
+            # The job is only ever used by ID: the bundle's, else the one setup saved. Without
+            # either a new job is created, and its ID saved before anything else can fail.
+            configured = str(self.runtime.job_id) if self.runtime.job_id is not None else self.bootstrap.job_id
+            saved = (
+                None
+                if self.job_managed_by_deployment
+                else await asyncio.to_thread(self.app_settings.saved_task_runner_job_id)
+            )
+            if configured is None and saved is not None:
+                configured = str(saved)
             resolved = await asyncio.to_thread(self.jobs.resolve, configured)
             self.runtime.job_id = resolved.job_id
+            if not self.job_managed_by_deployment and saved != resolved.job_id:
+                await asyncio.to_thread(self.app_settings.save_task_runner_job_id, resolved.job_id)
             try:
                 if setup_user is not None:
                     await asyncio.to_thread(self.jobs.grant_setup_admin, resolved.job_id, setup_user)
+                try:
+                    # Done here rather than only in the later job configuration, so a job whose setup
+                    # stops at this step can't keep the tags an older install would adopt it by.
+                    await asyncio.to_thread(self.jobs.remove_legacy_discovery_tags, resolved.job_id)
+                except NotFound:
+                    if not await asyncio.to_thread(self.jobs.exists, resolved.job_id):
+                        raise
+                    logger.warning(f"Could not remove legacy tags from the task-runner job ({NotFound.__name__})")
+                except Exception as error:
+                    logger.warning(f"Could not remove legacy tags from the task-runner job ({_diagnostic(error)})")
+                try:
+                    await asyncio.to_thread(
+                        self.jobs.grant_audience_view,
+                        resolved.job_id,
+                        bound.resources.audience.workspace_principals,
+                    )
+                except NotFound:
+                    # NotFound can also mean an unknown principal; only a job that is really gone propagates
+                    # to the deleted-job handling below.
+                    if not await asyncio.to_thread(self.jobs.exists, resolved.job_id):
+                        raise
+                    logger.warning(
+                        f"Could not give Studio users view access to the task-runner job ({NotFound.__name__})"
+                    )
+                except Exception as error:
+                    # Visibility for Studio users is a convenience, not a requirement for running
+                    # checks, so a missing grant never blocks setup.
+                    logger.warning(
+                        f"Could not give Studio users view access to the task-runner job ({type(error).__name__})"
+                    )
                 step = await asyncio.to_thread(
                     partial(
                         self.jobs.validate_run_as,
@@ -941,6 +1022,8 @@ class SetupOrchestrator:
                 if await asyncio.to_thread(self.jobs.exists, resolved.job_id):
                     raise
                 self.runtime.job_id = None
+                if not self.job_managed_by_deployment:
+                    await asyncio.to_thread(self.app_settings.forget_task_runner_job_id)
                 return _failed(
                     SetupStepId.TASK_RUNNER,
                     "task_runner_job_missing",
@@ -956,7 +1039,8 @@ class SetupOrchestrator:
             return await asyncio.to_thread(
                 bound.checkers.check_runner_access, resolved.job_id, reader_ws=reader_ws, reader_sql=reader_sql
             )
-        except Exception:
+        except Exception as error:
+            logger.warning(f"Studio couldn't set up its task-runner job ({_diagnostic(error)}).")
             return _failed(
                 SetupStepId.TASK_RUNNER,
                 "task_runner_reconciliation_failed",
@@ -1015,8 +1099,22 @@ class SetupOrchestrator:
             )
         return _passed(SetupStepId.MIGRATIONS, "Studio's Delta tables are up to date.")
 
-    def _record(self, steps: list[SetupStep], step: SetupStep, *, progress: bool) -> SetupReport | None:
-        """Record *step*, replacing an earlier result for the same step, and stop when it blocks."""
+    def _record(
+        self,
+        steps: list[SetupStep],
+        step: SetupStep,
+        *,
+        progress: bool,
+        upcoming: SetupStepId | None = None,
+    ) -> SetupReport | None:
+        """Record *step*, replacing an earlier result for the same step, and stop when it blocks.
+
+        Args:
+            steps: Results recorded so far in this run.
+            step: The result to record.
+            progress: Whether to publish an in-progress report naming *upcoming*.
+            upcoming: The step that runs next, shown as in progress.
+        """
         existing_index = next((index for index, existing in enumerate(steps) if existing.id == step.id), None)
         if existing_index is not None:
             steps[existing_index] = step
@@ -1027,15 +1125,25 @@ class SetupOrchestrator:
             self.runtime.publish(report)
             return report
         if progress:
-            self.runtime.publish(
-                SetupReport(state=SetupState.INITIALIZING, current_step=_next_step(step.id), steps=tuple(steps))
-            )
+            self.runtime.publish(SetupReport(state=SetupState.INITIALIZING, current_step=upcoming, steps=tuple(steps)))
         return None
 
 
-def _next_step(step_id: SetupStepId) -> SetupStepId | None:
-    index = _STEP_ORDER.index(step_id) + 1
-    return _STEP_ORDER[index] if index < len(_STEP_ORDER) else None
+def _upcoming_step(
+    sequence: tuple[SetupStepId, ...], position: int, step_id: SetupStepId
+) -> tuple[int, SetupStepId | None]:
+    """Advance past *step_id*'s next occurrence in *sequence*, from *position* on.
+
+    Returns:
+        The new position and the step that runs next, or *None* after the last step. A
+        step missing from the rest of the sequence leaves the position unchanged.
+    """
+    try:
+        index = sequence.index(step_id, position)
+    except ValueError:
+        return position, (sequence[position] if position < len(sequence) else None)
+    position = index + 1
+    return position, (sequence[position] if position < len(sequence) else None)
 
 
 def _diagnostic(error: Exception) -> str:
