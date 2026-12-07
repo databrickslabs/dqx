@@ -102,8 +102,11 @@ def _compute_column_drift_score(
     elif baseline_std > 0:
         # Current std is 0 but baseline is not - this is drift
         std_change = 1.0
+    elif current_std is not None and current_std > 0:
+        # Baseline was constant but current data is variable: variability appeared
+        std_change = 1.0
     else:
-        # Both are 0 - no change
+        # Both baseline and current standard deviations are zero or unavailable
         std_change = 0.0
 
     # Combined drift score (weighted average)

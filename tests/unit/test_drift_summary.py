@@ -1,4 +1,8 @@
-from databricks.labs.dqx.anomaly.drift import DriftResult, format_drift_summary
+from unittest.mock import create_autospec
+
+from pyspark.sql import DataFrame
+
+from databricks.labs.dqx.anomaly.drift import DriftResult, compute_drift_score, format_drift_summary
 
 
 def _drift_result(drift_detected: bool, drifted_columns=None, column_scores=None) -> DriftResult:
@@ -63,6 +67,20 @@ def test_format_drift_summary_handles_empty_redact_iterable():
         column_scores={"amount": 4.12},
     )
     assert format_drift_summary(result, redact_columns=[]) == "drift detected: amount=4.12"
+
+
+def test_compute_drift_score_detects_variability_added_to_constant_baseline():
+    df = create_autospec(DataFrame)
+    df.count.return_value = 1200
+    df.dtypes = [("value", "double")]
+    df.select.return_value.first.return_value = {"mean_value": 100.0, "std_value": 40.0}
+
+    baseline_stats = {"value": {"mean": 100.0, "std": 0.0}}
+
+    result = compute_drift_score(df, ["value"], baseline_stats, threshold=3.0)
+
+    assert result.column_scores["value"] == 0.3
+    assert not result.drift_detected
 
 
 def test_format_drift_summary_accepts_arbitrary_iterable():
