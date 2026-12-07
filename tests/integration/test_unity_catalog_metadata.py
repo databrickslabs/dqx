@@ -256,6 +256,7 @@ def test_collect_external_upstream_lineage_returns_sap_metadata(
     ]
     assert sap_records, f"expected an external_metadata record for {external_metadata.name!r}, got {results!r}"
     sap = sap_records[0]
+    assert sap["target_table"] == target.full_name.lower()
     assert sap["system_type"] == SystemType.SAP.value
     assert sap["entity_type"] == "TABLE"
     assert {"source": "VBELN", "target": "invoice_id"} in sap["columns"]

@@ -561,7 +561,7 @@ Shrink the row with the highest `% of total` first by passing a tighter `uc_meta
 
 - Tighten `column_upstream_lineage.depth` / `.max_nodes` / `.lookback_days` to bound the
   recursive lineage walk.
-- Tighten `external_lineage.max_relationships` to cap external upstream entries.
+- Tighten `external_lineage.max_relationships` to cap external upstream entries (a total across the source table and its upstream tables).
 - Set `column_upstream_lineage` or `external_lineage` to `None` to disable a whole walk.
 
 ## Limitations

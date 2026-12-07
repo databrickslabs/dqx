@@ -225,6 +225,10 @@ except Exception as exc:
 # MAGIC external lineage relationship from it into the bronze table. External lineage is not recorded in
 # MAGIC `system.access.*_lineage` and is read through the
 # MAGIC [Unity Catalog External Lineage API](https://docs.databricks.com/aws/en/data-governance/unity-catalog/external-lineage).
+# MAGIC
+# MAGIC The generator lists external lineage for the gold table and for every upstream table found by the
+# MAGIC column lineage walk, so this SAP → bronze relationship reaches the prompt once gold → silver → bronze
+# MAGIC lineage is recorded.
 
 # COMMAND ----------
 
@@ -281,6 +285,12 @@ except Exception as exc:
 # MAGIC
 # MAGIC Passing the table as `input_config` is enough: its schema and Unity Catalog metadata are collected
 # MAGIC automatically, with every enrichment enabled by default.
+# MAGIC
+# MAGIC **Note:** Unity Catalog records lineage in `system.access.column_lineage` asynchronously, so lineage for
+# MAGIC freshly created tables may take some time to show up. Until it does, the upstream tables — and the SAP
+# MAGIC external lineage attached to bronze — are not included in the prompt; comments and tags of the gold table
+# MAGIC are available immediately. Check the `LLM prompt size breakdown` log entry to see which sources were
+# MAGIC included, and re-run the cell later to see the effect of lineage.
 
 # COMMAND ----------
 

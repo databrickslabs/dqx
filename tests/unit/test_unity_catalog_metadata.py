@@ -7,6 +7,7 @@ externals are mocked with *create_autospec*.
 """
 
 import json
+from collections.abc import Callable, Iterator
 from unittest.mock import create_autospec
 
 import pytest
