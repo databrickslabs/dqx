@@ -39,14 +39,12 @@ else:
 # COMMAND ----------
 
 dbutils.widgets.text("demo_catalog", "main", "Catalog Name")
-dbutils.widgets.text("demo_schema", "default", "Schema Name")
-dbutils.widgets.text("model_name", "databricks/claude-sonnet-5-5", "Model Name")
+dbutils.widgets.text("demo_schema", "marcin_dqx", "Schema Name")
 
 # COMMAND ----------
 
 demo_catalog_name = dbutils.widgets.get("demo_catalog")
 demo_schema_name = dbutils.widgets.get("demo_schema")
-model_name = dbutils.widgets.get("model_name")
 
 qualified = f"{demo_catalog_name}.{demo_schema_name}"
 bronze_table = f"{qualified}.invoices_bronze"
@@ -67,7 +65,7 @@ print(
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Bronze — synthetic invoices via `dbldatagen`
+# MAGIC ## Prepare Bronze layer — synthetic invoices
 
 # COMMAND ----------
 
@@ -100,7 +98,7 @@ bronze_generator.build().write.mode("overwrite").format("delta").saveAsTable(bro
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Silver + gold layers
+# MAGIC ## Prepare Silver and Gold layers
 
 # COMMAND ----------
 
@@ -138,39 +136,11 @@ spark.sql(
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Baseline — generate rules without Unity Catalog metadata
-# MAGIC
-# MAGIC Pass the table location as `input_config` to include its column names and types in the prompt.
+# MAGIC ## Prepare UC Metadata
 
 # COMMAND ----------
 
-import yaml
-from databricks.sdk import WorkspaceClient
-
-from databricks.labs.dqx.config import InputConfig, LLMModelConfig, UnityCatalogMetadataConfig
-from databricks.labs.dqx.engine import DQEngine
-from databricks.labs.dqx.profiler.generator import DQGenerator
-from databricks.labs.dqx.profiler.unity_catalog_metadata import collect_unity_catalog_metadata
-
-ws = WorkspaceClient()
-engine = DQEngine(ws, spark)
-generator = DQGenerator(ws, spark, llm_model_config=LLMModelConfig(model_name=model_name))
-
-USER_INPUT = "generate quality checks for an invoice fact table"
-
-baseline_checks = generator.generate_dq_rules_ai_assisted(
-    user_input=USER_INPUT,
-    input_config=InputConfig(location=fact_invoice_table),
-)
-print(yaml.safe_dump(baseline_checks, sort_keys=False))
-
-# COMMAND ----------
-
-# MAGIC %md
-# MAGIC ## Attach concise UC comments on every layer
-
-# COMMAND ----------
-
+# Attach concise UC comments on every layer
 spark.sql(f"COMMENT ON TABLE {bronze_table} IS 'Raw SAP SD invoice events, pre-dedup'")
 spark.sql(f"COMMENT ON TABLE {silver_table} IS 'Deduplicated invoices with normalised names'")
 spark.sql(f"COMMENT ON TABLE {fact_invoice_table} IS 'One row per confirmed invoice line'")
@@ -185,17 +155,17 @@ for tbl in (bronze_table, silver_table, fact_invoice_table):
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Attach a handful of UC tags
-# MAGIC
+# MAGIC ### Attach a handful of UC tags
 # MAGIC Tags land in `system.information_schema.table_tags` / `column_tags`, which the Spark
 # MAGIC tag collector reads. Requires the appropriate UC privileges — the demo swallows the
-# MAGIC error and continues so the rest of the flow still runs.
+# MAGIC errors if needed and continues so the rest of the flow still runs.
 
 # COMMAND ----------
 
+# Attach a handful of UC tags
 try:
     spark.sql(f"ALTER TABLE {fact_invoice_table} SET TAGS ('domain' = 'finance')")
-    spark.sql(f"ALTER TABLE {fact_invoice_table} ALTER COLUMN client_id SET TAGS ('pii' = 'client')")
+    spark.sql(f"ALTER TABLE {fact_invoice_table} ALTER COLUMN client_id SET TAGS ('pii' = 'true')")
     spark.sql(f"ALTER TABLE {fact_invoice_table} ALTER COLUMN amount SET TAGS ('financial' = 'true')")
     spark.sql(f"ALTER TABLE {fact_invoice_table} ALTER COLUMN invoice_id SET TAGS ('source' = 'sap_sd')")
 except Exception as exc:
@@ -204,7 +174,7 @@ except Exception as exc:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## External lineage: register the SAP source
+# MAGIC ### External lineage: register the SAP source
 # MAGIC
 # MAGIC Create an `ExternalMetadata` object representing the upstream SAP SD invoice table
 # MAGIC (VBRK) and an `ExternalLineageRelationship` from it into the bronze UC table. This
@@ -239,7 +209,6 @@ try:
     )
     external_metadata_created = True
 
-    bronze_cat, bronze_sch, bronze_name = bronze_table.split(".")
     ws.external_lineage.create_external_lineage_relationship(
         CreateRequestExternalLineage(
             source=ExternalLineageObject(
@@ -247,7 +216,7 @@ try:
             ),
             target=ExternalLineageObject(
                 table=ExternalLineageTableInfo(
-                    catalog_name=bronze_cat, schema_name=bronze_sch, name=bronze_name
+                    name=bronze_table
                 ),
             ),
             columns=[
@@ -266,7 +235,36 @@ except Exception as exc:
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Enriched — generate rules with Unity Catalog metadata
+# MAGIC ## Prepare Baseline — Generate rules without Unity Catalog metadata
+# MAGIC
+# MAGIC Pass the table location as `input_config` to include its column names and types in the prompt.
+
+# COMMAND ----------
+
+import yaml
+from databricks.sdk import WorkspaceClient
+
+from databricks.labs.dqx.config import InputConfig, UnityCatalogMetadataConfig
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.profiler.generator import DQGenerator
+from databricks.labs.dqx.profiler.unity_catalog_metadata import collect_unity_catalog_metadata
+
+ws = WorkspaceClient()
+engine = DQEngine(ws, spark)
+generator = DQGenerator(ws, spark)
+
+USER_INPUT = "generate quality checks for an invoice fact table"
+
+baseline_checks = generator.generate_dq_rules_ai_assisted(
+    user_input=USER_INPUT,
+    input_config=InputConfig(location=fact_invoice_table),
+)
+print(yaml.safe_dump(baseline_checks, sort_keys=False))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Enriched — Generate rules with Unity Catalog metadata
 # MAGIC
 # MAGIC `UnityCatalogMetadataConfig()` enables every enrichment with sensible defaults
 # MAGIC (`column_upstream_lineage=ColumnUpstreamLineageConfig(depth=2, lookback_days=30,
@@ -286,7 +284,7 @@ print(yaml.safe_dump(enriched_checks, sort_keys=False))
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Side-by-side comparison
+# MAGIC ## Side-by-side comparison: with and without UC metadata
 
 # COMMAND ----------
 
@@ -302,24 +300,21 @@ print(yaml.safe_dump(enriched_checks, sort_keys=False))
 
 # COMMAND ----------
 
-valid_df, invalid_df = engine.apply_checks_by_metadata_and_split(
-    spark.table(fact_invoice_table), enriched_checks
-)
-print(f"valid rows:     {valid_df.count()}")
-print(f"invalid rows:   {invalid_df.count()}")
+output_df = engine.apply_checks_by_metadata(spark.table(fact_invoice_table), enriched_checks)
+display(output_df)
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Cleanup — drop the external metadata registration
+# MAGIC ## Cleanup
 
 # COMMAND ----------
 
+# Drop the external metadata registration
 if external_relationship_created:
     try:
         from databricks.sdk.service.catalog import DeleteRequestExternalLineage
 
-        bronze_cat, bronze_sch, bronze_name = bronze_table.split(".")
         ws.external_lineage.delete_external_lineage_relationship(
             DeleteRequestExternalLineage(
                 source=ExternalLineageObject(
@@ -327,7 +322,7 @@ if external_relationship_created:
                 ),
                 target=ExternalLineageObject(
                     table=ExternalLineageTableInfo(
-                        catalog_name=bronze_cat, schema_name=bronze_sch, name=bronze_name
+                        name=bronze_table
                     ),
                 ),
             )
@@ -340,3 +335,7 @@ if external_metadata_created:
         ws.external_metadata.delete_external_metadata(name=EXTERNAL_METADATA_NAME)
     except Exception as exc:
         print(f"Could not delete external metadata: {exc}")
+
+# drop test tables
+for t in [bronze_table, silver_table, dim_customer_table, dim_service_table, fact_invoice_table]:
+    spark.sql(f"DROP TABLE IF EXISTS {t}")
