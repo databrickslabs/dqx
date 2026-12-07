@@ -35,33 +35,16 @@ This approach is particularly useful when you have clear business requirements, 
 It's also useful for generating technical rules without requiring knowledge of DQX-specific syntax.
 
 <Admonition type="tip" title="Enrich the prompt with Unity Catalog metadata (experimental)">
-Call `collect_unity_catalog_metadata` with a `UnityCatalogMetadataConfig` to
-assemble Unity Catalog context — table / column comments, column tags from
+When `input_config` points to a Unity Catalog table, `generate_dq_rules_ai_assisted`
+automatically enriches the prompt with table / column comments, tags from
 `system.information_schema.*_tags`, bounded column upstream lineage from
 `system.access.column_lineage`, and external upstream lineage (non-Databricks sources such
 as SAP, Salesforce, Tableau) read via the [Unity Catalog External Lineage API](https://docs.databricks.com/aws/en/data-governance/unity-catalog/external-lineage).
-You can inspect or edit the returned `UnityCatalogMetadata` dictionary before passing it
-to `generate_dq_rules_ai_assisted` as `uc_metadata`. The generator copies the dictionary
-and its nested values before serializing them for the prompt.
 
-```python
-from databricks.labs.dqx.profiler.unity_catalog_metadata import collect_unity_catalog_metadata
-
-uc_metadata = collect_unity_catalog_metadata(
-    input_config=InputConfig(location="main.sales.invoices"),
-    ws=ws,
-    spark=spark,
-    config=UnityCatalogMetadataConfig(),
-)
-checks = generator.generate_dq_rules_ai_assisted(user_input=..., uc_metadata=uc_metadata)
-```
-
-Instantiating `UnityCatalogMetadataConfig()` enables every enrichment path with sensible
-defaults. Disable just one walk by setting its sub-model to `None` — for example
+Pass an optional `uc_metadata_config` to customize the enrichment. For example,
 `UnityCatalogMetadataConfig(column_upstream_lineage=None)` keeps comments / tags / external
-lineage but skips the recursive column-lineage CTE. See
-`demos/dqx_demo_ai_assisted_unity_catalog_metadata.py` for a side-by-side comparison that
-generates rules for the same table with and without the enrichment.
+lineage but skips the recursive column-lineage walk. See
+`demos/dqx_demo_ai_assisted_checks_generation.py` for a complete example.
 </Admonition>
 
 <Admonition type="tip" title="When to use AI-Assisted generation">
@@ -72,7 +55,7 @@ AI-assisted generation is ideal for:
 - Supplementing profiler-generated rules with business-specific rules.
 
 For automated discovery of data patterns and statistics-based rules, consider using the [Data Profiling](/docs/guide/data_profiling) approach instead.
-`generate_dq_rules_ai_assisted` accepts `summary_stats` and `uc_metadata` together, so a
+`generate_dq_rules_ai_assisted` accepts `summary_stats` and `input_config` together, so a
 profile-driven generation can carry UC enrichment too.
 </Admonition>
 
@@ -127,31 +110,20 @@ Here's a simple example of generating quality rules from a natural language desc
 
 ### Using with Input Data Schema
 
-For better results, you can attach the input data's Unity Catalog schema (and optionally
-UC enrichment) to the prompt by first collecting it with
-`collect_unity_catalog_metadata` and then passing the returned
-`UnityCatalogMetadata` as `uc_metadata` to `generate_dq_rules_ai_assisted`:
+For better results, pass the input data location as `input_config`. The input schema is added to the
+prompt, and for Unity Catalog tables the prompt is also enriched with Unity Catalog metadata (comments, tags and
+lineage). Use the optional `uc_metadata_config` to customize the enrichment:
 
 <Tabs>
   <TabItem value="Python" label="Python" default>
     ```python
     from databricks.labs.dqx.profiler.generator import DQGenerator
-    from databricks.labs.dqx.profiler.unity_catalog_metadata import collect_unity_catalog_metadata
-    from databricks.labs.dqx.config import InputConfig
+    from databricks.labs.dqx.config import InputConfig, UnityCatalogMetadataConfig
     from databricks.sdk import WorkspaceClient
 
     ws = WorkspaceClient()
     generator = DQGenerator(workspace_client=ws, spark=spark)
 
-    # Step 1: collect the schema for the input data. Passing config=None returns baseline
-    # columns only; passing a UnityCatalogMetadataConfig adds comments / tags / lineage.
-    uc_metadata = collect_unity_catalog_metadata(
-        input_config=InputConfig(location="catalog1.schema1.customers"),
-        ws=ws,
-        spark=spark,
-    )
-
-    # Step 2: generate rules against the collected context.
     user_input = """
     All customer records must have complete contact information.
     Email addresses must be valid.
@@ -160,7 +132,9 @@ UC enrichment) to the prompt by first collecting it with
     """
     checks = generator.generate_dq_rules_ai_assisted(
         user_input=user_input,
-        uc_metadata=uc_metadata,
+        input_config=InputConfig(location="catalog1.schema1.customers"),
+        # optional: customize the Unity Catalog metadata enrichment (all enrichments enabled by default)
+        uc_metadata_config=UnityCatalogMetadataConfig(external_lineage=None),
     )
 
     print(checks)
@@ -184,8 +158,7 @@ prompt when supplied.
     ```python
     from databricks.labs.dqx.profiler.profiler import DQProfiler
     from databricks.labs.dqx.profiler.generator import DQGenerator
-    from databricks.labs.dqx.profiler.unity_catalog_metadata import collect_unity_catalog_metadata
-    from databricks.labs.dqx.config import InputConfig, UnityCatalogMetadataConfig
+    from databricks.labs.dqx.config import InputConfig
     from databricks.sdk import WorkspaceClient
 
     ws = WorkspaceClient()
@@ -195,20 +168,12 @@ prompt when supplied.
     input_df = spark.read.table("catalog1.schema1.sales_data")
     summary_stats, profiles = profiler.profile(input_df)
 
-    # Step 2 (optional): collect Unity Catalog context for the same table.
+    # Step 2: combine any subset of the context inputs; input_config adds the schema and Unity Catalog metadata.
     generator = DQGenerator(workspace_client=ws, spark=spark)
-    uc_metadata = collect_unity_catalog_metadata(
-        input_config=InputConfig(location="catalog1.schema1.sales_data"),
-        ws=ws,
-        spark=spark,
-        config=UnityCatalogMetadataConfig(),
-    )
-
-    # Step 3: combine any subset of the three context inputs.
     checks = generator.generate_dq_rules_ai_assisted(
         user_input="Validate sales data for anomalies and business rules",
         summary_stats=summary_stats,
-        uc_metadata=uc_metadata,
+        input_config=InputConfig(location="catalog1.schema1.sales_data"),
     )
 
     print(f"Generated {len(checks)} quality checks")
@@ -592,17 +557,12 @@ user_input          | -                   | -     |    961 | 1.9%
 TOTAL               | -                   | -     | 50,032 | 100.0%
 ```
 
-Shrink the row with the highest `% of total` first. Rebuild `uc_metadata` via
-`collect_unity_catalog_metadata` with a tighter `UnityCatalogMetadataConfig`:
+Shrink the row with the highest `% of total` first by passing a tighter `uc_metadata_config`:
 
 - Tighten `column_upstream_lineage.depth` / `.max_nodes` / `.lookback_days` to bound the
   recursive lineage walk.
 - Tighten `external_lineage.max_relationships` to cap external upstream entries.
 - Set `column_upstream_lineage` or `external_lineage` to `None` to disable a whole walk.
-
-If you need custom filtering, modify the fields on the returned `UnityCatalogMetadata`
-(drop entries from `upstream_tables` / `external_lineage` / `column_upstream_lineage`)
-and pass the modified record back to `generate_dq_rules_ai_assisted`.
 
 ## Limitations
 

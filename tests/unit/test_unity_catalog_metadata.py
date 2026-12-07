@@ -66,6 +66,7 @@ def test_unity_catalog_metadata_json_emits_only_populated_enrichment_keys():
         table_comment="users dim",
         external_lineage=[
             {
+                "target_table": "main.default.users",
                 "source_kind": "external_metadata",
                 "source_name": "sap_sd_invoices",
                 "system_type": None,
@@ -82,6 +83,7 @@ def test_unity_catalog_metadata_json_emits_only_populated_enrichment_keys():
         "table_comment": "users dim",
         "external_lineage": [
             {
+                "target_table": "main.default.users",
                 "source_kind": "external_metadata",
                 "source_name": "sap_sd_invoices",
                 "system_type": None,
@@ -759,3 +761,108 @@ def test_build_unity_catalog_metadata_degrades_on_bad_name(mock_workspace_client
     spark.table.assert_not_called()
     spark.sql.assert_not_called()
     ws.external_lineage.list_external_lineage_relationships.assert_not_called()
+
+
+def _external_lineage_by_target(
+    infos_by_target: dict[str, list[ExternalLineageInfo]], failing_targets: frozenset[str] = frozenset()
+) -> Callable[..., Iterator[ExternalLineageInfo]]:
+    """Side effect for *list_external_lineage_relationships* serving relationships per target table."""
+
+    def list_relationships(*, object_info: ExternalLineageObject, **_kwargs: object) -> Iterator[ExternalLineageInfo]:
+        assert object_info.table is not None
+        if object_info.table.name in failing_targets:
+            raise RuntimeError("permission denied")
+        return iter(infos_by_target.get(object_info.table.name or "", []))
+
+    return list_relationships
+
+
+def _build_with_bronze_upstream(ws: WorkspaceClient, config: UnityCatalogMetadataConfig) -> UnityCatalogMetadata:
+    """Build metadata for *cat.sch.gold* whose lineage walk finds a single upstream *cat.sch.bronze*."""
+    table_lineage = [Row(anchor="cat.sch.gold", neighbour="cat.sch.bronze", depth=1)]
+    spark = _spark_mock(sql_results=[[], table_lineage], table_results=[[]] * 4)  # seed + upstream tag reads
+    return build_unity_catalog_metadata(
+        table_full_name="cat.sch.gold",
+        column_dicts=[{"name": "invoice_id", "type": "string"}],
+        ws=ws,
+        spark=spark,
+        config=config,
+    )
+
+
+def test_build_unity_catalog_metadata_collects_external_lineage_of_upstream_tables(mock_workspace_client):
+    """External sources feeding an upstream (bronze) table reach the prompt, tagged with the table they feed,
+    after the source table's own relationships."""
+    ws = mock_workspace_client
+    ws.tables.get.return_value = TableInfo(columns=[])
+    ws.external_lineage.list_external_lineage_relationships.side_effect = _external_lineage_by_target(
+        {
+            "cat.sch.gold": [_external_table_info()],
+            "cat.sch.bronze": [_external_metadata_info()],
+        }
+    )
+
+    result = _build_with_bronze_upstream(ws, UnityCatalogMetadataConfig())
+
+    assert [(r["target_table"], r["source_kind"]) for r in result["external_lineage"]] == [
+        ("cat.sch.gold", "table"),
+        ("cat.sch.bronze", "external_metadata"),
+    ]
+    assert result["external_lineage"][1]["system_type"] == SystemType.SAP.value
+
+
+def test_build_unity_catalog_metadata_caps_external_lineage_across_tables(mock_workspace_client):
+    """*max_relationships* is a total budget; the source table's relationships are kept first."""
+    ws = mock_workspace_client
+    ws.tables.get.return_value = TableInfo(columns=[])
+    ws.external_lineage.list_external_lineage_relationships.side_effect = _external_lineage_by_target(
+        {
+            "cat.sch.gold": [_external_table_info()],
+            "cat.sch.bronze": [_external_metadata_info(), _external_file_info()],
+        }
+    )
+
+    result = _build_with_bronze_upstream(
+        ws, UnityCatalogMetadataConfig(external_lineage=ExternalLineageConfig(max_relationships=2))
+    )
+
+    assert [(r["target_table"], r["source_kind"]) for r in result["external_lineage"]] == [
+        ("cat.sch.gold", "table"),
+        ("cat.sch.bronze", "external_metadata"),
+    ]
+
+
+def test_build_unity_catalog_metadata_keeps_external_lineage_when_one_upstream_fails(mock_workspace_client):
+    """An SDK failure for one table does not drop relationships collected for the others."""
+    ws = mock_workspace_client
+    ws.tables.get.return_value = TableInfo(columns=[])
+    ws.external_lineage.list_external_lineage_relationships.side_effect = _external_lineage_by_target(
+        {"cat.sch.bronze": [_external_metadata_info()]}, failing_targets=frozenset({"cat.sch.gold"})
+    )
+
+    result = _build_with_bronze_upstream(ws, UnityCatalogMetadataConfig())
+
+    assert [r["target_table"] for r in result["external_lineage"]] == ["cat.sch.bronze"]
+
+
+def test_build_unity_catalog_metadata_lists_external_lineage_for_source_only_without_lineage_walk(
+    mock_workspace_client,
+):
+    """With the column upstream lineage walk disabled there are no upstream tables to query."""
+    ws = mock_workspace_client
+    ws.tables.get.return_value = TableInfo(columns=[])
+    ws.external_lineage.list_external_lineage_relationships.side_effect = _external_lineage_by_target(
+        {"cat.sch.gold": [_external_metadata_info()]}
+    )
+    spark = _spark_mock(table_results=[[], []])
+
+    result = build_unity_catalog_metadata(
+        table_full_name="cat.sch.gold",
+        column_dicts=[{"name": "invoice_id", "type": "string"}],
+        ws=ws,
+        spark=spark,
+        config=UnityCatalogMetadataConfig(column_upstream_lineage=None),
+    )
+
+    assert [r["target_table"] for r in result["external_lineage"]] == ["cat.sch.gold"]
+    ws.external_lineage.list_external_lineage_relationships.assert_called_once()

@@ -355,9 +355,9 @@ class ExternalLineageConfig(BaseModel):
     """Guardrails for the SDK-based external upstream lineage collector.
 
     Attributes:
-        max_relationships: Hard cap on *ExternalLineageInfo* items drained from the SDK
-            iterator. Each page is fetched with ``page_size=min(1000, max_relationships)`` so
-            the collector stops as soon as the cap is reached.
+        max_relationships: Hard cap on *ExternalLineageInfo* items included in the prompt, in total
+            across the source table and its upstream tables. Each table's listing is fetched with
+            ``page_size=min(1000, max_relationships)`` and stops as soon as the cap is reached.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -373,10 +373,11 @@ class ExternalLineageConfig(BaseModel):
 
 
 class UnityCatalogMetadataConfig(BaseModel):
-    """Opt-in Unity Catalog metadata enrichment for AI-assisted rule generation.
+    """Unity Catalog metadata enrichment settings for AI-assisted rule generation.
 
-    Instantiating with defaults enables every enrichment; set either sub-model to *None* to
-    disable just that walk. The three flat bool flags share the single *WorkspaceClient.tables*
+    Enrichment is applied automatically whenever AI-assisted generation is given an *input_config* pointing to a
+    Unity Catalog table; this config only customizes it. The defaults enable every enrichment; set either
+    sub-model to *None* to disable just that walk. The three flat bool flags share the single *WorkspaceClient.tables*
     call and have no further knobs.
 
     Attributes:

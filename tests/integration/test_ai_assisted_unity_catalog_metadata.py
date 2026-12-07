@@ -33,7 +33,6 @@ from databricks.labs.dqx.config import (
 )
 from databricks.labs.dqx.engine import DQEngineCore
 from databricks.labs.dqx.profiler.generator import DQGenerator
-from databricks.labs.dqx.profiler.unity_catalog_metadata import collect_unity_catalog_metadata
 from tests.constants import TEST_CATALOG
 
 
@@ -59,7 +58,8 @@ USER_INPUT = (
 @pytest.mark.parametrize(
     "config_factory",
     [
-        pytest.param(UnityCatalogMetadataConfig, id="defaults_enable_all"),
+        pytest.param(lambda: None, id="no_config_uses_defaults"),
+        pytest.param(UnityCatalogMetadataConfig, id="explicit_defaults"),
         pytest.param(
             lambda: UnityCatalogMetadataConfig(column_upstream_lineage=None, external_lineage=None),
             id="walks_disabled",
@@ -115,12 +115,10 @@ def test_generate_rules_with_unity_catalog_metadata(
     )
 
     generator = DQGenerator(ws, spark, llm_model_config=llm_model_config)
-    input_config = InputConfig(location=source_table.full_name)
-    uc_metadata = collect_unity_catalog_metadata(input_config, ws=ws, spark=spark, config=config_factory())
     checks = generator.generate_dq_rules_ai_assisted(
         user_input=USER_INPUT,
-        input_config=input_config,
-        uc_metadata=uc_metadata,
+        input_config=InputConfig(location=source_table.full_name),
+        uc_metadata_config=config_factory(),
     )
     assert len(checks) > 0, "AI-assisted generation should yield at least one rule"
     assert not DQEngineCore.validate_checks(checks).has_errors

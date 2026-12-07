@@ -73,6 +73,7 @@ __all__ = [
     "UnityCatalogMetadata",
     "serialize_unity_catalog_metadata",
     "collect_unity_catalog_metadata",
+    "is_unity_catalog_table",
     "collect_table_comments",
     "collect_table_tags",
     "collect_column_upstream_lineage",
@@ -142,8 +143,13 @@ class UpstreamTable(UpstreamTableIdentity, total=False):
 
 
 class ExternalLineageRecord(TypedDict):
-    """An external upstream source with its column mappings and relationship properties."""
+    """An external upstream source with its column mappings and relationship properties.
 
+    *target_table* is the Unity Catalog table the external source feeds: the source table itself or one of
+    its upstream tables discovered by the column upstream lineage walk.
+    """
+
+    target_table: str
     source_kind: str
     source_name: str
     system_type: str | None
@@ -171,8 +177,9 @@ class SourceSchema(TypedDict):
 class UnityCatalogMetadata(SourceSchema, MetadataEnrichment, total=False):
     """Source schema and optional Unity Catalog context for AI-assisted rule generation.
 
-    Pass the dictionary to *DQGenerator.generate_dq_rules_ai_assisted* as *uc_metadata*.
-    Call *serialize_unity_catalog_metadata* to render the schema JSON for the LLM prompt.
+    *DQGenerator.generate_dq_rules_ai_assisted* collects this record automatically when called with an
+    *input_config* (and optionally a *uc_metadata_config*). Call *serialize_unity_catalog_metadata* to render
+    the schema JSON for the LLM prompt.
 
     Attributes:
         columns: Source column names, data types, and optional comments and tags.
@@ -450,7 +457,7 @@ def collect_upstream_table_lineage(
     ]
 
 
-def _external_lineage_record(info: ExternalLineageInfo) -> ExternalLineageRecord | None:
+def _external_lineage_record(info: ExternalLineageInfo, target_table: str) -> ExternalLineageRecord | None:
     """Turn an SDK *ExternalLineageInfo* into a flat record for the LLM prompt.
 
     Variants are inspected in order (external_metadata_info → table_info → file_info →
@@ -463,6 +470,7 @@ def _external_lineage_record(info: ExternalLineageInfo) -> ExternalLineageRecord
     if info.external_metadata_info is not None:
         metadata = info.external_metadata_info
         return {
+            "target_table": target_table,
             "source_kind": "external_metadata",
             "source_name": _strip(metadata.name),
             "system_type": metadata.system_type.value if metadata.system_type is not None else None,
@@ -477,6 +485,7 @@ def _external_lineage_record(info: ExternalLineageInfo) -> ExternalLineageRecord
             part for part in (_strip(table.catalog_name), _strip(table.schema_name), _strip(table.name)) if part
         )
         return {
+            "target_table": target_table,
             "source_kind": "table",
             "source_name": full_name,
             "system_type": None,
@@ -488,6 +497,7 @@ def _external_lineage_record(info: ExternalLineageInfo) -> ExternalLineageRecord
     if info.file_info is not None:
         file_info = info.file_info
         return {
+            "target_table": target_table,
             "source_kind": "file",
             "source_name": _strip(file_info.path) or _strip(file_info.securable_name),
             "system_type": None,
@@ -502,6 +512,7 @@ def _external_lineage_record(info: ExternalLineageInfo) -> ExternalLineageRecord
         if model_info.version is not None:
             source_name = f"{source_name}@{model_info.version}" if source_name else f"@{model_info.version}"
         return {
+            "target_table": target_table,
             "source_kind": "model",
             "source_name": source_name,
             "system_type": None,
@@ -553,7 +564,8 @@ def collect_external_upstream_lineage(
         logger.warning(f"collect_external_upstream_lineage: {sanitize_for_logging(str(exc))}")
         return []
 
-    object_info = ExternalLineageObject(table=ExternalLineageTable(name=f"{catalog}.{schema}.{table_name}"))
+    target_table = f"{catalog}.{schema}.{table_name}"
+    object_info = ExternalLineageObject(table=ExternalLineageTable(name=target_table))
 
     try:
         iterator = ws.external_lineage.list_external_lineage_relationships(
@@ -561,7 +573,7 @@ def collect_external_upstream_lineage(
             lineage_direction=LineageDirection.UPSTREAM,
             page_size=page_size,
         )
-        return _drain_external_lineage(iterator, max_relationships)
+        return _drain_external_lineage(iterator, max_relationships, target_table=target_table)
     except Exception as exc:  # broad catch: SDK listing failures are non-fatal
         logger.warning(
             f"collect_external_upstream_lineage: SDK listing failed for "
@@ -571,7 +583,7 @@ def collect_external_upstream_lineage(
 
 
 def _drain_external_lineage(
-    iterator: Iterable[ExternalLineageInfo], max_relationships: int
+    iterator: Iterable[ExternalLineageInfo], max_relationships: int, *, target_table: str
 ) -> list[ExternalLineageRecord]:
     """Drain up to *max_relationships* entries from the SDK iterator.
 
@@ -584,7 +596,7 @@ def _drain_external_lineage(
         if budget_used >= max_relationships:
             break
         budget_used += 1
-        record = _external_lineage_record(info)
+        record = _external_lineage_record(info, target_table)
         if record is None:
             continue
         results.append(record)
@@ -599,11 +611,16 @@ def _merge_tags(column_entries: list[SourceColumn], column_tags: dict[str, list[
             entry["tags"] = tags
 
 
+def is_unity_catalog_table(location: str | None) -> bool:
+    """Return whether *location* is a 3-level Unity Catalog table name that can be enriched with UC metadata."""
+    return bool(location and UC_TABLE_PATTERN.match(location))
+
+
 def reads_schema_with_spark(location: str | None) -> bool:
     """Return whether the location needs Spark for its baseline schema."""
     return bool(
         location
-        and not UC_TABLE_PATTERN.match(location)
+        and not is_unity_catalog_table(location)
         and (TABLE_PATTERN.match(location) or STORAGE_PATH_PATTERN.match(location))
     )
 
@@ -624,9 +641,9 @@ def collect_unity_catalog_metadata(
     When *config* is set, the call is further enriched with the UC metadata the config
     enables (table / column comments, tags, column upstream lineage, upstream-table
     lineage, external lineage). When *config* is *None*, the returned record carries
-    only the baseline columns. Callers may inspect / modify any field on the returned
-    record (or call :func:`serialize_unity_catalog_metadata` to see the exact JSON the LLM
-    will consume) before passing it back to *generate_dq_rules_ai_assisted*.
+    only the baseline columns. *DQGenerator.generate_dq_rules_ai_assisted* calls this function
+    internally; call it directly (together with :func:`serialize_unity_catalog_metadata`) to
+    inspect the exact JSON the LLM will consume.
 
     Args:
         input_config: Input config providing the input data location.
@@ -651,12 +668,12 @@ def collect_unity_catalog_metadata(
     if not location:
         raise InvalidConfigError("Input location not configured")
 
-    if config is not None and not UC_TABLE_PATTERN.match(location):
+    if config is not None and not is_unity_catalog_table(location):
         logger.warning(
             f"Skipping Unity Catalog metadata enrichment for '{sanitize_for_logging(location)}': "
             "enrichment requires a 3-level Unity Catalog table name (catalog.schema.table)"
         )
-    if UC_TABLE_PATTERN.match(location):
+    if is_unity_catalog_table(location):
         logger.info(f"Using WorkspaceClient to determine the schema info for '{sanitize_for_logging(location)}'")
         table_name = _normalize_three_part_name(location)
         table_info = ws.tables.get(table_name)
@@ -852,17 +869,39 @@ def _enrich_with_external_lineage(
     table_full_name: str,
     config: UnityCatalogMetadataConfig,
 ) -> None:
-    """Attach upstream external-lineage edges to ``result`` in place."""
-    if config.external_lineage is None:
+    """Attach upstream external-lineage edges to ``result`` in place.
+
+    External sources usually feed an upstream (e.g. bronze) table rather than the table rules are generated
+    for, so relationships are listed for the source table and for every upstream table already collected by
+    the column upstream lineage walk (must run after *_enrich_with_lineage*). Records are kept in walk order —
+    source table first, then upstream tables by (depth, name) — and capped at *max_relationships* in total.
+    """
+    external_config = config.external_lineage
+    if external_config is None:
         return
     if ws is None:
         logger.warning(
             "build_unity_catalog_metadata: WorkspaceClient not provided; skipping external lineage enrichment"
         )
         return
-    external = collect_external_upstream_lineage(ws, table_full_name, config=config.external_lineage)
+    targets = [table_full_name] + [entry["name"] for entry in result.get("upstream_tables", [])]
+    tasks = [
+        partial(_collect_external_lineage_for_target, ws=ws, target_table=target, config=external_config)
+        for target in targets
+    ]
+    collected, _errors = Threads.gather("collect external upstream lineage", tasks)
+    # `Threads.gather` returns results in completion order; restore walk order to keep the prompt deterministic.
+    records_by_target = dict(collected)
+    external = [record for target in targets for record in records_by_target.get(target, [])]
     if external:
-        result["external_lineage"] = external
+        result["external_lineage"] = external[: external_config.max_relationships]
+
+
+def _collect_external_lineage_for_target(
+    *, ws: WorkspaceClient, target_table: str, config: ExternalLineageConfig
+) -> tuple[str, list[ExternalLineageRecord]]:
+    """Return *target_table* with its upstream external lineage records (for *Threads.gather*)."""
+    return target_table, collect_external_upstream_lineage(ws, target_table, config=config)
 
 
 def _collect_upstream_table_entry(
