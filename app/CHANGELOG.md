@@ -36,6 +36,7 @@ Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB a
 - Table Test results span the page, scroll both ways under a sticky header, and have a column picker ([#1692](https://github.com/databrickslabs/dqx/pull/1692)).
 - In Edit view, the Actions column can be hidden and stays pinned last. The View changes and Revert icons now highlight on hover in dark mode ([#1729](https://github.com/databrickslabs/dqx/pull/1729)).
 - Pass-threshold breach markers on multi-table trend charts are drawn on the breaching table's own point ([#1682](https://github.com/databrickslabs/dqx/pull/1682), [#1684](https://github.com/databrickslabs/dqx/issues/1684)).
+- After a deploy or restart, Studio answers immediately with its "checking" screen instead of the proxy returning 502 for up to a minute. Startup checks now run in the background after the server starts accepting requests.
 
 ### Packaging and deployment
 

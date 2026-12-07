@@ -297,15 +297,34 @@ class StudioLifecycle:
     Args:
         pg_executor: Lakebase executor shared by every bound Studio context.
         binder: Binder owning the currently bound Studio context, once constructed.
+        closed: Whether the Lakebase executor has already been closed.
+        reconcile_task: Background startup reconcile, once it has been started.
     """
 
     pg_executor: PgExecutor
     binder: _Binder | None = None
     closed: bool = False
+    reconcile_task: asyncio.Task[None] | None = None
+
+    async def reconciled(self) -> None:
+        """Wait until the startup reconcile has finished.
+
+        An unexpected reconcile failure is published as a setup report rather than raised,
+        so this returns normally for it. Returns immediately when no reconcile was started.
+        """
+        if self.reconcile_task is not None:
+            await asyncio.wait([self.reconcile_task])
 
     async def stop(self) -> None:
-        """Deactivate the bound Studio context and close Lakebase exactly once."""
+        """Cancel the startup reconcile, deactivate the bound Studio context and close Lakebase exactly once."""
         failures: list[BaseException] = []
+        task = self.reconcile_task
+        if task is not None:
+            task.cancel()
+            await asyncio.wait([task])
+            reconcile_error = None if task.cancelled() else task.exception()
+            if reconcile_error is not None:
+                failures.append(reconcile_error)
         if self.binder is not None:
             try:
                 await self.binder.release()
@@ -321,7 +340,12 @@ class StudioLifecycle:
 
 
 async def start_studio(app: FastAPI) -> StudioLifecycle | None:
-    """Open Lakebase, construct setup collaborators, reconcile readiness, and never abort lifespan.
+    """Open Lakebase, construct setup collaborators, and start readiness reconciliation in the background.
+
+    Only the quick foreground work runs here, so lifespan yields and the server starts accepting
+    requests while the setup gate reports *checking*. The full reconcile (grants, tags, migrations,
+    scheduler start) runs as a task owned by the returned lifecycle. Its unexpected failures are
+    published as a setup report, not raised.
 
     Studio storage is not required at startup: it is resolved from deployment configuration
     or saved setup choices and bound lazily by the setup orchestrator.
@@ -331,7 +355,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
 
     Returns:
         The lifecycle to pass to *stop_studio*, or *None* when the Lakebase or warehouse
-        bindings are unavailable.
+        bindings are unavailable. Foreground failures are cleaned up before this raises.
     """
     setup_runtime.publish(SetupReport(state=SetupState.CHECKING, steps=()))
     bootstrap = _resolve_bootstrap()
@@ -398,7 +422,9 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
         )
         app.state.setup_orchestrator = orchestrator
         app.state.setup_configuration_store = configuration_store
-        await orchestrator.reconcile()
+        lifecycle.reconcile_task = asyncio.create_task(
+            _reconcile_in_background(orchestrator), name="dqx-studio-startup-reconcile"
+        )
         return lifecycle
     except BaseException as startup_error:
         cleanup_error: BaseException | None = None
@@ -448,6 +474,24 @@ def _resolve_bootstrap() -> BootstrapResources | None:
         return None
 
     return BootstrapResources(lakebase=lakebase, warehouse_id=warehouse_id, job_id=conf.job_id.strip() or None)
+
+
+async def _reconcile_in_background(orchestrator: SetupOrchestrator) -> None:
+    """Run the startup reconcile, reporting an unexpected failure as a setup step.
+
+    Cancellation (shutdown) propagates unchanged and is not reported as a failure.
+    """
+    try:
+        await orchestrator.reconcile()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("DQX Studio startup reconcile failed")
+        _publish_unavailable(
+            SetupStepId.ACTIVATION,
+            "setup_reconcile_failed",
+            "Studio couldn't finish its startup checks. Choose Verify again to retry.",
+        )
 
 
 def _publish_unavailable(step_id: SetupStepId, code: str, summary: str) -> None:
