@@ -12,6 +12,7 @@ import {
   NOTHING,
   PROPOSED_REF,
   historyPoints,
+  historyOpenTarget,
   pickerPoints,
   parseRefKey,
   pointTime,
@@ -895,14 +896,21 @@ export function ChangesPanel(view: ChangesViewProps) {
           },
           points,
         );
-  // A History tab opens on the object as it is now (its newest saved state) against nothing.
-  const newest = pickerPoints(points)[0]?.ref ?? null;
-  const newestKey = newest ? refKey(newest) : null;
+  // A History tab opens on the object as it is now (its newest saved state) against
+  // nothing, and follows it until the user picks something (see historyOpenTarget).
+  const autoOpened = useRef<string | null>(null);
+  const openTarget = historyOpenTarget(points, !!view.timelineLoading, sides, autoOpened.current);
+  const openKey = openTarget ? refKey(openTarget) : null;
   const openRef = useRef<(() => void) | null>(null);
-  openRef.current = sides.isDefault && newest ? () => sides.select(NOTHING, newest) : null;
+  openRef.current = openTarget
+    ? () => {
+        autoOpened.current = refKey(openTarget);
+        sides.select(NOTHING, openTarget);
+      }
+    : null;
   useEffect(() => {
     openRef.current?.();
-  }, [newestKey]);
+  }, [openKey]);
   // The picked entry is highlighted; with none picked, the entry the target side is.
   const isSelected = (item: TimelineEntry, key: string) => {
     if (sides.picked) return sides.picked === key;
@@ -912,7 +920,7 @@ export function ChangesPanel(view: ChangesViewProps) {
   // The tab shows once everything it opens on has loaded (the versions, the
   // steps and the first comparison), rather than filling in piece by piece.
   const [settled, setSettled] = useState(false);
-  const ready = view.error || (!view.timelineLoading && !view.loading && !(sides.isDefault && newest));
+  const ready = view.error || (!view.timelineLoading && !view.loading && !(sides.isDefault && openTarget));
   useEffect(() => {
     if (ready) setSettled(true);
   }, [ready]);
