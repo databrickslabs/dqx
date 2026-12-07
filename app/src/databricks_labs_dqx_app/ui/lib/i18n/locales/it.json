@@ -3652,6 +3652,7 @@
       "no_row_key": "La tabella non ha una chiave di riga per abbinare le righe modificate.",
       "no_base_run": "Le prime scansioni incrementali vengono sempre eseguite sull'intero dataset.",
       "fingerprint_changed": "Una o più regole sono cambiate dall'ultima scansione incrementale.",
+      "fingerprint_unavailable": "Non è stato possibile calcolare l'impronta delle regole per la scansione incrementale.",
       "schema_changed": "Lo schema della tabella è cambiato dall'ultima scansione incrementale.",
       "rebaseline_due": "Le policy richiedevano un aggiornamento periodico della qualità di riferimento della tabella. Consulta la console di amministrazione per impostare la frequenza di aggiornamento del riferimento.",
       "history_unavailable": "La cronologia della tabella non era disponibile.",

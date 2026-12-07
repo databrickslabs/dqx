@@ -3652,6 +3652,7 @@
       "no_row_key": "La table n'a pas de clé de ligne pour faire correspondre les lignes modifiées.",
       "no_base_run": "Les premières analyses incrémentales portent toujours sur l'ensemble des données.",
       "fingerprint_changed": "Une ou plusieurs règles ont changé depuis la dernière analyse incrémentale.",
+      "fingerprint_unavailable": "L'empreinte des règles n'a pas pu être calculée pour l'analyse incrémentale.",
       "schema_changed": "Le schéma de la table a changé depuis la dernière analyse incrémentale.",
       "rebaseline_due": "La politique exigeait une actualisation périodique de la qualité de référence de la table. Consultez la console d'administration pour définir la fréquence d'actualisation de la référence.",
       "history_unavailable": "L'historique de la table n'était pas disponible.",

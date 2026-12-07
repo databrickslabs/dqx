@@ -3652,6 +3652,7 @@
       "no_row_key": "Table has no row key for matching changed rows.",
       "no_base_run": "First incremental scans always run over the full dataset.",
       "fingerprint_changed": "1 or more rules changed since the last incremental scan.",
+      "fingerprint_unavailable": "Rule fingerprint could not be computed for incremental scanning.",
       "schema_changed": "Table schema changed since the last incremental scan.",
       "rebaseline_due": "A periodic refresh of the table's baseline quality was required by policy. See the admin console to set the required frequency for refreshing the baseline.",
       "history_unavailable": "Table history was not available.",

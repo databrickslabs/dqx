@@ -3652,6 +3652,7 @@
       "no_row_key": "La tabla no tiene clave de fila para emparejar las filas modificadas.",
       "no_base_run": "Los primeros análisis incrementales siempre se ejecutan sobre el conjunto de datos completo.",
       "fingerprint_changed": "Una o más reglas cambiaron desde el último análisis incremental.",
+      "fingerprint_unavailable": "No se pudo calcular la huella de las reglas para el análisis incremental.",
       "schema_changed": "El esquema de la tabla cambió desde el último análisis incremental.",
       "rebaseline_due": "La política exigía una actualización periódica de la calidad de referencia de la tabla. Consulta la consola de administración para definir la frecuencia de actualización de la referencia.",
       "history_unavailable": "El historial de la tabla no estaba disponible.",

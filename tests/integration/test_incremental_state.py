@@ -7,7 +7,7 @@ import pytest
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.incremental.expressions import verdict_error_probability_column
-from databricks.labs.dqx.incremental.operators import get_dataset_check_state, sketch_functions_available
+from databricks.labs.dqx.incremental.operators import get_dataset_check_state
 from databricks.labs.dqx.incremental.probability import verdict_error_probability
 from databricks.labs.dqx.incremental.state import SIGN_COLUMN
 from databricks.labs.dqx.rule import DQDatasetRule
@@ -190,9 +190,8 @@ SKETCH_CASES = [
 
 
 @pytest.mark.parametrize("rule, flaggable", SKETCH_CASES)
-def test_certain_sketch_verdicts_match_full_evaluation(ws, spark, rule, flaggable):
+def test_certain_sketch_verdicts_match_full_evaluation(ws, spark, skip_if_classic_compute, rule, flaggable):
     engine = DQEngine(workspace_client=ws, spark=spark)
-    assert sketch_functions_available(spark)
     snapshot = dict(BASE)
     df = spark.createDataFrame(_rows(snapshot), SCHEMA)
     state_check = get_dataset_check_state(rule, df.schema, sketches=True)
@@ -225,7 +224,7 @@ def test_certain_sketch_verdicts_match_full_evaluation(ws, spark, rule, flaggabl
     assert deleted_seen
 
 
-def test_deletes_make_a_distinct_count_verdict_uncertain_until_the_state_is_rebuilt(spark):
+def test_deletes_make_a_distinct_count_verdict_uncertain_until_the_state_is_rebuilt(spark, skip_if_classic_compute):
     rule = _sketch(check_funcs.is_aggr_not_less_than, "v", 8, "count_distinct")
     df = spark.range(10).select(F.col("id").cast("int").alias("v"))
     check = get_dataset_check_state(rule, df.schema, sketches=True)
@@ -240,7 +239,7 @@ def test_deletes_make_a_distinct_count_verdict_uncertain_until_the_state_is_rebu
     assert (rebuilt["metric"], rebuilt["failed"], rebuilt["p_wrong"]) == ("7", True, 0.0)
 
 
-def test_estimated_quantile_verdicts_have_a_small_probability_of_being_wrong(spark):
+def test_estimated_quantile_verdicts_have_a_small_probability_of_being_wrong(spark, skip_if_classic_compute):
     rule = _sketch(check_funcs.is_aggr_not_greater_than, "v", 540, "median")
     df = spark.range(1000).select(F.col("id").alias("v"))
     check = get_dataset_check_state(rule, df.schema, sketches=True)

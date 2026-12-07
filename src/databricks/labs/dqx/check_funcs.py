@@ -4239,10 +4239,11 @@ def has_valid_schema(
 
     Raises:
         InvalidParameterError:
-            - If the *expected_schema* string is invalid or cannot be parsed
-            - If *expected_schema* is neither a string nor a StructType
-            - If more than one of *expected_schema*, *ref_df_name*, or *ref_table* are specified
-            - If none of *expected_schema*, *ref_df_name*, or *ref_table* are specified
+            - When the check is built, if *expected_schema* is neither a string nor a StructType
+            - When the check is built, if more than one of *expected_schema*, *ref_df_name*, or *ref_table*
+              are specified
+            - When the check is built, if none of *expected_schema*, *ref_df_name*, or *ref_table* are specified
+            - When the check is applied, if the *expected_schema* string is invalid or cannot be parsed
 
     Note:
         Exactly one of *expected_schema*, *ref_df_name*, or *ref_table* must be specified.
@@ -4265,7 +4266,8 @@ def has_valid_schema(
             get_column_name_or_alias(col) if not isinstance(col, str) else col for col in exclude_columns
         ]
 
-    expected_schema = _get_schema(expected_schema or types.StructType(), None)
+    if expected_schema is not None and not isinstance(expected_schema, (str, types.StructType)):
+        raise InvalidParameterError(f"'input_schema' must be str or StructType, got {type(expected_schema).__name__}")
 
     unique_str = uuid.uuid4().hex  # make sure any column added to the dataframe is unique
     condition_col = f"__schema_condition_{unique_str}"
@@ -4287,13 +4289,16 @@ def has_valid_schema(
 
         Returns:
             The DataFrame with additional condition and message columns for schema validation.
+
+        Raises:
+            InvalidParameterError: If the *expected_schema* string is invalid or cannot be parsed.
         """
 
         if ref_df_name or ref_table:
             ref_df = _get_ref_df(ref_df_name, ref_table, ref_dfs, spark)
             _expected_schema = _get_schema(ref_df.schema, None)
         else:
-            _expected_schema = expected_schema
+            _expected_schema = _get_schema(expected_schema or types.StructType(), None)
 
         # Use columns (engine-injected or user-provided) to filter actual schema.
         source_df = df if input_df is None else input_df

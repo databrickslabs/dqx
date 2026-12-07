@@ -157,6 +157,7 @@ An incremental request runs as a full scan, and Runs History shows **Full** with
 | First incremental scans always run over the full dataset. | There is no earlier scan to fold into yet. |
 | Table has no row key for matching changed rows. | The table has no primary key and no row key is set. |
 | 1 or more rules changed since the last incremental scan. | The approved rules differ from the ones the last scan ran. |
+| Rule fingerprint could not be computed for incremental scanning. | Studio couldn't fingerprint the rules without Spark. The known cause is `has_valid_json_schema` with a DDL schema string. |
 | Table schema changed since the last incremental scan. | Columns were added, removed, or changed since the last scan. |
 | A periodic refresh of the table's baseline quality was required by policy. See the admin console to set the required frequency for refreshing the baseline. | The last full scan is older than the re-baseline interval (default 7 days). |
 | Table was replaced, restored, truncated, or overwritten. | The change feed of these operations isn't a row-by-row diff. |

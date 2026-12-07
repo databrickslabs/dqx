@@ -10,9 +10,10 @@ dispatch, run-set minting vs. joining, and that the submitted config
 carries EXACTLY the resolved checks.
 """
 
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec
 
 import pytest
+from pyspark.sql import SparkSession
 
 from databricks_labs_dqx_app.backend.registry_models import MonitoredTable
 from databricks_labs_dqx_app.backend.services.app_settings_service import (
@@ -40,6 +41,16 @@ from databricks_labs_dqx_app.backend.services.view_service import ViewService
 
 _RUNS_TABLE = "dqx_test.dqx_app_test.dq_validation_runs"
 _CHECKS = [{"check": {"function": "is_not_null", "arguments": {"column": "id"}}}]
+_SCHEMA_CHECKS = [
+    {
+        "name": "schema_matches",
+        "check": {"function": "has_valid_schema", "arguments": {"expected_schema": "id BIGINT"}},
+    },
+    {"check": {"function": "has_valid_schema", "arguments": {"expected_schema": "id BIGINT, amount DOUBLE"}}},
+]
+_JSON_SCHEMA_CHECKS = [
+    {"check": {"function": "has_valid_json_schema", "arguments": {"column": "payload", "schema": "id BIGINT"}}},
+]
 
 
 def _detail(
@@ -834,6 +845,46 @@ class TestIncrementalScans:
         assert scan["row_key"] == ["id"]
         assert scan["changes_view_fqn"] == "dqx_studio_tmp.tmp_view_changes"
         assert result.scan_mode == "incremental"
+
+    def test_plans_ddl_schema_rules_without_a_spark_session(self, incremental_service, version_service, job_service):
+        assert SparkSession.getActiveSession() is None
+        version_service.get_checks.return_value = _SCHEMA_CHECKS
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert _submitted_scan(job_service)["fallback_reason"] == "fingerprint_changed"
+
+    def test_rules_without_a_fingerprint_scan_in_full(
+        self, incremental_service, version_service, view_service, job_service
+    ):
+        assert SparkSession.getActiveSession() is None
+        version_service.get_checks.return_value = _JSON_SCHEMA_CHECKS
+        result = incremental_service.run_binding(
+            "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+        )
+        view_service.create_view.assert_called_once_with("cat.schema.tbl", version=15)
+        view_service.create_changes_view.assert_not_called()
+        scan = _submitted_scan(job_service)
+        assert (scan["mode"], scan["end_version"], scan["row_key"]) == ("full", 15, ["id"])
+        assert scan["fallback_reason"] == "fingerprint_unavailable"
+        assert result.fallback_reason == "fingerprint_unavailable"
+
+    def test_full_runs_of_rules_without_a_fingerprint_are_unaffected(
+        self, incremental_service, version_service, job_service
+    ):
+        version_service.get_checks.return_value = _JSON_SCHEMA_CHECKS
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="full")
+        assert _submitted_scan(job_service)["fallback_reason"] is None
+
+    def test_unrelated_fingerprint_errors_propagate(self, incremental_service, job_service, monkeypatch):
+        import databricks_labs_dqx_app.backend.services.binding_run_service as binding_run_service
+
+        monkeypatch.setattr(
+            binding_run_service, "compute_rule_set_fingerprint_by_metadata", Mock(side_effect=RuntimeError("boom"))
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            incremental_service.run_binding(
+                "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+            )
+        job_service.submit_run.assert_not_called()
 
     def test_no_new_versions_skips_without_a_job(self, incremental_service, view_service, job_service):
         view_service.latest_version.return_value = 11

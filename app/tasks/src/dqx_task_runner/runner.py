@@ -2082,25 +2082,22 @@ def _write_sql_quarantine_records(
 
 
 def _compute_fingerprint(checks: list[dict[str, Any]]) -> str | None:
-    """Compute a deterministic SHA-256 fingerprint of the rule set.
+    """Computes the rule set fingerprint with DQX's *compute_rule_set_fingerprint_by_metadata*.
 
-    Delegates to DQX's ``compute_rule_set_fingerprint_by_metadata`` so the
-    value matches what the library produces in its own end-to-end paths,
-    enabling cross-tool comparison. Returns ``None`` for an empty rule set.
+    The app backend plans incremental runs with the same function, so the stored and planned
+    values match. Failures raise rather than store a fingerprint the backend can't match.
+
+    Args:
+        checks: The check dictionaries the run applies.
+
+    Returns:
+        A hex-encoded SHA-256 hash string, or None for an empty rule set.
     """
     if not checks:
         return None
-    try:
-        from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
+    from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 
-        return compute_rule_set_fingerprint_by_metadata(checks)
-    except Exception:
-        # Older DQX versions (or unexpected check shapes) — fall back to a
-        # stable local hash so metrics rows still get a fingerprint.
-        import hashlib
-
-        canon = json.dumps(checks, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canon.encode()).hexdigest()
+    return compute_rule_set_fingerprint_by_metadata(checks)
 
 
 _CUSTOM_METRIC_RE = re.compile(r"^[A-Za-z0-9_(),.\s'\"\-+*/=<>!|&%:?\[\]]+ as [A-Za-z_][A-Za-z0-9_]*$")

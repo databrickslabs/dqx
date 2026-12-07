@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
+from databricks.labs.dqx.errors import DQXError
 from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 
 from databricks_labs_dqx_app.backend.registry_models import SCAN_MODE_DEFAULT, RunSetTrigger, ScanMode
@@ -480,7 +481,8 @@ class BindingRunService:
 
         Each approved, unsampled run is pinned to the table's latest version and, when the table has a
         row key, rebuilds or folds its per-row state. A full run while another run of the table is still
-        running leaves the state alone.
+        running leaves the state alone. An incremental request whose rule fingerprint can't be computed,
+        for example for *has_valid_json_schema* with a DDL schema, which needs Spark, scans in full.
 
         Returns:
             The *scan* config. *end_version* is None when the table has no Delta history; the run then
@@ -503,16 +505,21 @@ class BindingRunService:
         if (row_key and columns and not set(row_key) <= column_names) or running:
             row_key = []
         current_schema_hash = schema_hash(columns) if columns else None
+        full_scan: dict[str, Any] = {
+            "mode": "full",
+            "end_version": end_version,
+            "row_key": row_key,
+            "schema_hash": current_schema_hash,
+            "reference_time": now.isoformat(),
+            "fallback_reason": None,
+        }
         if scan_mode == "full":
-            return {
-                "mode": "full",
-                "end_version": end_version,
-                "row_key": row_key,
-                "schema_hash": current_schema_hash,
-                "reference_time": now.isoformat(),
-                "fallback_reason": None,
-            }
-        fingerprint = compute_rule_set_fingerprint_by_metadata(checks)
+            return full_scan
+        try:
+            fingerprint = compute_rule_set_fingerprint_by_metadata(checks)
+        except DQXError as exc:
+            logger.warning("Rule fingerprint failed for %s; scanning in full: %s", table_fqn, exc)
+            return {**full_scan, "fallback_reason": "fingerprint_unavailable"}
         base = self._latest_base_run(table_fqn)
         history: list[HistoryEntry] = []
         if base is not None and 0 < end_version - base.end_version <= _HISTORY_LIMIT:

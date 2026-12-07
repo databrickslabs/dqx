@@ -354,6 +354,25 @@ def test_has_valid_schema_parameter_validation(expected_schema, ref_df_name, ref
         )
 
 
+def test_has_valid_schema_builds_without_spark_session():
+    assert SparkSession.getActiveSession() is None
+    rule = DQDatasetRule(
+        criticality="warn",
+        check_func=check_funcs.has_valid_schema,
+        check_func_kwargs={"expected_schema": "id BIGINT, amount DOUBLE"},
+    )
+    assert rule.name == "has_invalid_schema"
+
+
+def test_has_valid_schema_rejects_expected_schema_of_another_type():
+    with pytest.raises(InvalidParameterError, match="'input_schema' must be str or StructType, got int"):
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.has_valid_schema,
+            check_func_kwargs={"expected_schema": 1},
+        )
+
+
 @pytest.mark.parametrize(
     "ref_df_name, ref_table, expected_exception, expected_message",
     [

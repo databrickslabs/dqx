@@ -16,6 +16,7 @@ export const KNOWN_FALLBACK_REASONS = [
   "no_row_key",
   "no_base_run",
   "fingerprint_changed",
+  "fingerprint_unavailable",
   "schema_changed",
   "rebaseline_due",
   "history_unavailable",

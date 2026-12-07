@@ -3652,6 +3652,7 @@
       "no_row_key": "A tabela não tem chave de linha para corresponder às linhas alteradas.",
       "no_base_run": "As primeiras varreduras incrementais sempre são executadas sobre o conjunto de dados completo.",
       "fingerprint_changed": "Uma ou mais regras mudaram desde a última varredura incremental.",
+      "fingerprint_unavailable": "Não foi possível calcular a impressão digital das regras para a varredura incremental.",
       "schema_changed": "O esquema da tabela mudou desde a última varredura incremental.",
       "rebaseline_due": "A política exigia uma atualização periódica da qualidade de referência da tabela. Consulte o console de administração para definir a frequência de atualização da referência.",
       "history_unavailable": "O histórico da tabela não estava disponível.",
