@@ -323,7 +323,7 @@ The following backend configuration are currently supported:
     * `location`: Unity Catalog Volume file path (JSON or YAML).
 * `LakebaseChecksStorageConfig`: Lakebase table. Uses the same structure and compact format as Delta tables (`for_each_column` preserved). Containing fields:
     * `instance_name`: name of the Lakebase database instance, e.g., "my-instance". Set either `instance_name` or `endpoint`.
-    * `endpoint`: resource name of a Lakebase Autoscaling endpoint, in the format "projects/<project>/branches/<branch>/endpoints/<endpoint>". Set either `instance_name` or `endpoint`.
+    * `endpoint`: resource name of a Lakebase Autoscaling endpoint, in the format `projects/<project>/branches/<branch>/endpoints/<endpoint>`. Set either `instance_name` or `endpoint`.
     * `client_id`: ID of the Databricks service principal to use for the Lakebase connection.
     * `location`: fully-qualified table name in the format "database.schema.table".
     * `port`: (optional) port on which to connect to the Lakebase instance or endpoint (use 5432 if not provided).
