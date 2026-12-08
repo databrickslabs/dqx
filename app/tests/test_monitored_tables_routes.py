@@ -662,12 +662,19 @@ class TestListImplementedRules:
         assert excinfo.value.status_code == 500
 
 
+def _collections(*names: str) -> MagicMock:
+    collections = MagicMock()
+    collections.collection_names_containing.return_value = list(names)
+    return collections
+
+
 class TestDelete:
     def test_delete_success(self):
         svc = MagicMock()
         result = delete_monitored_table(
             "b1",
             svc=svc,
+            collections=_collections(),
             obo_ws=_mock_obo_ws(),
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
@@ -684,6 +691,7 @@ class TestDelete:
             delete_monitored_table(
                 "b1",
                 svc=svc,
+                collections=_collections(),
                 obo_ws=_mock_obo_ws(),
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
@@ -691,6 +699,44 @@ class TestDelete:
                 history=MagicMock(),
             )
         assert excinfo.value.status_code == 404
+
+    def test_delete_of_a_collection_member_is_blocked_with_409(self):
+        # Deleting it would leave the collections' memberships pointing at a missing table.
+        svc = MagicMock()
+        history = MagicMock()
+        with pytest.raises(HTTPException) as excinfo:
+            delete_monitored_table(
+                "b1",
+                svc=svc,
+                collections=_collections("Finance", "Sales"),
+                obo_ws=_mock_obo_ws(),
+                role=UserRole.ADMIN,
+                principal_ids=frozenset(),
+                perms=MagicMock(),
+                history=history,
+            )
+        assert excinfo.value.status_code == 409
+        assert "2 collection(s): Finance, Sales" in str(excinfo.value.detail)
+        svc.delete.assert_not_called()
+        history.record.assert_not_called()
+
+    def test_permission_is_checked_before_the_collection_guard(self):
+        perms = MagicMock()
+        perms.require_object.side_effect = HTTPException(status_code=403, detail="forbidden")
+        collections = _collections("Sales")
+        with pytest.raises(HTTPException) as excinfo:
+            delete_monitored_table(
+                "b1",
+                svc=MagicMock(),
+                collections=collections,
+                obo_ws=_mock_obo_ws(),
+                role=UserRole.RULE_AUTHOR,
+                principal_ids=frozenset(),
+                perms=perms,
+                history=MagicMock(),
+            )
+        assert excinfo.value.status_code == 403
+        collections.collection_names_containing.assert_not_called()
 
 
 class TestUpdateOwner:
