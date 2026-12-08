@@ -881,7 +881,7 @@ class DataContractRulesGenerator(DQEngineBase):
                 )
             contract_str = getattr(contract, "_data_contract_str", None)
             if contract_str:
-                return OpenDataContractStandard.model_validate(yaml.safe_load(contract_str))
+                return OpenDataContractStandard.model_validate(self._parse_contract_yaml(contract_str))
 
             try:
                 return contract.get_data_contract()
@@ -916,12 +916,35 @@ class DataContractRulesGenerator(DQEngineBase):
             raise NotFound(f"Contract file not found: {contract_location}")
 
         with open(contract_path, 'r', encoding='utf-8') as f:
-            contract_dict = yaml.safe_load(f)
+            contract_dict = self._parse_contract_yaml(f.read(), f" from {contract_location}")
 
         try:
             return OpenDataContractStandard.model_validate(contract_dict)
         except ValidationError as e:
             raise ODCSContractError(f"Failed to parse ODCS contract from {contract_location}: {e}") from e
+
+    @staticmethod
+    def _parse_contract_yaml(contract_text: str, source: str = "") -> object:
+        """Parse contract YAML, naming an impossible unquoted date instead of leaking a bare ValueError.
+
+        PyYAML resolves an unquoted value such as 2024-13-01 as a timestamp and raises ValueError
+        while building the date, losing the offending value. The contract is not repaired: the bad
+        value is reported so it can be corrected (or quoted, as ODCS date bounds are strings).
+        """
+        try:
+            return yaml.safe_load(contract_text)
+        except ValueError as e:
+            # Quoted values load as strings and cannot be the cause, so ignore them when
+            # looking for the impossible date that PyYAML rejected.
+            unquoted_text = re.sub(r"'(?:[^']|'')*'|\"(?:[^\"\\]|\\.)*\"", "", contract_text)
+            for match in re.finditer(r"\b(\d{4})-(\d{2})-(\d{2})\b", unquoted_text):
+                try:
+                    datetime.date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                except ValueError:
+                    raise ODCSContractError(
+                        f"Failed to parse ODCS contract{source}: '{match.group(0)}' isn't a valid date"
+                    ) from e
+            raise ODCSContractError(f"Failed to parse ODCS contract{source}: {e}") from e
 
     def _validate_contract_spec(self, odcs: OpenDataContractStandard) -> None:
         """
