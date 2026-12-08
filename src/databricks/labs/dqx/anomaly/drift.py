@@ -71,6 +71,7 @@ def _compute_column_drift_score(
     baseline_std: float,
     current_mean: float | None,
     current_std: float | None,
+    threshold: float,
 ) -> float:
     """Compute drift score for a single column.
 
@@ -79,6 +80,7 @@ def _compute_column_drift_score(
         baseline_std: Standard deviation from training data
         current_mean: Mean from current data
         current_std: Standard deviation from current data
+        threshold: Drift score threshold
 
     Returns:
         Drift score (weighted average of z-score and std change)
@@ -88,6 +90,10 @@ def _compute_column_drift_score(
         current_mean = baseline_mean
     if current_std is None:
         current_std = 0.0
+
+    # A constant baseline must not remain undetected when current variability appears.
+    if baseline_std == 0 and current_std > 0:
+        return threshold
 
     # Z-score for mean shift
     if baseline_std == 0:
@@ -102,11 +108,8 @@ def _compute_column_drift_score(
     elif baseline_std > 0:
         # Current std is 0 but baseline is not - this is drift
         std_change = 1.0
-    elif current_std is not None and current_std > 0:
-        # Baseline was constant but current data is variable: variability appeared
-        std_change = 1.0
     else:
-        # Both baseline and current standard deviations are zero or unavailable
+        # Both baseline and current standard deviations are zero
         std_change = 0.0
 
     # Combined drift score (weighted average)
@@ -176,6 +179,7 @@ def compute_drift_score(
             baseline["std"],
             current_mean,
             current_std,
+            threshold,
         )
 
         column_scores[col] = col_drift_score

@@ -79,8 +79,45 @@ def test_compute_drift_score_detects_variability_added_to_constant_baseline():
 
     result = compute_drift_score(df, ["value"], baseline_stats, threshold=3.0)
 
-    assert result.column_scores["value"] == 0.3
+    assert result.column_scores["value"] == 3.0
+    assert result.drift_detected
+    assert result.drifted_columns == ["value"]
+
+    custom_threshold_result = compute_drift_score(df, ["value"], baseline_stats, threshold=5.0)
+
+    assert custom_threshold_result.column_scores["value"] == 5.0
+    assert custom_threshold_result.drift_detected
+    assert custom_threshold_result.drifted_columns == ["value"]
+
+
+def test_compute_drift_score_keeps_constant_baseline_without_variability():
+    df = create_autospec(DataFrame)
+    df.count.return_value = 1200
+    df.dtypes = [("value", "double")]
+    df.select.return_value.first.return_value = {"mean_value": 100.0, "std_value": 0.0}
+
+    baseline_stats = {"value": {"mean": 100.0, "std": 0.0}}
+
+    result = compute_drift_score(df, ["value"], baseline_stats, threshold=3.0)
+
+    assert result.column_scores["value"] == 0.0
     assert not result.drift_detected
+    assert result.drifted_columns == []
+
+
+def test_compute_drift_score_keeps_constant_baseline_when_current_std_is_unavailable():
+    df = create_autospec(DataFrame)
+    df.count.return_value = 1200
+    df.dtypes = [("value", "double")]
+    df.select.return_value.first.return_value = {"mean_value": 100.0, "std_value": None}
+
+    baseline_stats = {"value": {"mean": 100.0, "std": 0.0}}
+
+    result = compute_drift_score(df, ["value"], baseline_stats, threshold=3.0)
+
+    assert result.column_scores["value"] == 0.0
+    assert not result.drift_detected
+    assert result.drifted_columns == []
 
 
 def test_format_drift_summary_accepts_arbitrary_iterable():

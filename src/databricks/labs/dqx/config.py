@@ -3,7 +3,7 @@ from abc import ABC
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from databricks.labs.dqx.checks_serializer import SerializerFactory
 from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
@@ -18,6 +18,9 @@ __all__ = [
     "ProfilerConfig",
     "LLMModelConfig",
     "LLMConfig",
+    "ColumnUpstreamLineageConfig",
+    "ExternalLineageConfig",
+    "UnityCatalogMetadataConfig",
     "AnomalyConfig",
     "AnomalyParams",
     "IsolationForestConfig",
@@ -315,6 +318,93 @@ class LLMConfig:
     model: LLMModelConfig = field(default_factory=LLMModelConfig)
 
 
+class ColumnUpstreamLineageConfig(BaseModel):
+    """Guardrails for the recursive column-upstream lineage walker.
+
+    Attributes:
+        depth: Max walk depth from the source table in hops. *None* opts into an unbounded
+            walk (still bounded by *max_nodes* and the in-CTE cycle guard).
+        lookback_days: ``INTERVAL n DAYS`` window applied against *system.access.column_lineage*
+            and *system.access.table_lineage*.
+        max_nodes: ``LIMIT`` applied inside both the anchor and the recursive member of the
+            CTE as well as at the tail — bounds per-hop expansion and total output.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    depth: int | None = 2
+    lookback_days: int = 30
+    max_nodes: int = 50
+
+    @field_validator("depth")
+    @classmethod
+    def _check_depth(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError(f"depth must be >= 1 when set, got {value}")
+        return value
+
+    @field_validator("lookback_days", "max_nodes")
+    @classmethod
+    def _check_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"value must be >= 1, got {value}")
+        return value
+
+
+class ExternalLineageConfig(BaseModel):
+    """Guardrails for the SDK-based external upstream lineage collector.
+
+    Attributes:
+        max_relationships: Hard cap on *ExternalLineageInfo* items included in the prompt, in total
+            across the source table and its upstream tables. Each table's listing is fetched with
+            ``page_size=min(1000, max_relationships)`` and stops as soon as the cap is reached.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_relationships: int = 50
+
+    @field_validator("max_relationships")
+    @classmethod
+    def _check_positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError(f"max_relationships must be >= 1, got {value}")
+        return value
+
+
+class UnityCatalogMetadataConfig(BaseModel):
+    """Unity Catalog metadata enrichment settings for AI-assisted rule generation.
+
+    Enrichment is applied automatically whenever AI-assisted generation is given an *input_config* pointing to a
+    Unity Catalog table; this config only customizes it. The defaults enable every enrichment; set either
+    sub-model to *None* to disable just that walk. The three flat bool flags share the single *WorkspaceClient.tables*
+    call and have no further knobs.
+
+    Attributes:
+        include_table_comment: Attach the source table's UC comment to the schema prompt.
+        include_column_comments: Attach each column's UC comment to the schema prompt.
+        include_tags: Attach table + column tags collected from
+            *system.information_schema.table_tags* / *column_tags*.
+        column_upstream_lineage: Guardrails for the recursive column-upstream lineage walk.
+            *None* disables the walk entirely.
+        external_lineage: Guardrails for the external upstream lineage collector (SDK path for
+            non-UC sources such as SAP, Salesforce, Tableau). *None* disables the collector
+            entirely.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    include_table_comment: bool = True
+    include_column_comments: bool = True
+    include_tags: bool = True
+    column_upstream_lineage: ColumnUpstreamLineageConfig | None = Field(
+        default_factory=ColumnUpstreamLineageConfig,
+    )
+    external_lineage: ExternalLineageConfig | None = Field(
+        default_factory=ExternalLineageConfig,
+    )
+
+
 @dataclass(frozen=True)
 class ExtraParams:
     """Class to represent extra parameters for DQEngine."""
@@ -432,6 +522,33 @@ def is_table_location(location: str) -> bool:
     return bool(TABLE_PATTERN.match(location)) and not location.lower().endswith(
         SerializerFactory.get_supported_extensions()
     )
+
+
+# Each id is limited to the resource-id characters, so the value can't change the REST path it is put into (no "..",
+# "?" or "#") or forge log lines (no whitespace or control characters).
+_LAKEBASE_ENDPOINT_PATTERN = re.compile(r"projects/[A-Za-z0-9_-]+/branches/[A-Za-z0-9_-]+/endpoints/[A-Za-z0-9_-]+")
+
+
+def validate_lakebase_connection(instance_name: str | None, endpoint: str | None) -> None:
+    """Validate the Lakebase connection target of a checks storage config.
+
+    Args:
+        instance_name: Name of a Lakebase database instance.
+        endpoint: Resource name of a Lakebase Autoscaling endpoint.
+
+    Raises:
+        InvalidParameterError: If both *instance_name* and *endpoint* are set, or if *endpoint* is not in the
+            format 'projects/<p>/branches/<b>/endpoints/<e>'.
+    """
+    if instance_name and endpoint:
+        raise InvalidParameterError("Specify either 'instance_name' or 'endpoint', not both.")
+
+    if endpoint and not _LAKEBASE_ENDPOINT_PATTERN.fullmatch(endpoint):
+        raise InvalidParameterError(
+            # !r escapes newlines and control characters in the rejected value.
+            f"Invalid Lakebase endpoint {endpoint!r}. "
+            "Must be in the format 'projects/<project>/branches/<branch>/endpoints/<endpoint>'."
+        )
 
 
 def _is_three_part_table_location(location: str) -> bool:
@@ -555,7 +672,11 @@ class LakebaseChecksStorageConfig(BaseChecksStorageConfig):
 
     Args:
         location: Fully qualified name of the Lakebase table to store checks in the format 'database.schema.table'.
-        instance_name: Name of the Lakebase instance.
+        instance_name: Name of the Lakebase database instance (Lakebase Provisioned). Mutually exclusive with
+            *endpoint*.
+        endpoint: Resource name of a Lakebase Autoscaling endpoint, in the format
+            'projects/<project>/branches/<branch>/endpoints/<endpoint>' (for example, the Lakebase project that a
+            DQX Studio DAB install provisions). Mutually exclusive with *instance_name*.
         client_id: ID of the Databricks service principal to use for the Lakebase connection.
         port: The Lakebase port (default is '5432').
         run_config_name: Name of the run configuration to use for checks (default is 'default').
@@ -570,6 +691,7 @@ class LakebaseChecksStorageConfig(BaseChecksStorageConfig):
     """
 
     instance_name: str | None = None
+    endpoint: str | None = None
     client_id: str | None = None
     port: str = "5432"
     run_config_name: str = "default"
@@ -588,8 +710,10 @@ class LakebaseChecksStorageConfig(BaseChecksStorageConfig):
         if self.__class__ is not LakebaseChecksStorageConfig:
             return self
 
-        if not self.instance_name:
-            raise InvalidParameterError("Instance name must not be empty or None.")
+        if not self.instance_name and not self.endpoint:
+            raise InvalidParameterError("Either 'instance_name' or 'endpoint' must be set.")
+
+        validate_lakebase_connection(self.instance_name, self.endpoint)
 
         # Lakebase requires an exact three-part database.schema.table name that is a table, not a file.
         if not _is_three_part_table_location(self.location):
