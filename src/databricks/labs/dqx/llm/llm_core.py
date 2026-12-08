@@ -296,6 +296,12 @@ class DspyRuleUsingDataStatsSignature(dspy.Signature):
         desc="Optional natural language description of data quality requirements"
     )
     data_summary_stats: str = dspy.InputField(desc="JSON string of summary statistics of the data")
+    schema_info: str = dspy.InputField(
+        desc=(
+            "Optional JSON string of the table schema, with any Unity Catalog context "
+            "(table and column comments, tags, upstream lineage). Empty when not available."
+        )
+    )
     available_functions: str = dspy.InputField(desc="JSON string of available DQX check functions")
     quality_rules: str = dspy.OutputField(
         desc=(
@@ -326,7 +332,11 @@ class DspyRuleUsingDataStats(dspy.Module):
         self.generator = generator or dspy.Predict(DspyRuleUsingDataStatsSignature)
 
     def forward(
-        self, data_summary_stats: str, available_functions: str, business_description: str | None = None
+        self,
+        data_summary_stats: str,
+        available_functions: str,
+        business_description: str | None = None,
+        schema_info: str = "",
     ) -> dspy.primitives.prediction.Prediction:
         """
         Generate data quality rules.
@@ -335,12 +345,15 @@ class DspyRuleUsingDataStats(dspy.Module):
             data_summary_stats: JSON string containing summary statistics of the data.
             available_functions: JSON string of available check functions.
             business_description: Optional natural language description of data quality requirements.
+            schema_info: Optional JSON string of the table schema with any Unity Catalog context
+                (comments, tags, lineage). Empty when not available.
 
         Returns:
             Prediction containing quality_rules and reasoning.
         """
         result = self.generator(
             data_summary_stats=data_summary_stats,
+            schema_info=schema_info or "",
             available_functions=available_functions,
             business_description=business_description or "",
         )
