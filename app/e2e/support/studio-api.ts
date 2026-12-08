@@ -435,10 +435,24 @@ export class StudioApi {
     if (res.status() !== 404) await json(res, `delete monitored table ${bindingId}`);
   }
 
-  /** Monitors *tableFqn*, applies each rule to its column, and gets the table approved. */
-  async approvedTable(tableFqn: string, rules: { ruleId: string; column: string }[]): Promise<MonitoredTable> {
+  /**
+   * Monitors *tableFqn*, applies each rule to its column, and gets the table approved.
+   * A rule's *rowFilter* is the table-level filter that replaces the rule's default filter.
+   */
+  async approvedTable(
+    tableFqn: string,
+    rules: { ruleId: string; column: string; rowFilter?: string }[],
+  ): Promise<MonitoredTable> {
     const table = await this.monitorTable(tableFqn);
-    for (const r of rules) await this.applyRule(table.binding_id, r.ruleId, r.column);
+    for (const r of rules) {
+      await this.applyRule(
+        table.binding_id,
+        r.ruleId,
+        r.column,
+        "column",
+        r.rowFilter !== undefined ? { row_filter: r.rowFilter } : {},
+      );
+    }
     await this.submitTable(table.binding_id);
     await this.approveTable(table.binding_id);
     return this.getMonitoredTable(table.binding_id);
