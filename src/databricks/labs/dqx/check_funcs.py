@@ -5893,6 +5893,10 @@ def get_limit_expr(
     This helper converts the provided limit (literal, string expression, or Column)
     into a Spark Column expression suitable for use in conditions.
 
+    A timestamp, given as a datetime or an ISO string, is read in the Spark session time zone when it has no
+    offset, as a SQL *TIMESTAMP* literal is, so a check flags the same rows wherever it runs. A timestamp with an
+    offset is an exact instant.
+
     Args:
         limit: The limit to use in the condition. Can be a literal (int, float, date, datetime),
             a string SQL expression, or a Spark Column.
@@ -5918,7 +5922,7 @@ def get_limit_expr(
             has_time = any(sep in clean_limit for sep in (":", "T", "t", " "))
 
             if has_time:
-                return F.to_timestamp(F.lit(parsed_dt))
+                return _get_timestamp_limit_expr(parsed_dt)
             return F.to_date(F.lit(parsed_dt.date()))
         except ValueError:
             # If parsing fails, treat as an expression
@@ -5927,7 +5931,28 @@ def get_limit_expr(
         return F.expr(limit)
     if isinstance(limit, Column):
         return limit
+    if isinstance(limit, datetime.datetime):
+        return _get_timestamp_limit_expr(limit)
     return F.lit(limit)
+
+
+def _get_timestamp_limit_expr(value: datetime.datetime) -> Column:
+    """
+    Generate a Spark Column expression for a timestamp limit, read in the Spark session time zone if it has no offset.
+
+    *F.lit* of a datetime without an offset converts it in the Python client's time zone, which can differ from the
+    session time zone (e.g. over Databricks Connect), so the same check would flag different rows. Spark parses the
+    ISO text in the session time zone instead, as a SQL *TIMESTAMP* literal is, so a *TIMESTAMP_NTZ* column is also
+    compared as wall-clock time. An offset, if any, is kept, so a datetime with a time zone stays an exact instant.
+    *to_timestamp_ltz* keeps the offset even when *spark.sql.timestampType* is *TIMESTAMP_NTZ*.
+
+    Args:
+        value: The timestamp limit.
+
+    Returns:
+        A Spark Column expression representing the timestamp.
+    """
+    return F.to_timestamp_ltz(F.lit(value.isoformat(sep=" ")))
 
 
 def get_normalized_column_and_expr(column: str | Column) -> tuple[str, str, Column]:

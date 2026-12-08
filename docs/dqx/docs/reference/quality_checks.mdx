@@ -128,6 +128,12 @@ EWKT input (`SRID=...;` prefix) is not parsed by `try_to_geometry` on every runt
 Binary (WKB/EWKB) values are shown as WKT in failure messages, or as hex when they cannot be parsed.
 </Admonition>
 
+<Admonition type="info" title="Timestamp limits and time zones">
+A timestamp limit given as a `datetime` or an ISO string (for example `2024-01-01T12:00:00`) is read in the Spark session time zone (`spark.sql.session.timeZone`) when it has no offset, as a SQL `TIMESTAMP '...'` literal is. So a check flags the same rows wherever it runs, including from a laptop over Databricks Connect, and a `TIMESTAMP_NTZ` column is compared with the limit as wall-clock time. A limit with an offset (`2024-01-01T12:00:00+05:30`, `2024-01-01T12:00:00Z`, or a `datetime` with `tzinfo`) is an exact instant. Unquoted timestamps in YAML checks load as `datetime` values and are read the same way.
+
+In DQX v0.17.2 and earlier, a timestamp limit without an offset was read in the time zone of the Python process, so the same check could flag different rows over Databricks Connect.
+</Admonition>
+
 ### Usage examples
 
 Below are fully specified examples of how to define row-level checks declaratively in YAML format and programmatically with DQX classes. Both are equivalent and can be used interchangeably.

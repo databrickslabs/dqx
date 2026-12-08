@@ -523,18 +523,39 @@ def test_row_check_rejects_invalid_arguments(
 
 
 @pytest.mark.parametrize(
-    "limit, is_timestamp, expected_value",
+    "limit, expected_expr",
     [
-        ("2024-01-01T10:00:00Z", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        ("2024-01-01T10:00:00z", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        ("2024-01-01T10:00:00+00:00", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        ("2020-01-01T10", True, datetime(2020, 1, 1, 10, 0, 0)),
-        ("2020-01-01 10", True, datetime(2020, 1, 1, 10, 0, 0)),
-        ("2024-01-01", False, date(2024, 1, 1)),
+        ("2024-01-01T10:00:00Z", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        ("2024-01-01T10:00:00z", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        ("2024-01-01T10:00:00+00:00", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        ("2024-01-01T10:00:00+05:30", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+05:30"))),
+        ("2024-01-01T10:00:00", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00"))),
+        ("2024-01-01 10:00:00.5", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00.500000"))),
+        ("2020-01-01T10", F.to_timestamp_ltz(F.lit("2020-01-01 10:00:00"))),
+        ("2020-01-01 10", F.to_timestamp_ltz(F.lit("2020-01-01 10:00:00"))),
+        ("2024-01-01", F.to_date(F.lit(date(2024, 1, 1)))),
     ],
 )
-def test_get_limit_expr_temporal_strings(limit: str, is_timestamp: bool, expected_value: datetime | date):
-    expected_expr = F.to_timestamp(F.lit(expected_value)) if is_timestamp else F.to_date(F.lit(expected_value))
+def test_get_limit_expr_temporal_strings(limit: str, expected_expr: Column):
+    """A timestamp string is parsed by Spark from its canonical ISO form, so one without an offset is read in the
+    session time zone (not the Python client's), and an offset is kept. A date string stays a date."""
+    assert str(get_limit_expr(limit)) == str(expected_expr)
+
+
+@pytest.mark.parametrize(
+    "limit, expected_expr",
+    [
+        (datetime(2024, 1, 1, 10, 0, 0), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00"))),
+        (datetime(2024, 1, 1, 10, 0, 0, 123456), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00.123456"))),
+        (datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        (date(2024, 1, 1), F.lit(date(2024, 1, 1))),
+    ],
+)
+def test_get_limit_expr_datetime_objects(limit: datetime | date, expected_expr: Column):
+    """A datetime limit is read like a timestamp string: in the session time zone without an offset, exactly with one.
+
+    Unquoted timestamps in YAML checks load as datetimes, so quoted and unquoted ones give the same result.
+    """
     assert str(get_limit_expr(limit)) == str(expected_expr)
 
 
