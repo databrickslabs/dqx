@@ -113,16 +113,21 @@ def test_app_env_has_no_volume_binding(bundle: dict) -> None:
     assert {"DQX_CATALOG", "DQX_PREFIX", "DQX_DEMO_SCHEMA", "DQX_USER_GROUPS"} <= env
 
 
-def _deploy_command(*make_args: str) -> str:
-    repo_root = _BUNDLE.parents[1]
+def _deploy_plan(*make_args: str, target: str = "dev") -> str:
+    """Return the commands `make -n app-deploy` would run, as one text block."""
     result = subprocess.run(
-        ["make", "-n", "app-deploy", "PROFILE=x", "TARGET=dev", *make_args],
-        cwd=repo_root,
+        ["make", "-n", "app-deploy", "PROFILE=x", f"TARGET={target}", *make_args],
+        cwd=_BUNDLE.parents[1],
         capture_output=True,
         text=True,
         check=True,
     )
-    return next(line for line in result.stdout.splitlines() if "bundle deploy" in line)
+    return result.stdout
+
+
+def _deploy_command(*make_args: str) -> str:
+    # "bundle deploy " (with the space) so it doesn't also match `bundle deployment unbind`.
+    return next(line for line in _deploy_plan(*make_args).splitlines() if "bundle deploy " in line)
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
@@ -171,3 +176,15 @@ def test_app_binds_lakebase_instead_of_declaring_a_postgres_role(bundle: dict) -
         "permission": "CAN_CONNECT_AND_CREATE",
     }
     assert bundle["variables"]["lakebase_database_id"]["default"] == "databricks-postgres"
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+def test_app_deploy_unbinds_legacy_role_before_deploying_and_never_ships_the_overlay() -> None:
+    plan = _deploy_plan(target="release")
+    overlay = "target.legacy-lakebase-role.yml"
+    copy_at = plan.index(f"cp scripts/legacy_lakebase_role.yml {overlay}")
+    unbind_at = plan.index("bundle deployment unbind app_sp")
+    guard_at = plan.index(f"rm -f {overlay} && databricks bundle deploy ")
+    run_at = plan.index("bundle run dqx-studio")
+    assert copy_at < unbind_at < guard_at < run_at
+    assert plan.count("bundle deploy ") == 1

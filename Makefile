@@ -437,12 +437,14 @@ app-deploy: app-check-cli $(if $(filter release,$(TARGET)),,app-build) ## Deploy
 	@test -n "$(PROFILE)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
 	@test -n "$(TARGET)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
 	@# One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2): forget it
-	@# without dropping it. See app/scripts/legacy_lakebase_role.yml.
-	cd app && cp scripts/legacy_lakebase_role.yml target.legacy-lakebase-role.yml && \
-	  trap 'rm -f target.legacy-lakebase-role.yml' EXIT && \
-	  databricks bundle deployment unbind app_sp -p $(PROFILE) -t $(TARGET) $(STUDIO_BUNDLE_VARS)
-	cd app && databricks bundle deploy -p $(PROFILE) -t $(TARGET) $(if $(FORCE),--force) $(STUDIO_BUNDLE_VARS)
-	cd app && databricks bundle run $(APP_NAME) -p $(PROFILE) -t $(TARGET) $(STUDIO_BUNDLE_VARS)
+	@# without dropping it. See app/scripts/legacy_lakebase_role.yml. The trap is set
+	@# first so the overlay is removed on any exit; the deploy line also removes it
+	@# so a leftover copy can never be deployed.
+	cd app && trap 'rm -f target.legacy-lakebase-role.yml' EXIT INT TERM HUP && \
+	  cp scripts/legacy_lakebase_role.yml target.legacy-lakebase-role.yml && \
+	  databricks bundle deployment unbind app_sp -p "$(PROFILE)" -t "$(TARGET)" $(STUDIO_BUNDLE_VARS)
+	cd app && rm -f target.legacy-lakebase-role.yml && databricks bundle deploy -p "$(PROFILE)" -t "$(TARGET)" $(if $(FORCE),--force) $(STUDIO_BUNDLE_VARS)
+	cd app && databricks bundle run $(APP_NAME) -p "$(PROFILE)" -t "$(TARGET)" $(STUDIO_BUNDLE_VARS)
 
 APP_NAME ?= dqx-studio
 

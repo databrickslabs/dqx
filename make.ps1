@@ -73,6 +73,8 @@ try {
         Remove-Item -Path 'target.legacy-lakebase-role.yml' -ErrorAction SilentlyContinue
     }
 
+    # Never deploy a leftover overlay from an interrupted earlier run.
+    Remove-Item -Path 'target.legacy-lakebase-role.yml' -ErrorAction SilentlyContinue
     $deployArgs = @('bundle', 'deploy') + $bundleArgs
     if ($Force) { $deployArgs += '--force' }
     $deployArgs += $variableArgs

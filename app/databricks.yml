@@ -74,8 +74,8 @@ variables:
     description: >
       Lakebase project branch the app uses. The project auto-creates this branch
       (with a 'primary' read/write endpoint) on first deploy. Injected into
-      ``default_branch``, ``lakebase_endpoint``, and the app SP's Postgres role
-      ``parent`` so the whole wiring tracks one name.
+      ``default_branch``, ``lakebase_endpoint``, and the ``dqx-lakebase`` app
+      resource's ``branch`` so the whole wiring tracks one name.
     default: "dqx"
   lakebase_endpoint:
     description: >

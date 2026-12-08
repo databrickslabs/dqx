@@ -476,7 +476,7 @@ Prerequisites fall into two groups: **workspace-level** requirements that apply 
 
 #### Required for the bundle (DAB) method only (local machine)
 
-- **Databricks CLI** v1.4.0 or later, authenticated against your workspace (see [Authenticate Databricks CLI](#authenticate-databricks-cli)). v1.4.0 is required for the `postgres_projects` / `postgres_roles` resources; `lifecycle.prevent_destroy` on the studio's stateful schemas / volume / Lakebase project needs only v0.268+.
+- **Databricks CLI** v1.4.0 or later, authenticated against your workspace (see [Authenticate Databricks CLI](#authenticate-databricks-cli)). v1.4.0 is required for the `postgres_projects` resource and the app's Lakebase database binding; `lifecycle.prevent_destroy` on the studio's stateful schemas / volume / Lakebase project needs only v0.268+.
 - **Git** to check out a Studio release tag. The tagged release includes the built app and task-runner wheel, so the DAB install does not need local `make`, uv, Node.js, yarn, or bun. These tools are used when [building Studio from source](https://github.com/databrickslabs/dqx/blob/main/app/DEVELOPMENT.md).
 - Sufficient workspace permissions to deploy the bundle. **Workspace admin** is the easiest shortcut, but not strictly required — granular per-permission needs (Databricks Apps Can Manage, Lakebase Manager, UC catalog `MANAGE`, service principal `User` role, etc.) are listed under [Required permissions in the DQX Studio deployment guide](https://github.com/databrickslabs/dqx/blob/main/app/DEPLOYMENT.md#required-permissions). If you don't hold them yourself, ask an admin to grant them.
 
