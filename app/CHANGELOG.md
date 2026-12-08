@@ -6,11 +6,12 @@ Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB a
 
 ### Upgrade notes
 
+- Bundle (DAB) deployments now need Databricks CLI v1.17.0 or later (was v1.4.0). `make app-deploy` and `make.ps1` check the version before building. Older CLIs silently ignore edits to Lakebase duration settings such as the endpoint's suspend timeout.
 - Lakebase migration v6 adds collection versions and a single lifecycle history for rules, tables and collections. It copies the rule history into the new table, then drops `dq_rules_history` ([#1595](https://github.com/databrickslabs/dqx/pull/1595)).
 - The next `bundle deploy` deletes the unused `[<target>] DQX Quality Overview` dashboard and revokes the deployer's schema grant that only the dashboard needed. Copy the dashboard first if you've customised it ([#1670](https://github.com/databrickslabs/dqx/pull/1670)).
 - Batch import now requires a `severity` when the workspace has a severity vocabulary. This changes the API for Marketplace and direct callers ([#1662](https://github.com/databrickslabs/dqx/pull/1662)).
 - A rule filter that's unsafe or can't be analysed now fails the run. Before, the filter was skipped silently ([#1611](https://github.com/databrickslabs/dqx/pull/1611)).
-- DAB installs: the app SP's Postgres role is no longer a bundle resource. The app binds Lakebase instead, and Databricks Apps keeps the role. `make app-deploy` unbinds the old role automatically, without dropping it. If you deploy with the Databricks CLI directly, run `databricks bundle deployment unbind app_sp -t <target>` from your old (0.1.2 or earlier) checkout before you deploy 0.1.3. Marketplace installs are unaffected.
+- DAB installs: the app SP's Postgres role is no longer a bundle resource. The app binds Lakebase instead, and Databricks Apps keeps the role. `make app-deploy` unbinds the old role automatically, without dropping it. If you deploy with the Databricks CLI directly, do the one-time unbind first, as described in `DEPLOYMENT.md`: copy `app/scripts/legacy_lakebase_role.yml` to `app/target.legacy-lakebase-role.yml`, run `databricks bundle deployment unbind app_sp -t <target>`, delete the copy, and check that `bundle plan` doesn't delete a Postgres role. Marketplace installs are unaffected.
 
 ### Features
 

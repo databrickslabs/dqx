@@ -32,8 +32,8 @@ if ($LASTEXITCODE -ne 0 -or $cliVersionOutput -notmatch '(\d+\.\d+\.\d+)') {
     throw 'Could not read the Databricks CLI version.'
 }
 $cliVersion = [version]$Matches[1]
-if ($cliVersion -lt [version]'1.4.0') {
-    throw "Databricks CLI v$cliVersion is too old; v1.4.0 or later is required for DQX Studio deployment."
+if ($cliVersion -lt [version]'1.17.0') {
+    throw "Databricks CLI v$cliVersion is too old; v1.17.0 or later is required for DQX Studio deployment."
 }
 if ($Target -ne 'release' -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw 'uv not found on PATH. Install uv before building DQX Studio from source.'

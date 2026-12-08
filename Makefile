@@ -377,12 +377,13 @@ mcp-destroy: ## Tear down the MCP server (app, job, schema, volumes). Requires P
 
 ##@ App deploy (require PROFILE=<databricks-profile>; most also need TARGET=<bundle-target>)
 
-# Minimum Databricks CLI version required to deploy. The Lakebase resources in
-# ``app/databricks.yml`` (``postgres_projects``, one-button Lakebase provisioning)
-# need CLI v1.4.0 (https://github.com/databricks/cli/pull/5467); older
-# CLIs reject the unknown field at ``bundle validate`` with a confusing
-# error deep inside the deploy. Fail fast here with an actionable message.
-DATABRICKS_MIN_VERSION := 1.4.0
+# Minimum Databricks CLI version required to deploy. v1.17.0 is the newest release
+# Studio's bundle is tested on, and it includes the direct-engine Lakebase fixes the
+# bundle relies on (v1.15.0 stopped silently ignoring edits to duration fields such
+# as the Lakebase project's suspend_timeout_duration). The one-time legacy-role
+# unbind overlay also needs the postgres_roles resource type (v1.4.0+). Older CLIs
+# fail deep inside the deploy, so fail fast here with an actionable message.
+DATABRICKS_MIN_VERSION := 1.17.0
 
 # Preflight: assert the CLI exists and is new enough. Used as a prerequisite
 # of app-deploy / app-bind so the version gate runs before any build or

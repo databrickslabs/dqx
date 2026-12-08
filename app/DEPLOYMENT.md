@@ -159,7 +159,7 @@ Before you start, confirm you have **all** of the items below. The single most c
 
 ### Tooling
 
-- **Databricks CLI** v1.4.0+ installed and authenticated against your workspace (`databricks auth login -p <profile>`). `make app-deploy` enforces this via a preflight `app-check-cli` step (`databricks --version`) and aborts before building if the CLI is older. v1.4.0 is required because the `postgres_projects` resource (used to provision Lakebase) is only accepted by CLI ≥ 1.4.0; `lifecycle.prevent_destroy` itself needs only v0.268+.
+- **Databricks CLI** v1.17.0+ installed and authenticated against your workspace (`databricks auth login -p <profile>`); we recommend the latest release. `make app-deploy` enforces the minimum via a preflight `app-check-cli` step (`databricks --version`) and aborts before building if the CLI is older. v1.17.0 is the newest release the bundle is tested on and includes the direct-engine Lakebase fixes it relies on: before v1.15.0, edits to duration fields such as the Lakebase project's `suspend_timeout_duration` were silently ignored.
 - **Git** to check out a Studio release tag. The prebuilt DAB release target needs no local `make`, uv, Node.js, yarn, or bun.
 
 Building from source requires **`make`** on macOS/Linux or the experimental PowerShell helper on Windows, plus **uv**, **Node.js 22.18+**, **yarn**, and **bun**. See [DEVELOPMENT.md → Prerequisites](DEVELOPMENT.md#prerequisites).
@@ -402,7 +402,7 @@ On Windows, run the experimental PowerShell helper from the repository root:
 .\make.ps1 app-deploy -Profile <your-profile> -Target <your-target>
 ```
 
-The script requires `uv`, Node.js 22.18+, yarn classic v1, and Databricks CLI v1.4.0+ on `PATH`. It builds the app, deploys the bundle, and starts it. Pass `-Force` to overwrite remote bundle edits, `-AppName` to set the bundle's `app_name` variable (the deployed app name), or `-BundleVars 'catalog_name=foo','other_name=value'` to forward bundle variables. The `bundle run` resource key remains `dqx-studio`.
+The script requires `uv`, Node.js 22.18+, yarn classic v1, and Databricks CLI v1.17.0+ on `PATH`. It builds the app, deploys the bundle, and starts it. Pass `-Force` to overwrite remote bundle edits, `-AppName` to set the bundle's `app_name` variable (the deployed app name), or `-BundleVars 'catalog_name=foo','other_name=value'` to forward bundle variables. The `bundle run` resource key remains `dqx-studio`.
 
 `make app-deploy` runs the following steps automatically:
 1. `make app-build` — builds the frontend and wheels.

@@ -6,7 +6,7 @@
 - **Node.js 22.18+** (provides `npm`) — install via `brew install node`, [nvm](https://github.com/nvm-sh/nvm), or [nodejs.org](https://nodejs.org/en/download) — and **yarn** classic v1 (`npm install -g yarn`, used for the committed `app/yarn.lock`; `bun.lock` / `package-lock.json` are gitignored)
 - **bun** — used by `make app-check` to run `tsc -b` (TypeScript incremental compile). Install via `curl -fsSL https://bun.sh/install | bash` or `brew install oven-sh/bun/bun`.
 - **uv** — Python package manager
-- **Databricks CLI** v1.4.0+ — install per the [official guide](https://docs.databricks.com/aws/en/dev-tools/cli/install) (the legacy `databricks-cli` PyPI package is unrelated and not supported). Verify with `databricks --version`. v1.4.0 is the minimum for `make app-deploy` because the bundle's `postgres_projects` resource is only accepted by CLI ≥ 1.4.0.
+- **Databricks CLI** v1.17.0+ (latest recommended) — install per the [official guide](https://docs.databricks.com/aws/en/dev-tools/cli/install) (the legacy `databricks-cli` PyPI package is unrelated and not supported). Verify with `databricks --version`. `make app-deploy` enforces v1.17.0: it's the newest release the bundle is tested on and includes the Lakebase fixes it relies on.
 - Access to a Databricks workspace
 
 The `make app-*` commands use a Unix shell on macOS or Linux. On Windows, the experimental `make.ps1` helper supports source deployment with `.\make.ps1 app-deploy -Profile <profile> -Target <target>` from the repository root. Tagged release deployment uses only Git and the Databricks CLI; see [DEPLOYMENT.md](DEPLOYMENT.md#deploy-a-tagged-studio-release-without-building-locally).
