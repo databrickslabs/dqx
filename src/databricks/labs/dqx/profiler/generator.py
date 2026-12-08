@@ -8,7 +8,7 @@ from pyspark.sql import SparkSession
 
 from databricks.sdk import WorkspaceClient
 from databricks.labs.dqx.base import DQEngineBase
-from databricks.labs.dqx.config import LLMModelConfig, InputConfig, TABLE_PATTERN, UC_TABLE_PATTERN
+from databricks.labs.dqx.config import InputConfig, LLMModelConfig, UnityCatalogMetadataConfig
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.geo.check_funcs import (
     GEOMETRYCOLLECTION_TYPE,
@@ -19,17 +19,15 @@ from databricks.labs.dqx.geo.check_funcs import (
     POINT_TYPE,
     POLYGON_TYPE,
 )
-from databricks.labs.dqx.io import STORAGE_PATH_PATTERN
 from databricks.labs.dqx.profiler.common import val_maybe_to_str, val_to_str
+from databricks.labs.dqx.profiler import unity_catalog_metadata
 from databricks.labs.dqx.profiler.profiler import DQProfile
 from databricks.labs.dqx.telemetry import telemetry_logger
-from databricks.labs.dqx.errors import InvalidConfigError, MissingParameterError
-from databricks.labs.dqx.utils import get_table_column_metadata, sanitize_for_logging
+from databricks.labs.dqx.errors import InvalidParameterError, MissingParameterError
 
 # Conditional imports for LLM-assisted rules generation
 try:
     from databricks.labs.dqx.llm.llm_engine import DQLLMEngine
-    from databricks.labs.dqx.llm.llm_utils import get_column_metadata
 
     LLM_ENABLED = True
 except ImportError:
@@ -142,16 +140,28 @@ class DQGenerator(DQEngineBase):
 
     @telemetry_logger("generator", "generate_dq_rules_ai_assisted")
     def generate_dq_rules_ai_assisted(
-        self, user_input: str = "", summary_stats: dict | None = None, input_config: InputConfig | None = None
+        self,
+        user_input: str = "",
+        summary_stats: dict | None = None,
+        input_config: InputConfig | None = None,
+        uc_metadata_config: UnityCatalogMetadataConfig | None = None,
     ) -> list[dict]:
         """
-        Generates data quality rules using LLM based on natural language input.
+        Generates data quality rules using LLM based on natural language input and optional context.
+
+        All context inputs are optional and combined in the prompt when supplied.
 
         Args:
             user_input: Optional Natural language description of data quality requirements.
             summary_stats: Optional summary statistics of the input data.
             input_config: Optional input config providing input data location as a path or fully qualified table name
                 to infer schema. If not provided, LLM will be used to guess the table schema.
+            uc_metadata_config: Optional *UnityCatalogMetadataConfig* customizing the Unity Catalog metadata
+                enrichment (table / column comments, tags, column upstream lineage and external lineage). Whenever
+                *input_config* points to a 3-level Unity Catalog table, its metadata is collected automatically and
+                included in the prompt; when *uc_metadata_config* is not provided, the default
+                *UnityCatalogMetadataConfig()* is used. Set individual fields to disable or bound specific
+                enrichments. Other locations (storage paths, 2-level table names) contribute their schema only.
 
         Returns:
             A list of dictionaries representing the generated data quality rules. Rules that fail
@@ -159,12 +169,28 @@ class DQGenerator(DQEngineBase):
             are dropped and logged at *WARNING*; only valid rules are returned.
 
         Raises:
-            MissingParameterError: If DSPy compiler is not available.
+            MissingParameterError: If the LLM engine is not available, or if neither
+                *user_input* nor *summary_stats* is provided (*input_config* /
+                *uc_metadata_config* on their own are context, not intent — the LLM needs a
+                business description or statistics to produce rules).
+            InvalidParameterError: If *uc_metadata_config* is provided without *input_config* (there is no
+                input table to collect the metadata for).
 
         Note:
-            A Spark session is required when using this method with an *input_config* that is not a Unity Catalog
-            table (e.g. files or temporary views). Schemas can be read without a Spark Session for tables with a
-            valid 3-level name (e.g. catalog.schema.table).
+            A Spark session is required when using this method with an *input_config*: it reads the schema of
+            non Unity Catalog inputs (e.g. files or temporary views) and collects tags and lineage of Unity Catalog
+            tables.
+            **Troubleshooting prompt size.** On every call the engine logs a per-source
+            prompt-size breakdown at INFO (one row per contribution: *user_input*,
+            *available_functions*, *summary_stats*, the seed *source_table*, each
+            *upstream_table* with its hop depth, and each *external_lineage* entry).
+            If the resulting prompt is too large for the target model — exceeding token
+            budgets or model input limits — consult that log entry to see which source
+            dominates, then pass a tighter *uc_metadata_config*: tighten
+            ``column_upstream_lineage.depth`` / ``.max_nodes`` / ``.lookback_days``,
+            tighten ``external_lineage.max_relationships``, or set
+            ``column_upstream_lineage`` or ``external_lineage`` to *None* to disable a
+            whole walk.
         """
         if self.llm_engine is None:
             raise MissingParameterError(
@@ -175,13 +201,27 @@ class DQGenerator(DQEngineBase):
             raise MissingParameterError(
                 "Either summary statistics or user input must be provided to generate rules using LLM."
             )
+        if uc_metadata_config is not None and input_config is None:
+            raise InvalidParameterError(
+                "'input_config' must be provided when 'uc_metadata_config' is set, "
+                "Unity Catalog metadata is collected for the input table."
+            )
 
         logger.info(f"Generating DQ rules with LLM for input: '{user_input}'")
-        schema_info = self._get_schema_info(input_config) if input_config else ""
+        schema_info = ""
+        if input_config is not None:
+            uc_metadata = unity_catalog_metadata.collect_unity_catalog_metadata(
+                input_config,
+                ws=self.ws,
+                spark=self.spark,
+                config=self._resolve_uc_metadata_config(input_config, uc_metadata_config),
+            )
+            schema_info = unity_catalog_metadata.serialize_unity_catalog_metadata(uc_metadata)
 
-        # Generate rules using pre-initialized LLM compiler
         prediction = self.llm_engine.detect_business_rules_with_llm(
-            user_input=user_input, schema_info=schema_info, summary_stats=summary_stats
+            user_input=user_input,
+            summary_stats=summary_stats,
+            schema_info=schema_info,
         )
 
         # Validate the generated rules and drop any that fail — the LLM occasionally
@@ -200,39 +240,21 @@ class DQGenerator(DQEngineBase):
         )
         return dq_rules
 
-    def _get_schema_info(self, input_config: InputConfig) -> str:
+    @staticmethod
+    def _resolve_uc_metadata_config(
+        input_config: InputConfig, uc_metadata_config: UnityCatalogMetadataConfig | None
+    ) -> UnityCatalogMetadataConfig | None:
+        """Return the enrichment config to apply to *input_config*.
+
+        An explicit *uc_metadata_config* is always honoured. Otherwise Unity Catalog tables are enriched with
+        the default config, and other locations (which cannot be enriched) get *None* so that no
+        enrichment-skipped warning is logged for them.
         """
-        Gets the input schema as JSON for use as LLM context.
-
-        The input location determines how the schema is read:
-        * Unity Catalog tables with a 3-level namespace are read using a Databricks workspace client.
-        * Storage paths and 2-level (Hive Metastore) table names are read using a Spark session.
-
-        Args:
-            input_config: Input config providing the input data location.
-
-        Returns:
-            A JSON string containing the column metadata with columns wrapped in a "columns" key.
-
-        Raises:
-            InvalidConfigError: If the input location is neither a table name nor a storage path.
-        """
-        location = input_config.location
-        if not location:
-            raise InvalidConfigError("Input location not configured")
-
-        if UC_TABLE_PATTERN.match(location):
-            logger.info(f"Using WorkspaceClient to determine the schema info for '{sanitize_for_logging(location)}'")
-            return get_table_column_metadata(self.ws, location)
-
-        if TABLE_PATTERN.match(location) or STORAGE_PATH_PATTERN.match(location):
-            logger.info(f"Using a SparkSession to determine the schema info for '{sanitize_for_logging(location)}'")
-            return get_column_metadata(self.spark, input_config)
-
-        raise InvalidConfigError(
-            "Invalid input location. It must be a 2 or 3-level table namespace or storage path, "
-            f"given {sanitize_for_logging(location)}"
-        )
+        if uc_metadata_config is not None:
+            return uc_metadata_config
+        if unity_catalog_metadata.is_unity_catalog_table(input_config.location):
+            return UnityCatalogMetadataConfig()
+        return None
 
     def _filter_valid_rules(self, rules: list[dict]) -> list[dict]:
         """Return only rules that pass ``DQEngine.validate_checks``.
@@ -262,6 +284,7 @@ class DQGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
+        sla_checks_mode: str | None = "incremental",
     ) -> list[dict]:
         """
         Generate DQX quality rules from a data contract specification.
@@ -285,6 +308,7 @@ class DQGenerator(DQEngineBase):
             strict_schema_validation: Passed as strict to has_valid_schema (default True = exact match; False = permissive).
             default_criticality: Default criticality for generated rules as "warn" or "error" (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
+            sla_checks_mode: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -320,6 +344,7 @@ class DQGenerator(DQEngineBase):
             strict_schema_validation=strict_schema_validation,
             default_criticality=default_criticality,
             process_library_rules=process_library_rules,
+            sla_checks_mode=sla_checks_mode,
         )
         logger.info(
             f"✅ Quality rules generation from a data contract specification completed. Generated {len(dq_rules)} rules."
