@@ -1380,8 +1380,8 @@ class DataContractRulesGenerator(DQEngineBase):
                 self._generate_string_length_rules_from_options(column, field_metadata, default_criticality, opts)
             )
 
-        # Handle array size constraints
-        if prop.logicalType == 'array' and (opts.get('minItems') is not None or opts.get('maxItems') is not None):
+        # Handle array size constraints (no rule if neither minItems nor maxItems is set)
+        if prop.logicalType == 'array':
             rules.extend(
                 self._generate_array_size_rules_from_options(column, field_metadata, default_criticality, opts)
             )

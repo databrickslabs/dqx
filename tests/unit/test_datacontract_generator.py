@@ -4622,6 +4622,30 @@ class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGenerator
         finally:
             os.unlink(temp_path)
 
+    def test_array_without_items_bounds_generates_no_size_rule(self, generator):
+        """Test that an array with options but neither minItems nor maxItems generates no size rule."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "tags",
+                    "physicalType": "ARRAY<STRING>",
+                    "logicalType": "array",
+                    "logicalTypeOptions": {"uniqueItems": True},
+                }
+            ]
+        )
+
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            rules = generator.generate_rules_from_contract(
+                contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+            )
+
+            assert not rules
+        finally:
+            os.unlink(temp_path)
+
     @pytest.mark.parametrize(
         "options, reason",
         [
