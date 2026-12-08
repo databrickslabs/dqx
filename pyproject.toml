@@ -16,6 +16,9 @@ maintainers = [
     { name = "Marcin Wojtyczka", email = "marcin.wojtyczka@databricks.com" },
     { name = "Alex Ott", email = "alexey.ott@databricks.com" },
     { name = "Greg Hansen", email = "gregory.hansen@databricks.com" },
+    { name = "Varun Bhandary", email = "varun.bhandary@databricks.com" },
+    { name = "Tasha Yang", email = "tasha.yang@databricks.com" },
+    { name = "Oliver Gordon", email = "oliver.gordon@databricks.com" },
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -36,15 +39,18 @@ classifiers = [
 ]
 # also update fallback dependencies in workflow installer when changing dependencies!
 dependencies = [
-    "databricks-labs-blueprint>=0.9.1,<=0.12",
-    "databricks-sdk~=0.73",
-    "sqlalchemy>=2.0,<3.0",
+    "databricks-labs-blueprint>=0.10.2,<=0.13",
+    "databricks-sdk~=0.89",
+    "sqlalchemy>=2.0,<2.1",
     "PyYAML~=6.0.3",
     "pydantic>=2.8.2,<3",
     "packaging>=24.2",
     # NOTE: protobuf 7 removed FieldDescriptor.label, which MLflow 2.x still uses. Pinned in core rather than in the
     # anomaly extra because classic job clusters install the wheel without extras, so an extra-only pin is ignored there.
     "protobuf<7.0",
+    # NOTE: certifi is transitive (via requests/httpx); the floor forces a CA bundle without the distrusted
+    # eMudhra "emSign ECC Root CA - G3" root.
+    "certifi>=2026.10.19",
 ]
 
 [project.optional-dependencies]
@@ -75,7 +81,7 @@ llm = [
     "langchain-core>=0.1.0,<1.0",
 ]
 datacontract = [
-    "datacontract-cli>=0.11.1,<1.0",
+    "datacontract-cli>=1.2.0,<2.0",
 ]
 anomaly = [
     # Floor is the release carrying mlflow/mlflow#20599, which fixes Databricks unified auth when
@@ -165,8 +171,8 @@ test = [
     "jmespath~=1.0.1",
     "psycopg2-binary~=2.9.10",
     "fastapi>=0.119.0,<1.0",
-    "dbt-core~=1.11.6",
-    "dbt-databricks~=1.11.6",
+    "dbt-core~=1.12.0",
+    "dbt-databricks~=1.12.4",
     "pycountry~=26.2.16",
 ]
 docs = [
@@ -178,7 +184,8 @@ yq = [
 
 [tool.uv]
 required-version = "~=0.11.0"
-exclude-newer-package = { "databricks-sdk" = false, "databricks-connect" = false }
+# TODO: drop the certifi exemption once certifi>=2026.10.19 is older than the 7-day exclude-newer window.
+exclude-newer-package = { "databricks-sdk" = false, "databricks-connect" = false, "certifi" = false }
 
 [tool.pydoc-markdown]
 loaders = [
@@ -227,7 +234,7 @@ exclude = ['venv', '.venv', 'demos/*', 'tests/e2e/*', 'app/*', 'mcp-server/*']
 
 [[tool.mypy.overrides]]
 # External packages without PEP 561 type stubs (unavoidable - these are third-party optional dependencies)
-module = ["google", "google.*", "pandas", "sklearn.*", "scipy", "scipy.*", "shap", "cloudpickle", "mlflow", "mlflow.*", "urllib3.*", "aiohttp.*", "openpyxl", "openpyxl.*", "websockets", "websockets.*"]
+module = ["google", "google.*", "pandas", "sklearn.*", "scipy", "scipy.*", "shap", "cloudpickle", "mlflow", "mlflow.*", "urllib3.*", "aiohttp.*", "openpyxl", "openpyxl.*", "websockets", "websockets.*", "open_data_contract_standard", "open_data_contract_standard.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

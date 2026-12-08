@@ -41,7 +41,7 @@ Operations the app owns and manages run as the app's own service principal:
 - **Rules catalog CRUD** (reading and writing rules in Lakebase Postgres)
 - **Schema migrations** (creating and evolving Delta analytical and Lakebase application tables)
 - **App settings** (reading and writing settings in Lakebase Postgres)
-- **Wheel upload** — on startup the app uploads DQX wheels to the `<prefix>.wheels` UC volume and patches the task-runner job environment
+- **Wheel upload** — on startup the app uploads the task-runner wheel (which pins DQX) to the `<prefix>.wheels` UC volume and patches the task-runner job environment
 
 This ensures:
 - Users only see data they have permission to access
@@ -77,7 +77,7 @@ Trigger (user request OR scheduler tick)
 
 Studio's Unity Catalog storage is derived from an existing catalog and a validated prefix (default `dqx_studio`): main schema `<prefix>` (with the `wheels` volume), `<prefix>_tmp`, `<prefix>_genie`, and `<prefix>_demo`. DAB supplies catalog, prefix, and audience through the bundle (`make app-deploy STUDIO_PREFIX=... STUDIO_USER_GROUP=...`) and the setup page shows them read-only. For Marketplace, a workspace administrator (member of the admin group or workspace `admins`) submits a **setup form** with catalog, prefix, and audience group; the choices persist in Lakebase and lock once storage exists. Marketplace binds only the SQL warehouse (`CAN_MANAGE` for the app SP) and Lakebase.
 
-The setup workflow applies the grants and ACL updates it has authority for, then **verifies** them by re-reading the state. Missing grants and grants that cannot be inspected both block readiness (fail closed); the only exception is app sharing, which produces a warning when the app ACL is unreadable. ACL updates are additive and never replace existing entries. Verified access covers: the app SP's catalog access and warehouse `CAN_MANAGE`; the audience's and a custom admin group's catalog, temporary-schema, Genie-allowlist, demo-schema, warehouse, app, Genie-space, and dashboard access; and the task-runner's least-privilege access. See the [permission matrix](DEPLOYMENT.md#permission-matrix).
+The setup workflow applies the grants and ACL updates it has authority for, then **verifies** them by re-reading the state. Missing grants and grants that cannot be inspected both block readiness (fail closed); the only exception is app sharing, which produces a warning when the app ACL is unreadable. ACL updates are additive and never replace existing entries. Verified access covers: the app SP's catalog access and warehouse `CAN_MANAGE`; the audience's and a custom admin group's catalog, temporary-schema, Genie-allowlist, demo-schema, warehouse, app, and Genie-space access; and the task-runner's least-privilege access. See the [permission matrix](DEPLOYMENT.md#permission-matrix).
 
 The audience is a dedicated existing group, or `users` in DAB **broad mode** (workspace ACL `users` plus Unity Catalog `account users`, which is account-wide; the Marketplace form never accepts it). Members of `DQX_ADMIN_GROUP` or the workspace `admins` group may run setup; Unity Catalog cannot grant to `admins`, so UC grants for administrators go only to a custom admin account group, and with `admins` administrators must also be audience members to use OBO features. Per-user SQL entitlement, OAuth consent, and source-data privileges are checked for the active user, never for the group.
 
@@ -87,7 +87,7 @@ Genie audience access requires space `CAN_RUN`, Consumer access or Databricks SQ
 
 ### Startup Wheel Sync
 
-On every cold start the FastAPI lifespan (`backend/app.py`) hashes the locally bundled DQX wheels, compares against a `.wheels_hash` marker on the UC volume, uploads any changed wheels, and patches the task-runner job's `environments` dependencies to point at the new versions. This keeps the app process and the job's serverless environment version-locked.
+On every cold start the FastAPI lifespan (`backend/app.py`) hashes the bundled task-runner wheel, compares against a `.wheels_hash` marker on the UC volume, uploads it if it changed, and sets it as the task-runner job's only `environments` dependency. The wheel pins the same published DQX as the app, so the app process and the job's serverless environment stay version-locked.
 
 ### Routing
 
@@ -120,7 +120,7 @@ For DAB, the schemas, wheels volume, and Lakebase Postgres **project** are decla
  │   ├── dq_schedule_configs_history  (OLTP*) schedule change audit log
  │   ├── dq_schedule_runs             (OLTP*) scheduler last/next run state
  │   ├── dq_migrations                ← Delta migration version tracker
- │   └── wheels (UC volume)           ← DQX + task-runner wheels uploaded at app startup
+ │   └── wheels (UC volume)           ← task-runner wheel (pins DQX) uploaded at app startup
  ├── <prefix>_tmp                     ← temp views created via OBO for profiler/dryrun jobs
  ├── <prefix>_genie                   ← derived views exposed to Genie
  └── <prefix>_demo                    ← demo source tables

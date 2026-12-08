@@ -26,7 +26,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from open_data_contract_standard.model import DataQuality, SchemaObject  # type: ignore
+from open_data_contract_standard.model import DataQuality, SchemaObject
 
 from databricks.labs.dqx.utils import (
     escape_sql_string_literal,
@@ -815,10 +815,13 @@ class LibraryMetricRulesBuilder:
             metric metadata. The contract generator supplies its own rule assembly here, so library
             rules get the same provenance, owner, row filter and *customProperties* handling as
             explicit rules.
+        is_handled: Whether a quality entry is a library entry to build rules from. The contract
+            generator supplies its own decision here, so one place decides how every entry is handled.
     """
 
-    def __init__(self, rule_factory: LibraryRuleFactory):
+    def __init__(self, rule_factory: LibraryRuleFactory, is_handled: Callable[[DataQuality], bool]):
         self._rule_factory = rule_factory
+        self._is_handled = is_handled
 
     def build_for_schema(
         self, schema_obj: SchemaObject, schema_name: str, taken_names: set[str] | None = None
@@ -838,10 +841,10 @@ class LibraryMetricRulesBuilder:
                 rules.extend(self._build_safely(entry, MetricTarget(schema_name, prop.name)))
         for entry in schema_obj.quality or []:
             rules.extend(self._build_safely(entry, MetricTarget(schema_name, None)))
-        return _with_unique_names(rules, set() if taken_names is None else taken_names)
+        return with_unique_names(rules, set() if taken_names is None else taken_names)
 
     def _build_safely(self, entry: DataQuality, target: MetricTarget) -> list[dict]:
-        if not is_library_entry(entry):
+        if not self._is_handled(entry):
             return []
         try:
             return self._build(entry, target)
@@ -970,7 +973,7 @@ class LibraryMetricRulesBuilder:
         return metadata
 
 
-def _with_unique_names(rules: list[dict], taken_names: set[str]) -> list[dict]:
+def with_unique_names(rules: list[dict], taken_names: set[str]) -> list[dict]:
     """Suffix rule names (_2, _3, ...) that are already taken, recording every name used in *taken_names*."""
     for rule in rules:
         name = rule["name"]

@@ -544,6 +544,7 @@ class WorkflowDeployment(InstallationMixin):
             "databricks_labs_lsql",
             "sqlalchemy",
             "packaging",
+            "certifi",
         ]
 
     @staticmethod

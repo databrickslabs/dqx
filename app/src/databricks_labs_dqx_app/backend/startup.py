@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import NotFound
 from fastapi import FastAPI
 
 from databricks_labs_dqx_app.backend._scheduler_registry import get_scheduler, set_scheduler
@@ -60,6 +61,7 @@ from databricks_labs_dqx_app.backend.services.resource_tagging_service import (
 )
 from databricks_labs_dqx_app.backend.services.rule_embeddings import RuleEmbeddingsService
 from databricks_labs_dqx_app.backend.services.scheduler_service import SchedulerService
+from databricks_labs_dqx_app.backend.services.scheduler_wake import SCHEDULER_WAKE_MARKER_PATH, SchedulerWakeMarker
 from databricks_labs_dqx_app.backend.services.score_cache_service import ScoreCacheService
 from databricks_labs_dqx_app.backend.services.score_view_service import ScoreViewService
 from databricks_labs_dqx_app.backend.services.tag_reconcile_service import TagReconcileService
@@ -266,7 +268,6 @@ class _Binder:
                 sql=sp_sql,
                 settings=self.settings,
                 app_name=conf.app_slug_name,
-                dashboard_id=conf.default_dashboard_id,
             ),
             delta_migrations=MigrationRunner(sp_sql),
             publish_wheels=publish_wheels,
@@ -382,6 +383,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
         )
         lifecycle.binder = binder
         configuration_store = SetupConfigurationStore(app_settings)
+        app_sp_id = compute.sp_application_id()
         orchestrator = SetupOrchestrator(
             runtime=setup_runtime,
             bootstrap=bootstrap,
@@ -391,7 +393,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
             binder=binder,
             jobs=TaskRunnerJobManager(sp_ws),
             app_settings=app_settings,
-            app_sp_id=compute.sp_application_id(),
+            app_sp_id=app_sp_id,
             overrides=SetupOverrides(app_settings),
         )
         app.state.setup_orchestrator = orchestrator
@@ -481,11 +483,10 @@ def _find_wheels() -> list[Path]:
     seen: set[Path] = set()
     wheels: list[Path] = []
     for root in search_roots:
-        for pattern in ("databricks_labs_dqx-*.whl", "tasks/databricks_labs_dqx_task_runner-*.whl"):
-            for wheel in sorted(root.glob(pattern)):
-                if wheel not in seen:
-                    seen.add(wheel)
-                    wheels.append(wheel)
+        for wheel in sorted(root.glob("tasks/databricks_labs_dqx_task_runner-*.whl")):
+            if wheel not in seen:
+                seen.add(wheel)
+                wheels.append(wheel)
     return wheels
 
 
@@ -510,6 +511,15 @@ def _read_remote_hash(workspace: WorkspaceClient, volume_path: str) -> str | Non
         return None
 
 
+def _wheels_exist(workspace: WorkspaceClient, paths: list[str]) -> bool:
+    try:
+        for path in paths:
+            workspace.files.get_metadata(path)
+    except NotFound:
+        return False
+    return True
+
+
 def _write_remote_hash(workspace: WorkspaceClient, volume_path: str, digest: str) -> None:
     workspace.files.upload(f"{volume_path}/.wheels_hash", io.BytesIO(digest.encode()), overwrite=True)
 
@@ -530,7 +540,7 @@ async def publish_wheels_to_volume(workspace: WorkspaceClient, volume_path: str)
     local_hash = _compute_wheels_hash(wheels)
     remote_hash = await asyncio.to_thread(_read_remote_hash, workspace, volume_path)
     paths = [f"{volume_path}/{wheel.name}" for wheel in wheels]
-    if local_hash == remote_hash:
+    if local_hash == remote_hash and await asyncio.to_thread(_wheels_exist, workspace, paths):
         return paths
 
     for wheel_path, destination in zip(wheels, paths, strict=True):
@@ -576,6 +586,11 @@ async def _run_post_migration_startup(
     except Exception:
         logger.warning("Could not seed reserved label definitions")
 
+    try:
+        await asyncio.to_thread(RegistryService(sql=oltp).refresh_fingerprints)
+    except Exception:
+        logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
+
     mark_tmp_schema_ready()
 
 
@@ -612,7 +627,7 @@ async def _ensure_metadata_dims(
         await refresh_metadata_dims(
             MetadataDimService(
                 sp_sql=delta_sql,
-                registry=RegistryService(sql=oltp),
+                registry=RegistryService(sql=oltp, app_settings=AppSettingsService(sql=oltp)),
                 monitored_tables=MonitoredTableService(sql=oltp, profiling_sql=delta_sql),
                 genie_schema=resources.genie_schema,
                 audience_groups=resources.audience.uc_principals,
@@ -688,7 +703,7 @@ async def _build_scheduler_data_product_service(
         perms=permissions,
         sp_ws=workspace,
     )
-    registry = await get_registry_service(sql=oltp, perms=permissions, sp_ws=workspace)
+    registry = await get_registry_service(sql=oltp, perms=permissions, sp_ws=workspace, app_settings=app_settings)
     rules_catalog = await get_rules_catalog_service(sql=oltp)
     materializer = await get_materializer(
         sql=oltp,
@@ -750,8 +765,8 @@ async def _start_scheduler(
             binding_runs = None
 
         monitored_tables = MonitoredTableService(sql=oltp, profiling_sql=delta_sql)
-        registry = RegistryService(sql=oltp)
         settings = AppSettingsService(sql=oltp)
+        registry = RegistryService(sql=oltp, app_settings=settings)
         tag_reconcile = TagReconcileService(
             registry=registry,
             monitored_tables=monitored_tables,
@@ -777,6 +792,7 @@ async def _start_scheduler(
             monitored_table_service=monitored_tables,
             tag_reconcile_service=tag_reconcile,
             reconcile_scores_on_start=True,
+            wake_marker=SchedulerWakeMarker(SCHEDULER_WAKE_MARKER_PATH),
         )
         set_scheduler(scheduler)
         scheduler.start()
@@ -796,7 +812,7 @@ def _maybe_start_ai_bootstrap(
             return
         bootstrap = AiBootstrap(
             embeddings=RuleEmbeddingsService(sql=oltp, sp_ws=workspace, app_settings=app_settings),
-            registry=RegistryService(sql=oltp),
+            registry=RegistryService(sql=oltp, app_settings=app_settings),
         )
         app.state.ai_bootstrap_startup_task = asyncio.create_task(bootstrap.ensure_ai_ready())
     except Exception:

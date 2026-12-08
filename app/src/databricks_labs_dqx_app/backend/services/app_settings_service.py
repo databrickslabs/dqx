@@ -25,14 +25,15 @@ from databricks_labs_dqx_app.backend.common.branding import (
 )
 from databricks_labs_dqx_app.backend.sanitization import replace_control_characters
 from databricks_labs_dqx_app.backend.services.model_services import model_service_name
+from databricks_labs_dqx_app.backend.setup.configuration import SETUP_SETTING_KEY_PREFIX
 from databricks_labs_dqx_app.backend.sql_executor import OltpExecutorProtocol, RawSql
 
 logger = logging.getLogger(__name__)
 
 _CONFIG_KEY = "workspace_config"
-_SETUP_JOB_ID_KEY = "setup_task_runner_job_id"
-_SETUP_COMPLETED_AT_KEY = "setup_completed_at"
-_SETUP_COMPLETED_BY_KEY = "setup_completed_by"
+SETUP_TASK_RUNNER_JOB_ID_KEY = f"{SETUP_SETTING_KEY_PREFIX}task_runner_job_id"
+_SETUP_COMPLETED_AT_KEY = f"{SETUP_SETTING_KEY_PREFIX}completed_at"
+_SETUP_COMPLETED_BY_KEY = f"{SETUP_SETTING_KEY_PREFIX}completed_by"
 _BRANDING_KEY = "branding_v1"
 _BRANDING_LOGO_KEY_PREFIX = "branding_logo_"
 
@@ -249,6 +250,23 @@ class AppSettingsService:
         self._sql.execute(f"DELETE FROM {self._table} WHERE setting_key = '{escape_sql_string(key)}'")
         logger.info("Deleted setting: %s", key)
 
+    def saved_task_runner_job_id(self) -> int | None:
+        """Return the task-runner job ID setup saved, or None when none (or an unusable value) is stored."""
+        raw = (self.get_setting(SETUP_TASK_RUNNER_JOB_ID_KEY) or "").strip()
+        if not raw.isdigit() or int(raw) <= 0:
+            return None
+        return int(raw)
+
+    def save_task_runner_job_id(self, job_id: int) -> None:
+        """Save the task-runner job ID setup resolved, so a restart uses this job and never looks for one."""
+        if job_id <= 0:
+            raise ValueError("The setup task-runner job ID must be positive.")
+        self.save_setting(SETUP_TASK_RUNNER_JOB_ID_KEY, str(job_id))
+
+    def forget_task_runner_job_id(self) -> None:
+        """Remove the saved task-runner job ID, after its job was deleted."""
+        self.delete_setting(SETUP_TASK_RUNNER_JOB_ID_KEY)
+
     def record_setup_completion(
         self,
         job_id: int,
@@ -271,7 +289,7 @@ class AppSettingsService:
         timestamp = completed_at.astimezone(timezone.utc).isoformat()
         actor = _sanitize_audit_identity(user_name)
         for key, value in (
-            (_SETUP_JOB_ID_KEY, str(job_id)),
+            (SETUP_TASK_RUNNER_JOB_ID_KEY, str(job_id)),
             (_SETUP_COMPLETED_AT_KEY, timestamp),
             (_SETUP_COMPLETED_BY_KEY, actor or "system"),
         ):
@@ -942,28 +960,44 @@ class AppSettingsService:
         },
     ]
 
-    def get_label_definitions(self) -> list[dict]:
+    def get_label_definitions(self, *, strict: bool = False) -> list[dict]:
         """Return the stored ``label_definitions`` list as raw dicts.
 
-        Defensive read shared by the seeding path below and
-        ``registry_models.resolve_criticality``: malformed JSON, a
-        non-list payload, or non-dict entries degrade to an empty /
-        filtered list with a WARNING rather than propagating. Kept as
-        raw dicts (not the ``LabelDefinition`` pydantic model) to avoid
-        a services -> routes import cycle — see the class-level note.
+        The default read is defensive, shared by the seeding path below and
+        ``registry_models.resolve_criticality``: malformed JSON, a non-list
+        payload, or non-dict entries degrade to an empty / filtered list with a
+        WARNING rather than propagating. Kept as raw dicts (not the
+        ``LabelDefinition`` pydantic model) to avoid a services -> routes import
+        cycle — see the class-level note.
+
+        Args:
+            strict: Raise instead of degrading when the stored value is
+                malformed. Used by gates that must fail closed, such as the
+                mandatory-tag check on submission.
+
+        Raises:
+            ValueError: *strict* is set and the stored value is not a JSON
+                list of objects.
         """
         raw = self.get_setting(self._LABEL_DEFINITIONS_KEY)
         if not raw:
             return []
         try:
             parsed = json.loads(raw)
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, json.JSONDecodeError) as error:
+            if strict:
+                raise ValueError("label_definitions setting is not valid JSON") from error
             logger.warning("label_definitions setting is not valid JSON; treating as empty")
             return []
         if not isinstance(parsed, list):
+            if strict:
+                raise ValueError("label_definitions setting is not a list")
             logger.warning("label_definitions setting is not a list; treating as empty")
             return []
-        return [item for item in parsed if isinstance(item, dict)]
+        definitions = [item for item in parsed if isinstance(item, dict)]
+        if strict and len(definitions) != len(parsed):
+            raise ValueError("label_definitions setting contains non-object entries")
+        return definitions
 
     def seed_reserved_label_definitions_if_absent(self, *, user_email: str | None = None) -> bool:
         """Ensure the reserved ``dimension``/``severity`` label keys exist.

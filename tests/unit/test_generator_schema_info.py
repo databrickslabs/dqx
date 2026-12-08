@@ -1,133 +1,186 @@
+"""Unit tests for *DQGenerator.generate_dq_rules_ai_assisted* context plumbing.
+
+Exercises the public signature and the plumbing from the generator into the LLM engine:
+*user_input*, *summary_stats*, *input_config* and *uc_metadata_config* are independent context
+inputs, combined in the prompt when supplied. Whenever *input_config* is given, the Unity Catalog
+metadata is collected and enriched inside the generator; *uc_metadata_config* only customizes the enrichment.
+Location resolution details (reading schemas from UC vs. Spark) live in *test_collect_uc_metadata.py*.
+"""
+
 import json
+import logging
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, create_autospec
 
 import pytest
 from databricks.sdk.service.catalog import ColumnInfo, TableInfo
 
-from databricks.labs.dqx.config import InputConfig
-from databricks.labs.dqx.errors import InvalidConfigError
+from databricks.labs.dqx.config import InputConfig, UnityCatalogMetadataConfig
+from databricks.labs.dqx.errors import InvalidParameterError, MissingParameterError
+from databricks.labs.dqx.llm.llm_engine import DQLLMEngine
 from databricks.labs.dqx.profiler.generator import DQGenerator
-
-UC_COLUMNS = {"columns": [{"name": "user_id", "type": "string"}, {"name": "age", "type": "int"}]}
 
 
 @pytest.fixture
-def uc_workspace_client(mock_workspace_client):
-    """Workspace client returning a two-column Unity Catalog table."""
+def llm_engine() -> MagicMock:
+    """LLM engine double returning no rules; its call records what the generator forwarded."""
+    engine = create_autospec(DQLLMEngine, instance=True)
+    engine.detect_business_rules_with_llm.return_value = SimpleNamespace(quality_rules="[]", reasoning="test")
+    return engine
+
+
+def _forwarded(engine: MagicMock) -> dict:
+    """Return the keyword arguments the generator passed to the LLM engine."""
+    return engine.detect_business_rules_with_llm.call_args.kwargs
+
+
+@pytest.fixture
+def uc_workspace_client(mock_workspace_client: MagicMock) -> MagicMock:
+    """Workspace client returning a commented single-column Unity Catalog table with no external lineage."""
     mock_workspace_client.tables.get.return_value = TableInfo(
-        columns=[
-            ColumnInfo(name="user_id", type_text="string"),
-            ColumnInfo(name="age", type_text="int"),
-        ]
+        comment="Registered users",
+        columns=[ColumnInfo(name="id", type_text="string", comment="User primary key")],
     )
+    mock_workspace_client.external_lineage.list_external_lineage_relationships.return_value = iter([])
     return mock_workspace_client
 
 
-def _stub_llm_engine(captured: dict) -> SimpleNamespace:
-    """LLM engine double that records into *captured* the schema context it was given."""
-
-    def detect_business_rules_with_llm(**kwargs) -> SimpleNamespace:
-        captured.update(kwargs)
-        return SimpleNamespace(quality_rules="[]", reasoning="test")
-
-    return SimpleNamespace(detect_business_rules_with_llm=detect_business_rules_with_llm)
+@pytest.fixture
+def uc_spark(mock_spark: Mock) -> Mock:
+    """Spark double returning no tags and no lineage."""
+    mock_spark.sql.return_value.collect.return_value = []
+    mock_spark.table.return_value.filter.return_value.select.return_value.collect.return_value = []
+    return mock_spark
 
 
-def test_generate_for_uc_table_reads_schema_without_spark(uc_workspace_client):
-    """Generating rules for a Unity Catalog table must not require a Spark session."""
-    captured = {}
-    generator = DQGenerator(workspace_client=uc_workspace_client, spark=None)
-    generator.llm_engine = _stub_llm_engine(captured)
-
-    generator.generate_dq_rules_ai_assisted(
-        user_input="age must be positive", input_config=InputConfig(location="main.default.users")
-    )
-
-    assert json.loads(captured["schema_info"]) == UC_COLUMNS
-    uc_workspace_client.tables.get.assert_called_once_with("main.default.users")
+ENRICHED_SCHEMA = {
+    "table": "main.default.users",
+    "columns": [{"name": "id", "type": "string", "comment": "User primary key"}],
+    "table_comment": "Registered users",
+}
 
 
-def test_generate_for_backticked_uc_table_reads_schema_without_spark(uc_workspace_client):
-    """Special-char UC names are still UC tables, so they must take the workspace client path."""
-    captured = {}
-    generator = DQGenerator(workspace_client=uc_workspace_client, spark=None)
-    generator.llm_engine = _stub_llm_engine(captured)
+def test_generate_with_uc_input_config_enriches_by_default(
+    uc_workspace_client: MagicMock, uc_spark: Mock, llm_engine: MagicMock
+) -> None:
+    """Without *uc_metadata_config* a UC table is enriched with the default config."""
+    generator = DQGenerator(workspace_client=uc_workspace_client, spark=uc_spark)
+    generator.llm_engine = llm_engine
 
     generator.generate_dq_rules_ai_assisted(
-        user_input="age must be positive", input_config=InputConfig(location="`my-catalog`.`my-schema`.users")
+        user_input="id must be unique",
+        input_config=InputConfig(location="main.default.users"),
     )
 
-    assert json.loads(captured["schema_info"]) == UC_COLUMNS
-    uc_workspace_client.tables.get.assert_called_once_with("my-catalog.my-schema.users")
+    assert json.loads(_forwarded(llm_engine)["schema_info"]) == ENRICHED_SCHEMA
+    assert _forwarded(llm_engine)["user_input"] == "id must be unique"
+    assert _forwarded(llm_engine)["summary_stats"] is None
+    uc_workspace_client.external_lineage.list_external_lineage_relationships.assert_called()
 
 
-def test_generate_for_three_level_hive_metastore_table_uses_workspace_client(uc_workspace_client, mock_spark):
-    """A 3-level hive_metastore name is a valid UC namespace, so it is read via the workspace client, not Spark."""
-    captured: dict = {}
-    generator = DQGenerator(workspace_client=uc_workspace_client, spark=mock_spark)
-    generator.llm_engine = _stub_llm_engine(captured)
+def test_generate_with_uc_metadata_config_customizes_enrichment(
+    uc_workspace_client: MagicMock, uc_spark: Mock, llm_engine: MagicMock
+) -> None:
+    """*uc_metadata_config* narrows what is collected (here: comments only, no tags or lineage)."""
+    generator = DQGenerator(workspace_client=uc_workspace_client, spark=uc_spark)
+    generator.llm_engine = llm_engine
 
     generator.generate_dq_rules_ai_assisted(
-        user_input="age must be positive", input_config=InputConfig(location="hive_metastore.default.users")
+        user_input="id must be unique",
+        input_config=InputConfig(location="main.default.users"),
+        uc_metadata_config=UnityCatalogMetadataConfig(
+            include_table_comment=False, include_tags=False, column_upstream_lineage=None, external_lineage=None
+        ),
     )
 
-    assert json.loads(captured["schema_info"]) == UC_COLUMNS
-    uc_workspace_client.tables.get.assert_called_once_with("hive_metastore.default.users")
-    assert not mock_spark.read.options.called
+    assert json.loads(_forwarded(llm_engine)["schema_info"]) == {
+        "table": "main.default.users",
+        "columns": [{"name": "id", "type": "string", "comment": "User primary key"}],
+    }
+    uc_spark.sql.assert_not_called()
+    uc_workspace_client.external_lineage.list_external_lineage_relationships.assert_not_called()
 
 
-@pytest.mark.parametrize("location", ["not a location", "users", "main..users"])
-def test_generate_rejects_unsupported_input_location(mock_workspace_client, location):
-    """An unclassifiable location fails with a clear error instead of falling through to Spark."""
-    generator = DQGenerator(workspace_client=mock_workspace_client, spark=None)
-    generator.llm_engine = _stub_llm_engine({})
+def test_generate_with_non_uc_input_config_uses_schema_only(
+    mock_workspace_client: MagicMock, mock_spark: Mock, llm_engine: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Non-UC locations cannot be enriched — the schema is read with Spark and no skip warning is logged."""
+    mock_spark.read.options.return_value.load.return_value.schema.fields = [
+        SimpleNamespace(name="id", dataType=SimpleNamespace(simpleString=lambda: "string"))
+    ]
+    generator = DQGenerator(workspace_client=mock_workspace_client, spark=mock_spark)
+    generator.llm_engine = llm_engine
 
-    with pytest.raises(InvalidConfigError, match="Invalid input location"):
+    with caplog.at_level(logging.WARNING, logger="databricks.labs.dqx.profiler.unity_catalog_metadata"):
         generator.generate_dq_rules_ai_assisted(
-            user_input="age must be positive", input_config=InputConfig(location=location)
+            user_input="id must be unique",
+            input_config=InputConfig(location="s3://bucket/data", format="parquet"),
         )
 
-    assert not mock_workspace_client.tables.get.called
+    assert json.loads(_forwarded(llm_engine)["schema_info"]) == {"columns": [{"name": "id", "type": "string"}]}
+    assert "Skipping Unity Catalog metadata enrichment" not in caplog.text
+    mock_workspace_client.tables.get.assert_not_called()
 
 
-def test_generate_for_storage_path_reads_schema_with_spark(mock_workspace_client, mock_spark):
-    """A storage path cannot be resolved through Unity Catalog, so Spark reads it."""
-    captured = {}
-    mock_spark.read.options.return_value.load.return_value.schema.fields = []
-    generator = DQGenerator(workspace_client=mock_workspace_client, spark=mock_spark)
-    generator.llm_engine = _stub_llm_engine(captured)
+def test_generate_forwards_all_context_inputs_when_present(
+    uc_workspace_client: MagicMock, uc_spark: Mock, llm_engine: MagicMock
+) -> None:
+    """user_input, summary_stats, and input_config are combined — not mutually exclusive."""
+    generator = DQGenerator(workspace_client=uc_workspace_client, spark=uc_spark)
+    generator.llm_engine = llm_engine
 
+    stats = {"profile": {"metrics": {"count": 100}}}
     generator.generate_dq_rules_ai_assisted(
-        user_input="age must be positive",
-        input_config=InputConfig(location="s3://bucket/data", format="parquet"),
+        user_input="generate rules",
+        summary_stats=stats,
+        input_config=InputConfig(location="main.default.users"),
     )
 
-    assert json.loads(captured["schema_info"]) == {"columns": []}
-    assert not mock_workspace_client.tables.get.called
+    assert _forwarded(llm_engine)["user_input"] == "generate rules"
+    assert _forwarded(llm_engine)["summary_stats"] == stats
+    assert json.loads(_forwarded(llm_engine)["schema_info"]) == ENRICHED_SCHEMA
 
 
-def test_generate_for_two_level_table_name_reads_schema_with_spark(mock_workspace_client, mock_spark):
-    """Two-level names resolve against the session catalog, which only Spark can do."""
-    captured = {}
-    mock_spark.read.options.return_value.table.return_value.schema.fields = []
-    generator = DQGenerator(workspace_client=mock_workspace_client, spark=mock_spark)
-    generator.llm_engine = _stub_llm_engine(captured)
-
-    generator.generate_dq_rules_ai_assisted(
-        user_input="age must be positive", input_config=InputConfig(location="default.users")
-    )
-
-    assert json.loads(captured["schema_info"]) == {"columns": []}
-    assert not mock_workspace_client.tables.get.called
-
-
-def test_generate_without_input_config_sends_no_schema(mock_workspace_client):
-    """With no input config the LLM infers the schema, so neither backend is consulted."""
-    captured = {}
+def test_generate_without_input_config_passes_empty_schema_info(
+    mock_workspace_client: MagicMock, llm_engine: MagicMock
+) -> None:
+    """Without *input_config* the engine receives schema_info=\"\" (LLM-side inference)."""
     generator = DQGenerator(workspace_client=mock_workspace_client, spark=None)
-    generator.llm_engine = _stub_llm_engine(captured)
+    generator.llm_engine = llm_engine
 
     generator.generate_dq_rules_ai_assisted(user_input="age must be positive")
 
-    assert captured["schema_info"] == ""
-    assert not mock_workspace_client.tables.get.called
+    assert _forwarded(llm_engine)["schema_info"] == ""
+    mock_workspace_client.tables.get.assert_not_called()
+
+
+def test_generate_rejects_uc_metadata_config_without_input_config(
+    mock_workspace_client: MagicMock, llm_engine: MagicMock
+) -> None:
+    generator = DQGenerator(workspace_client=mock_workspace_client, spark=None)
+    generator.llm_engine = llm_engine
+
+    with pytest.raises(InvalidParameterError, match="'input_config' must be provided"):
+        generator.generate_dq_rules_ai_assisted(
+            user_input="age must be positive", uc_metadata_config=UnityCatalogMetadataConfig()
+        )
+
+
+def test_generate_rejects_context_only_calls(mock_workspace_client: MagicMock, llm_engine: MagicMock) -> None:
+    """*input_config* / *uc_metadata_config* on their own are context, not intent — raise instead of returning []."""
+    generator = DQGenerator(workspace_client=mock_workspace_client, spark=None)
+    generator.llm_engine = llm_engine
+
+    with pytest.raises(MissingParameterError, match="summary statistics or user input"):
+        generator.generate_dq_rules_ai_assisted(
+            input_config=InputConfig(location="main.default.users"),
+            uc_metadata_config=UnityCatalogMetadataConfig(),
+        )
+
+
+def test_generate_rejects_fully_empty_calls(mock_workspace_client: MagicMock, llm_engine: MagicMock) -> None:
+    generator = DQGenerator(workspace_client=mock_workspace_client, spark=None)
+    generator.llm_engine = llm_engine
+
+    with pytest.raises(MissingParameterError, match="summary statistics or user input"):
+        generator.generate_dq_rules_ai_assisted()
