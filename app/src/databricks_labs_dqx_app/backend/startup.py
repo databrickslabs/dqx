@@ -322,6 +322,7 @@ class StudioLifecycle:
         if task is not None:
             task.cancel()
             await asyncio.wait([task])
+            self.reconcile_task = None
             reconcile_error = None if task.cancelled() else task.exception()
             if reconcile_error is not None:
                 failures.append(reconcile_error)
@@ -339,7 +340,35 @@ class StudioLifecycle:
         _raise_cleanup_failures(failures)
 
 
-async def start_studio(app: FastAPI) -> StudioLifecycle | None:
+RECONCILE_MAX_ATTEMPTS = 3
+RECONCILE_RETRY_DELAYS_SECONDS = (10.0, 30.0)
+RECONCILE_HUNG_WARNING_SECONDS = 300.0
+
+
+@dataclass(frozen=True)
+class ReconcilePolicy:
+    """Retry and watchdog settings for the background startup reconcile.
+
+    Args:
+        max_attempts: Total reconcile attempts before the failure is published.
+        retry_delays_seconds: Wait before each retry; entry *n* follows failed attempt *n*.
+        hung_warning_seconds: Log one warning when an attempt is still running after this long.
+            The attempt is never cancelled for being slow.
+        sleep: Coroutine function used for retry waits; injectable so tests need no real delay.
+    """
+
+    max_attempts: int = RECONCILE_MAX_ATTEMPTS
+    retry_delays_seconds: tuple[float, ...] = RECONCILE_RETRY_DELAYS_SECONDS
+    hung_warning_seconds: float = RECONCILE_HUNG_WARNING_SECONDS
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+DEFAULT_RECONCILE_POLICY = ReconcilePolicy()
+
+
+async def start_studio(
+    app: FastAPI, *, reconcile_policy: ReconcilePolicy = DEFAULT_RECONCILE_POLICY
+) -> StudioLifecycle | None:
     """Open Lakebase, construct setup collaborators, and start readiness reconciliation in the background.
 
     Only the quick foreground work runs here, so lifespan yields and the server starts accepting
@@ -423,7 +452,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
         app.state.setup_orchestrator = orchestrator
         app.state.setup_configuration_store = configuration_store
         lifecycle.reconcile_task = asyncio.create_task(
-            _reconcile_in_background(orchestrator), name="dqx-studio-startup-reconcile"
+            _reconcile_in_background(orchestrator, reconcile_policy), name="dqx-studio-startup-reconcile"
         )
         return lifecycle
     except BaseException as startup_error:
@@ -476,22 +505,52 @@ def _resolve_bootstrap() -> BootstrapResources | None:
     return BootstrapResources(lakebase=lakebase, warehouse_id=warehouse_id, job_id=conf.job_id.strip() or None)
 
 
-async def _reconcile_in_background(orchestrator: SetupOrchestrator) -> None:
-    """Run the startup reconcile, reporting an unexpected failure as a setup step.
+async def _reconcile_in_background(orchestrator: SetupOrchestrator, policy: ReconcilePolicy) -> None:
+    """Run the startup reconcile with bounded retries, reporting a final unexpected failure as a setup step.
 
-    Cancellation (shutdown) propagates unchanged and is not reported as a failure.
+    Each unexpected failure is logged and retried after the policy's delay, so a transient error
+    recovers without an administrator. Only the last failure is published. Cancellation (shutdown)
+    propagates unchanged, is never retried and is not reported as a failure.
     """
+    for attempt in range(1, policy.max_attempts + 1):
+        try:
+            await _run_reconcile_attempt(orchestrator, policy, attempt)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(f"DQX Studio startup reconcile attempt {attempt} of {policy.max_attempts} failed")
+            if attempt < policy.max_attempts:
+                await policy.sleep(policy.retry_delays_seconds[attempt - 1])
+    # Publishing is safe outside activation_lock: reconcile() releases the lock while raising, and there is
+    # no await between that release and this publish, so no other reconcile can interleave.
+    _publish_unavailable(
+        SetupStepId.ACTIVATION,
+        "setup_reconcile_failed",
+        "Studio couldn't finish its startup checks. Choose Verify again to retry.",
+    )
+
+
+async def _run_reconcile_attempt(orchestrator: SetupOrchestrator, policy: ReconcilePolicy, attempt: int) -> None:
+    """Run one reconcile attempt, logging a single warning if it is still running after the watchdog threshold.
+
+    The attempt runs in its own task so the watchdog can wait with a timeout without cancelling it. The
+    attempt task is cancelled if this coroutine is cancelled or exits early, so none is left running.
+    """
+    attempt_task = asyncio.create_task(orchestrator.reconcile(), name=f"dqx-studio-reconcile-attempt-{attempt}")
     try:
-        await orchestrator.reconcile()
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("DQX Studio startup reconcile failed")
-        _publish_unavailable(
-            SetupStepId.ACTIVATION,
-            "setup_reconcile_failed",
-            "Studio couldn't finish its startup checks. Choose Verify again to retry.",
-        )
+        _done, pending = await asyncio.wait({attempt_task}, timeout=policy.hung_warning_seconds)
+        if pending:
+            logger.warning(
+                f"DQX Studio startup reconcile attempt {attempt} of {policy.max_attempts} is still running "
+                f"after {policy.hung_warning_seconds:g}s"
+            )
+            await asyncio.wait({attempt_task})
+        attempt_task.result()
+    finally:
+        if not attempt_task.done():
+            attempt_task.cancel()
+            await asyncio.wait({attempt_task})
 
 
 def _publish_unavailable(step_id: SetupStepId, code: str, summary: str) -> None:
