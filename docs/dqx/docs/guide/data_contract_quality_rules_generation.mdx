@@ -51,7 +51,7 @@ DQX natively supports Open Data Contract Standard (ODCS) v3.x contracts. ODCS is
 **Key Features:**
 - **Native Processing**: DQX processes ODCS v3.x contracts directly without conversion
 - **Schema Validation**: Generates one `has_valid_schema` rule per schema when enabled (default strict; optional permissive)
-- **Property Constraints**: Extracts constraints from `logicalTypeOptions` (pattern, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minLength, maxLength, format); other options such as `multipleOf` or `maxItems` are ignored
+- **Property Constraints**: Extracts constraints from `logicalTypeOptions` (pattern, minimum, maximum, exclusiveMinimum, exclusiveMaximum, minLength, maxLength, minItems, maxItems, format); other options such as `multipleOf` are ignored
 - **Quality Sections**: Handles explicit DQX rules via `implementation` blocks in quality sections
 - **Version Compatibility**: Loads ODCS v3.x contracts (v3.0.x and later); versions before v3.0 are not supported
 
@@ -186,6 +186,9 @@ Predefined rules are automatically derived from schema field constraints defined
 | `minLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &gt;= N) | Minimum code length | |
 | `maxLength` only | `logicalTypeOptions` | `sql_expression` (LENGTH &lt;= N) | Maximum field size | |
 | `minLength` + `maxLength` | `logicalTypeOptions` | `sql_expression` (both checks) | Fixed-length codes | |
+| `minItems` only (array) | `logicalTypeOptions` | `sql_expression` (size &gt;= N; a NULL array passes) | Minimum array size | |
+| `maxItems` only (array) | `logicalTypeOptions` | `sql_expression` (size &lt;= N; a NULL array passes) | Maximum array size | |
+| `minItems` + `maxItems` (array) | `logicalTypeOptions` | `sql_expression` (one check on both bounds; a NULL array passes) | Bounded or fixed array size | |
 | `format` (date, time, timestamp) | `logicalTypeOptions` | `is_valid_date` (date) or `is_valid_timestamp` (timestamp or time; `datetime` is also accepted for compatibility) | `yyyy-MM-dd`, `HH:mm:ss` | ODCS defines `format` as a Java `DateTimeFormatter` pattern (e.g. `"yyyy-MM-dd'T'HH:mm:ss"`), which is passed to the check unchanged. It must be one of Spark's [datetime patterns](https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html). A Python `strftime` pattern (e.g. `"%Y-%m-%d"`) generates no rule and logs a warning. Any other invalid pattern (e.g. `"YYYY"`) will fail when checks run. |
 | `format` (string) | `logicalTypeOptions` | `is_valid_email`, `is_valid_uuid`, `is_valid_url`, `is_valid_ipv4_address` or `is_valid_ipv6_address` | Email addresses, identifiers, links, IP addresses | The format selects the check: `email`, `uuid`, `uri`, `ipv4` or `ipv6`. Any other format generates no rule and logs a warning. `email` needs a domain with a dot and a top-level domain of two or more letters, so `user@localhost` fails. `ipv6` runs a pandas UDF, so it's slower than the other checks on large tables. In DQX v0.17.2 and earlier, string formats generated no rule; regenerate checks saved from a contract to get them. |
 | `enum` | Not supported directly | None; use `pattern` or a `type: library` quality rule | Status codes, categories | |
