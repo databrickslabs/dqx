@@ -24,6 +24,7 @@ from databricks_labs_dqx_app.backend.dependencies import (
     get_app_settings_service,
     get_apply_rules_service,
     get_binding_run_service,
+    get_data_product_service,
     get_discovery_service,
     get_draft_run_gate_service,
     get_materializer,
@@ -44,6 +45,7 @@ from databricks_labs_dqx_app.backend.dependencies import (
     require_role,
 )
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+from databricks_labs_dqx_app.backend.services.data_product_service import DataProductService
 from databricks_labs_dqx_app.backend.services.draft_run_gate_service import (
     DraftRunGateService,
     DraftRunRequiredError,
@@ -94,6 +96,7 @@ from databricks_labs_dqx_app.backend.models import (
     HistoryEventOut,
     RuleChangeOut,
 )
+from databricks_labs_dqx_app.backend.apply_time_params import RESERVED_PARAMETER_VALUES_KEY
 from databricks_labs_dqx_app.backend.registry_models import (
     MonitoredTable,
     get_rule_dimension,
@@ -105,6 +108,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks_labs_dqx_app.backend.services.apply_rules_service import (
     ApplyRulesService,
     DesiredAppliedRule,
+    InvalidAppliedParameterError,
     MappingIncompleteError,
     RuleNotPublishedError,
     UnsafeRowFilterError,
@@ -533,6 +537,7 @@ def bulk_register_monitored_tables(
 def delete_monitored_table(
     binding_id: str,
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
+    collections: Annotated[DataProductService, Depends(get_data_product_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_service)],
     role: CurrentUserRole,
@@ -543,6 +548,10 @@ def delete_monitored_table(
 
     Requires ``MODIFY`` on the monitored table (direct/inherited/owner) unless
     the caller is an admin/approver.
+
+    Blocked (409) while the table is in a collection: its membership would be
+    left pointing at a table that no longer exists. Remove it from those
+    collections first (an edit their review approves), then delete.
 
     TODO(Phase 3C): once the materializer exists, block/handle
     de-materialization of any ``dq_resolved_rules`` rows tied to this
@@ -558,9 +567,20 @@ def delete_monitored_table(
         principal_email=user_email,
     )
     try:
+        member_of = collections.collection_names_containing(binding_id)
+        if member_of:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot delete: this table is in {len(member_of)} collection(s): {', '.join(member_of)}. "
+                    "Remove it from those collections before deleting."
+                ),
+            )
         svc.delete(binding_id, user_email)
         history.record("monitored_table", binding_id, "delete", user_email)
         return {"status": "deleted", "binding_id": binding_id}
+    except HTTPException:
+        raise
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -1099,6 +1119,7 @@ def batch_record_pending_applications(
                 user_email,
                 row_filter=entry.row_filter,
                 pass_threshold=entry.pass_threshold,
+                tags=entry.tags,
             )
             recorded += 1
         except Exception as e:
@@ -1225,8 +1246,11 @@ def save_applied_rules(
             # non-empty override — otherwise clearing every per-column override
             # ("Use rule default") would silently leave the old map persisted.
             tags.pop(RESERVED_COLUMN_PASS_THRESHOLDS_KEY, None)
+            tags.pop(RESERVED_PARAMETER_VALUES_KEY, None)
             if entry.column_pass_thresholds:
                 tags[RESERVED_COLUMN_PASS_THRESHOLDS_KEY] = entry.column_pass_thresholds
+            if entry.parameter_values:
+                tags[RESERVED_PARAMETER_VALUES_KEY] = entry.parameter_values
             desired.append(
                 DesiredAppliedRule(
                     rule_id=entry.rule_id,
@@ -1263,6 +1287,8 @@ def save_applied_rules(
             )
         return out
     except UnsafeRowFilterError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except InvalidAppliedParameterError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except MappingIncompleteError as e:
         raise HTTPException(status_code=422, detail=str(e))
