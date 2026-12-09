@@ -71,6 +71,20 @@ def baseline_key_column(baseline_by: list[str]) -> Column:
     return F.concat(*parts) if parts else F.lit("")
 
 
+def collect_baseline_group_keys(df: DataFrame, baseline_by: list[str], *, limit: int) -> tuple[str, ...]:
+    """Collect the distinct group keys of *df*, stopping after *limit* of them.
+
+    The keys are built with *baseline_key_column*, the same expression scoring uses to decide whether a
+    row's group was seen in training, so a key collected here always matches the key of that group's
+    rows at scoring. Collecting at most *limit* keys bounds the driver: a caller that receives more
+    than it allows knows the grouping is too fine without materialising every group.
+    """
+    if not baseline_by:
+        return ()
+    rows = df.select(baseline_key_column(baseline_by).alias("key")).distinct().limit(limit).collect()
+    return tuple(sorted(row["key"] for row in rows))
+
+
 def allocate_baseline_key_column(columns: Iterable[str]) -> str:
     """Choose a transient key name without replacing a source field, regardless of case."""
     occupied = set(columns)

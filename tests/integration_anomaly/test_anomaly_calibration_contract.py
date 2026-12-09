@@ -17,6 +17,7 @@ from databricks.labs.dqx.anomaly.segment_utils import build_baseline_key
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRegistry
 from databricks.labs.dqx.anomaly.transformers import SparkFeatureMetadata
 from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.errors import InvalidParameterError
 from tests.integration_anomaly.conftest import create_anomaly_check_rule
 
 
@@ -98,6 +99,58 @@ def test_small_known_groups_remain_scored_after_registry_reload(ws, spark, quick
             assert info["score"] is None and info["severity_percentile"] is None
         else:
             assert math.isfinite(info["score"]) and math.isfinite(info["severity_percentile"])
+
+
+def test_a_group_the_training_split_missed_is_still_scored(ws, spark, quick_model_factory):
+    # One "rare" row among 100: with train_ratio=0.5 the split may put it in training or in
+    # validation. Either way the group exists in the training table, so it must be recorded as known
+    # and its rows scored with the global calibration, never treated as a new group.
+    model, registry, _ = quick_model_factory(
+        spark,
+        columns=["amount"],
+        baseline_by=["region"],
+        train_data=[("common", 10.0 + (i % 3)) for i in range(100)] + [("rare", 11.0)],
+        train_schema="region string, amount double",
+        params=AnomalyParams(
+            sample_fraction=1.0,
+            train_ratio=0.5,
+            algorithm_config=IsolationForestConfig(num_trees=10, random_seed=42),
+        ),
+    )
+    record = AnomalyModelRegistry(spark).get_active_model(registry, model)
+    assert record is not None and record.features.feature_metadata is not None
+    metadata = SparkFeatureMetadata.from_json(record.features.feature_metadata)
+    assert set(metadata.baseline_group_keys) == {
+        build_baseline_key({"region": "common"}),
+        build_baseline_key({"region": "rare"}),
+    }
+
+    values = [("rare", 11.0), ("rare", 500.0), ("unseen", 11.0)]
+    source = spark.createDataFrame(values, "region string, amount double")
+    checked = DQEngine(ws, spark).apply_checks(
+        source,
+        [create_anomaly_check_rule(model, registry, enable_contributions=False, enable_ai_explanation=False)],
+    )
+    for row in checked.collect():
+        info = row["_dq_info"][0]["anomaly"]
+        if row.region == "rare":
+            assert info["is_new_baseline"] is False
+            assert math.isfinite(info["score"]) and math.isfinite(info["severity_percentile"])
+        else:
+            assert info["is_new_baseline"] is True
+            assert info["score"] is None
+
+
+def test_a_grouping_above_the_ceiling_is_refused(spark, quick_model_factory):
+    with pytest.raises(InvalidParameterError, match=r"5,001 groups, above the supported ceiling of 5,000"):
+        quick_model_factory(
+            spark,
+            columns=["amount"],
+            baseline_by=["customer"],
+            train_data=[(f"c{i}", float(i % 7)) for i in range(5001)],
+            train_schema="customer string, amount double",
+            params=AnomalyParams(sample_fraction=1.0, train_ratio=1.0),
+        )
 
 
 def test_distinct_group_keys_survive_registry_reload(ws, spark, quick_model_factory):

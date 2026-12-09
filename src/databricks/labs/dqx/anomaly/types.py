@@ -105,6 +105,10 @@ class AnomalyTrainingContext:
     # *profile*: defaulted fields follow non-defaulted ones, and appending keeps positional
     # construction stable for anything building this directly.
     baseline_over_time: str | None = None
+    # Every group key in the training table, taken before sampling, so a real group the training
+    # sample missed is still recognised at scoring instead of being treated as new. Empty when
+    # *baseline_by* is not set. Appended last for the same reason as *profile*.
+    known_group_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -32,6 +32,7 @@ from databricks.labs.dqx.anomaly.model_registry import (
 )
 from databricks.labs.dqx.anomaly.group_config import MAX_BASELINE_GROUPS
 from databricks.labs.dqx.anomaly.profiler import auto_discover_columns, suggest_baseline_columns
+from databricks.labs.dqx.anomaly.segment_utils import collect_baseline_group_keys
 from databricks.labs.dqx.anomaly.temporal_advisory import (
     TREND_STRENGTH_ADVISORY_FLOOR,
     measure_trend_strength,
@@ -294,8 +295,14 @@ class AnomalyTrainingService:
         )
 
     @staticmethod
-    def _reject_unbounded_grouping(df: DataFrame, baseline_by: list[str]) -> None:
-        """Refuse a grouping whose group count exceeds what can be persisted and broadcast.
+    def _collect_known_group_keys(df: DataFrame, baseline_by: list[str]) -> tuple[str, ...]:
+        """Return every group key in the training table, refusing a grouping too fine to persist.
+
+        The keys come from the full table rather than from the training sample. Scoring treats a key
+        it has never seen as a new group and leaves its rows unjudged, so a real group that the
+        sample happened to miss (a country with 15 of a million rows) would otherwise never be
+        scored. Recorded here, it is a known group with too few rows of its own and uses the
+        global calibration, like any other small group.
 
         Auto-discovery has always honoured ``MAX_BASELINE_GROUPS`` by skipping a column that would breach
         it. An explicit *baseline_by* bypassed that entirely, and the failure mode is not a slow run: the
@@ -303,12 +310,13 @@ class AnomalyTrainingService:
         group, and both are persisted into the feature metadata. An identifier-like grouping exhausts the
         driver before it can produce a model, with nothing in the error to say why.
 
-        One ``countDistinct`` action, paid only when a grouping is declared. Reuses the ceiling
-        auto-discovery already respects rather than introducing a second, so the two cannot drift.
+        One distinct action, paid only when a grouping is declared, and bounded: it collects at most one
+        key past the ceiling auto-discovery already respects, so the two cannot drift.
         """
+        keys = collect_baseline_group_keys(df, baseline_by, limit=MAX_BASELINE_GROUPS + 1)
+        if len(keys) <= MAX_BASELINE_GROUPS:
+            return keys
         group_count = df.select(*[F.col(quote_column_name(name)) for name in baseline_by]).distinct().count()
-        if group_count <= MAX_BASELINE_GROUPS:
-            return
         safe_columns = [sanitize_for_logging(name) for name in baseline_by]
         raise InvalidParameterError(
             f"baseline_by={safe_columns} produces {group_count:,} groups, above the supported ceiling of "
@@ -382,10 +390,13 @@ class AnomalyTrainingService:
             logger.warning(sanitize_for_logging(warning))
 
         validate_baseline_columns(df, baseline_by, columns)
+        known_group_keys: tuple[str, ...] = ()
         if baseline_by:
-            self._reject_unbounded_grouping(df_filtered, baseline_by)
-            safe_baseline = [sanitize_for_logging(name) for name in baseline_by]
-            logger.info(f"Judging each metric against its own group's baseline, grouped by {safe_baseline}")
+            known_group_keys = self._collect_known_group_keys(df_filtered, baseline_by)
+            logger.info(
+                "Judging each metric against its own group's baseline, grouped by "
+                f"{[sanitize_for_logging(name) for name in baseline_by]}"
+            )
 
         validate_baseline_over_time(df, resolved_over_time, columns)
         # After both bases are resolved, because which derived features exist depends on them.
@@ -427,6 +438,7 @@ class AnomalyTrainingService:
             baseline_by=baseline_by,
             profile=profile,
             baseline_over_time=resolved_over_time,
+            known_group_keys=known_group_keys,
         )
 
     def train(self, context: AnomalyTrainingContext) -> str:
@@ -542,7 +554,10 @@ class AnomalyTrainingService:
         feature_metadata = replace(
             artifacts.feature_metadata,
             baseline_score_quantiles=artifacts.calibration.group_quantiles,
-            baseline_group_keys=list(artifacts.calibration.known_group_keys),
+            # The full table's keys, not the calibration's: calibration only sees the training sample,
+            # and a group it missed must still count as known at scoring. The union keeps the two in
+            # step if a caller built the context without collecting keys.
+            baseline_group_keys=sorted(set(context.known_group_keys) | set(artifacts.calibration.known_group_keys)),
         )
         feature_metadata_json = feature_metadata.to_json()
 
