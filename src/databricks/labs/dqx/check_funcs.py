@@ -5943,7 +5943,8 @@ def _get_timestamp_limit_expr(value: datetime.datetime) -> Column:
     *F.lit* of a datetime without an offset converts it in the Python client's time zone, which can differ from the
     session time zone (e.g. over Databricks Connect), so the same check would flag different rows. Spark parses the
     ISO text in the session time zone instead, as a SQL *TIMESTAMP* literal is, so a *TIMESTAMP_NTZ* column is also
-    compared as wall-clock time. An offset, if any, is kept, so a datetime with a time zone stays an exact instant.
+    compared as wall-clock time. A datetime with a time zone stays an exact instant: it is passed in UTC, because
+    Spark only parses offsets of whole seconds up to +/-18:00, while Python allows any offset under a day.
     *to_timestamp_ltz* keeps the offset even when *spark.sql.timestampType* is *TIMESTAMP_NTZ*.
 
     Args:
@@ -5952,6 +5953,11 @@ def _get_timestamp_limit_expr(value: datetime.datetime) -> Column:
     Returns:
         A Spark Column expression representing the timestamp.
     """
+    if value.utcoffset() is not None:
+        try:
+            value = value.astimezone(datetime.timezone.utc)
+        except OverflowError:  # within a day of datetime.min / datetime.max; its own offset is then used
+            pass
     return F.to_timestamp_ltz(F.lit(value.isoformat(sep=" ")))
 
 

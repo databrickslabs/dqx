@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from typing import cast
 
 import pytest
@@ -528,7 +528,8 @@ def test_row_check_rejects_invalid_arguments(
         ("2024-01-01T10:00:00Z", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
         ("2024-01-01T10:00:00z", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
         ("2024-01-01T10:00:00+00:00", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
-        ("2024-01-01T10:00:00+05:30", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+05:30"))),
+        ("2024-01-01T10:00:00+05:30", F.to_timestamp_ltz(F.lit("2024-01-01 04:30:00+00:00"))),
+        ("2024-01-01T10:00:00-23:59", F.to_timestamp_ltz(F.lit("2024-01-02 09:59:00+00:00"))),
         ("2024-01-01T10:00:00", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00"))),
         ("2024-01-01 10:00:00.123", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00.123000"))),
         ("2020-01-01T10", F.to_timestamp_ltz(F.lit("2020-01-01 10:00:00"))),
@@ -548,6 +549,20 @@ def test_get_limit_expr_temporal_strings(limit: str, expected_expr: Column):
         (datetime(2024, 1, 1, 10, 0, 0), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00"))),
         (datetime(2024, 1, 1, 10, 0, 0, 123456), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00.123456"))),
         (datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        # Offsets Spark can't parse (beyond +/-18:00, or not whole seconds) are passed in UTC.
+        (
+            datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=18, minutes=1))),
+            F.to_timestamp_ltz(F.lit("2023-12-31 15:59:00+00:00")),
+        ),
+        (
+            datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=5, microseconds=1))),
+            F.to_timestamp_ltz(F.lit("2024-01-01 04:59:59.999999+00:00")),
+        ),
+        # Too close to datetime.min to convert to UTC, so its own offset is passed.
+        (
+            datetime.min.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))),
+            F.to_timestamp_ltz(F.lit("0001-01-01 00:00:00+05:30")),
+        ),
         (date(2024, 1, 1), F.lit(date(2024, 1, 1))),
     ],
 )
