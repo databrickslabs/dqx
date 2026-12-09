@@ -40,7 +40,9 @@ if ($Target -ne 'release' -and -not (Get-Command uv -ErrorAction SilentlyContinu
 }
 
 $bundleArgs = @('-p', $Profile, '-t', $Target)
-$variableArgs = @()
+# The deploy below unbinds the Studio 0.1.2 Lakebase role whenever it is still in
+# bundle state, so it can confirm the required legacy_lakebase_role_unbound variable.
+$variableArgs = @('--var', 'legacy_lakebase_role_unbound=true')
 foreach ($variable in $BundleVars) {
     $variableArgs += @('--var', $variable)
 }
@@ -62,19 +64,25 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'DQX Studio build failed.' }
     }
 
-    # One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2): forget it
-    # without dropping it. See app/scripts/legacy_lakebase_role.yml.
+    # One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2). With the
+    # overlay declaring the old role, bundle summary shows an id for app_sp only when it
+    # is still in bundle state; then unbind it, which forgets the role without dropping
+    # it. Other installs skip the unbind. See app/scripts/legacy_lakebase_role.yml.
     Copy-Item -Path 'scripts/legacy_lakebase_role.yml' -Destination 'target.legacy-lakebase-role.yml'
     try {
-        & databricks bundle deployment unbind app_sp @bundleArgs @variableArgs
-        if ($LASTEXITCODE -ne 0) { throw 'DQX Studio Lakebase role unbind failed.' }
+        $summaryJson = (& databricks bundle summary @bundleArgs --force-pull -o json @variableArgs) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw 'DQX Studio bundle summary failed.' }
+        $legacyRole = (ConvertFrom-Json $summaryJson).resources.postgres_roles.app_sp
+        if ($legacyRole -and $legacyRole.id) {
+            Write-Host 'Unbinding the Studio 0.1.2 Lakebase role from bundle state (the role itself is kept)'
+            & databricks bundle deployment unbind app_sp @bundleArgs @variableArgs
+            if ($LASTEXITCODE -ne 0) { throw 'DQX Studio Lakebase role unbind failed.' }
+        }
     }
     finally {
         Remove-Item -Path 'target.legacy-lakebase-role.yml' -ErrorAction SilentlyContinue
     }
 
-    # Never deploy a leftover overlay from an interrupted earlier run.
-    Remove-Item -Path 'target.legacy-lakebase-role.yml' -ErrorAction SilentlyContinue
     $deployArgs = @('bundle', 'deploy') + $bundleArgs
     if ($Force) { $deployArgs += '--force' }
     $deployArgs += $variableArgs

@@ -3,11 +3,12 @@
 # deploy that still had the role in bundle state would delete it, and with it the
 # role that owns Studio's Lakebase tables.
 #
-# `make app-deploy` copies this file to app/target.legacy-lakebase-role.yml (picked
-# up by the bundle's `include: target.*.yml`), runs
-# `databricks bundle deployment unbind app_sp` so the bundle forgets the role
-# without dropping it, and removes the copy before deploying. Unbinding a key that
-# isn't in state is a no-op, so this is safe on fresh installs.
+# `make app-deploy` and `make.ps1` copy this file to app/target.legacy-lakebase-role.yml
+# (picked up by the bundle's `include: target.*.yml`) and run `databricks bundle
+# summary`. Only when the role is still in bundle state (it has an `id`) do they run
+# `databricks bundle deployment unbind app_sp`, so the bundle forgets the role without
+# dropping it. The copy is always removed before deploying. CLI-only users run the same
+# steps by hand; see DEPLOYMENT.md, "Deploy with the Databricks CLI directly".
 resources:
   postgres_roles:
     app_sp:

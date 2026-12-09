@@ -169,7 +169,9 @@ def test_app_binds_lakebase_instead_of_declaring_a_postgres_role(bundle: dict) -
     assert "postgres_roles" not in bundle["resources"]
     bindings = {item["name"]: item for item in bundle["resources"]["apps"]["dqx-studio"]["resources"]}
     lakebase = bindings["dqx-lakebase"]["postgres"]
-    branch = "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
+    # Referencing the project resource (not plain variables) makes the bundle create
+    # the Lakebase project before it binds it to the app on a fresh target.
+    branch = "${resources.postgres_projects.dqx_studio.default_branch}"
     assert lakebase == {
         "branch": branch,
         "database": f"{branch}/databases/${{var.lakebase_database_id}}",
@@ -178,13 +180,9 @@ def test_app_binds_lakebase_instead_of_declaring_a_postgres_role(bundle: dict) -
     assert bundle["variables"]["lakebase_database_id"]["default"] == "databricks-postgres"
 
 
-@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
-def test_app_deploy_unbinds_legacy_role_before_deploying_and_never_ships_the_overlay() -> None:
-    plan = _deploy_plan(target="release")
-    overlay = "target.legacy-lakebase-role.yml"
-    copy_at = plan.index(f"cp scripts/legacy_lakebase_role.yml {overlay}")
-    unbind_at = plan.index("bundle deployment unbind app_sp")
-    guard_at = plan.index(f"rm -f {overlay} && databricks bundle deploy ")
-    run_at = plan.index("bundle run dqx-studio")
-    assert copy_at < unbind_at < guard_at < run_at
-    assert plan.count("bundle deploy ") == 1
+def test_deploys_require_confirming_the_legacy_lakebase_role_is_unbound(bundle: dict) -> None:
+    # Studio 0.1.2 kept the app SP's role in bundle state as postgres_roles.app_sp. A
+    # deploy that still has it there deletes the role without a prompt, so a raw-CLI
+    # deploy must fail until someone confirms the one-time unbind (or a fresh install).
+    variable = bundle["variables"]["legacy_lakebase_role_unbound"]
+    assert "default" not in variable

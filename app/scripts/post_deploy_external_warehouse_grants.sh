@@ -53,7 +53,9 @@ shift $((OPTIND - 1))
 
 EXTRA_VARS=("$@")
 CLI="databricks -p $PROFILE"
-BUNDLE_FLAGS=(-t "$TARGET")
+# bundle validate only reads the config here, so the deploy-time confirmation that
+# the Studio 0.1.2 Lakebase role is unbound doesn't apply; satisfy the variable.
+BUNDLE_FLAGS=(-t "$TARGET" --var legacy_lakebase_role_unbound=true)
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUNDLE_DIR="$(dirname "$SCRIPT_DIR")"

@@ -86,15 +86,28 @@ variables:
       transactional state.
     default: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}/endpoints/primary"
   lakebase_database_name:
-    description: "Postgres database the app connects to inside the Lakebase project."
+    description: >
+      Postgres database the app connects to inside the Lakebase project. Override it
+      together with ``lakebase_database_id``: the app refuses to start
+      (``lakebase_database_mismatch``) when the bound database is a different one.
     default: "databricks_postgres"
   lakebase_database_id:
     description: >
       Resource ID of that database on the Lakebase branch (the last segment of
       ``projects/<project>/branches/<branch>/databases/<id>``), used to bind it to
       the app. The always-present admin database ``databricks_postgres`` has the ID
-      ``databricks-postgres``.
+      ``databricks-postgres``. Must name the same database as ``lakebase_database_name``.
     default: "databricks-postgres"
+  # Deliberately has no default, so a deploy fails until someone confirms it.
+  legacy_lakebase_role_unbound:
+    description: >
+      Set to true to confirm this target's bundle state no longer holds Studio 0.1.2's
+      Lakebase role (postgres_roles.app_sp). A deploy with that role still in state
+      deletes it, without a prompt, and locks Studio out of its Lakebase tables.
+      ``make app-deploy`` and ``make.ps1`` unbind the role when needed and set this for
+      you. If you run the Databricks CLI yourself and are upgrading from 0.1.2 or
+      earlier, do the one-time unbind in DEPLOYMENT.md first; fresh installs can set it
+      straight away. Set it in your target's ``variables`` or with --var.
   lakebase_schema_name:
     description: >
       Postgres schema inside the Lakebase admin DB where the app stores OLTP
@@ -235,11 +248,13 @@ resources:
         # be keyed on the app SP's client ID, which the CLI can't resolve while it plans
         # an app update, so every deploy that ships new app source would drop and
         # recreate the role and lose its ownership of the Studio tables.
+        # ``branch`` and ``database`` reference the project resource so the bundle creates
+        # the Lakebase project before it binds it to the app.
         - name: "dqx-lakebase"
           description: "Lakebase Postgres database for Studio's transactional state"
           postgres:
-            branch: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
-            database: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}/databases/${var.lakebase_database_id}"
+            branch: ${resources.postgres_projects.dqx_studio.default_branch}
+            database: "${resources.postgres_projects.dqx_studio.default_branch}/databases/${var.lakebase_database_id}"
             permission: "CAN_CONNECT_AND_CREATE"
 
       # Share only with the explicitly configured Studio audience.

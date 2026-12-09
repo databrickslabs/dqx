@@ -531,8 +531,10 @@ If you can't use the Marketplace, or want to customize the deployment, use the [
 4. Deploy the tagged artifact. For direct CLI deployment, change to the `app/` directory:
    ```commandline
    cd app
-   databricks bundle deploy -p <your-profile> -t release --var catalog_name=<your-catalog> --var dqx_service_principal_application_id=<your-sp-application-id>
+   databricks bundle deploy -p <your-profile> -t release --var catalog_name=<your-catalog> --var dqx_service_principal_application_id=<your-sp-application-id> --var legacy_lakebase_role_unbound=true
    ```
+
+   `legacy_lakebase_role_unbound` is required on every direct CLI command. **Upgrading from Studio 0.1.2 or earlier?** Do the [one-time Lakebase role unbind](https://github.com/databrickslabs/dqx/blob/main/app/DEPLOYMENT.md#upgrading-from-studio-012-or-earlier-unbind-the-lakebase-role-once) before this deploy. Skipping it deletes Studio's Lakebase role without a prompt and locks the app out of its tables. `make app-deploy` does this for you.
 
    The release target uses `app/marketplace/` from the tag. It does not compile the UI, build wheels, or run a local package manager. The bundle provisions the schemas, wheels volume, Lakebase Postgres project, SQL warehouse, task-runner job, and Databricks App, and applies the schema and volume grants.
 
@@ -547,7 +549,7 @@ If you can't use the Marketplace, or want to customize the deployment, use the [
 
 6. Start Studio:
    ```commandline
-   databricks bundle run dqx-studio -p <your-profile> -t release --var catalog_name=<your-catalog> --var dqx_service_principal_application_id=<your-sp-application-id>
+   databricks bundle run dqx-studio -p <your-profile> -t release --var catalog_name=<your-catalog> --var dqx_service_principal_application_id=<your-sp-application-id> --var legacy_lakebase_role_unbound=true
    ```
 
 7. Open the deployed app from the **Apps** page as a workspace administrator (a member of `admins` or of `admin_group`). The bundle supplies the catalog, prefix, and audience, so the setup wizard shows them read-only. Run any `GRANT` statements it prints and choose **Verify again** until every step is green. Other users see a notice that an administrator must finish setup.
