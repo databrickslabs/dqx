@@ -18,7 +18,9 @@ boundary_of() {
     pyproject.toml | uv.lock | Makefile | .build-constraints.txt | .github/* | tests/conftest.py) echo all ;;
     app/* | make.ps1) echo studio ;;
     mcp-server/* | tests/integration_mcp/*) echo mcp ;;
-    src/databricks/labs/dqx/anomaly/* | tests/integration_anomaly/*) echo anomaly ;;
+    # Studio loads the anomaly check functions into its check catalog, so their source runs its tests too.
+    src/databricks/labs/dqx/anomaly/*) echo anomaly studio ;;
+    tests/integration_anomaly/*) echo anomaly ;;
     src/* | tests/* | labs.yml | README.md | .codegen.json | .coveragerc | .python-version | docs/dqx/sync_versions.py) echo core ;;
     demos/* | skills/* | .claude-plugin/*) echo skills_and_demos ;;
   esac

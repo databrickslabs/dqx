@@ -105,3 +105,13 @@ def test_github_outputs_cover_every_boundary(repo: Path) -> None:
     assert lines == [f"{b}={'true' if b == 'skills_and_demos' else 'false'}" for b in ALL_BOUNDARIES] + [
         'boundaries=["skills_and_demos"]'
     ]
+
+
+def test_anomaly_source_change_also_selects_studio(repo: Path) -> None:
+    commit(repo, {"src/databricks/labs/dqx/anomaly/check_funcs.py": "x = 1\n"})
+    assert boundaries(repo, "main") == ["studio", "anomaly"]
+
+
+def test_anomaly_integration_test_change_selects_only_anomaly(repo: Path) -> None:
+    commit(repo, {"tests/integration_anomaly/test_x.py": "x = 1\n"})
+    assert boundaries(repo, "main") == ["anomaly"]

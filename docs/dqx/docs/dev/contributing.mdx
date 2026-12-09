@@ -257,7 +257,7 @@ CI groups the repository into boundaries and a pull request only runs the suites
 |---|---|---|
 | `core` | `src/`, `tests/` | unit tests (`make test`), integration tests |
 | `studio` | `app/` | app checks and tests, Studio backend integration tests |
-| `anomaly` | `src/databricks/labs/dqx/anomaly/`, `tests/integration_anomaly/` | unit, integration, end-to-end and anomaly integration tests |
+| `anomaly` | `src/databricks/labs/dqx/anomaly/`, `tests/integration_anomaly/` | unit, integration, end-to-end and anomaly integration tests; Studio checks and tests for `src/databricks/labs/dqx/anomaly/` changes, as Studio loads the anomaly checks |
 | `mcp` | `mcp-server/`, `tests/integration_mcp/` | MCP server checks, tests and integration tests |
 | `skills_and_demos` | `demos/`, `skills/`, `.claude-plugin/` | end-to-end tests (they run the demos) |
 
