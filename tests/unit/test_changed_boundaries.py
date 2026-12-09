@@ -1,13 +1,14 @@
 """Exercise the CI change-detection script against a throwaway git repository."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "changed-boundaries.sh"
-ALL_BOUNDARIES = ["core", "studio", "anomaly", "mcp", "docs"]
+ALL_BOUNDARIES = ["core", "studio", "anomaly", "mcp", "skills_and_demos"]
 
 
 def git(root: Path, *args: str) -> None:
@@ -73,3 +74,32 @@ def test_unmatched_paths_affect_no_boundary(repo: Path) -> None:
 
 def test_all_selects_every_boundary(repo: Path) -> None:
     assert boundaries(repo, "--all") == ALL_BOUNDARIES
+
+
+@pytest.mark.parametrize(
+    "path", ["demos/dqx_demo_library.py", "skills/dqx-apply-checks/SKILL.md", ".claude-plugin/plugin.json"]
+)
+def test_demo_and_skill_changes_select_their_boundary(repo: Path, path: str) -> None:
+    commit(repo, {path: "content\n"})
+    assert boundaries(repo, "main") == ["skills_and_demos"]
+
+
+def test_docs_page_change_affects_no_boundary(repo: Path) -> None:
+    commit(repo, {"docs/index.md": "newer docs\n"})
+    assert not boundaries(repo, "main")
+
+
+def test_github_outputs_cover_every_boundary(repo: Path) -> None:
+    commit(repo, {"demos/demo.py": "x = 1\n"})
+    output = repo / "github_output"
+    subprocess.run(
+        ["bash", str(SCRIPT), "main"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+    )
+    lines = output.read_text().splitlines()
+    assert lines == [f"{b}={'true' if b == 'skills_and_demos' else 'false'}" for b in ALL_BOUNDARIES] + [
+        'boundaries=["skills_and_demos"]'
+    ]

@@ -259,15 +259,15 @@ CI groups the repository into boundaries and a pull request only runs the suites
 | `studio` | `app/` | app checks and tests, Studio backend integration tests |
 | `anomaly` | `src/databricks/labs/dqx/anomaly/`, `tests/integration_anomaly/` | unit, integration, end-to-end and anomaly integration tests |
 | `mcp` | `mcp-server/`, `tests/integration_mcp/` | MCP server checks, tests and integration tests |
-| `docs` | `docs/`, `demos/`, `skills/` | docs build, end-to-end tests (they run the demos), skills manifest test |
+| `skills_and_demos` | `demos/`, `skills/`, `.claude-plugin/` | end-to-end tests (they run the demos) |
 
-A `core` change runs every boundary, because the others build on the library, and so do changes to shared files (`pyproject.toml`, `uv.lock`, `Makefile`, `.github/`, `tests/conftest.py`). A file that moves between boundaries runs both. Formatting and linting run for every change. Each workflow ends with a `summary` job that passes when its jobs passed or were skipped because their boundary did not change.
+A `core` change runs every boundary, because the others build on the library, and so do changes to shared files (`pyproject.toml`, `uv.lock`, `Makefile`, `.github/`, `tests/conftest.py`). A file that moves between boundaries runs both. Formatting, linting, the docs build and the skills manifest test run for every change. Each workflow ends with a `summary` job that passes when its jobs passed or were skipped because their boundary did not change.
 
 Pushes to `main` and the merge queue run the `build` workflow (unit tests, formatting, docs, app and MCP checks) in full. The workspace suites (integration, end-to-end, anomaly, MCP and Studio integration tests) run on pull requests only, and in full in the nightly run.
 
 To see which boundaries your branch affects, and to run one boundary's tests locally:
 ```shell
-.github/scripts/changed-boundaries.sh origin/main   # e.g. ["studio","docs"]
+.github/scripts/changed-boundaries.sh origin/main   # e.g. ["studio","skills_and_demos"]
 make test-boundary BOUNDARY=studio
 ```
 

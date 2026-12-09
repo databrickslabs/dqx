@@ -145,7 +145,7 @@ jobs:
           files: coverage-combined.xml
           flags: integration-serverless
 
-  # e2e runs the demos (tests/e2e/test_run_demos.py), so it follows the docs/demos/skills boundary.
+  # e2e runs the demos (tests/e2e/test_run_demos.py), so it follows the skills_and_demos boundary.
   # Also runs on anomaly changes: tests/e2e/test_anomaly_distributed_scoring.py covers anomaly code.
   e2e:
     needs: [not-a-fork, changes]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints the CI boundaries affected by a change as a JSON array, e.g. ["studio","docs"].
+# Prints the CI boundaries affected by a change as a JSON array, e.g. ["studio","skills_and_demos"].
 #
 # Usage: changed-boundaries.sh [BASE]   paths changed in BASE...HEAD (default: origin/main);
 #                                       a rename counts its old and new path
@@ -9,7 +9,7 @@
 # With GITHUB_OUTPUT set, also writes "boundaries=<json>" and "<boundary>=true|false" to it.
 set -euo pipefail
 
-BOUNDARIES="core studio anomaly mcp docs"
+BOUNDARIES="core studio anomaly mcp skills_and_demos"
 
 # First match wins. "all" marks files shared by every boundary; paths matching nothing
 # (LICENSE, CHANGELOG.md, AGENTS.md, ...) affect no boundary.

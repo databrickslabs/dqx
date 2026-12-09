@@ -37,6 +37,9 @@ jobs:
     # boundaries from `changes`, so their steps are skipped too. The anomaly boundary runs
     # the unit suite because its unit tests (tests/unit/test_anomaly_*) live there.
     needs: changes
+    # Runs even if change detection failed, so the required ci (X.Y) checks always report; the unit
+    # tests then run in full.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +51,7 @@ jobs:
       id-token: write
     env:
       UV_PYTHON: ${{ matrix.pyVersion }}
-      RUN_UNIT: ${{ needs.changes.outputs.core == 'true' || needs.changes.outputs.anomaly == 'true' }}
+      RUN_UNIT: ${{ needs.changes.result != 'success' || needs.changes.outputs.core == 'true' || needs.changes.outputs.anomaly == 'true' }}
     steps:
       - name: Checkout
         if: env.RUN_UNIT == 'true'
@@ -220,6 +223,9 @@ jobs:
   # skipped because its boundary did not change.
   summary:
     needs: [not-a-fork, changes, ci, fmt, docs, app, mcp]
+    # Without always() the job is skipped whenever a needed job failed or was skipped, and a skipped
+    # required check counts as passed.
+    if: always() && needs.not-a-fork.result == 'success'
     runs-on:
       group: databrickslabs-protected-runner-group
       labels: linux-ubuntu-latest

@@ -97,10 +97,10 @@ BOUNDARY_TESTS_core := test
 BOUNDARY_TESTS_studio := app-test app-test-ui
 BOUNDARY_TESTS_anomaly := anomaly
 BOUNDARY_TESTS_mcp := mcp-test
-BOUNDARY_TESTS_docs := test-skills
+BOUNDARY_TESTS_skills_and_demos := test-skills
 
-test-boundary: ## Run one CI boundary's tests (BOUNDARY=core|studio|anomaly|mcp|docs; anomaly needs workspace auth)
-	@test -n "$(BOUNDARY_TESTS_$(BOUNDARY))" || (echo "Usage: make test-boundary BOUNDARY=core|studio|anomaly|mcp|docs"; exit 1)
+test-boundary: ## Run one CI boundary's tests (BOUNDARY=core|studio|anomaly|mcp|skills_and_demos; anomaly needs workspace auth)
+	@test -n "$(BOUNDARY_TESTS_$(BOUNDARY))" || (echo "Usage: make test-boundary BOUNDARY=core|studio|anomaly|mcp|skills_and_demos"; exit 1)
 	$(MAKE) $(BOUNDARY_TESTS_$(BOUNDARY))
 
 coverage: ## Run all tests (excl. e2e/perf) and open HTML coverage report

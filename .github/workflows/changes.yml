@@ -21,8 +21,8 @@ on:
         value: ${{ jobs.detect.outputs.anomaly }}
       mcp:
         value: ${{ jobs.detect.outputs.mcp }}
-      docs:
-        value: ${{ jobs.detect.outputs.docs }}
+      skills_and_demos:
+        value: ${{ jobs.detect.outputs.skills_and_demos }}
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
       studio: ${{ steps.detect.outputs.studio }}
       anomaly: ${{ steps.detect.outputs.anomaly }}
       mcp: ${{ steps.detect.outputs.mcp }}
-      docs: ${{ steps.detect.outputs.docs }}
+      skills_and_demos: ${{ steps.detect.outputs.skills_and_demos }}
     steps:
       - name: Checkout
         if: env.IS_FORK_PR != 'true'

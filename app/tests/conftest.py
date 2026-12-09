@@ -52,8 +52,8 @@ os.environ.setdefault("DATABRICKS_WAREHOUSE_ID", "test-warehouse")
 
 @pytest.fixture
 def debug_env() -> MutableMapping[str, str]:
-    """Stand in for pytester's *debug_env*: the offline suite reads the process environment as-is."""
-    return os.environ
+    """Stand in for pytester's *debug_env*: a copy of the process environment, so writes don't leak into it."""
+    return dict(os.environ)
 
 
 @pytest.fixture(autouse=True)

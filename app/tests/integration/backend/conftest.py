@@ -8,7 +8,6 @@ suite restores pytester's environment-based versions (``DATABRICKS_HOST``,
 
 import time
 from collections.abc import Iterator
-from typing import Any
 
 import pytest
 from databricks.sdk.config import Config
@@ -42,7 +41,7 @@ def _is_transient_auth_flake(exc: BaseException) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _retry_sdk_auth_flakes(monkeypatch):
+def _retry_sdk_auth_flakes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Retry Databricks SDK auth on transient metadata-service failures.
 
     Test-only workaround for several observed flake flavors from the GHA OIDC metadata
@@ -61,7 +60,7 @@ def _retry_sdk_auth_flakes(monkeypatch):
     def _wrap(method_name: str) -> None:
         original = getattr(Config, method_name)
 
-        def retrying(self: Any, *args: Any, **kwargs: Any) -> Any:
+        def retrying(self: Config, *args: object, **kwargs: object) -> object:
             last_exc: BaseException | None = None
             for attempt in range(5):
                 try:
