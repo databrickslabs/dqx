@@ -13,6 +13,7 @@ from pyspark.sql import SparkSession
 
 import pytest
 
+from databricks.labs.dqx.ai_endpoint import is_endpoint_request_failure
 from databricks.labs.dqx.anomaly import anomaly_llm_explainer as llm_explainer
 from databricks.labs.dqx.anomaly.anomaly_llm_explainer import ExplanationContext
 from databricks.labs.dqx.anomaly.scoring_config import ScoringConfig, ScoringOutputColumns
@@ -547,6 +548,10 @@ def test_endpoint_availability_failure_logs_no_response_payload(status, caplog):
     [
         RuntimeError("unexpected application failure"),
         AnalysisException("invalid expression", errorClass="UNRESOLVED_COLUMN.WITH_SUGGESTION"),
+        # The endpoint rejecting the request DQX built is a DQX-side problem, not an outage.
+        AnalysisException(
+            "request failed with status code 400, bad parameter", errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR"
+        ),
     ],
 )
 def test_endpoint_probe_propagates_failures_that_are_not_the_endpoints(error):
@@ -554,7 +559,7 @@ def test_endpoint_probe_propagates_failures_that_are_not_the_endpoints(error):
     skipped explanation."""
     spark = create_autospec(SparkSession)
     spark.sql.side_effect = error
-    with pytest.raises(type(error), match="unexpected application|invalid expression"):
+    with pytest.raises(type(error), match="unexpected application|invalid expression|status code 400"):
         llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint"))
 
 
@@ -563,7 +568,7 @@ def test_endpoint_probe_propagates_failures_that_are_not_the_endpoints(error):
     [
         "request failed with code 500, SYNTHETIC_SECRET_MARKER",
         "invalid response schema, SYNTHETIC_SECRET_MARKER",
-        "request failed with code 418, SYNTHETIC_SECRET_MARKER",
+        "request failed with code 502, SYNTHETIC_SECRET_MARKER",
     ],
 )
 def test_endpoint_probe_degrades_on_any_failed_endpoint_response(message, caplog):
@@ -580,3 +585,22 @@ def test_grouping_context_does_not_claim_the_group_comparison_caused_the_flag():
     header = llm_explainer.AI_QUERY_PROMPT_HEADER
     assert "group comparison was available" in header
     assert "rather than that it was unusual outright" not in header
+
+
+@pytest.mark.parametrize(
+    "error_class,message,expected",
+    [
+        ("REMOTE_FUNCTION_HTTP_FAILED_ERROR", "request failed with code 500", True),
+        ("REMOTE_FUNCTION_HTTP_FAILED_ERROR", "invalid response schema", True),
+        ("REMOTE_FUNCTION_HTTP_FAILED_ERROR", "request failed with status code 400", False),
+        (
+            "AI_FUNCTION_COMPILATION_ERROR",
+            "[REMOTE_FUNCTION_HTTP_FAILED_ERROR] code 502 from the endpoint lookup",
+            True,
+        ),
+        ("AI_FUNCTION_COMPILATION_ERROR", "the function call is invalid", False),
+        ("UNRESOLVED_COLUMN.WITH_SUGGESTION", "request failed with code 500", False),
+    ],
+)
+def test_endpoint_request_failures_are_the_endpoints_own(error_class, message, expected):
+    assert is_endpoint_request_failure(error_class, message) is expected

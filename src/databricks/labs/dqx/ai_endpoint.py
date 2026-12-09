@@ -7,6 +7,7 @@ _SCAN_LIMIT = 2000
 
 _HTTP_ERROR_CLASS = "REMOTE_FUNCTION_HTTP_FAILED_ERROR"
 _HTTP_STATUS_RE = re.compile(r"(?:code|status(?: code)?)\s+[\"']?(403|404|429|503)\b", re.IGNORECASE)
+_ANY_HTTP_STATUS_RE = re.compile(r"(?:code|status(?: code)?)\s+[\"']?([1-5]\d\d)\b", re.IGNORECASE)
 _HTTP_REASONS = {
     "403": "Model serving endpoint permission denied (HTTP 403)",
     "404": "Model serving endpoint is unavailable (HTTP 404)",
@@ -41,17 +42,24 @@ def _has_error_class(error_class: str | None, head: str, name: str) -> bool:
 
 
 def is_endpoint_request_failure(error_class: str | None, message: str) -> bool:
-    """Whether the failure is the serving endpoint's HTTP response, whatever its status.
+    """Whether the failure is the serving endpoint failing on its side, after receiving the request.
 
-    Covers what *endpoint_unavailable_reason* deliberately leaves unclassified on the endpoint side: a 500,
-    a response that does not match the requested schema, or a status it has no wording for. These come from
-    the endpoint rather than from the query DQX built, so a caller that can do without the endpoint may
-    degrade on them; failures in the query itself are not included and still propagate.
+    Covers what *endpoint_unavailable_reason* deliberately leaves unclassified on the endpoint side: a 5xx,
+    or a response that does not match the requested schema (no status). A caller that can do without the
+    endpoint may degrade on these. A 4xx is excluded, because it is the endpoint rejecting the request DQX
+    built, and failures of the query itself are excluded too: both are DQX-side problems that must surface.
     """
     head = message[:_SCAN_LIMIT]
-    if _has_error_class(error_class, head, _HTTP_ERROR_CLASS):
-        return True
-    return _has_error_class(error_class, head, _COMPILATION_ERROR_CLASS) and _is_tagged(head, _HTTP_ERROR_CLASS)
+    is_http_failure = _has_error_class(error_class, head, _HTTP_ERROR_CLASS) or (
+        _has_error_class(error_class, head, _COMPILATION_ERROR_CLASS) and _is_tagged(head, _HTTP_ERROR_CLASS)
+    )
+    if not is_http_failure:
+        return False
+    # A 4xx is the endpoint rejecting the request DQX sent (a parameter it does not accept, a malformed
+    # payload), which is a DQX-side problem and must surface. The 4xx statuses that mean "unavailable"
+    # (403, 404, 429) are already classified by *endpoint_unavailable_reason* before this is consulted.
+    status = _ANY_HTTP_STATUS_RE.search(head)
+    return status is None or not status[1].startswith("4")
 
 
 def endpoint_unavailable_reason(error_class: str | None, message: str) -> str | None:
