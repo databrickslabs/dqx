@@ -490,10 +490,13 @@ def mark_stale_baselines(
     stale_col: str,
     horizon_col: str,
 ) -> DataFrame:
-    """Add a boolean *stale_col*, True where the row's timestamp is past the fitted window's horizon.
+    """Add a boolean *stale_col*, True where the row's timestamp is more than one window span outside the
+    fitted window, on either side.
 
-    Also adds *horizon_col*, the horizon rendered as a timestamp string, so a caller reading ``_dq_info``
-    learns *when* the evidence ran out rather than only that it did. Actionable without re-deriving it.
+    Also adds *horizon_col*, the horizon on the row's side rendered as a timestamp string, so a caller
+    reading ``_dq_info`` learns *when* the evidence ran out rather than only that it did. Actionable
+    without re-deriving it. The expected level outside the window is a linear extrapolation of the
+    fitted trend.
 
     The score is deliberately left alone. An unseen group cannot be judged at all, because no baseline
     for it exists; a future timestamp can be, because the expectation is a function of time and does
@@ -508,19 +511,34 @@ def mark_stale_baselines(
         return df
 
     span = max(float(t_max) - float(t_min), 1.0)
-    horizon_epoch = float(t_max) + STALE_HORIZON_SPANS * span
+    # Both sides of the window, with the same one-span grace. Scoring a fresh batch just after training is
+    # the normal case and stays unflagged; rows far before the window extrapolate the trend backwards and
+    # are flagged exactly as rows far after it are.
+    lower_epoch = float(t_min) - STALE_HORIZON_SPANS * span
+    upper_epoch = float(t_max) + STALE_HORIZON_SPANS * span
     row_seconds = temporal_axis_seconds(df, baseline_over_time)
-    horizon = F.lit(horizon_epoch).cast(TimestampType())
-    if isinstance(time_column_type(df, baseline_over_time), (DateType, TimestampNTZType)):
-        # Calendar values have no session time zone. Render on the same axis used
-        # by fitting, rather than displaying a shifted absolute timestamp.
-        horizon = F.lit("1970-01-01 00:00:00").cast(TimestampNTZType()) + F.make_dt_interval(secs=F.lit(horizon_epoch))
+    calendar_axis = isinstance(time_column_type(df, baseline_over_time), (DateType, TimestampNTZType))
+
+    def render(epoch: float) -> Column:
+        if calendar_axis:
+            # Calendar values have no session time zone. Render on the same axis used
+            # by fitting, rather than displaying a shifted absolute timestamp.
+            return F.lit("1970-01-01 00:00:00").cast(TimestampNTZType()) + F.make_dt_interval(secs=F.lit(epoch))
+        return F.lit(epoch).cast(TimestampType())
+
+    before_window = row_seconds < F.lit(lower_epoch)
     return df.withColumn(
         # A null timestamp is not stale: it has no position to be past the horizon, and the temporal
         # feature already fell back to zero for it. Calling it stale would blame the wrong thing.
         stale_col,
-        F.coalesce(row_seconds > F.lit(horizon_epoch), F.lit(False)),
-    ).withColumn(horizon_col, horizon.cast(StringType()))
+        F.coalesce(before_window | (row_seconds > F.lit(upper_epoch)), F.lit(False)),
+    ).withColumn(
+        # The edge on the row's own side: where the evidence ran out in the direction it extrapolates.
+        horizon_col,
+        F.when(F.coalesce(before_window, F.lit(False)), render(lower_epoch))
+        .otherwise(render(upper_epoch))
+        .cast(StringType()),
+    )
 
 
 def mark_unseen_baselines(

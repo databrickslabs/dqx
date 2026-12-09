@@ -156,9 +156,11 @@ an anomaly to this feature.
 
 ### Knowing when the model has run out of evidence
 
-A fitted expectation extrapolates, but its accuracy decays the further past the training window you go.
-Rows beyond that window carry `is_stale_baseline`, and `stale_baseline_horizon` records where the
-evidence ran out:
+A fitted expectation extrapolates, but its accuracy decays the further outside the training window you go,
+and outside the window the expected level is a straight-line extrapolation of the fitted trend. Rows more than
+one window span before or after the window carry `is_stale_baseline`, and `stale_baseline_horizon` records
+where the evidence ran out on the row's side. A fresh batch scored soon after training is inside that grace,
+so it is not flagged:
 
 ```python
 result.filter(F.col("_dq_info")[0].anomaly.is_stale_baseline).select("_dq_info")
@@ -531,8 +533,8 @@ Each element is a **struct** with a shared “wide” schema. Currently, the onl
 | `is_new_baseline` | boolean | `true` when the row's group was absent from training, in which case `score` and `severity_percentile` are `null` and the row is **not** flagged. See [Groups that appear after training](#groups-that-appear-after-training). |
 | `new_baseline_key` | string | The unrecognised group key, for rows where `is_new_baseline` is `true`; `null` otherwise. |
 | `ai_explanation` | struct | LLM-generated explanation for the row's anomaly group (rows sharing the same top contributing features). On by default (`enable_ai_explanation=True`); `null` for non-anomalous rows, when contributions are disabled or unavailable, or when no serving endpoint is reachable. A missing explanation is distinct from redaction: redaction limits the prompt, while the scored row's attribution map remains unchanged. See [AI explanations](#ai-explanations) below. |
-| `is_stale_baseline` | boolean | `true` when the row's timestamp falls beyond the window a `baseline_over_time` baseline was fitted on, so its expected level is an extrapolation. Unlike an unseen group the row **is** still scored and can be flagged — a fitted curve does extrapolate, and near the boundary it stays usable — but accuracy degrades with distance, so treat it as a signal to retrain rather than as a verdict about the row. `null` when no temporal baseline was fitted. |
-| `stale_baseline_horizon` | string | How far beyond the fitted window the row sits, so you can tell *just past the edge* from *far outside it*. `null` when no temporal baseline was fitted. |
+| `is_stale_baseline` | boolean | `true` when the row's timestamp is more than one window span before or after the window a `baseline_over_time` baseline was fitted on, so its expected level is a linear extrapolation of the fitted trend. Unlike an unseen group the row **is** still scored and can be flagged — a fitted curve does extrapolate, and near the boundary it stays usable — but accuracy degrades with distance, so treat it as a signal to retrain rather than as a verdict about the row. `null` when no temporal baseline was fitted. |
+| `stale_baseline_horizon` | string | The timestamp past which the evidence runs out on the row's side of the window: one window span before its start for earlier rows, one span after its end otherwise. Compare it with the row's timestamp to tell *just past the edge* from *far outside it*. `null` when no temporal baseline was fitted. |
 | `basis_contributions` | map&lt;string, double&gt; | **Which comparison** made each column depart, where `contributions` says only which column did. Keyed by a readable label — `units`, `units vs its group baseline`, `units vs its expected level at that time` — with each column's entries totalling 100 among themselves, so they refine a `contributions` entry rather than competing with it. See [Which comparison fired](#which-comparison-fired). `null` under `profile="correlation"`, and for columns compared only one way. |
 
 The nested `ai_explanation` struct (populated when AI explanations are on, which is the default):

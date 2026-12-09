@@ -393,6 +393,34 @@ def test_a_row_far_past_the_window_is_flagged_but_still_scored(spark: SparkSessi
     assert value is not None and value[0] is not None
 
 
+def test_staleness_is_two_sided_with_a_one_span_grace(spark: SparkSession):
+    """30 days of training data, so the window spans 30 days and the grace is 30 days on each side."""
+    df = _trending_frame(spark, hours=24 * 30)
+    _, metadata = apply_feature_engineering(df, [_numeric("revenue")], baseline_over_time="event_ts")
+
+    rows = [
+        ("10 days after the window", START + datetime.timedelta(days=40)),
+        ("40 days after the window", START + datetime.timedelta(days=70)),
+        ("10 days before the window", START - datetime.timedelta(days=10)),
+        ("40 days before the window", START - datetime.timedelta(days=40)),
+    ]
+    frame = spark.createDataFrame(
+        [(ts, 100.0, label) for label, ts in rows], "event_ts timestamp, revenue double, label string"
+    )
+    marked = mark_stale_baselines(
+        frame, metadata.baseline_over_time, metadata.temporal_window, stale_col="stale", horizon_col="horizon"
+    )
+    result = {row["label"]: row for row in marked.collect()}
+
+    assert result["10 days after the window"]["stale"] is False
+    assert result["40 days after the window"]["stale"] is True
+    assert result["10 days before the window"]["stale"] is False
+    assert result["40 days before the window"]["stale"] is True
+    # Each side reports its own edge: the lower horizon is before the window, the upper one after it.
+    assert result["40 days before the window"]["horizon"] < str(START)
+    assert result["40 days after the window"]["horizon"] > str(START + datetime.timedelta(days=30))
+
+
 def test_a_null_timestamp_is_not_called_stale(spark: SparkSession):
     """A row with no timestamp has no position to be past a horizon.
 

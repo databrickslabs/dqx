@@ -55,8 +55,8 @@ anomaly_info_struct_schema = StructType(
         # needs mergeSchema on append because the struct is now wider.
         StructField("is_new_baseline", BooleanType(), True),
         StructField("new_baseline_key", StringType(), True),
-        # True when the row's timestamp lies beyond the window a temporal baseline was fitted on, so
-        # its expected level is an extrapolation. Unlike an unseen group, the score is still produced:
+        # True when the row's timestamp lies more than one window span before or after the window a
+        # temporal baseline was fitted on, so its expected level is a linear extrapolation. Unlike an unseen group, the score is still produced:
         # a fitted function does extrapolate, and measured, accuracy one training window past the
         # boundary is 3.4% false flags against 2.8% at the boundary itself. Nulling that would discard
         # a usable verdict. It degrades with distance though -- 6.4% five windows out, 89.6% at

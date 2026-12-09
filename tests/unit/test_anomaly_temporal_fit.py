@@ -600,3 +600,23 @@ def test_a_metric_without_an_expectation_is_reported_at_warning(caplog):
     assert not fitted
     assert "No temporal expectation fitted for metric 'orders'" in caplog.text
 
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_noisy_straight_line_never_earns_changepoints(seed):
+    """Before the improvement margin, noise alone gave a straight 30-day hourly line changepoints in
+    about 80% of seeds, and every changepoint bends the extrapolation past the window."""
+    rng = np.random.default_rng(seed)
+    seconds = np.arange(720, dtype=float) * 3600.0
+    values = 0.05 * np.arange(720) + rng.normal(scale=1.0, size=720)
+    basis, _ = select_basis(seconds, {"m": values})
+    assert not basis.changepoints
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_short_history_cannot_afford_many_changepoints(seed):
+    """Two days hourly leaves about ten held-out buckets: never enough to justify three or six changepoints."""
+    rng = np.random.default_rng(seed)
+    seconds = np.arange(48, dtype=float) * 3600.0
+    values = 0.05 * np.arange(48) + rng.normal(scale=1.0, size=48)
+    basis, _ = select_basis(seconds, {"m": values})
+    assert len(basis.changepoints) <= 1

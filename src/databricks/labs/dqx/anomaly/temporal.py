@@ -68,6 +68,13 @@ _PERIOD_NAMES = {3600.0: "hourly", 86400.0: "daily", 604800.0: "weekly"}
 CHANGEPOINT_RANGE = 0.8
 CHANGEPOINT_CANDIDATES: tuple[int, ...] = (0, 1, 3, 6)
 HOLDOUT_FRACTION = 0.2
+# A changepoint candidate must cut the held-out residual scale of the best basis so far by at least this
+# factor. "Strictly better" let noise pick changepoints on straight lines in most seeds, and every
+# changepoint bends the extrapolation past the window.
+CHANGEPOINT_MIN_IMPROVEMENT = 0.9
+# Held-out buckets a candidate needs per changepoint before its score is trusted: on a 48-bucket history
+# the holdout is ten buckets, too few to tell six changepoints from noise.
+CHANGEPOINT_MIN_HOLDOUT_PER_CHANGEPOINT = 8
 
 # Huber's transition point between squared and linear loss, in units of the residual scale it estimates.
 HUBER_EPSILON = 1.35
@@ -194,6 +201,10 @@ def _fit_one(design: np.ndarray, values: np.ndarray) -> list[float] | None:
     the fit, so that scoring can evaluate a plain dot product without needing to know which convention
     was used.
     """
+    # A NaN or infinite observation is a missing one: dropped here with its design row, so it cannot make
+    # the fit fail and take the metric's whole expectation with it.
+    finite = np.isfinite(values)
+    design, values = design[finite], values[finite]
     if values.size <= design.shape[1] + 1:
         return None
     if float(np.std(values)) == 0.0:
@@ -201,10 +212,6 @@ def _fit_one(design: np.ndarray, values: np.ndarray) -> list[float] | None:
         return [float(values[0])] + [0.0] * (design.shape[1] - 1)
 
     # The response is standardised before fitting and the coefficients mapped straight back. The design
-    # A NaN or infinite observation is a missing one: dropped here with its design row, so it cannot make
-    # the fit fail and take the metric's whole expectation with it.
-    finite = np.isfinite(values)
-    design, values = design[finite], values[finite]
     # columns are already scaled (seconds / span, harmonics in [-1, 1]) but the metric is in its own
     # units, and HuberRegressor solves for the coefficients and a scale parameter jointly, so a metric
     # measured in millions is badly conditioned: lbfgs hits max_iter, and the slope it reaches is wrong.
@@ -391,12 +398,15 @@ def select_basis(seconds: np.ndarray, metrics: dict[str, np.ndarray]) -> tuple[T
     if not references:
         return base, rejected
 
-    # Strictly better than 1.0, so a tie leaves the simpler basis in place. Flexibility has to earn its
-    # keep: in-sample fit was identical across 0 to 25 changepoints while extrapolation ranged 1.2% to
-    # 100%.
+    # A candidate must beat the best basis so far by CHANGEPOINT_MIN_IMPROVEMENT, so a tie or a marginal
+    # gain leaves the simpler basis in place. Flexibility has to earn its keep: in-sample fit was identical
+    # across 0 to 25 changepoints while extrapolation ranged 1.2% to 100%.
+    holdout_buckets = min(
+        len(metric_seconds) - int(len(metric_seconds) * (1 - HOLDOUT_FRACTION)) for metric_seconds, _ in scored.values()
+    )
     best_basis, best_ratio = base, 1.0
     for count in CHANGEPOINT_CANDIDATES:
-        if count == 0:
+        if count == 0 or holdout_buckets < CHANGEPOINT_MIN_HOLDOUT_PER_CHANGEPOINT * count:
             continue
         changepoints = tuple(np.linspace(CHANGEPOINT_RANGE / (count + 1), CHANGEPOINT_RANGE, count))
         candidate = TemporalBasis(
@@ -408,7 +418,7 @@ def select_basis(seconds: np.ndarray, metrics: dict[str, np.ndarray]) -> tuple[T
             _holdout_residual_scale(*scored[name], candidate) / reference for name, reference in references.items()
         ]
         mean_ratio = float(np.mean(ratios))
-        if mean_ratio < best_ratio:
+        if mean_ratio < best_ratio * CHANGEPOINT_MIN_IMPROVEMENT:
             best_basis, best_ratio = candidate, mean_ratio
 
     return best_basis, rejected
