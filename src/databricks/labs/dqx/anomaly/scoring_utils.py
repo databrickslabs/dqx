@@ -25,7 +25,7 @@ from databricks.labs.dqx.anomaly.scoring_config import (
     ScoringOutputColumns,
 )
 from databricks.labs.dqx.anomaly.segment_utils import baseline_key_column
-from databricks.labs.dqx.anomaly.temporal_axis import temporal_axis_seconds
+from databricks.labs.dqx.anomaly.temporal_axis import temporal_axis_seconds, time_column_type
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.utils import safe_filter_expr
 from databricks.labs.dqx.schema.dq_info_schema import (
@@ -511,7 +511,7 @@ def mark_stale_baselines(
     horizon_epoch = float(t_max) + STALE_HORIZON_SPANS * span
     row_seconds = temporal_axis_seconds(df, baseline_over_time)
     horizon = F.lit(horizon_epoch).cast(TimestampType())
-    if isinstance(df.schema[baseline_over_time].dataType, (DateType, TimestampNTZType)):
+    if isinstance(time_column_type(df, baseline_over_time), (DateType, TimestampNTZType)):
         # Calendar values have no session time zone. Render on the same axis used
         # by fitting, rather than displaying a shifted absolute timestamp.
         horizon = F.lit("1970-01-01 00:00:00").cast(TimestampNTZType()) + F.make_dt_interval(secs=F.lit(horizon_epoch))

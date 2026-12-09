@@ -6,6 +6,7 @@ are covered by unit tests (tests/unit/test_anomaly_validation.py).
 """
 
 import warnings
+from datetime import datetime, timedelta
 
 import pyspark.sql.functions as F
 import pytest
@@ -63,6 +64,35 @@ def test_missing_columns_error(
         )
         result_df = apply_fn(test_df)
         result_df.collect()
+
+
+def test_scoring_without_the_trained_basis_columns_names_them(spark: SparkSession, quick_model_factory):
+    train = [("north", datetime(2026, 1, 1) + timedelta(hours=h), 10.0 + h % 5) for h in range(120)]
+    model, registry, _ = quick_model_factory(
+        spark,
+        columns=["amount"],
+        baseline_by=["region"],
+        baseline_over_time="event_ts",
+        train_data=train,
+        train_schema="region string, event_ts timestamp, amount double",
+        params=AnomalyParams(sample_fraction=1.0, train_ratio=1.0),
+    )
+    _, apply_fn, _ = has_no_row_anomalies(
+        model_name=model,
+        registry_table=registry,
+        threshold=DEFAULT_SCORE_THRESHOLD,
+        enable_contributions=False,
+        enable_ai_explanation=False,
+    )
+    without_time = spark.createDataFrame([("north", 11.0)], "region string, amount double")
+    with pytest.raises(InvalidParameterError, match=r"compares against: \['event_ts'\]"):
+        apply_fn(without_time).collect()
+
+    # Upper-case names resolve as Spark resolves them, so this frame scores.
+    upper = spark.createDataFrame(
+        [("north", datetime(2026, 1, 3), 11.0)], "REGION string, EVENT_TS timestamp, amount double"
+    )
+    assert apply_fn(upper).count() == 1
 
 
 def test_column_order_independence(

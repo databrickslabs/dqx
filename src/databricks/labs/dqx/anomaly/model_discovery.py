@@ -4,6 +4,8 @@ from pyspark.sql import DataFrame
 
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord, AnomalyModelRegistry
 from databricks.labs.dqx.anomaly.scoring_config import SEVERITY_QUANTILE_KEYS
+from databricks.labs.dqx.anomaly.transformers import SparkFeatureMetadata
+from databricks.labs.dqx.anomaly.validation import validate_scoring_basis_columns
 from databricks.labs.dqx.errors import InvalidParameterError
 
 
@@ -67,5 +69,10 @@ def fetch_model_columns(
             f"Input DataFrame is missing required columns for model '{model_name}': {missing_columns}. "
             f"Available columns: {df.columns}."
         )
+    if record.features.feature_metadata:
+        # Parsing also rejects metadata from an older release with its retrain message, before
+        # anything else about the frame is checked.
+        metadata = SparkFeatureMetadata.from_json(record.features.feature_metadata)
+        validate_scoring_basis_columns(df, model_name, metadata.baseline_by, metadata.baseline_over_time)
 
     return columns

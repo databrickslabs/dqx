@@ -2,11 +2,16 @@
 
 import warnings
 from datetime import datetime
+from unittest.mock import create_autospec
 
 import pytest
 import sklearn
+from pyspark.sql import DataFrame
+from pyspark.sql.types import DateType, DoubleType, StringType, StructField, StructType, TimestampType
 
 from databricks.labs.dqx.anomaly import validation
+from databricks.labs.dqx.anomaly.column_names import resolve_column_field
+from databricks.labs.dqx.anomaly.temporal_axis import time_column_type
 from databricks.labs.dqx.anomaly.model_config import (
     AnomalyModelRecord,
     FeatureEngineering,
@@ -14,7 +19,11 @@ from databricks.labs.dqx.anomaly.model_config import (
     GroupingConfig,
     TrainingMetadata,
 )
-from databricks.labs.dqx.anomaly.validation import validate_sklearn_compatibility, validate_training_params
+from databricks.labs.dqx.anomaly.validation import (
+    validate_scoring_basis_columns,
+    validate_sklearn_compatibility,
+    validate_training_params,
+)
 from databricks.labs.dqx.config import AnomalyParams, FeatureEngineeringConfig, IsolationForestConfig
 from databricks.labs.dqx.errors import InvalidParameterError
 
@@ -298,3 +307,63 @@ def test_validate_sklearn_compatibility_skips_when_no_version():
         warnings.simplefilter("always")
         validate_sklearn_compatibility(record)
     assert not any("SKLEARN" in str(w.message) for w in caught)
+
+
+def _frame(*fields: StructField) -> DataFrame:
+    df = create_autospec(DataFrame)
+    df.schema = StructType(list(fields))
+    df.columns = [field.name for field in fields]
+    return df
+
+
+def test_scoring_accepts_a_frame_with_every_basis_column() -> None:
+    df = _frame(
+        StructField("amount", DoubleType()),
+        StructField("region", StringType()),
+        StructField("event_ts", TimestampType()),
+    )
+    validate_scoring_basis_columns(df, "c.s.model", ["region"], "event_ts")
+
+
+def test_scoring_resolves_basis_columns_ignoring_case_as_spark_does() -> None:
+    df = _frame(StructField("REGION", StringType()), StructField("EVENT_TS", TimestampType()))
+    validate_scoring_basis_columns(df, "c.s.model", ["region"], "event_ts")
+
+
+def test_scoring_names_a_missing_time_column() -> None:
+    df = _frame(StructField("amount", DoubleType()), StructField("region", StringType()))
+    with pytest.raises(
+        InvalidParameterError, match=r"missing columns model 'c\.s\.model' compares against: \['event_ts'\]"
+    ):
+        validate_scoring_basis_columns(df, "c.s.model", ["region"], "event_ts")
+
+
+def test_scoring_names_a_missing_group_column() -> None:
+    df = _frame(StructField("amount", DoubleType()))
+    with pytest.raises(InvalidParameterError, match=r"compares against: \['region'\]"):
+        validate_scoring_basis_columns(df, "c.s.model", ["region"], None)
+
+
+def test_scoring_rejects_a_time_column_that_arrives_as_a_string() -> None:
+    df = _frame(StructField("event_ts", StringType()))
+    with pytest.raises(InvalidParameterError, match=r"'event_ts' has type string in the frame being scored"):
+        validate_scoring_basis_columns(df, "c.s.model", None, "event_ts")
+
+
+def test_scoring_without_basis_columns_checks_nothing() -> None:
+    validate_scoring_basis_columns(_frame(StructField("amount", DoubleType())), "c.s.model", [], "")
+
+
+def test_a_bare_time_lookup_names_the_missing_column() -> None:
+    df = _frame(StructField("amount", DoubleType()))
+    with pytest.raises(InvalidParameterError, match=r"missing the time column 'event_ts'"):
+        time_column_type(df, "event_ts")
+
+
+def test_column_fields_resolve_exact_first_then_unique_case_insensitive() -> None:
+    schema = StructType([StructField("Ts", DateType()), StructField("ts", TimestampType())])
+    exact = resolve_column_field(schema, "ts")
+    assert exact is not None and exact.dataType == TimestampType()
+    assert resolve_column_field(schema, "TS") is None  # two case-insensitive matches: ambiguous
+    single = resolve_column_field(StructType([StructField("Event_Ts", DateType())]), "event_ts")
+    assert single is not None and single.name == "Event_Ts"
