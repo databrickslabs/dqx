@@ -200,11 +200,16 @@ def grouped_model_fixture():
     return IsolationForest(random_state=42).fit(train)
 
 
+# A score of 0.5 sits at severity ~5 on the global curve but past p100 on the group's own curve.
+GLOBAL_CURVE = [(0.0, 0.0), (95.0, 10.0), (100.0, 20.0)]
+GROUP_CURVE = [(0.0, 0.0), (95.0, 0.1), (100.0, 0.2)]
+
+
 def _attribute(model, features: list[str], rows: list[list[float]]):
     matrix = pd.DataFrame(rows, columns=features)
-    # Threshold 0: every row is admitted, as a row flagged by its group's curve would be.
+    gate = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE)
     return compute_gated_shap_contributions(
-        [model], matrix, features, np.zeros(len(rows)), [(0.0, 0.0), (100.0, 1.0)], 0.0, keys=GROUPED_KEYS
+        [model], matrix, features, np.full(len(rows), 0.5), GLOBAL_CURVE, 95.0, keys=GROUPED_KEYS, gate=gate
     )
 
 
@@ -232,3 +237,15 @@ def test_a_row_with_no_group_deviation_either_stays_unexplained(grouped_model):
     explained = _attribute(grouped_model, GROUPED_FEATURES, [[100.0, 0.0, 2.0, 0.0]])
     assert explained.by_column == [{"amount": None, "quantity": None}]
     assert explained.by_basis == [None]
+
+
+def test_a_row_the_global_curve_flags_is_not_given_an_invented_group_explanation(grouped_model):
+    """Only a row a group curve admitted while the global curve did not may be explained by the group
+    comparison. Here the global curve admits the row itself (score 30 is past its p100), so an all-None
+    pooled map must stand rather than be credited to a group comparison that did not fire."""
+    matrix = pd.DataFrame([[100.0, 0.3, 2.0, 0.1]], columns=GROUPED_FEATURES)
+    gate = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE)
+    flagged_globally = compute_gated_shap_contributions(
+        [grouped_model], matrix, GROUPED_FEATURES, np.array([30.0]), GLOBAL_CURVE, 95.0, keys=GROUPED_KEYS, gate=gate
+    )
+    assert flagged_globally.by_column == [{"amount": None, "quantity": None}]

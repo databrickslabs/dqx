@@ -691,12 +691,24 @@ def compute_gated_shap_contributions(
     severity = (
         gate.maximum_severity(values) if gate and gate.curves else severity_from_scores(values, quantile_points or [])
     )
-    anomalous_positions = np.flatnonzero(severity >= (float(threshold) - _SEVERITY_GATE_EPSILON))
+    cut = float(threshold) - _SEVERITY_GATE_EPSILON
+    anomalous_positions = np.flatnonzero(severity >= cut)
+    # A row only a group curve admits -- ordinary on the global curve -- is the one the pooled model may
+    # find nothing to attribute to, and the only one the group-relative fallback may explain. A row the
+    # global curve flags was flagged for a reason the pooled model should see; if it finds none, the
+    # all-None map stands rather than a group comparison that did not fire.
+    group_only = (
+        severity_from_scores(values, quantile_points) < cut
+        if quantile_points and gate and len(gate.curves) > 1
+        else np.zeros(num_rows, dtype=bool)
+    )
     by_column: list[dict[str, float | None] | None] = [None] * num_rows
     by_basis: list[dict[str, float | None] | None] = [None] * num_rows
     if anomalous_positions.size:
         subset = feature_matrix.iloc[anomalous_positions]
-        gated = _contributions_for_frame(models, subset, engineered_feature_cols, keys)
+        gated = _contributions_for_frame(
+            models, subset, engineered_feature_cols, keys, group_only=group_only[anomalous_positions]
+        )
         for position, column_map, basis_map in zip(anomalous_positions.tolist(), gated.by_column, gated.by_basis):
             by_column[position] = column_map
             by_basis[position] = basis_map
@@ -708,6 +720,8 @@ def _contributions_for_frame(
     feature_matrix: pd.DataFrame,
     engineered_feature_cols: list[str],
     keys: AttributionKeys | None,
+    *,
+    group_only: np.ndarray | None = None,
 ) -> RowContributions:
     """Both public maps from a single attribution pass.
 
@@ -734,7 +748,9 @@ def _contributions_for_frame(
         )
         if keys is None:
             return pooled
-        return _with_group_relative_fallback(pooled, feature_matrix, engineered_feature_cols, keys, basis_split=False)
+        return _with_group_relative_fallback(
+            pooled, feature_matrix, engineered_feature_cols, keys, group_only=group_only, basis_split=False
+        )
 
     per_feature, valid_indices, _ = mean_row_attributions(models, feature_matrix, engineered_feature_cols, None)
     names = list(keys.blocks)
@@ -744,7 +760,9 @@ def _contributions_for_frame(
         by_column=list(format_shap_contributions(blocked, valid_indices, num_rows, names)),
         by_basis=format_basis_contributions(per_feature, keys.blocks, keys.labels, valid_indices, num_rows),
     )
-    return _with_group_relative_fallback(pooled, feature_matrix, engineered_feature_cols, keys, basis_split=True)
+    return _with_group_relative_fallback(
+        pooled, feature_matrix, engineered_feature_cols, keys, group_only=group_only, basis_split=True
+    )
 
 
 def _with_group_relative_fallback(
@@ -753,9 +771,13 @@ def _with_group_relative_fallback(
     engineered_feature_cols: list[str],
     keys: AttributionKeys,
     *,
+    group_only: np.ndarray | None,
     basis_split: bool,
 ) -> RowContributions:
     """Explain a row the pooled model found nothing to attribute to, from its group comparison.
+
+    Only rows in *group_only* qualify: those a group's severity curve admitted while the global curve did
+    not. Without that mask (no group curves, or an ungated call) nothing is attributed this way.
 
     Under *baseline_by* a row can be flagged by its own group's severity curve while the pooled model,
     which attribution reads, sees nothing unusual: the row is ordinary for the population but not for its
@@ -776,10 +798,12 @@ def _with_group_relative_fallback(
         for position, feature in enumerate(engineered_feature_cols)
         if feature.endswith(BASELINE_RELATIVE_SUFFIX) and source_of.get(position, feature) != feature
     ]
+    if group_only is None:
+        return pooled
     unexplained = [
         row
         for row, column_map in enumerate(pooled.by_column)
-        if column_map and all(share is None for share in column_map.values())
+        if group_only[row] and column_map and all(share is None for share in column_map.values())
     ]
     if not relative or not unexplained:
         return pooled
