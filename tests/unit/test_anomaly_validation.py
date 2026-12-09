@@ -327,7 +327,26 @@ def test_scoring_accepts_a_frame_with_every_basis_column() -> None:
 
 def test_scoring_resolves_basis_columns_ignoring_case_as_spark_does() -> None:
     df = _frame(StructField("REGION", StringType()), StructField("EVENT_TS", TimestampType()))
-    validate_scoring_basis_columns(df, "c.s.model", ["region"], "event_ts")
+    validate_scoring_basis_columns(df, "c.s.model", ["region"], "event_ts", case_sensitive=False)
+
+
+def test_a_case_sensitive_session_needs_the_exact_basis_name() -> None:
+    df = _frame(StructField("REGION", StringType()))
+    with pytest.raises(InvalidParameterError, match=r"compares against: \['region'\]"):
+        validate_scoring_basis_columns(df, "c.s.model", ["region"], None, case_sensitive=True)
+
+
+def test_a_basis_name_matching_two_columns_is_reported_as_ambiguous() -> None:
+    df = _frame(StructField("Region", StringType()), StructField("REGION", StringType()))
+    with pytest.raises(InvalidParameterError, match=r"more than one column .*\['region'\]"):
+        validate_scoring_basis_columns(df, "c.s.model", ["region"], None, case_sensitive=False)
+
+
+def test_a_group_column_scored_with_a_type_training_rejects_is_refused() -> None:
+    """Trained on integers, scored as doubles: '5.0' would match no trained key '5'."""
+    df = _frame(StructField("store_id", DoubleType()))
+    with pytest.raises(InvalidParameterError, match=r"'store_id' has type double in the frame being scored"):
+        validate_scoring_basis_columns(df, "c.s.model", ["store_id"], None)
 
 
 def test_scoring_names_a_missing_time_column() -> None:

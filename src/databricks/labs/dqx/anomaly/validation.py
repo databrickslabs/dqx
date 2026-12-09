@@ -16,7 +16,7 @@ from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from databricks.labs.dqx.anomaly.model_config import AnomalyModelRecord
-from databricks.labs.dqx.anomaly.column_names import names_resolve_same, resolve_column_field
+from databricks.labs.dqx.anomaly.column_names import names_resolve_same
 from databricks.labs.dqx.anomaly.transformers import (
     BASELINE_RELATIVE_SUFFIX,
     BOOLEAN_FEATURE_SUFFIX,
@@ -207,34 +207,84 @@ def validate_baseline_over_time(
 
 
 def validate_scoring_basis_columns(
-    df: DataFrame, model_name: str, baseline_by: list[str] | None, baseline_over_time: str | None
+    df: DataFrame,
+    model_name: str,
+    baseline_by: list[str] | None,
+    baseline_over_time: str | None,
+    *,
+    case_sensitive: bool | None = None,
 ) -> None:
     """Check that a frame being scored carries the columns its model compares against.
 
     Training validates these, but scoring did not, and a missing one surfaced as a bare *KeyError* on
     the time column or a Spark resolution error on a group column, with nothing to say the model needs
-    it. Names are resolved the way Spark resolves them by default, so *EVENT_TS* serves a model trained
-    on *event_ts*.
+    it. Names resolve the way this session's Spark resolves them: exactly, or, unless the session is
+    case-sensitive, by a unique case-insensitive match, so *EVENT_TS* serves a model trained on
+    *event_ts*. The types are checked as at training: a group column scored with another type builds
+    keys that match no trained group, so every row would silently be treated as a new group.
+
+    Args:
+        df: The frame being scored.
+        model_name: The model, for the error messages.
+        baseline_by: The model's group columns.
+        baseline_over_time: The model's time column.
+        case_sensitive: Whether the session resolves names by exact case; probed when needed and omitted.
 
     Raises:
-        InvalidParameterError: When a basis column is missing, or the time column is not a time type.
+        InvalidParameterError: When a basis column is missing or ambiguous, or has a type it could not
+            have been trained with.
     """
-    missing = [name for name in baseline_by or [] if resolve_column_field(df.schema, name) is None]
-    time_field = resolve_column_field(df.schema, baseline_over_time) if baseline_over_time else None
-    if baseline_over_time and time_field is None:
-        missing.append(baseline_over_time)
+    names = [*(baseline_by or []), *([baseline_over_time] if baseline_over_time else [])]
+    fields, missing, ambiguous = _resolve_scoring_fields(df, names, case_sensitive)
     if missing:
         raise InvalidParameterError(
             f"Input DataFrame is missing columns model '{model_name}' compares against: {missing}. The model "
             f"was trained with baseline_by={baseline_by or []} and baseline_over_time={baseline_over_time!r}, "
             f"so they are needed at scoring as well. Available columns: {df.columns}."
         )
+    if ambiguous:
+        raise InvalidParameterError(
+            f"Columns model '{model_name}' compares against match more than one column of the frame being "
+            f"scored when case is ignored: {ambiguous}. Rename or drop the duplicates. Available columns: {df.columns}."
+        )
+    for name in baseline_by or []:
+        if not isinstance(fields[name].dataType, _ALLOWED_GROUP_COLUMN_TYPES):
+            raise InvalidParameterError(
+                f"baseline_by column '{name}' has type {fields[name].dataType.simpleString()} in the frame being "
+                f"scored. Model '{model_name}' groups on a string, integer, boolean or date column; keys built "
+                "from another type match no trained group. Cast it back before scoring."
+            )
+    time_field = fields.get(baseline_over_time) if baseline_over_time else None
     if time_field is not None and not isinstance(time_field.dataType, _ALLOWED_TIME_COLUMN_TYPES):
         raise InvalidParameterError(
             f"baseline_over_time column '{baseline_over_time}' has type {time_field.dataType.simpleString()} in "
             f"the frame being scored, which is not a time type. Model '{model_name}' was trained on a timestamp "
             "or date column; cast it back before scoring."
         )
+
+
+def _resolve_scoring_fields(
+    df: DataFrame, names: list[str], case_sensitive: bool | None
+) -> tuple[dict[str, T.StructField], list[str], list[str]]:
+    """Resolve *names* in *df* as Spark would: the found fields, then the missing and the ambiguous names."""
+    exact = {field.name: field for field in df.schema.fields}
+    if case_sensitive is None and any(name not in exact for name in names):
+        case_sensitive = _uses_case_sensitive_column_resolution(df)
+    fields: dict[str, T.StructField] = {}
+    missing: list[str] = []
+    ambiguous: list[str] = []
+    for name in names:
+        if name in exact:
+            fields[name] = exact[name]
+            continue
+        candidates = [] if case_sensitive else [f for f in df.schema.fields if names_resolve_same(name, f.name)]
+        if len(candidates) == 1:
+            fields[name] = candidates[0]
+        elif candidates:
+            ambiguous.append(name)
+        else:
+            missing.append(name)
+    return fields, missing, ambiguous
 
 
 def generated_feature_names(
