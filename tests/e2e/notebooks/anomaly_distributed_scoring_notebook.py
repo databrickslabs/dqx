@@ -25,6 +25,15 @@ dbutils.library.restartPython()
 
 # COMMAND ----------
 
+# DBTITLE 1,Let the Spark session finish starting after the restart
+# On serverless, the first Spark request after restartPython() can reach the workers before the
+# session has published the %pip environment, so a UDF in that cell runs without the installed
+# wheel. A plain Spark action in its own cell lets the session finish starting first; the worker
+# checks and scoring below then run in later cells.
+spark.range(1).count()
+
+# COMMAND ----------
+
 import hashlib
 import importlib.abc
 import json
