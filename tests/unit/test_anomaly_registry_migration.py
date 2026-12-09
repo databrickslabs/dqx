@@ -15,8 +15,10 @@ import pytest
 
 from databricks.labs.dqx.anomaly.model_registry import (
     LEGACY_GROUPING_COLUMN,
+    is_concurrent_write_conflict,
     is_permission_error,
     normalise_grouping,
+    retry_on_concurrent_write,
 )
 
 
@@ -109,3 +111,50 @@ def test_a_genuine_failure_is_not_mistaken_for_a_missing_grant(message: str):
     DQX, and they have no way to discover that from the message.
     """
     assert not is_permission_error(Exception(message))
+
+
+class _ConcurrentAppendException(Exception):
+    """Stands in for Delta's conflict, which is recognised by its name."""
+
+
+def test_a_lost_concurrent_write_is_retried_until_it_succeeds() -> None:
+    calls: list[int] = []
+    waits: list[float] = []
+
+    def action() -> None:
+        calls.append(1)
+        if len(calls) < 3:
+            raise _ConcurrentAppendException("another writer committed first")
+
+    retry_on_concurrent_write(action, attempts=3, sleep=waits.append)
+    assert len(calls) == 3
+    assert waits == [2.0, 4.0]
+
+
+def test_a_conflict_on_the_last_attempt_propagates() -> None:
+    def action() -> None:
+        raise _ConcurrentAppendException("another writer committed first")
+
+    with pytest.raises(_ConcurrentAppendException):
+        retry_on_concurrent_write(action, attempts=2, sleep=lambda _: None)
+
+
+def test_other_failures_are_not_retried() -> None:
+    calls: list[int] = []
+
+    def action() -> None:
+        calls.append(1)
+        raise PermissionError("no MODIFY on the table")
+
+    with pytest.raises(PermissionError):
+        retry_on_concurrent_write(action, attempts=3, sleep=lambda _: None)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["[DELTA_CONCURRENT_APPEND] Files were added", "ConcurrentModificationException: conflict"],
+)
+def test_delta_conflicts_are_recognised_by_their_markers(message: str) -> None:
+    assert is_concurrent_write_conflict(RuntimeError(message))
+    assert not is_concurrent_write_conflict(RuntimeError("Table not found"))

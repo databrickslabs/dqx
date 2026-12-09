@@ -110,25 +110,32 @@ def compute_config_hash(
         16-character hex string (first 16 chars of SHA256 hash)
 
     Note:
-        This hash uniquely identifies a model configuration from the sorted, order-independent lists
-        of feature columns and baseline columns. It is used for collision detection when the same
-        model_name is reused with a different configuration.
+        This hash identifies a model configuration from the sorted, order-independent lists of feature
+        columns and baseline columns. What it can and cannot catch:
+
+        - At scoring, *score_global_model* recomputes it from the registry record itself (its training
+          columns and persisted baseline settings) and compares it with the stored value. That is a
+          consistency check on the record: it fails for a model registered under an earlier version of
+          this formula, telling the user to retrain, and cannot fail for a record this version wrote.
+          Nothing a caller passes at scoring enters it, because scoring takes its columns from the model.
+        - Reusing a *model_name* with a different configuration is only visible at training, which
+          compares the new columns and grouping with the active record's, logs the change, and
+          registers the retrained model as a new version.
 
         **Breaking change.** *baseline_by* joined the hash inputs in 0.17.0, and the legacy
         *segment_by* left it. Both change the hash of every configuration, so a model registered by
         an earlier version fails the configuration check in
         *score_global_model* and must be retrained.
         That is deliberate: without *baseline_by* in the hash, retraining under the same name with a
-        different grouping produced an identical hash, so the one thing this hash exists to catch --
-        same name, different configuration -- was invisible for the grouping. Row anomaly detection
+        different grouping produced an identical hash, so the record could not tell two groupings
+        apart. Row anomaly detection
         was Experimental through 0.16.0, which carries no backward-compatibility or on-disk format
         guarantee. See https://github.com/databrickslabs/dqx/issues/1484.
 
-        *baseline_over_time* joins the inputs for the same reason and with the same consequence. It
+        *baseline_over_time* joins the inputs for the same reason and with the same consequence: it
         changes the engineered feature list, so a model retrained under one name with the time column
-        added or removed must not keep the hash it had: the mismatch is what makes scoring raise rather
-        than hand the pipeline a feature vector of a different width than it was fitted on. Models
-        registered before it existed hash without it, since ``None`` is what they carried.
+        added or removed must not keep the hash it had. Models registered before it existed hash
+        without it, since ``None`` is what they carried.
     """
     config = {
         "columns": sorted(columns),

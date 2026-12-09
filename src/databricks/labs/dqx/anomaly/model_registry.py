@@ -5,6 +5,8 @@ Persistence only: schema and AnomalyModelRegistry. Record types live in model_co
 """
 
 import logging
+import time
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
@@ -88,6 +90,39 @@ def normalise_grouping(values: dict[str, Any]) -> dict[str, Any]:
         "sklearn_version": legacy.get("sklearn_version"),
         "config_hash": legacy.get("config_hash"),
     }
+
+
+#: How many times a registry rewrite is attempted when a concurrent writer wins the Delta commit.
+CONCURRENT_WRITE_ATTEMPTS = 3
+
+_CONCURRENT_WRITE_MARKERS = ("ConcurrentAppend", "ConcurrentModification", "ConcurrentWrite", "DELTA_CONCURRENT")
+
+
+def is_concurrent_write_conflict(exc: BaseException) -> bool:
+    """Whether *exc* is Delta refusing a commit because another writer committed first."""
+    text = f"{type(exc).__name__} {exc}"
+    return any(marker in text for marker in _CONCURRENT_WRITE_MARKERS)
+
+
+def retry_on_concurrent_write(
+    action: Callable[[], None],
+    *,
+    attempts: int = CONCURRENT_WRITE_ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Run *action*, retrying with a short backoff while a concurrent Delta writer keeps winning.
+
+    Any other failure, and a conflict on the last attempt, propagates unchanged.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            action()
+            return
+        except Exception as exc:
+            if attempt == attempts or not is_concurrent_write_conflict(exc):
+                raise
+            logger.info(f"Registry write lost to a concurrent writer (attempt {attempt}/{attempts}); retrying.")
+            sleep(float(2**attempt))
 
 
 class AnomalyModelRegistry:
@@ -189,6 +224,15 @@ class AnomalyModelRegistry:
 
         No-op unless the legacy column is present, so the normal path pays a schema read and nothing else.
         """
+        if LEGACY_GROUPING_COLUMN not in self.spark.table(table).columns:
+            return
+        # A shared registry can be retrained by two jobs at once during the upgrade. Both try to migrate;
+        # Delta lets one overwrite win and fails the other with a conflict. The loser re-reads the table,
+        # finds it already migrated and carries on, rather than failing after its model was logged.
+        retry_on_concurrent_write(lambda: self._rewrite_legacy_registry(table))
+
+    def _rewrite_legacy_registry(self, table: str) -> None:
+        """One migration attempt, reading the table afresh so a retry sees what a concurrent writer did."""
         if LEGACY_GROUPING_COLUMN not in self.spark.table(table).columns:
             return
 
