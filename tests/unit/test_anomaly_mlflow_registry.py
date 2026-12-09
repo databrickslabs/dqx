@@ -1,6 +1,6 @@
 """Unit tests for the MLflow anomaly model registry.
 
-``mlflow.sklearn`` is imported explicitly, and that import is load-bearing rather than tidiness. On
+``mlflow.sklearn`` is imported explicitly (and patched through that name), and that import is load-bearing rather than tidiness. On
 MLflow 3 ``mlflow.sklearn`` is a ``LazyLoader`` until something touches it, and patching an attribute on
 the loader materialises the real module underneath, so the patch lands on the loader while the code under
 test reads the freshly materialised module and calls the real ``log_model`` -- which then tries to reach
@@ -10,8 +10,7 @@ object.
 
 from types import SimpleNamespace
 
-import mlflow
-import mlflow.sklearn  # noqa: F401  -- see below
+import mlflow.sklearn as mlflow_sklearn
 
 from databricks.labs.dqx.anomaly.mlflow_registry import (
     SKLEARN_SERIALIZATION_FORMAT,
@@ -42,7 +41,7 @@ def test_log_sklearn_model_forwards_name_and_serialization_format(monkeypatch):
         }
         return SimpleNamespace(registered_model_version="1")
 
-    monkeypatch.setattr(mlflow.sklearn, "log_model", fake_log_model)
+    monkeypatch.setattr(mlflow_sklearn, "log_model", fake_log_model)
 
     info = log_sklearn_model(
         model=_DummyModel(),
@@ -80,7 +79,7 @@ def test_log_sklearn_model_falls_back_to_artifact_path_on_an_older_runtime(monke
         }
         return SimpleNamespace(registered_model_version="2")
 
-    monkeypatch.setattr(mlflow.sklearn, "log_model", fake_log_model)
+    monkeypatch.setattr(mlflow_sklearn, "log_model", fake_log_model)
 
     info = log_sklearn_model(
         model=_DummyModel(),
