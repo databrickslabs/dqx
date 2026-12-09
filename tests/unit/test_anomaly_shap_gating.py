@@ -7,6 +7,7 @@ from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
 
 from databricks.labs.dqx.anomaly.correlation_detector import MahalanobisDetector
+from databricks.labs.dqx.anomaly.feature_naming import AttributionKeys
 from databricks.labs.dqx.anomaly.explainability import (
     AttributionGate,
     compute_gated_shap_contributions,
@@ -176,3 +177,58 @@ def test_rows_with_nulls_get_an_all_none_map(fitted_mahalanobis_and_features):
     ).by_column
 
     assert all(value is None for value in contributions[1].values())
+
+
+GROUPED_FEATURES = ["amount", "amount_rel_baseline", "quantity", "quantity_rel_baseline"]
+GROUPED_KEYS = AttributionKeys(
+    blocks={"amount": [0, 1], "quantity": [2, 3]},
+    labels=["amount", "amount vs its group baseline", "quantity", "quantity vs its group baseline"],
+)
+
+
+@pytest.fixture(name="grouped_model")
+def grouped_model_fixture():
+    rng = np.random.default_rng(42)
+    train = pd.DataFrame(
+        {
+            "amount": rng.normal(100, 5, 400),
+            "amount_rel_baseline": rng.normal(0, 0.5, 400),
+            "quantity": rng.normal(2, 0.5, 400),
+            "quantity_rel_baseline": rng.normal(0, 0.5, 400),
+        }
+    )
+    return IsolationForest(random_state=42).fit(train)
+
+
+def _attribute(model, features: list[str], rows: list[list[float]]):
+    matrix = pd.DataFrame(rows, columns=features)
+    # Threshold 0: every row is admitted, as a row flagged by its group's curve would be.
+    return compute_gated_shap_contributions(
+        [model], matrix, features, np.zeros(len(rows)), [(0.0, 0.0), (100.0, 1.0)], 0.0, keys=GROUPED_KEYS
+    )
+
+
+def test_a_row_the_pooled_model_cannot_explain_is_explained_by_its_group_comparison(grouped_model):
+    """Ordinary for the pooled model, so SHAP finds nothing; but 0.3 and 0.1 from its group's baseline."""
+    row = [100.0, 0.3, 2.0, 0.1]
+    # Precondition: without derived group features, the same row has nothing to report.
+    unnamed = _attribute(grouped_model, ["amount", "amount_x", "quantity", "quantity_x"], [row])
+    assert unnamed.by_column == [{"amount": None, "quantity": None}]
+
+    explained = _attribute(grouped_model, GROUPED_FEATURES, [row])
+    assert explained.by_column == [{"amount": 75.0, "quantity": 25.0}]
+    assert explained.by_basis == [
+        {
+            "amount": 0.0,
+            "amount vs its group baseline": 100.0,
+            "quantity": 0.0,
+            "quantity vs its group baseline": 100.0,
+        }
+    ]
+
+
+def test_a_row_with_no_group_deviation_either_stays_unexplained(grouped_model):
+    """Neither the model nor the group comparison points at a column, so nothing is invented."""
+    explained = _attribute(grouped_model, GROUPED_FEATURES, [[100.0, 0.0, 2.0, 0.0]])
+    assert explained.by_column == [{"amount": None, "quantity": None}]
+    assert explained.by_basis == [None]

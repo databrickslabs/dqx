@@ -27,6 +27,7 @@ from pyspark.sql import DataFrame
 from pyspark.sql.types import StringType
 
 from databricks.labs.dqx.anomaly.feature_naming import AttributionKeys, basis_label_mapping
+from databricks.labs.dqx.anomaly.transformers import BASELINE_RELATIVE_SUFFIX
 from databricks.labs.dqx.anomaly.scoring_config import (
     TAIL_ANCHOR_PERCENTILE,
     TAIL_RATE_PERCENTILE,
@@ -727,19 +728,78 @@ def _contributions_for_frame(
         attribution, valid_indices, names = mean_row_attributions(
             models, feature_matrix, engineered_feature_cols, blocks
         )
-        return RowContributions(
+        pooled = RowContributions(
             by_column=list(format_shap_contributions(attribution, valid_indices, num_rows, names)),
             by_basis=[None] * num_rows,
         )
+        if keys is None:
+            return pooled
+        return _with_group_relative_fallback(pooled, feature_matrix, engineered_feature_cols, keys, basis_split=False)
 
     per_feature, valid_indices, _ = mean_row_attributions(models, feature_matrix, engineered_feature_cols, None)
     names = list(keys.blocks)
     positions = [keys.blocks[name] for name in names]
     blocked = _sum_within_blocks(per_feature, positions) if per_feature.size else per_feature
-    return RowContributions(
+    pooled = RowContributions(
         by_column=list(format_shap_contributions(blocked, valid_indices, num_rows, names)),
         by_basis=format_basis_contributions(per_feature, keys.blocks, keys.labels, valid_indices, num_rows),
     )
+    return _with_group_relative_fallback(pooled, feature_matrix, engineered_feature_cols, keys, basis_split=True)
+
+
+def _with_group_relative_fallback(
+    pooled: RowContributions,
+    feature_matrix: pd.DataFrame,
+    engineered_feature_cols: list[str],
+    keys: AttributionKeys,
+    *,
+    basis_split: bool,
+) -> RowContributions:
+    """Explain a row the pooled model found nothing to attribute to, from its group comparison.
+
+    Under *baseline_by* a row can be flagged by its own group's severity curve while the pooled model,
+    which attribution reads, sees nothing unusual: the row is ordinary for the population but not for its
+    group. Its pooled map is then all-``None`` although the row was flagged for a reason. That reason is
+    the row's deviation from its group baseline, which is already in the matrix as the
+    ``<metric>_rel_baseline`` features, so such a row is attributed to each column in proportion to how
+    far that column sits from its group's baseline. The basis map, where the model supports one, then
+    names the group comparison as the view that fired.
+
+    Only derived relative features are read -- a position whose source column is a different name -- so a
+    real column that happens to end in the suffix is never taken for one. A row with no group deviation
+    either (its difference lies only in a categorical column, or every relative feature is zero) keeps its
+    all-``None`` map: neither the model nor the group comparison points at a column.
+    """
+    source_of = {position: name for name, block in keys.blocks.items() for position in block}
+    relative = [
+        position
+        for position, feature in enumerate(engineered_feature_cols)
+        if feature.endswith(BASELINE_RELATIVE_SUFFIX) and source_of.get(position, feature) != feature
+    ]
+    unexplained = [
+        row
+        for row, column_map in enumerate(pooled.by_column)
+        if column_map and all(share is None for share in column_map.values())
+    ]
+    if not relative or not unexplained:
+        return pooled
+
+    values = feature_matrix.iloc[unexplained].to_numpy(dtype=float)
+    evidence = np.zeros_like(values)
+    evidence[:, relative] = np.abs(np.nan_to_num(values[:, relative]))
+    names = list(keys.blocks)
+    blocked = _sum_within_blocks(evidence, [keys.blocks[name] for name in names])
+    every_row = np.ones(len(unexplained), dtype=bool)
+    column_maps = format_shap_contributions(blocked, every_row, len(unexplained), names)
+    basis_maps = format_basis_contributions(evidence, keys.blocks, keys.labels, every_row, len(unexplained))
+
+    by_column, by_basis = list(pooled.by_column), list(pooled.by_basis)
+    for row, column_map, basis_map in zip(unexplained, column_maps, basis_maps, strict=True):
+        if any(share is not None for share in column_map.values()):
+            by_column[row] = column_map
+            if basis_split:
+                by_basis[row] = basis_map
+    return RowContributions(by_column=by_column, by_basis=by_basis)
 
 
 def format_contributions_map(contributions_map: dict[str, float | None] | None, top_n: int) -> str:

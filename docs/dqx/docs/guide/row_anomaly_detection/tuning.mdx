@@ -365,7 +365,9 @@ absent for the same reason — there is nothing to tell apart.
 
 A column is also absent whenever `contributions` gives it no share, including the case where `contributions`
 is all-`null` for the row. The two maps always agree about whether a column mattered: `basis_contributions`
-refines a share, so there is nothing for it to refine where none was attributed.
+refines a share, so there is nothing for it to refine where none was attributed. When a row flagged by its
+group's baseline is explained from that group comparison (see `contributions` below), `basis_contributions`
+names the group comparison as the view that fired for each column it attributes.
 </Admonition>
 
 ### Is this a data problem or a business change?
@@ -528,7 +530,7 @@ Each element is a **struct** with a shared “wide” schema. Currently, the onl
 | `is_anomaly` | boolean | `true` if `severity_percentile` ≥ threshold, and the authoritative decision. |
 | `threshold` | double | Severity percentile threshold used (e.g. 95.0). |
 | `model` | string | Full model name (e.g. Unity Catalog name). |
-| `contributions` | map&lt;string, double&gt; | Each column's share (0–100) of the evidence that made the row look unusual, keyed by **the columns you passed** under either profile (see [the reference](/docs/reference/quality_checks#row-anomaly-detection)). A column that argued the row was normal shows `0`. On by default (`enable_contributions=True`); populated only for anomalous rows (`null` for non-anomalous rows or if you set it `False`), and all-null on a flagged row where nothing pointed towards an anomaly. |
+| `contributions` | map&lt;string, double&gt; | Each column's share (0–100) of the evidence that made the row look unusual, keyed by **the columns you passed** under either profile (see [the reference](/docs/reference/quality_checks#row-anomaly-detection)). A column that argued the row was normal shows `0`. On by default (`enable_contributions=True`); populated only for anomalous rows (`null` for non-anomalous rows or if you set it `False`), and all-null on a flagged row where neither the model nor, under `baseline_by`, the group comparison points at a column. A row flagged against its own group's baseline that the pooled model sees as ordinary is attributed to each column in proportion to how far it sits from its group's baseline. |
 | `confidence_std` | double | Ensemble score standard deviation. Present when `enable_confidence_std=True`; `null` otherwise. |
 | `is_new_baseline` | boolean | `true` when the row's group was absent from training, in which case `score` and `severity_percentile` are `null` and the row is **not** flagged. See [Groups that appear after training](#groups-that-appear-after-training). |
 | `new_baseline_key` | string | The unrecognised group key, for rows where `is_new_baseline` is `true`; `null` otherwise. |
