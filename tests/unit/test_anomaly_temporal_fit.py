@@ -576,3 +576,27 @@ def test_a_bias_appearing_only_after_the_fit_window_does_reach_the_score():
     # The score can: measured 1.3% against 98.4% on this fixture.
     assert alert_fraction(holdout) < 0.05
     assert alert_fraction(shifted) > 0.90
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, np.nan])
+def test_a_non_finite_observation_is_dropped_rather_than_losing_the_expectation(bad):
+    """One infinite reading used to make the Huber fit raise, and the metric silently lost its time baseline."""
+    rng = np.random.default_rng(5)
+    seconds = _hourly_axis(500)
+    values = _linear_metric(seconds, rng)
+    values[123] = bad
+
+    basis = TemporalBasis(trend=True, span=float(seconds[-1]))
+    coefficients = fit_temporal(seconds, {"m": values}, basis)
+
+    assert "m" in coefficients
+    assert _recovered_slope_per_hour(basis, coefficients["m"]) == pytest.approx(0.05, rel=0.1)
+
+
+def test_a_metric_without_an_expectation_is_reported_at_warning(caplog):
+    seconds = np.arange(3, dtype=float) * 3600.0
+    with caplog.at_level(logging.WARNING, logger="databricks.labs.dqx.anomaly.temporal"):
+        fitted = fit_temporal(seconds, {"orders": np.array([1.0, 2.0, 3.0])}, TemporalBasis(span=float(seconds[-1])))
+    assert not fitted
+    assert "No temporal expectation fitted for metric 'orders'" in caplog.text
+

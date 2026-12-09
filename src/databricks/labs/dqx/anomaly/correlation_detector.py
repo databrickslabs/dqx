@@ -76,9 +76,12 @@ logger = logging.getLogger(__name__)
 # Below this many rows per feature the empirical covariance is too noisy to invert meaningfully, so
 # Ledoit-Wolf shrinkage is used instead. Ten is the usual rule of thumb for a stable covariance.
 SMALL_SAMPLE_ROWS_PER_FEATURE = 10
-# A feature whose training standard deviation is at or below this is treated as constant and excluded
-# from the distance. Null indicators for columns that had no nulls, and single-category one-hot columns,
-# are exactly this: constant, and therefore contributing a zero row and column to the covariance.
+# A feature whose training standard deviation is at or below this fraction of its own magnitude is treated
+# as constant and excluded from the distance. Null indicators for columns that had no nulls, and
+# single-category one-hot columns, are exactly this: constant, and therefore contributing a zero row and
+# column to the covariance. Relative rather than absolute, so a metric measured on a tiny scale (a
+# standard deviation of 1e-13 on values of the same order) is still modelled, while rounding noise on a
+# constant (1e-10 on values of 1e6) is not.
 CONSTANT_FEATURE_TOLERANCE = 1e-12
 # Ridge added to the covariance diagonal, as a fraction of the average variance so it is scale-free.
 DEFAULT_RIDGE = 1e-6
@@ -122,12 +125,17 @@ class MahalanobisDetector(BaseEstimator, OutlierMixin):
             raise ValueError(f"expected a 2-D feature matrix, got shape {data.shape}")
         n_samples, n_features = data.shape
 
+        if not np.isfinite(data).all():
+            # Feature engineering turns NaN and +/-inf into imputed nulls before a model sees them, so this
+            # is a caller bypassing it. Refuse rather than let a NaN spread mark the column constant.
+            raise ValueError("feature matrix contains NaN or infinite values; impute them before fitting")
         self.location_ = data.mean(axis=0)
         spread = data.std(axis=0)
+        magnitude = np.sqrt(np.mean(np.square(data), axis=0))
         # Constant features are excluded rather than divided by: dividing by ~0 would turn any change
         # at scoring time into an astronomical distance. Their contribution is reported as 0.0 so that
         # the emitted feature list still matches engineered_feature_names exactly.
-        self.active_ = spread > CONSTANT_FEATURE_TOLERANCE
+        self.active_ = spread > CONSTANT_FEATURE_TOLERANCE * magnitude
         self.scale_ = np.where(self.active_, spread, 1.0)
         n_active = int(self.active_.sum())
         if n_active == 0:

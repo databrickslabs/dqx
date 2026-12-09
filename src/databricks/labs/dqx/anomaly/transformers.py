@@ -278,7 +278,9 @@ class ColumnTypeClassifier:
         unsupported_cols = []
 
         null_exprs = [
-            F.count(F.when(F.col(quote_column_name(col_name)).isNull(), 1)).alias(f"{col_name}__nulls")
+            F.count(F.when(_is_missing(F.col(quote_column_name(col_name)), schema[col_name]), 1)).alias(
+                f"{col_name}__nulls"
+            )
             for col_name in columns
         ]
         nulls_row = df.agg(*null_exprs).first()
@@ -885,12 +887,19 @@ def _process_boolean_columns(
     return transformed_df
 
 
+def _is_missing(column: Column, data_type: T.DataType) -> Column:
+    """True for a null, and for NaN or +/-inf in a floating-point column, which can hold them."""
+    if isinstance(data_type, (T.FloatType, T.DoubleType)):
+        return column.isNull() | F.isnan(column) | (F.abs(column) == F.lit(float("inf")))
+    return column.isNull()
+
+
 def _process_numeric_columns(
     transformed_df: DataFrame,
     numeric_cols: list[ColumnTypeInfo],
     engineered_features: list[str],
 ) -> DataFrame:
-    """Register each numeric column as a feature, cast to double, nulls still null.
+    """Register each numeric column as a feature, cast to double, with NaN and +/-inf turned into null.
 
     Casting here and imputing in *_impute_numeric_features* at the very end is deliberate, and
     the two used to be one ``coalesce(col.cast(...), 0.0)`` on this line. That imputed before the
@@ -902,10 +911,15 @@ def _process_numeric_columns(
     for col_info in numeric_cols:
         col_name = col_info.name
 
-        # Add null indicator if needed
+        # NaN and +/-inf are missing observations too, and become null before anything reads the column,
+        # so the null indicator, both baselines and the imputation treat them as they treat a null. Left as
+        # they were, a single NaN made a column's spread NaN and the correlation detector dropped the whole
+        # column as constant, and an infinity made the temporal fit fail and drop the metric's expectation.
+        value = col(quote_column_name(col_name)).cast(DoubleType())
+        transformed_df = transformed_df.withColumn(
+            col_name, F.when(_is_missing(value, DoubleType()), F.lit(None).cast(DoubleType())).otherwise(value)
+        )
         transformed_df = _add_null_indicator(transformed_df, col_name, col_info.null_count, engineered_features)
-
-        transformed_df = transformed_df.withColumn(col_name, col(quote_column_name(col_name)).cast(DoubleType()))
         engineered_features.append(col_name)
 
     return transformed_df

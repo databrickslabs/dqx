@@ -474,3 +474,29 @@ def test_isolation_forest_does_not_detect_an_unseen_category_from_the_same_encod
     maha_unseen = -detector.score_samples(np.array([[10.0, 0.0, 0.0]]))[0]
     maha_known = -detector.score_samples(np.array([[10.0, 1.0, 0.0]]))[0]
     assert maha_unseen > 1000.0 * maha_known
+
+
+def test_non_finite_training_values_are_refused_rather_than_dropping_the_column():
+    """A NaN made the column's spread NaN, so it was silently treated as constant and never modelled.
+    Feature engineering now imputes NaN and +/-inf before the detector; reaching it with one is a bug."""
+    data = np.random.default_rng(0).normal(size=(200, 3))
+    data[7, 1] = np.nan
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        MahalanobisDetector().fit(data)
+
+
+def test_a_small_scale_metric_is_modelled_not_treated_as_constant():
+    """The constant test is relative to the column's own magnitude: a spread of 1e-13 on values of that
+    order is a real metric, and an excursion on it must score as anomalous."""
+    rng = np.random.default_rng(1)
+    data = np.column_stack([rng.normal(size=500), rng.normal(scale=1e-13, size=500)])
+    detector = MahalanobisDetector().fit(data)
+    assert detector.active_.tolist() == [True, True]
+    normal, excursion = np.array([[0.0, 0.0]]), np.array([[0.0, 50e-13]])
+    assert detector.score_samples(excursion)[0] < detector.score_samples(normal)[0] - 100
+
+
+def test_rounding_noise_on_a_constant_is_still_treated_as_constant():
+    rng = np.random.default_rng(2)
+    data = np.column_stack([rng.normal(size=500), 1e6 + rng.normal(scale=1e-10, size=500)])
+    assert MahalanobisDetector().fit(data).active_.tolist() == [True, False]

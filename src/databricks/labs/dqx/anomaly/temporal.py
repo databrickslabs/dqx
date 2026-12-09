@@ -45,6 +45,8 @@ import numpy as np
 from sklearn.linear_model import HuberRegressor
 from sklearn.exceptions import ConvergenceWarning
 
+from databricks.labs.dqx.utils import sanitize_for_logging
+
 logger = logging.getLogger(__name__)
 
 # Measured: harm at 2.8 cycles, no cost at 5.6. Six is the first safe integer.
@@ -199,6 +201,10 @@ def _fit_one(design: np.ndarray, values: np.ndarray) -> list[float] | None:
         return [float(values[0])] + [0.0] * (design.shape[1] - 1)
 
     # The response is standardised before fitting and the coefficients mapped straight back. The design
+    # A NaN or infinite observation is a missing one: dropped here with its design row, so it cannot make
+    # the fit fail and take the metric's whole expectation with it.
+    finite = np.isfinite(values)
+    design, values = design[finite], values[finite]
     # columns are already scaled (seconds / span, harmonics in [-1, 1]) but the metric is in its own
     # units, and HuberRegressor solves for the coefficients and a scale parameter jointly, so a metric
     # measured in millions is badly conditioned: lbfgs hits max_iter, and the slope it reaches is wrong.
@@ -231,7 +237,7 @@ def _fit_one(design: np.ndarray, values: np.ndarray) -> list[float] | None:
             logger.warning("Temporal fit did not converge after a bounded retry; omitting this expectation")
             return None
     except (ValueError, FloatingPointError) as exc:
-        logger.debug(f"Temporal fit failed ({type(exc).__name__}); omitting this expectation")
+        logger.warning(f"Temporal fit failed ({type(exc).__name__}); omitting this expectation")
         return None
     return [
         float(model.intercept_) * spread + centre,
@@ -369,7 +375,7 @@ def select_basis(seconds: np.ndarray, metrics: dict[str, np.ndarray]) -> tuple[T
     scored: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for name, raw in metrics.items():
         values = np.asarray(raw, dtype=float)
-        mask = ~np.isnan(values)
+        mask = np.isfinite(values)
         standardised = _standardise(values[mask])
         if standardised is not None:
             scored[name] = (seconds[mask], standardised)
@@ -419,7 +425,10 @@ def fit_temporal(seconds: np.ndarray, metrics: dict[str, np.ndarray], basis: Tem
     for name, values in metrics.items():
         coefficients = _fit_one(design, np.asarray(values, dtype=float))
         if coefficients is None:
-            logger.debug(f"No temporal expectation fitted for metric {name!r}")
+            logger.warning(
+                f"No temporal expectation fitted for metric {sanitize_for_logging(name)!r}: it is compared "
+                "without a time baseline"
+            )
             continue
         fitted[name] = coefficients
     return fitted
