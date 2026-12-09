@@ -475,8 +475,13 @@ class TestScopeConfigScheduleGate:
         result = await save_schedule(body, obo, svc, grant_svc)
 
         assert result.schedule_name == "nightly"
-        # Full coverage: SELECT granted to app SP + task-runner SP on EVERY table.
-        statements = [c.kwargs["statement"] for c in obo.statement_execution.execute_statement.call_args_list]
+        # Full coverage: SELECT granted to app SP + task-runner SP on EVERY table. The
+        # read probes that look for an already-granted table are not grants.
+        statements = [
+            c.kwargs["statement"]
+            for c in obo.statement_execution.execute_statement.call_args_list
+            if c.kwargs["statement"].startswith("GRANT")
+        ]
         assert set(statements) == {
             f"GRANT SELECT ON TABLE `cat`.`sch`.`t{i}` TO `{principal}`"
             for i in range(20)

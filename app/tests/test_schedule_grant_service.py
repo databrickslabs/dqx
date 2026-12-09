@@ -1,5 +1,7 @@
 """Schedule authorization regressions through public APIs and SDK boundaries."""
 
+import re
+from collections.abc import Callable
 from unittest.mock import create_autospec, patch
 
 import pytest
@@ -1008,8 +1010,8 @@ class TestReferencePreflight:
 
     def test_missing_select_the_caller_cannot_grant_blocks_and_names_holders(self, service, sp, obo) -> None:
         sp.grants.get_effective.side_effect = _grants_by_kind(_runner_ready() | {"table": []})
-        obo.statement_execution.execute_statement.return_value = sql_response(
-            rows=[["data-eng", "MANAGE", "TABLE", REF_FQN]]
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["data-eng", "MANAGE", "TABLE", REF_FQN]]}
         )
 
         (table,) = service.reference_preflight([REF_FQN])
@@ -1032,8 +1034,8 @@ class TestReferencePreflight:
     def test_missing_usage_and_an_ungrantable_select_are_both_reported(self, service, sp, obo) -> None:
         """The author sees the usage grant to run and who can grant SELECT, before running anything."""
         sp.grants.get_effective.side_effect = _grants_by_kind(_runner_ready() | {"schema": [], "table": []})
-        obo.statement_execution.execute_statement.return_value = sql_response(
-            rows=[["data-eng", "MANAGE", "TABLE", REF_FQN]]
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["data-eng", "MANAGE", "TABLE", REF_FQN]]}
         )
 
         (table,) = service.reference_preflight([REF_FQN])
@@ -1099,3 +1101,213 @@ class TestApplyReferenceGrants:
         assert result.applied == 1
         assert result.total == 1
         assert result.failed == ()
+
+
+# --- Group-based grant authority: parent MANAGE, nested groups, pre-granted schedulers -----
+
+_MEMBERSHIP_RE = re.compile(r"is_account_group_member\('((?:[^']|'')*)'\)")
+
+
+def _caller_sql(
+    grants: dict[str, list[list[str]]] | None = None,
+    member_of: frozenset[str] = frozenset(),
+    failing: frozenset[str] = frozenset(),
+) -> Callable[..., StatementResponse]:
+    """OBO warehouse stub: SHOW GRANTS rows per securable kind, account-group membership, readable probes.
+
+    *failing* names statement kinds the warehouse rejects: a securable kind, or ``MEMBERSHIP``.
+    """
+    grants = grants or {}
+
+    def sql(*, statement: str, **kwargs: object) -> StatementResponse:
+        if statement.startswith("SHOW GRANTS"):
+            kind = next(k for k in ("CATALOG", "SCHEMA", "TABLE") if f" ON {k} " in statement)
+            if kind in failing:
+                return sql_response(StatementState.FAILED)
+            return sql_response(rows=grants.get(kind, []))
+        if "is_account_group_member" in statement:
+            if "MEMBERSHIP" in failing:
+                return sql_response(StatementState.FAILED)
+            names = [n.replace("''", "'") for n in _MEMBERSHIP_RE.findall(statement)]
+            return sql_response(
+                rows=[["true" if n in member_of else "false" for n in names]],
+                columns=tuple(f"m{i}" for i in range(len(names))),
+            )
+        return sql_response()
+
+    return sql
+
+
+def _statements(ws: WorkspaceClient) -> list[str]:
+    return [c.kwargs["statement"] for c in ws.statement_execution.execute_statement.call_args_list]
+
+
+class TestManageInheritedFromParents:
+    @pytest.mark.parametrize(("kind", "key"), [("SCHEMA", "cat.sch"), ("CATALOG", "cat")])
+    def test_group_manage_on_the_schema_or_catalog_lets_the_caller_grant(self, service, obo, kind, key) -> None:
+        obo.current_user.me.return_value = User(
+            user_name="alice@example.com", groups=[ComplexValue(display="data-stewards")]
+        )
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {kind: [["data-stewards", "MANAGE", kind, key]]}
+        )
+
+        assert service.user_can_manage(FQN)
+
+    def test_parent_manage_held_by_someone_else_does_not_count_and_names_them(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"SCHEMA": [["bob@example.com", "MANAGE", "SCHEMA", "cat.sch"]]}
+        )
+
+        assert not service.user_can_manage(FQN)
+        assert {"principal": "bob@example.com", "type": "user"} in service.manage_holders(FQN)
+
+    def test_unreadable_parent_grants_fall_back_to_the_table_grants(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["alice@example.com", "MANAGE", "TABLE", FQN]]}, failing=frozenset({"SCHEMA", "CATALOG"})
+        )
+
+        assert service.user_can_manage(FQN)
+
+    def test_unreadable_parent_grants_without_table_manage_is_a_denial(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(failing=frozenset({"SCHEMA", "CATALOG"}))
+
+        assert not service.user_can_manage(FQN)
+
+
+class TestNestedGroupMembership:
+    def test_manage_through_a_nested_group_counts(self, service, obo) -> None:
+        # SCIM lists direct groups only, so the caller's own group list never names the parent group.
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["platform-admins", "MANAGE", "TABLE", FQN]]}, member_of=frozenset({"platform-admins"})
+        )
+
+        assert service.user_can_manage(FQN)
+        assert "SELECT is_account_group_member('platform-admins') AS m0" in _statements(obo)
+
+    def test_ownership_through_a_nested_group_counts(self, service, obo) -> None:
+        obo.schemas.get.return_value = SchemaInfo(owner="platform-admins")
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(member_of=frozenset({"platform-admins"}))
+
+        assert service.user_can_manage(FQN)
+
+    def test_a_group_the_caller_is_not_in_does_not_count(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"SCHEMA": [["platform-admins", "MANAGE", "SCHEMA", "cat.sch"]]}
+        )
+
+        assert not service.user_can_manage(FQN)
+
+    def test_group_names_are_escaped_in_the_membership_check(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["o'brien-team", "MANAGE", "TABLE", FQN]]}, member_of=frozenset({"o'brien-team"})
+        )
+
+        assert service.user_can_manage(FQN)
+        assert any("is_account_group_member('o''brien-team')" in s for s in _statements(obo))
+
+    def test_a_failed_membership_check_is_unverified_not_a_denial(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["platform-admins", "MANAGE", "TABLE", FQN]]}, failing=frozenset({"MEMBERSHIP"})
+        )
+
+        with pytest.raises(PrivilegeInspectionError):
+            service.user_can_manage(FQN)
+
+    @pytest.mark.parametrize(
+        ("error", "reason"), [(PermissionDenied("denied"), "permissions"), (ConnectionError("reset"), "warehouse")]
+    )
+    def test_an_sdk_error_from_the_membership_check_leaves_the_table_unverified(
+        self, service, obo, error, reason
+    ) -> None:
+        stub = _caller_sql({"TABLE": [["platform-admins", "MANAGE", "TABLE", FQN]]})
+
+        def sql(*, statement: str, **kwargs: object) -> StatementResponse:
+            if "is_account_group_member" in statement:
+                raise error
+            return stub(statement=statement, **kwargs)
+
+        obo.statement_execution.execute_statement.side_effect = sql
+
+        (table,) = service.preflight([FQN])
+
+        assert table.access_unverified
+        assert table.unverified_reason == reason
+        assert not table.can_manage
+
+    def test_group_names_keep_their_case_in_the_membership_check(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"SCHEMA": [["Platform-Admins", "MANAGE", "SCHEMA", "cat.sch"]]}, member_of=frozenset({"Platform-Admins"})
+        )
+
+        assert service.user_can_manage(FQN)
+
+    def test_truncated_parent_grants_are_a_denial_not_an_approval(self, service, obo) -> None:
+        stub = _caller_sql()
+
+        def sql(*, statement: str, **kwargs: object) -> StatementResponse:
+            if statement.startswith("SHOW GRANTS ON SCHEMA"):
+                response = sql_response(rows=[["alice@example.com", "MANAGE", "SCHEMA", "cat.sch"]])
+                response.manifest.truncated = True
+                return response
+            return stub(statement=statement, **kwargs)
+
+        obo.statement_execution.execute_statement.side_effect = sql
+
+        assert not service.user_can_manage(FQN)
+
+    def test_users_and_service_principals_are_never_checked_as_groups(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {
+                "TABLE": [
+                    ["bob@example.com", "MANAGE", "TABLE", FQN],
+                    ["01234567-89ab-cdef-0123-456789abcdef", "MANAGE", "TABLE", FQN],
+                ]
+            }
+        )
+
+        assert not service.user_can_manage(FQN)
+        assert not any("is_account_group_member" in s for s in _statements(obo))
+
+
+class TestPreGrantedSchedulers:
+    """An administrator can grant both scheduler SPs read access up front, so readers schedule without MANAGE."""
+
+    @pytest.fixture(autouse=True)
+    def app_sp_can_read(self, sp) -> None:
+        sp.statement_execution.execute_statement.return_value = sql_response()
+
+    def test_reader_schedules_a_pre_granted_table_without_manage_or_new_grants(self, service, obo, sp) -> None:
+        sp.grants.get_effective.side_effect = _grants_by_kind(_runner_ready())
+        obo.statement_execution.execute_statement.side_effect = _caller_sql()
+
+        assert service.can_schedule(FQN)
+        assert service.grant_select_precleared(FQN) == []
+        assert not any(s.startswith("GRANT") for s in _statements(obo))
+
+    @pytest.mark.parametrize("parent", ["schema", "catalog"])
+    def test_runner_select_inherited_from_a_parent_counts(self, service, obo, sp, parent) -> None:
+        privileges = _runner_ready() | {"table": []}
+        privileges[parent] = [*privileges[parent], Privilege.SELECT]
+        sp.grants.get_effective.side_effect = _grants_by_kind(privileges)
+        obo.statement_execution.execute_statement.side_effect = _caller_sql()
+
+        assert service.can_schedule(FQN)
+
+    def test_runner_without_select_still_needs_a_caller_who_can_grant(self, service, obo, sp) -> None:
+        sp.grants.get_effective.side_effect = _grants_by_kind(_runner_ready() | {"table": []})
+        obo.statement_execution.execute_statement.side_effect = _caller_sql()
+
+        assert not service.can_schedule(FQN)
+
+    def test_only_the_scheduler_that_cannot_read_is_granted(self, service, obo, sp) -> None:
+        sp.grants.get_effective.side_effect = _grants_by_kind(_runner_ready() | {"table": []})
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["alice@example.com", "MANAGE", "TABLE", FQN]]}
+        )
+
+        assert service.can_schedule(FQN)
+        assert service.grant_select_precleared(FQN) == ["runner-sp"]
+        assert [s for s in _statements(obo) if s.startswith("GRANT")] == [
+            "GRANT SELECT ON TABLE `cat`.`sch`.`tbl` TO `runner-sp`"
+        ]
