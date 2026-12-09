@@ -8,7 +8,8 @@ import logging
 import uuid
 
 import pyspark.sql.functions as F
-from pyspark.sql import DataFrame
+from pyspark.sql import Column, DataFrame
+from pyspark.sql.types import DoubleType
 
 from databricks.labs.dqx.anomaly.model_discovery import extract_quantile_points
 from databricks.labs.dqx.anomaly.drift import check_and_warn_drift, format_drift_summary
@@ -48,6 +49,15 @@ from databricks.labs.dqx.utils import quote_column_name
 
 
 logger = logging.getLogger(__name__)
+
+
+def _no_ensemble_spread() -> Column:
+    """A single model has no members to disagree, so its spread is unknown rather than zero.
+
+    0.0 would read as "the members agree exactly" in *confidence_std*, which is documented as null
+    without an ensemble.
+    """
+    return F.lit(None).cast(DoubleType())
 
 
 def _known_group_keys(parsed_metadata: SparkFeatureMetadata) -> list[str]:
@@ -198,7 +208,7 @@ def score_global_model(
                 threshold=config.threshold,
                 output_columns=config.output_columns,
                 gate=gate,
-            ).withColumn(config.score_std_col, F.lit(0.0))
+            ).withColumn(config.score_std_col, _no_ensemble_spread())
         )
     else:
         scored_df = (
@@ -228,7 +238,7 @@ def score_global_model(
                 threshold=config.threshold,
                 output_columns=config.output_columns,
                 gate=gate,
-            ).withColumn(config.score_std_col, F.lit(0.0))
+            ).withColumn(config.score_std_col, _no_ensemble_spread())
         )
 
     # Mark unseen groups before severity, then null the score in place afterwards: severity is

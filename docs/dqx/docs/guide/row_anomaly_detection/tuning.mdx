@@ -661,7 +661,7 @@ Two reasons it advises rather than acts. Your explicit column list is a decision
 
 1. Train model on historical batch data
 2. Apply checks to streaming DataFrame
-3. **Recommended**: Disable contributions (default): `enable_contributions=False` (computing them is too slow for real-time processing)
+3. **Recommended**: Turn contributions off with `enable_contributions=False` (they are on by default, and computing them is too slow for real-time processing). This turns AI explanations off too, since they are built from the contributions.
 </details>
 
 <details>

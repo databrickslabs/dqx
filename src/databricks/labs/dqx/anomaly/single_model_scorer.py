@@ -3,6 +3,7 @@
 import uuid
 
 import cloudpickle
+import numpy as np
 import pandas as pd
 from pyspark.sql import DataFrame
 from pyspark.sql.functions import col, pandas_udf
@@ -16,7 +17,11 @@ from databricks.labs.dqx.anomaly.model_loader import load_and_validate_model
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
 from databricks.labs.dqx.anomaly.scoring_utils import create_udf_schema
 from databricks.labs.dqx.anomaly.scoring_config import ScoringOutputColumns
-from databricks.labs.dqx.anomaly.explainability import AttributionGate, compute_gated_shap_contributions
+from databricks.labs.dqx.anomaly.explainability import (
+    AttributionGate,
+    RowContributions,
+    compute_gated_shap_contributions,
+)
 from databricks.labs.dqx.anomaly.feature_naming import AttributionKeys
 from databricks.labs.dqx.utils import quote_column_name
 
@@ -164,11 +169,15 @@ def score_with_sklearn_model_local(
     # Only features cross the pandas boundary: original nested values, nulls and
     # timestamps keep Spark's Python representation for an exact schema round trip.
     feature_matrix = pd.DataFrame.from_records([row[1:] for row in local_rows], columns=engineered_feature_cols)
-    scores = -sklearn_model.score_samples(feature_matrix)
+    # An empty input (a row_filter matching nothing, an empty batch) has nothing to score; sklearn refuses a
+    # zero-row matrix, so it is skipped and an empty result with the same schema comes back.
+    scores = -sklearn_model.score_samples(feature_matrix) if local_rows else np.empty(0)
 
     result = {original_row_col: [row[0] for row in local_rows], "anomaly_score": scores.tolist()}
 
-    if enable_contributions:
+    if enable_contributions and not local_rows:
+        result.update(RowContributions(by_column=[], by_basis=[]).as_columns())
+    elif enable_contributions:
         contributions = compute_gated_shap_contributions(
             [sklearn_model],
             feature_matrix,

@@ -227,8 +227,9 @@ def has_no_row_anomalies(
             columns and ranked by group_size * group_avg_severity. Groups beyond this cap get a null
             ai_explanation and a warning is logged. Spark execution and retries determine the actual
             serving request count; this parameter is not a request-count guarantee.
-        driver_only: If True, score on the driver (no UDF). Use for tests or Spark Connect when
-            worker UDF dependencies are not available. Default False for production.
+        driver_only: If True, score on the driver (no UDF). This collects every input row to the driver,
+            so use it only for tests and small inputs, for example where worker UDF dependencies are
+            unavailable. Default False for production.
 
     Returns:
         Tuple of condition expression, apply function and info column name.

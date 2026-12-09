@@ -21,7 +21,11 @@ from databricks.labs.dqx.anomaly.feature_prep import (
 )
 from databricks.labs.dqx.anomaly.model_loader import load_and_validate_model
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
-from databricks.labs.dqx.anomaly.explainability import AttributionGate, compute_gated_shap_contributions
+from databricks.labs.dqx.anomaly.explainability import (
+    AttributionGate,
+    RowContributions,
+    compute_gated_shap_contributions,
+)
 from databricks.labs.dqx.anomaly.feature_naming import AttributionKeys
 from databricks.labs.dqx.anomaly.scoring_config import ScoringOutputColumns
 from databricks.labs.dqx.utils import quote_column_name
@@ -207,7 +211,12 @@ def score_ensemble_models_local(
     # Preserve original values in Spark's Python representation; pandas handles
     # only the numeric model features.
     feature_matrix = pd.DataFrame.from_records([row[1:] for row in local_rows], columns=engineered_feature_cols)
-    scores_matrix = np.array([-model.score_samples(feature_matrix) for model in models])
+    # An empty input has nothing to score; sklearn refuses a zero-row matrix (see the single-model scorer).
+    scores_matrix = (
+        np.array([-model.score_samples(feature_matrix) for model in models])
+        if local_rows
+        else np.empty((len(models), 0))
+    )
     mean_scores = scores_matrix.mean(axis=0)
 
     result = {
@@ -216,7 +225,9 @@ def score_ensemble_models_local(
         "anomaly_score_std": scores_matrix.std(axis=0, ddof=1).tolist(),
     }
 
-    if enable_contributions:
+    if enable_contributions and not local_rows:
+        result.update(RowContributions(by_column=[], by_basis=[]).as_columns())
+    elif enable_contributions:
         result.update(
             compute_gated_shap_contributions(
                 models,
