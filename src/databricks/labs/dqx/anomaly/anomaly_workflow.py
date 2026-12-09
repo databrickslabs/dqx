@@ -44,6 +44,7 @@ class AnomalyTrainerWorkflow(Workflow):
         anomaly_config = run_config.anomaly_config
         if not anomaly_config:
             raise InvalidConfigError("anomaly_config is required to run the anomaly trainer workflow.")
+        anomaly_config.ensure_no_legacy_segment_by()
 
         if not run_config.input_config:
             raise InvalidConfigError("input_config is required to run the anomaly trainer workflow.")

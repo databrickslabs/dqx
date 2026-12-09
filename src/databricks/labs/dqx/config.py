@@ -1,3 +1,4 @@
+import logging
 import re
 from abc import ABC
 from dataclasses import asdict, dataclass, field
@@ -12,11 +13,13 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_core import PydanticCustomError, core_schema
+from pydantic_core import core_schema
 
 from databricks.labs.dqx.checks_serializer import SerializerFactory
 from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
 from databricks.labs.dqx.utils import VariableValue
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "WorkspaceConfig",
@@ -256,11 +259,24 @@ class AnomalyConfig:
     # the two above: a run config written before it existed keeps training a model with no temporal
     # notion, which is byte-identical to what it produced before.
     baseline_over_time: str | None = None
-    # Kept solely to reject pre-release run configs with a useful migration message. It is a
-    # non-dataclass marker so blueprint calls its custom from_dict before collection coercion.
+    # The removed setting, kept so that an installed config written before it was removed still loads.
+    # Every job task loads the whole WorkspaceConfig, so rejecting it here would stop jobs that never
+    # train an anomaly model. Only the anomaly trainer refuses it (*ensure_no_legacy_segment_by*), and
+    # it is written back on save so a re-saved config cannot silently start training a pooled model.
+    # A non-dataclass marker so blueprint calls its custom from_dict before collection coercion.
     segment_by: "_LegacySegmentBy | None" = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        self.segment_by = _LegacySegmentBy.coerce(self.segment_by)
+        if self.segment_by is not None:
+            logger.warning(_LEGACY_SEGMENT_BY_MESSAGE)
+
+    def ensure_no_legacy_segment_by(self) -> None:
+        """Refuse to train a run config that still sets the removed *segment_by*.
+
+        Raises:
+            InvalidConfigError: When *segment_by* is set, naming *baseline_by* as the replacement.
+        """
         if self.segment_by is not None:
             raise InvalidConfigError(_LEGACY_SEGMENT_BY_MESSAGE)
 
@@ -272,34 +288,44 @@ _LEGACY_SEGMENT_BY_MESSAGE = (
 
 
 class _LegacySegmentBy:
-    """Deserialize the removed configuration field only to give a targeted migration error."""
+    """The removed *segment_by* setting, held exactly as written so that saving the config keeps it."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _LegacySegmentBy) and self.value == other.value
+
+    def __hash__(self) -> int:
+        return hash(repr(self.value))
+
+    @classmethod
+    def coerce(cls, value: object) -> "_LegacySegmentBy | None":
+        """Wrap a written value; an empty list grouped nothing, so it is treated as unset like *None*."""
+        if value is None or value == []:
+            return None
+        return value if isinstance(value, _LegacySegmentBy) else cls(value)
 
     @staticmethod
-    def _validate(value: object) -> None:
-        if value is not None:
-            raise PydanticCustomError("legacy_segment_by", _LEGACY_SEGMENT_BY_MESSAGE)
-
-    @staticmethod
-    def _serialize(_: object) -> None:
-        return None
+    def _serialize(value: object) -> object:
+        return value.value if isinstance(value, _LegacySegmentBy) else None
 
     @classmethod
     def __get_pydantic_core_schema__(
         cls, _source_type: object, _handler: GetCoreSchemaHandler
     ) -> core_schema.CoreSchema:
-        """Expose the legacy marker as a nullable field to Pydantic dataclass adapters."""
+        """Accept and round-trip the legacy value in Pydantic dataclass adapters, so loading never fails."""
         return core_schema.no_info_plain_validator_function(
-            cls._validate,
-            json_schema_input_schema=core_schema.none_schema(),
+            cls.coerce,
+            json_schema_input_schema=core_schema.nullable_schema(core_schema.list_schema(core_schema.str_schema())),
             serialization=core_schema.plain_serializer_function_ser_schema(
-                cls._serialize, return_schema=core_schema.none_schema()
+                cls._serialize, return_schema=core_schema.any_schema()
             ),
         )
 
     @classmethod
-    def from_dict(cls, value: object) -> None:
-        if value is not None:
-            raise InvalidConfigError(_LEGACY_SEGMENT_BY_MESSAGE)
+    def from_dict(cls, value: object) -> "_LegacySegmentBy | None":
+        return cls.coerce(value)
 
 
 @dataclass
@@ -540,7 +566,10 @@ class WorkspaceConfig:
         for run_config in serialized["run_configs"]:
             anomaly_config = run_config.get("anomaly_config")
             if anomaly_config is not None:
-                anomaly_config.pop("segment_by", None)
+                legacy_segment_by = anomaly_config.pop("segment_by", None)
+                if legacy_segment_by is not None:
+                    # Written back as found, so the trainer keeps refusing it until it is migrated.
+                    anomaly_config["segment_by"] = legacy_segment_by.value
         return serialized
 
     def get_run_config(self, run_config_name: str | None = "default") -> RunConfig:

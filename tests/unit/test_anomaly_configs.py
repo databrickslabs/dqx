@@ -1,9 +1,9 @@
 """Unit tests for anomaly detection configuration classes."""
 
+import logging
 from collections.abc import Callable
 
-from pydantic import TypeAdapter, ValidationError
-from pydantic.json_schema import JsonSchemaMode
+from pydantic import TypeAdapter
 import pytest
 from databricks.labs.blueprint.installation import JsonValue, MockInstallation
 
@@ -232,12 +232,25 @@ def test_anomaly_config_omitting_profile_keeps_the_distribution_default():
     assert cfg.profile is None
 
 
-@pytest.mark.parametrize("legacy_value", [[], ["region"], "region", 1, True, {"region": "north"}])
-def test_anomaly_config_rejects_direct_legacy_segment_by(legacy_value: JsonValue) -> None:
-    """A removed setting gets the same migration error in direct Python construction."""
+@pytest.mark.parametrize("legacy_value", [["region"], "region", 1, True, {"region": "north"}])
+def test_anomaly_config_keeps_legacy_segment_by_and_refuses_to_train_it(
+    legacy_value: JsonValue, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Construction warns rather than failing; only training a run config that still sets it is refused."""
+    constructor: Callable[..., AnomalyConfig] = AnomalyConfig
+    with caplog.at_level(logging.WARNING, logger="databricks.labs.dqx.config"):
+        config = constructor(segment_by=legacy_value)
+    assert "segment_by is no longer supported" in caplog.text
     with pytest.raises(InvalidConfigError, match="segment_by.*baseline_by"):
-        constructor: Callable[..., AnomalyConfig] = AnomalyConfig
-        constructor(segment_by=legacy_value)
+        config.ensure_no_legacy_segment_by()
+
+
+def test_anomaly_config_treats_empty_legacy_segment_by_as_unset() -> None:
+    """An empty list grouped nothing, so it means the same as leaving the setting out."""
+    constructor: Callable[..., AnomalyConfig] = AnomalyConfig
+    config = constructor(segment_by=[])
+    assert config.segment_by is None
+    config.ensure_no_legacy_segment_by()
 
 
 def test_anomaly_config_with_columns_and_baseline():
@@ -449,24 +462,47 @@ def test_an_installation_with_null_legacy_segment_by_still_loads() -> None:
     assert loaded.columns == ["amount"]
 
 
-@pytest.mark.parametrize("legacy_value", [[], ["region"], "region", 1, True, {"region": "north"}])
-def test_an_installation_rejects_non_null_legacy_segment_by(legacy_value: JsonValue) -> None:
+@pytest.mark.parametrize("legacy_value", [["region"], "region", 1, True, {"region": "north"}])
+def test_an_installation_with_legacy_segment_by_still_loads_every_run_config(legacy_value: JsonValue) -> None:
+    """Every job task loads the whole config, so one legacy anomaly run config must not stop the others."""
     installation = MockInstallation(
         {
             "config.yml": {
                 "__version__": 1,
                 "run_configs": [
+                    {"name": "daily_checks", "input_config": {"location": "catalog.schema.daily"}},
                     {"name": "orders", "anomaly_config": {"columns": ["amount"], "segment_by": legacy_value}},
                 ],
             }
         }
     )
 
+    config = installation.load(WorkspaceConfig)
+
+    assert config.get_run_config("daily_checks").anomaly_config is None
+    orders = config.get_run_config("orders").anomaly_config
+    assert orders is not None
     with pytest.raises(InvalidConfigError, match="segment_by.*baseline_by"):
-        installation.load(WorkspaceConfig)
+        orders.ensure_no_legacy_segment_by()
 
 
-def test_an_installation_rejects_mixed_legacy_and_pooled_grouping() -> None:
+def test_an_installation_with_empty_legacy_segment_by_trains_normally() -> None:
+    installation = MockInstallation(
+        {
+            "config.yml": {
+                "__version__": 1,
+                "run_configs": [{"name": "orders", "anomaly_config": {"columns": ["amount"], "segment_by": []}}],
+            }
+        }
+    )
+
+    orders = installation.load(WorkspaceConfig).get_run_config("orders").anomaly_config
+    assert orders is not None
+    assert orders.segment_by is None
+    orders.ensure_no_legacy_segment_by()
+
+
+def test_an_installation_with_legacy_and_pooled_grouping_refuses_to_train() -> None:
     installation = MockInstallation(
         {
             "config.yml": {
@@ -485,8 +521,32 @@ def test_an_installation_rejects_mixed_legacy_and_pooled_grouping() -> None:
         }
     )
 
+    orders = installation.load(WorkspaceConfig).get_run_config("orders").anomaly_config
+    assert orders is not None
     with pytest.raises(InvalidConfigError, match="separate model per segment.*one pooled model"):
-        installation.load(WorkspaceConfig)
+        orders.ensure_no_legacy_segment_by()
+
+
+def test_saving_an_installation_keeps_legacy_segment_by() -> None:
+    """A re-saved config (install, upgrade, Studio) must not silently turn a segmented run into a pooled one."""
+    installation = MockInstallation(
+        {
+            "config.yml": {
+                "__version__": 1,
+                "run_configs": [
+                    {"name": "orders", "anomaly_config": {"columns": ["amount"], "segment_by": ["region"]}}
+                ],
+            }
+        }
+    )
+    config = installation.load(WorkspaceConfig)
+
+    assert config.as_dict()["run_configs"][0]["anomaly_config"]["segment_by"] == ["region"]
+    installation.save(config)
+    reloaded = installation.load(WorkspaceConfig).get_run_config("orders").anomaly_config
+    assert reloaded is not None
+    with pytest.raises(InvalidConfigError, match="segment_by.*baseline_by"):
+        reloaded.ensure_no_legacy_segment_by()
 
 
 def test_workspace_config_round_trip_omits_legacy_segment_by() -> None:
@@ -520,15 +580,20 @@ def test_workspace_config_type_adapter_accepts_null_legacy_marker_and_omits_it_o
     assert "segment_by" not in dumped["run_configs"][0]["anomaly_config"]
 
 
-def test_workspace_config_type_adapter_rejects_legacy_marker_with_migration_message() -> None:
+def test_workspace_config_type_adapter_keeps_legacy_marker_and_refuses_to_train_it() -> None:
     adapter = TypeAdapter(WorkspaceConfig)
 
-    with pytest.raises(ValidationError, match="separate model per segment.*one pooled model"):
-        adapter.validate_python({"run_configs": [{"anomaly_config": {"segment_by": ["region"]}}]})
+    loaded = adapter.validate_python({"run_configs": [{"anomaly_config": {"segment_by": ["region"]}}]})
+
+    anomaly_config = loaded.run_configs[0].anomaly_config
+    assert anomaly_config is not None
+    with pytest.raises(InvalidConfigError, match="separate model per segment.*one pooled model"):
+        anomaly_config.ensure_no_legacy_segment_by()
+    dumped = adapter.dump_python(loaded, exclude_none=True)
+    assert dumped["run_configs"][0]["anomaly_config"]["segment_by"] == ["region"]
 
 
-@pytest.mark.parametrize("mode", ["validation", "serialization"])
-def test_workspace_config_type_adapter_exposes_legacy_marker_as_null_in_json_schema(mode: JsonSchemaMode) -> None:
-    schema = TypeAdapter(WorkspaceConfig).json_schema(mode=mode)
+def test_workspace_config_type_adapter_describes_legacy_marker_as_optional_list_in_json_schema() -> None:
+    schema = TypeAdapter(WorkspaceConfig).json_schema(mode="validation")
     segment_by = schema["$defs"]["AnomalyConfig"]["properties"]["segment_by"]
-    assert segment_by["type"] == "null"
+    assert segment_by["anyOf"] == [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}]

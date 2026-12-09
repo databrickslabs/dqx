@@ -1,5 +1,6 @@
 """Workflow contracts through injected I/O and training boundaries."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -82,6 +83,22 @@ def test_workflow_preserves_training_configuration(
         registry_table="catalog.schema.registry",
     )
     assert anomaly_workflow_context.run_config.anomaly_config == config
+
+
+def test_workflow_refuses_a_run_config_with_legacy_segment_by_before_io(
+    anomaly_workflow_context: WorkflowContext, anomaly_workflow_dependencies: tuple[Mock, Mock]
+) -> None:
+    reader, engine_factory = anomaly_workflow_dependencies
+    constructor: Callable[..., AnomalyConfig] = AnomalyConfig
+    legacy = constructor(
+        model_name="catalog.schema.model", registry_table="catalog.schema.registry", segment_by=["region"]
+    )
+    anomaly_workflow_context.run_config = replace(anomaly_workflow_context.run_config, anomaly_config=legacy)
+    workflow = AnomalyTrainerWorkflow(input_reader=reader, engine_factory=engine_factory)
+    with pytest.raises(InvalidConfigError, match="segment_by.*baseline_by"):
+        workflow.train_model(anomaly_workflow_context)
+    reader.assert_not_called()
+    engine_factory.assert_not_called()
 
 
 def test_failed_input_read_does_not_start_training(
