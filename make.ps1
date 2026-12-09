@@ -40,9 +40,7 @@ if ($Target -ne 'release' -and -not (Get-Command uv -ErrorAction SilentlyContinu
 }
 
 $bundleArgs = @('-p', $Profile, '-t', $Target)
-# The deploy below unbinds the Studio 0.1.2 Lakebase role whenever it is still in
-# bundle state, so it can confirm the required legacy_lakebase_role_unbound variable.
-$variableArgs = @('--var', 'legacy_lakebase_role_unbound=true')
+$variableArgs = @()
 foreach ($variable in $BundleVars) {
     $variableArgs += @('--var', $variable)
 }

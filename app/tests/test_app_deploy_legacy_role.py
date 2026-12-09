@@ -102,7 +102,7 @@ def test_fresh_install_skips_the_unbind_and_deploys(workspace: Path, deploy: _De
     assert not _ran(calls, "bundle deployment unbind")
     assert _ran(calls, "bundle deploy ") and _ran(calls, "bundle run")
     deploy_call = next(call for call in calls if call.startswith("bundle deploy "))
-    assert "--var legacy_lakebase_role_unbound=true" in deploy_call
+    assert "legacy_lakebase_role_unbound" not in deploy_call
     assert "OVERLAY_AT_DEPLOY" not in calls
     assert not (workspace / "app" / _OVERLAY).exists()
 

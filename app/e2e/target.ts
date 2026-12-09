@@ -44,7 +44,7 @@ function resolveAppUrl(appName: string, profile: string): string {
   if (state !== "RUNNING") {
     throw new Error(
       `App '${appName}' is not running (state: ${state ?? "unknown"}). ` +
-        `Start it with 'databricks bundle run dqx-studio -p ${profile} -t <target> --var legacy_lakebase_role_unbound=true'.`,
+        `Start it with 'databricks bundle run dqx-studio -p ${profile} -t <target>'.`,
     );
   }
   if (typeof app.url !== "string" || !app.url) {

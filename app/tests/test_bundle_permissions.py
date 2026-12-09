@@ -180,9 +180,10 @@ def test_app_binds_lakebase_instead_of_declaring_a_postgres_role(bundle: dict) -
     assert bundle["variables"]["lakebase_database_id"]["default"] == "databricks-postgres"
 
 
-def test_deploys_require_confirming_the_legacy_lakebase_role_is_unbound(bundle: dict) -> None:
-    # Studio 0.1.2 kept the app SP's role in bundle state as postgres_roles.app_sp. A
-    # deploy that still has it there deletes the role without a prompt, so a raw-CLI
-    # deploy must fail until someone confirms the one-time unbind (or a fresh install).
-    variable = bundle["variables"]["legacy_lakebase_role_unbound"]
-    assert "default" not in variable
+def test_every_bundle_variable_has_a_default(bundle: dict) -> None:
+    # A variable without a default fails every direct-CLI command, fresh installs
+    # included, with the CLI's generic "no value assigned to required variable" error.
+    # Upgrade safety for Studio 0.1.2's Lakebase role lives in make app-deploy / make.ps1
+    # (automatic unbind) and DEPLOYMENT.md, not in a required variable.
+    required = [name for name, spec in bundle["variables"].items() if "default" not in (spec or {})]
+    assert required == []

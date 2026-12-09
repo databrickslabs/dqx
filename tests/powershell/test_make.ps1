@@ -69,9 +69,9 @@ Assert-True ($global:Calls.Count -eq 0) 'Validation must run before external com
 Assert-True ($global:Calls.Count -eq 5) 'Expected CLI check, build, legacy-role check, deploy, and run'
 Assert-True ($global:Calls[0].Arguments -join ' ' -eq '--version') 'CLI version must be checked first'
 Assert-True ($global:Calls[1].Arguments -join ' ' -eq 'run --exact --all-extras python scripts/build_app.py') 'App build command must match Makefile'
-Assert-True ($global:Calls[2].Arguments -join '|' -eq 'bundle|summary|-p|test-profile|-t|dev|--force-pull|-o|json|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample|--var|label=two words') 'Legacy-role check must read pulled bundle state'
-Assert-True ($global:Calls[3].Arguments -join '|' -eq 'bundle|deploy|-p|test-profile|-t|dev|--force|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample|--var|label=two words') 'Deploy flags must be forwarded as separate arguments'
-Assert-True ($global:Calls[4].Arguments -join '|' -eq 'bundle|run|dqx-studio|-p|test-profile|-t|dev|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample|--var|label=two words') 'Run flags must match deploy flags without force'
+Assert-True ($global:Calls[2].Arguments -join '|' -eq 'bundle|summary|-p|test-profile|-t|dev|--force-pull|-o|json|--var|catalog_name=sample|--var|label=two words') 'Legacy-role check must read pulled bundle state'
+Assert-True ($global:Calls[3].Arguments -join '|' -eq 'bundle|deploy|-p|test-profile|-t|dev|--force|--var|catalog_name=sample|--var|label=two words') 'Deploy flags must be forwarded as separate arguments'
+Assert-True ($global:Calls[4].Arguments -join '|' -eq 'bundle|run|dqx-studio|-p|test-profile|-t|dev|--var|catalog_name=sample|--var|label=two words') 'Run flags must match deploy flags without force'
 Assert-True (-not ($global:Calls | Where-Object { $_.Arguments -contains 'unbind' })) 'A fresh install must skip the unbind'
 Assert-True ($global:Calls[1].Directory -eq (Join-Path $repoRoot 'app')) 'Build must run from app directory'
 Assert-True ($global:Calls[3].Directory -eq (Join-Path $repoRoot 'app')) 'Bundle deploy must run from app directory'
@@ -86,14 +86,14 @@ $global:Calls = @()
 $global:HideUv = $true
 & $scriptPath app-deploy -Profile test-profile -Release -BundleVars @('catalog_name=sample')
 Assert-True ($global:Calls.Count -eq 4) 'Release must check CLI and legacy role, deploy, and run without building'
-Assert-True ($global:Calls[2].Arguments -join '|' -eq 'bundle|deploy|-p|test-profile|-t|release|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample') 'Release must deploy the release target'
-Assert-True ($global:Calls[3].Arguments -join '|' -eq 'bundle|run|dqx-studio|-p|test-profile|-t|release|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample') 'Release must run the release target'
+Assert-True ($global:Calls[2].Arguments -join '|' -eq 'bundle|deploy|-p|test-profile|-t|release|--var|catalog_name=sample') 'Release must deploy the release target'
+Assert-True ($global:Calls[3].Arguments -join '|' -eq 'bundle|run|dqx-studio|-p|test-profile|-t|release|--var|catalog_name=sample') 'Release must run the release target'
 $global:HideUv = $false
 
 $global:Calls = @()
 & $scriptPath app-deploy -Profile test-profile -Release -AppName custom-studio -BundleVars @('catalog_name=sample')
-Assert-True ($global:Calls[2].Arguments -join '|' -eq 'bundle|deploy|-p|test-profile|-t|release|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample|--var|app_name=custom-studio') 'Custom app name must be a bundle variable on deploy'
-Assert-True ($global:Calls[3].Arguments -join '|' -eq 'bundle|run|dqx-studio|-p|test-profile|-t|release|--var|legacy_lakebase_role_unbound=true|--var|catalog_name=sample|--var|app_name=custom-studio') 'Custom app name must not replace the bundle resource key'
+Assert-True ($global:Calls[2].Arguments -join '|' -eq 'bundle|deploy|-p|test-profile|-t|release|--var|catalog_name=sample|--var|app_name=custom-studio') 'Custom app name must be a bundle variable on deploy'
+Assert-True ($global:Calls[3].Arguments -join '|' -eq 'bundle|run|dqx-studio|-p|test-profile|-t|release|--var|catalog_name=sample|--var|app_name=custom-studio') 'Custom app name must not replace the bundle resource key'
 
 Assert-Throws { & $scriptPath app-deploy -Profile test-profile -Target dev -Release } 'Conflicting target and release flag must fail' '-Release cannot be combined'
 

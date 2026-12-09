@@ -462,10 +462,7 @@ APP_NAME ?= dqx-studio
 studio_prefix_var = $(if $(STUDIO_PREFIX),$(if $(findstring prefix=,$(BUNDLE_VARS)),,--var prefix=$(STUDIO_PREFIX)))
 studio_group_var = $(if $(STUDIO_USER_GROUP),$(if $(findstring studio_user_group,$(BUNDLE_VARS)),,--var studio_user_group=$(STUDIO_USER_GROUP)))
 studio_uc_var = $(if $(filter users,$(STUDIO_USER_GROUP)),$(if $(findstring studio_uc_principal,$(BUNDLE_VARS))$(findstring studio_user_group,$(BUNDLE_VARS)),,--var "studio_uc_principal=account users"))
-# app-deploy unbinds the Studio 0.1.2 Lakebase role whenever it is still in bundle
-# state, so it can confirm the required legacy_lakebase_role_unbound variable.
-legacy_role_var = --var legacy_lakebase_role_unbound=true
-STUDIO_BUNDLE_VARS = $(legacy_role_var) $(studio_prefix_var) $(studio_group_var) $(studio_uc_var) $(BUNDLE_VARS)
+STUDIO_BUNDLE_VARS = $(studio_prefix_var) $(studio_group_var) $(studio_uc_var) $(BUNDLE_VARS)
 
 # The broad-mode keyword is exactly lowercase `users`; any other casing would be
 # deployed as a (non-existent) dedicated group, so reject it before deploying.

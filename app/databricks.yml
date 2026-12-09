@@ -98,16 +98,6 @@ variables:
       the app. The always-present admin database ``databricks_postgres`` has the ID
       ``databricks-postgres``. Must name the same database as ``lakebase_database_name``.
     default: "databricks-postgres"
-  # Deliberately has no default, so a deploy fails until someone confirms it.
-  legacy_lakebase_role_unbound:
-    description: >
-      Set to true to confirm this target's bundle state no longer holds Studio 0.1.2's
-      Lakebase role (postgres_roles.app_sp). A deploy with that role still in state
-      deletes it, without a prompt, and locks Studio out of its Lakebase tables.
-      ``make app-deploy`` and ``make.ps1`` unbind the role when needed and set this for
-      you. If you run the Databricks CLI yourself and are upgrading from 0.1.2 or
-      earlier, do the one-time unbind in DEPLOYMENT.md first; fresh installs can set it
-      straight away. Set it in your target's ``variables`` or with --var.
   lakebase_schema_name:
     description: >
       Postgres schema inside the Lakebase admin DB where the app stores OLTP
@@ -248,6 +238,12 @@ resources:
         # be keyed on the app SP's client ID, which the CLI can't resolve while it plans
         # an app update, so every deploy that ships new app source would drop and
         # recreate the role and lose its ownership of the Studio tables.
+        # UPGRADING FROM STUDIO 0.1.2 OR EARLIER WITH THE DATABRICKS CLI DIRECTLY: unbind
+        # the old ``postgres_roles.app_sp`` role from bundle state before the first deploy
+        # of this version (DEPLOYMENT.md, "Deploy with the Databricks CLI directly").
+        # Otherwise that deploy deletes the role without a prompt and Studio loses its
+        # Lakebase tables (lakebase_migration_failed, 42501). ``make app-deploy`` and
+        # ``make.ps1`` do the unbind for you; fresh installs need nothing.
         # ``branch`` and ``database`` reference the project resource so the bundle creates
         # the Lakebase project before it binds it to the app.
         - name: "dqx-lakebase"
