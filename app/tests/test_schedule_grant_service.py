@@ -163,6 +163,64 @@ def test_group_owner_can_manage(service: ScheduleGrantService, obo: WorkspaceCli
     assert service.user_can_manage(FQN)
 
 
+def test_nested_group_manage_via_show_grants(service: ScheduleGrantService, obo: WorkspaceClient) -> None:
+    """MANAGE held by a parent group counts when the caller is only in a nested group (#1840)."""
+    obo.current_user.me.return_value = User(
+        user_name="alice@example.com", groups=[ComplexValue(display="group-b", value="group-b-id")]
+    )
+
+    def execute_statement(*, statement: str, **kwargs: object) -> StatementResponse:
+        if statement.startswith("SELECT is_account_group_member"):
+            return sql_response(rows=[["true"]], columns=("member",))
+        return sql_response(rows=[["group-a", "MANAGE", "TABLE", FQN]])
+
+    obo.statement_execution.execute_statement.side_effect = execute_statement
+    assert service.user_can_manage(FQN)
+    assert service.user_can_manage(FQN)  # second check reuses the cached probe
+    probe_calls = [
+        c
+        for c in obo.statement_execution.execute_statement.call_args_list
+        if c.kwargs["statement"].startswith("SELECT is_account_group_member")
+    ]
+    assert len(probe_calls) == 1
+    assert probe_calls[0].kwargs["statement"] == "SELECT is_account_group_member('group-a')"
+
+
+def test_nested_group_without_membership_still_blocked(
+    service: ScheduleGrantService, obo: WorkspaceClient
+) -> None:
+    """A nested-group probe returning false must not confer MANAGE (#1840)."""
+    obo.current_user.me.return_value = User(
+        user_name="alice@example.com", groups=[ComplexValue(display="group-b", value="group-b-id")]
+    )
+
+    def execute_statement(*, statement: str, **kwargs: object) -> StatementResponse:
+        if statement.startswith("SELECT is_account_group_member"):
+            return sql_response(rows=[["false"]], columns=("member",))
+        return sql_response(rows=[["group-a", "MANAGE", "TABLE", FQN]])
+
+    obo.statement_execution.execute_statement.side_effect = execute_statement
+    assert not service.user_can_manage(FQN)
+
+
+def test_nested_group_owner_can_manage(service: ScheduleGrantService, obo: WorkspaceClient) -> None:
+    """Ownership held by a parent group counts when the caller is only in a nested group (#1840)."""
+    obo.current_user.me.return_value = User(
+        user_name="alice@example.com", groups=[ComplexValue(display="group-b")]
+    )
+    obo.tables.get.return_value = TableInfo(owner="group-a")
+
+    def execute_statement(*, statement: str, **kwargs: object) -> StatementResponse:
+        return sql_response(rows=[["true"]], columns=("member",))
+
+    obo.statement_execution.execute_statement.side_effect = execute_statement
+    assert service.user_can_manage(FQN)
+    assert all(
+        not c.kwargs["statement"].startswith("SHOW GRANTS")
+        for c in obo.statement_execution.execute_statement.call_args_list
+    )
+
+
 @pytest.mark.parametrize("columns", GRANT_COLUMN_CASES)
 def test_manage_on_later_sql_chunk(
     service: ScheduleGrantService, obo: WorkspaceClient, columns: tuple[str, ...]

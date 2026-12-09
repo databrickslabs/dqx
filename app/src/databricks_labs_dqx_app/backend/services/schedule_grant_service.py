@@ -61,7 +61,13 @@ from databricks_labs_dqx_app.backend.rule_test_sql import find_table_refs
 from databricks_labs_dqx_app.backend.setup.grant_application import run_grant_statements
 from databricks_labs_dqx_app.backend.setup.models import GrantErrorCode
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
-from databricks_labs_dqx_app.backend.sql_utils import quote_fqn, quote_ident, validate_fqn, validate_identifier
+from databricks_labs_dqx_app.backend.sql_utils import (
+    escape_sql_string,
+    quote_fqn,
+    quote_ident,
+    validate_fqn,
+    validate_identifier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -307,6 +313,10 @@ class ScheduleGrantService:
         # so caching here scopes each identity round-trip to a single request —
         # ``current_user.me()`` / ``jobs.get`` fire once, not once per table.
         self._caller_identity_cache: tuple[str, set[str]] | None = None
+        # Nested-group membership answers from ``is_account_group_member``,
+        # keyed by lowercased principal. The service is constructed per request,
+        # so this scopes each probe to a single request.
+        self._group_membership_cache: dict[str, bool] = {}
         self._app_sp_id_cache: str | None = None
         self._app_sp_id_cached: bool = False
         self._task_runner_sp_id_cache: str | None = None
@@ -412,6 +422,8 @@ class ScheduleGrantService:
         membership is what lets group-inherited ``MANAGE`` / ownership count.
         ``user_name`` is returned separately so the effective-privileges lookup
         can filter to the caller specifically. Both are empty on failure.
+        Only direct memberships are listed here: membership through a nested
+        group is resolved separately by :meth:`_caller_is_principal`.
         """
         principals: set[str] = set()
         try:
@@ -432,6 +444,49 @@ class ScheduleGrantService:
             if group.value:
                 principals.add(group.value.strip().lower())
         return user_name, principals
+
+    def _caller_is_principal(self, principal: str) -> bool:
+        """Return whether the OBO caller is *principal* — directly or via a nested group.
+
+        Direct membership (user name, emails, SCIM groups) is checked first from
+        the cached caller identity. Otherwise the principal may be a parent group
+        the caller belongs to only indirectly: SCIM lists direct memberships, so
+        ask Unity Catalog with ``is_account_group_member``, which evaluates direct
+        and indirect membership for the session user. Results are memoized per
+        request. A rejected statement (e.g. the principal is a user, not an
+        account group) reads as "not a member"; an unanswered warehouse stays an
+        unknown, never a denial.
+        """
+        _user_name, principals = self._caller_identity()
+        key = principal.strip().lower()
+        if key in principals:
+            return True
+        if key in self._group_membership_cache:
+            return self._group_membership_cache[key]
+        if not self._warehouse_id:
+            return False
+        statement = (
+            f"SELECT is_account_group_member('{escape_sql_string(principal.strip())}')"
+        )
+        try:
+            resp = self._run_sql(self._obo, statement)
+        except StatementFailedError:
+            logger.debug("Could not check nested membership of %s", principal, exc_info=True)
+            self._group_membership_cache[key] = False
+            return False
+        except WarehouseUnavailableError as e:
+            raise PrivilegeInspectionError(
+                "The SQL warehouse didn't answer while checking group membership.",
+                reason="warehouse",
+            ) from e
+        member = False
+        if resp.result and resp.result.data_array:
+            for row in resp.result.data_array:
+                if row:
+                    member = str(row[0]).strip().casefold() == "true"
+                    break
+        self._group_membership_cache[key] = member
+        return member
 
     def _owners(self, fqn: str) -> list[str]:
         """Return the owners of the table and its parent schema/catalog (lowercased).
@@ -767,8 +822,9 @@ class ScheduleGrantService:
 
         A caller can grant if they own the table (or a containing schema/catalog)
         or hold ``MANAGE`` — directly, inherited from a parent securable, or via
-        a group they belong to. ``ALL PRIVILEGES`` alone does *not* confer
-        re-grant in Unity Catalog, so only ``MANAGE`` (and ownership) count.
+        a group they belong to (directly or through a nested group).
+        ``ALL PRIVILEGES`` alone does *not* confer re-grant in Unity Catalog,
+        so only ``MANAGE`` (and ownership) count.
         Synthetic (non-real) FQNs return ``False``.
         """
         validate_fqn(fqn)
@@ -782,11 +838,11 @@ class ScheduleGrantService:
             )
 
         # Ownership (table, then parent schema/catalog).
-        if any(owner in principals for owner in self._owners(fqn)):
+        if any(self._caller_is_principal(owner) for owner in self._owners(fqn)):
             return True
 
         for row in self._show_grants("TABLE", fqn):
-            if row["principal"].strip().lower() in principals and row["actiontype"].upper() in (
+            if self._caller_is_principal(row["principal"]) and row["actiontype"].upper() in (
                 "MANAGE",
                 "OWN",
                 "OWNERSHIP",
