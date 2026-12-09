@@ -23,7 +23,7 @@ from pyspark.errors import PySparkException
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql.types import ArrayType, DoubleType, LongType, MapType, StringType, StructField, StructType
 
-from databricks.labs.dqx.ai_endpoint import endpoint_unavailable_reason
+from databricks.labs.dqx.ai_endpoint import endpoint_unavailable_reason, is_endpoint_request_failure
 from databricks.labs.dqx.anomaly.anomaly_info_schema import ai_explanation_struct_schema
 from databricks.labs.dqx.anomaly.feature_naming import (
     AttributionKeys,
@@ -1199,8 +1199,10 @@ def _endpoint_reachable(spark: object, endpoint: str) -> bool:
 
     AI explanations are on by default, but ``ai_query`` runs lazily — a missing or un-entitled
     endpoint (no Foundation Model APIs, wrong region, etc.) would otherwise fail the whole scoring
-    run at action time. Probe once with a 1-token call. Only recognized availability
-    failures degrade to null explanations; unexpected application errors propagate.
+    run at action time. Probe once with a 1-token call. Availability failures and any other failure of
+    the endpoint's own HTTP response (a 500, a malformed response) degrade to null explanations, so an
+    optional explanation can never fail the scoring run. Failures of the query itself, or of DQX, still
+    propagate: those are regressions, and hiding them as skipped explanations would mask them.
     """
     try:
         spark.sql(  # type: ignore[attr-defined]
@@ -1212,6 +1214,8 @@ def _endpoint_reachable(spark: object, endpoint: str) -> bool:
         if isinstance(exc, PySparkException):
             error_class = exc.getCondition() if hasattr(exc, "getCondition") else exc.getErrorClass()
         reason = endpoint_unavailable_reason(error_class, str(exc))
+        if reason is None and is_endpoint_request_failure(error_class, str(exc)):
+            reason = "Model serving endpoint request failed"
         if reason is None:
             raise
         # Only classifier-owned text reaches the log; endpoint names and response bodies may be sensitive.

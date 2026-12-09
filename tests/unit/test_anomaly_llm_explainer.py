@@ -547,15 +547,33 @@ def test_endpoint_availability_failure_logs_no_response_payload(status, caplog):
     [
         RuntimeError("unexpected application failure"),
         AnalysisException("invalid expression", errorClass="UNRESOLVED_COLUMN.WITH_SUGGESTION"),
-        AnalysisException("request failed with code 500", errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR"),
-        AnalysisException("invalid response schema", errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR"),
     ],
 )
-def test_endpoint_probe_propagates_unexpected_failures(error):
+def test_endpoint_probe_propagates_failures_that_are_not_the_endpoints(error):
+    """A failure of the query DQX built, or of DQX itself, is a regression: it must not be hidden as a
+    skipped explanation."""
     spark = create_autospec(SparkSession)
     spark.sql.side_effect = error
-    with pytest.raises(type(error), match="unexpected application|invalid expression|code 500|invalid response"):
+    with pytest.raises(type(error), match="unexpected application|invalid expression"):
         llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint"))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "request failed with code 500, SYNTHETIC_SECRET_MARKER",
+        "invalid response schema, SYNTHETIC_SECRET_MARKER",
+        "request failed with code 418, SYNTHETIC_SECRET_MARKER",
+    ],
+)
+def test_endpoint_probe_degrades_on_any_failed_endpoint_response(message, caplog):
+    """The endpoint's own HTTP failures, whatever the status, skip explanations rather than failing the
+    scoring run, and never log the response body."""
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = AnalysisException(message, errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR")
+    assert llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint")) is False
+    assert "Model serving endpoint request failed" in caplog.text
+    assert "SYNTHETIC_SECRET_MARKER" not in caplog.text
 
 
 def test_grouping_context_does_not_claim_the_group_comparison_caused_the_flag():

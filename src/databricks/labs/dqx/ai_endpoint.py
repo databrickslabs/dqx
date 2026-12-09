@@ -40,6 +40,20 @@ def _has_error_class(error_class: str | None, head: str, name: str) -> bool:
     return _is_tagged(head, name)
 
 
+def is_endpoint_request_failure(error_class: str | None, message: str) -> bool:
+    """Whether the failure is the serving endpoint's HTTP response, whatever its status.
+
+    Covers what *endpoint_unavailable_reason* deliberately leaves unclassified on the endpoint side: a 500,
+    a response that does not match the requested schema, or a status it has no wording for. These come from
+    the endpoint rather than from the query DQX built, so a caller that can do without the endpoint may
+    degrade on them; failures in the query itself are not included and still propagate.
+    """
+    head = message[:_SCAN_LIMIT]
+    if _has_error_class(error_class, head, _HTTP_ERROR_CLASS):
+        return True
+    return _has_error_class(error_class, head, _COMPILATION_ERROR_CLASS) and _is_tagged(head, _HTTP_ERROR_CLASS)
+
+
 def endpoint_unavailable_reason(error_class: str | None, message: str) -> str | None:
     """Classify explicit endpoint availability failures without exposing response bodies.
 
