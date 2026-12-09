@@ -41,6 +41,8 @@ spark = DatabricksSession.builder.getOrCreate()
 dq_engine = DQEngine(ws, spark)
 ```
 
+Timestamp limits in checks use the Spark session time zone, not your machine's, so a check flags the same rows over Databricks Connect as on a cluster. See [timestamp limits and time zones](/docs/reference/quality_checks#row-level-checks-reference).
+
 For local execution without a Databricks workspace, please refer to the [local testing section](/docs/reference/testing/#local-execution-and-testing-with-dqengine).
 
 ## DQX engine methods

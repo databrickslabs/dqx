@@ -129,9 +129,14 @@ Binary (WKB/EWKB) values are shown as WKT in failure messages, or as hex when th
 </Admonition>
 
 <Admonition type="info" title="Timestamp limits and time zones">
-A timestamp limit given as a `datetime` or an ISO string (for example `2024-01-01T12:00:00`) is read in the Spark session time zone (`spark.sql.session.timeZone`) when it has no offset, as a SQL `TIMESTAMP '...'` literal is. So a check flags the same rows wherever it runs, including from a laptop over Databricks Connect, and a `TIMESTAMP_NTZ` column is compared with the limit as wall-clock time. A limit with an offset (`2024-01-01T12:00:00+05:30`, `2024-01-01T12:00:00Z`, or a `datetime` with `tzinfo`) is an exact instant. Unquoted timestamps in YAML checks load as `datetime` values and are read the same way. A `TIMESTAMP_NTZ` column has no time zone, so comparing it with a limit that has an offset (an exact instant) depends on the session time zone; use a limit without an offset for such columns. For a `TIME` column, use a `datetime.time` limit (or a SQL literal such as `"TIME '12:00:00'"`).
+Timestamp limits work like SQL `TIMESTAMP '...'` literals, so a check flags the same rows wherever it runs, including from a laptop over Databricks Connect:
 
-In DQX v0.17.2 and earlier, a timestamp limit without an offset was read in the time zone of the Python process, so the same check could flag different rows over Databricks Connect.
+- **No offset** (`2024-01-01T12:00:00`, or a `datetime` without `tzinfo`): read in the Spark session time zone (`spark.sql.session.timeZone`), not the time zone of the machine running your code. Unquoted timestamps in YAML work the same way.
+- **With an offset** (`2024-01-01T12:00:00Z`, `2024-01-01T12:00:00+05:30`, or a `datetime` with `tzinfo`): an exact point in time.
+- **`TIMESTAMP_NTZ` columns:** use a limit without an offset; it is compared as wall-clock time. With an offset, the result depends on the session time zone.
+- **`TIME` columns:** use a `datetime.time` limit, or a SQL literal such as `"TIME '12:00:00'"`.
+
+In DQX v0.17.2 and earlier, a limit without an offset was read in the time zone of the machine running your code, so the same check could flag different rows over Databricks Connect.
 </Admonition>
 
 ### Usage examples
