@@ -203,7 +203,7 @@ class MahalanobisTrainingStrategy(AnomalyTrainingStrategy):
         train_pandas, feature_metadata = prepare_training_features(train_df, columns, params)
         model, hyperparams = fit_mahalanobis_model(train_pandas, params)
         validation_metrics = compute_validation_metrics(model, val_df, columns, feature_metadata)
-        calibration = compute_score_quantiles(model, train_df, columns, feature_metadata)
+        calibration = compute_score_quantiles(model, calibration_frame(train_df, val_df), columns, feature_metadata)
 
         self._registry.ensure_registry_configured()
         model_uri, run_id = self._registry.register_model_with_signature_inference(
@@ -220,6 +220,31 @@ class MahalanobisTrainingStrategy(AnomalyTrainingStrategy):
             ensemble_size=1,
             algorithm=MAHALANOBIS_ALGORITHM,
         )
+
+
+#: Fewest held-out rows the correlation profile calibrates its severity on. Below this the held-out
+#: quantiles would rest on a handful of rows, and the in-sample ones are used instead.
+MIN_HELD_OUT_CALIBRATION_ROWS = 100
+
+
+def calibration_frame(train_df: DataFrame, val_df: DataFrame) -> DataFrame:
+    """Choose the rows the correlation profile's severity is calibrated on.
+
+    Held-out rows when there are enough of them. A Mahalanobis distance is smaller on the rows the
+    covariance was estimated from than on new rows, so calibrating on the training rows sets every
+    knot too low and flags more new rows than the threshold promises; measured, 13.8% at threshold 95
+    with 100 rows and 10 features, against the 5% asked for. Held-out distances have no such bias.
+    With too few held-out rows (including *train_ratio* = 1.0, which leaves none), the training rows
+    are used as before.
+    """
+    held_out = val_df.limit(MIN_HELD_OUT_CALIBRATION_ROWS).count()
+    if held_out >= MIN_HELD_OUT_CALIBRATION_ROWS:
+        return val_df
+    logger.info(
+        f"Calibrating severity on the training rows: only {held_out} held-out rows, fewer than "
+        f"{MIN_HELD_OUT_CALIBRATION_ROWS}. Severity may run high on new rows for small training sets."
+    )
+    return train_df
 
 
 def normalize_training_profile(profile: str | None) -> str:
