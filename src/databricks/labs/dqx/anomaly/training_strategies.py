@@ -11,6 +11,7 @@ Uses dependency injection for the model registry, enabling:
 
 import dataclasses
 import logging
+from collections.abc import Callable
 from abc import ABC, abstractmethod
 
 from pyspark.sql import DataFrame
@@ -25,7 +26,7 @@ from databricks.labs.dqx.anomaly.core import (
 from databricks.labs.dqx.anomaly.ensemble_training import EnsembleTrainer
 from databricks.labs.dqx.anomaly.mlflow_registry import ModelRegistryBase, get_default_registry
 from databricks.labs.dqx.anomaly.correlation_detector import fit_mahalanobis_model
-from databricks.labs.dqx.anomaly.types import TrainingResult
+from databricks.labs.dqx.anomaly.types import ScoreCalibration, TrainingResult
 from databricks.labs.dqx.config import AnomalyParams
 from databricks.labs.dqx.errors import InvalidParameterError
 
@@ -203,7 +204,12 @@ class MahalanobisTrainingStrategy(AnomalyTrainingStrategy):
         train_pandas, feature_metadata = prepare_training_features(train_df, columns, params)
         model, hyperparams = fit_mahalanobis_model(train_pandas, params)
         validation_metrics = compute_validation_metrics(model, val_df, columns, feature_metadata)
-        calibration = compute_score_quantiles(model, calibration_frame(train_df, val_df), columns, feature_metadata)
+        calibration = calibrate_correlation_severity(
+            lambda frame: compute_score_quantiles(model, frame, columns, feature_metadata),
+            train_df,
+            val_df,
+            grouped=bool(params.baseline_by),
+        )
 
         self._registry.ensure_registry_configured()
         model_uri, run_id = self._registry.register_model_with_signature_inference(
@@ -222,29 +228,52 @@ class MahalanobisTrainingStrategy(AnomalyTrainingStrategy):
         )
 
 
-#: Fewest held-out rows the correlation profile calibrates its severity on. Below this the held-out
+#: Fewest held-out rows the correlation profile calibrates its global severity on. Below this the held-out
 #: quantiles would rest on a handful of rows, and the in-sample ones are used instead.
 MIN_HELD_OUT_CALIBRATION_ROWS = 100
 
 
-def calibration_frame(train_df: DataFrame, val_df: DataFrame) -> DataFrame:
-    """Choose the rows the correlation profile's severity is calibrated on.
+def has_enough_held_out_rows(val_df: DataFrame) -> bool:
+    """Whether *val_df* has enough rows to calibrate the correlation profile's severity on."""
+    return val_df.limit(MIN_HELD_OUT_CALIBRATION_ROWS).count() >= MIN_HELD_OUT_CALIBRATION_ROWS
 
-    Held-out rows when there are enough of them. A Mahalanobis distance is smaller on the rows the
-    covariance was estimated from than on new rows, so calibrating on the training rows sets every
-    knot too low and flags more new rows than the threshold promises; measured, 13.8% at threshold 95
-    with 100 rows and 10 features, against the 5% asked for. Held-out distances have no such bias.
-    With too few held-out rows (including *train_ratio* = 1.0, which leaves none), the training rows
-    are used as before.
+
+def calibrate_correlation_severity(
+    calibrate: Callable[[DataFrame], ScoreCalibration],
+    train_df: DataFrame,
+    val_df: DataFrame,
+    *,
+    grouped: bool,
+) -> ScoreCalibration:
+    """Calibrate the correlation profile's severity, on held-out rows where that is sound.
+
+    A Mahalanobis distance is smaller on the rows the covariance was estimated from than on new rows, so
+    calibrating on the training rows sets every knot too low and flags more new rows than the threshold
+    promises: measured, 13.8% at threshold 95 with 100 rows and 10 features, against the 5% asked for.
+    Held-out distances have no such bias, so the global knots come from the held-out rows when there are
+    at least MIN_HELD_OUT_CALIBRATION_ROWS of them (*train_ratio* = 1.0 leaves none).
+
+    A grouped model's per-group knots stay on the training rows. A group needs
+    MIN_ROWS_PER_BASELINE_GROUP rows for its own curve, and the held-out split is a fifth of the sample
+    by default, so calibrating groups on it would take most groups below that floor and silently put
+    them on the global curve.
+
+    Args:
+        calibrate: Scores a frame with the fitted model and returns its calibration.
+        train_df: The rows the model was fitted on.
+        val_df: The held-out rows.
+        grouped: Whether the model has per-group calibration (*baseline_by*).
     """
-    held_out = val_df.limit(MIN_HELD_OUT_CALIBRATION_ROWS).count()
-    if held_out >= MIN_HELD_OUT_CALIBRATION_ROWS:
-        return val_df
-    logger.info(
-        f"Calibrating severity on the training rows: only {held_out} held-out rows, fewer than "
-        f"{MIN_HELD_OUT_CALIBRATION_ROWS}. Severity may run high on new rows for small training sets."
-    )
-    return train_df
+    if not has_enough_held_out_rows(val_df):
+        logger.info(
+            f"Calibrating severity on the training rows: fewer than {MIN_HELD_OUT_CALIBRATION_ROWS} held-out "
+            "rows. Severity may run high on new rows for small training sets."
+        )
+        return calibrate(train_df)
+    if not grouped:
+        return calibrate(val_df)
+    in_sample = calibrate(train_df)
+    return dataclasses.replace(in_sample, global_quantiles=calibrate(val_df).global_quantiles)
 
 
 def normalize_training_profile(profile: str | None) -> str:

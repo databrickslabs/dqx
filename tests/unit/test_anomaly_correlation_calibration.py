@@ -6,7 +6,8 @@ import numpy as np
 from pyspark.sql import DataFrame
 
 from databricks.labs.dqx.anomaly.correlation_detector import MahalanobisDetector
-from databricks.labs.dqx.anomaly.training_strategies import MIN_HELD_OUT_CALIBRATION_ROWS, calibration_frame
+from databricks.labs.dqx.anomaly.training_strategies import calibrate_correlation_severity
+from databricks.labs.dqx.anomaly.types import ScoreCalibration
 
 
 def _frame_with_rows(count: int) -> DataFrame:
@@ -15,20 +16,53 @@ def _frame_with_rows(count: int) -> DataFrame:
     return df
 
 
-def test_enough_held_out_rows_calibrate_on_the_held_out_rows() -> None:
-    train_df, val_df = _frame_with_rows(400), _frame_with_rows(MIN_HELD_OUT_CALIBRATION_ROWS)
-    assert calibration_frame(train_df, val_df) is val_df
+def _calibrator(results: dict[int, ScoreCalibration], seen: list[int]):
+    """A fake calibration keyed by the frame's row count, recording which frames were calibrated."""
+
+    def calibrate(frame: DataFrame) -> ScoreCalibration:
+        rows = frame.limit(100).count()
+        seen.append(rows)
+        return results[rows]
+
+    return calibrate
 
 
-def test_too_few_held_out_rows_calibrate_on_the_training_rows() -> None:
-    train_df, val_df = _frame_with_rows(400), _frame_with_rows(MIN_HELD_OUT_CALIBRATION_ROWS - 1)
-    assert calibration_frame(train_df, val_df) is train_df
+TRAIN = ScoreCalibration({"p95": 1.0}, {"g1": {"p95": 1.5}}, ("g1", "g2"))
+HELD_OUT = ScoreCalibration({"p95": 2.0}, {}, ("g1",))
+
+
+def test_an_ungrouped_model_with_100_held_out_rows_calibrates_on_them() -> None:
+    seen: list[int] = []
+    calibration = calibrate_correlation_severity(
+        _calibrator({400: TRAIN, 100: HELD_OUT}, seen), _frame_with_rows(400), _frame_with_rows(100), grouped=False
+    )
+    assert calibration == HELD_OUT
+    assert seen == [100]
+
+
+def test_99_held_out_rows_are_too_few_and_the_training_rows_are_used() -> None:
+    seen: list[int] = []
+    calibration = calibrate_correlation_severity(
+        _calibrator({400: TRAIN, 99: HELD_OUT}, seen), _frame_with_rows(400), _frame_with_rows(99), grouped=False
+    )
+    assert calibration == TRAIN
+    assert seen == [400]
 
 
 def test_no_held_out_rows_calibrate_on_the_training_rows() -> None:
     # train_ratio = 1.0 leaves no validation split at all.
-    train_df, val_df = _frame_with_rows(400), _frame_with_rows(0)
-    assert calibration_frame(train_df, val_df) is train_df
+    calibration = calibrate_correlation_severity(
+        _calibrator({400: TRAIN}, []), _frame_with_rows(400), _frame_with_rows(0), grouped=False
+    )
+    assert calibration == TRAIN
+
+
+def test_a_grouped_model_takes_global_knots_held_out_and_group_knots_from_training() -> None:
+    """Groups need 30 rows of their own; the held-out fifth would leave most groups below that."""
+    calibration = calibrate_correlation_severity(
+        _calibrator({400: TRAIN, 100: HELD_OUT}, []), _frame_with_rows(400), _frame_with_rows(100), grouped=True
+    )
+    assert calibration == ScoreCalibration({"p95": 2.0}, {"g1": {"p95": 1.5}}, ("g1", "g2"))
 
 
 def test_held_out_calibration_keeps_the_alert_rate_near_the_threshold_budget() -> None:
