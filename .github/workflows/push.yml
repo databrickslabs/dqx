@@ -31,14 +31,14 @@ jobs:
 
   ci:
     # Gated per-step via `env.RUN_UNIT` so the matrix expands and each leaf (ci (3.10),
-    # ci (3.11), ci (3.12)) reports its own check. A job-level `if:` skips the job before
-    # matrix expansion and emits only a single `ci` check, leaving the required `ci (X.Y)`
-    # contexts in "Expected — Waiting for status to be reported". Fork PRs get no
-    # boundaries from `changes`, so their steps are skipped too. The anomaly boundary runs
-    # the unit suite because its unit tests (tests/unit/test_anomaly_*) live there.
+    # ci (3.11), ci (3.12)) reports its own check. A job skipped by a false job-level `if:`
+    # (including the implicit success() on `needs`) never expands its matrix and emits only a
+    # single `ci` check, leaving the required `ci (X.Y)` contexts in "Expected — Waiting for
+    # status to be reported". The `if:` below is therefore always true unless the run is
+    # cancelled: if change detection fails, the unit tests run in full. Fork PRs get no
+    # boundaries from `changes`, so their steps are skipped. The anomaly boundary runs the
+    # unit suite because its unit tests (tests/unit/test_anomaly_*) live there.
     needs: changes
-    # Runs even if change detection failed, so the required ci (X.Y) checks always report; the unit
-    # tests then run in full.
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false

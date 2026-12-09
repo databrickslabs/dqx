@@ -34,7 +34,9 @@ def commit(root: Path, files: dict[str, str | None]) -> None:
 
 
 def boundaries(root: Path, *args: str) -> list[str]:
-    result = subprocess.run(["bash", str(SCRIPT), *args], cwd=root, check=True, capture_output=True, text=True)
+    # Without GITHUB_OUTPUT the script only prints; in CI it would otherwise append to the step's real outputs.
+    env = {key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"}
+    result = subprocess.run(["bash", str(SCRIPT), *args], cwd=root, check=True, capture_output=True, text=True, env=env)
     return json.loads(result.stdout)
 
 
