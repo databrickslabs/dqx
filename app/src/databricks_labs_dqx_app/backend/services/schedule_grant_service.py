@@ -20,11 +20,20 @@ as:
   ``jobs.get(job_id).settings.run_as.service_principal_name``. If that
   derivation fails or is absent the schedule is blocked.
 
-A table the app SP can already read (it owns it, or it is readable by every
-principal like ``samples``) needs no grant, so the caller only has to be able to
-read it themselves instead of holding ``MANAGE``. The caller's own read access is
-always required: otherwise app-level edit rights would let a user schedule runs
-whose results expose a table Unity Catalog doesn't let them read.
+A table both schedulers can already read needs no grant, so the caller only has
+to be able to read it themselves instead of holding ``MANAGE``. The app SP's
+access is probed; the task-runner SP's ``SELECT`` is inspected (direct, inherited
+from the schema or catalog, through a group, or by ownership). An administrator
+can therefore grant both schedulers read access once, for example to a group at
+schema level, and readers schedule without ``MANAGE``. The caller's own read
+access is required on that path: otherwise app-level edit rights would let a
+user schedule runs whose results expose a table Unity Catalog doesn't let them
+read. A caller with grant authority can always give themselves read access.
+
+Grant authority is ownership of the table, its schema or its catalog, or
+``MANAGE`` on any of them, held directly or through a group. Groups the caller
+belongs to indirectly (nested groups) are checked with *is_account_group_member*,
+because SCIM lists only direct memberships.
 
 Caller authority inspection and grants use OBO SQL. Source-parent privileges
 for both scheduler identities are inspected using the app's effective-grants
@@ -61,7 +70,13 @@ from databricks_labs_dqx_app.backend.rule_test_sql import find_table_refs
 from databricks_labs_dqx_app.backend.setup.grant_application import run_grant_statements
 from databricks_labs_dqx_app.backend.setup.models import GrantErrorCode
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
-from databricks_labs_dqx_app.backend.sql_utils import quote_fqn, quote_ident, validate_fqn, validate_identifier
+from databricks_labs_dqx_app.backend.sql_utils import (
+    escape_sql_string_strict,
+    quote_fqn,
+    quote_ident,
+    validate_fqn,
+    validate_identifier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +239,15 @@ class ScheduleGrantApplication:
     recheck_failed: bool = False
 
 
+def _is_safe_literal(name: str) -> bool:
+    """True iff *name* passes the identifier allowlist, so it can't break out of a SQL string literal."""
+    try:
+        validate_identifier(name)
+    except ValueError:
+        return False
+    return True
+
+
 def _is_real_three_part_fqn(fqn: str) -> bool:
     """True iff *fqn* is a real three-part UC name (not a synthetic sql-check key).
 
@@ -272,6 +296,12 @@ _SAMPLES_CATALOG = "samples"
 # reports for ownership (the SDK's Privilege enum has no such member), so they stay.
 _ALL_OR_OWNERSHIP_PRIVILEGES = frozenset({"ALL_PRIVILEGES", "OWN", "OWNERSHIP"})
 _READ_PRIVILEGES = frozenset({"SELECT"}) | _ALL_OR_OWNERSHIP_PRIVILEGES
+# Privileges that let a principal re-grant on a securable and everything below it.
+# ALL PRIVILEGES alone does not confer re-grant in Unity Catalog.
+_GRANT_AUTHORITY_PRIVILEGES = frozenset({"MANAGE", "OWN", "OWNERSHIP"})
+# Upper bound on groups checked for nested membership in one statement. Beyond it the
+# remaining groups are not checked, which can only deny (the UI then names the holders).
+_MAX_MEMBERSHIP_CHECKS = 100
 
 
 # A service principal appears in UC grants as its application id: a bare UUID.
@@ -323,6 +353,9 @@ class ScheduleGrantService:
         # per request. Unknown results stay errors, never confirmed denials.
         self._parent_usage_cache: dict[tuple[str, str, str], bool | PrivilegeInspectionError] = {}
         self._parent_owner_cache: dict[tuple[WorkspaceClient, str, str], str | None | PrivilegeInspectionError] = {}
+        self._grant_authority_cache: dict[str, list[str]] = {}
+        self._group_membership_cache: dict[str, bool] = {}
+        self._principal_select_cache: dict[tuple[str, str], bool] = {}
 
     # ------------------------------------------------------------------
     # SP identity resolution
@@ -781,20 +814,97 @@ class ScheduleGrantService:
                 "Could not resolve the caller identity for grant inspection.", reason="configuration"
             )
 
-        # Ownership (table, then parent schema/catalog).
-        if any(owner in principals for owner in self._owners(fqn)):
+        # Owners of the table or a parent, then MANAGE holders on the table or a parent.
+        authorities = [owner for owner in self._owners(fqn) if owner]
+        if any(owner in principals for owner in authorities):
             return True
-
-        for row in self._show_grants("TABLE", fqn):
-            if row["principal"].strip().lower() in principals and row["actiontype"].upper() in (
-                "MANAGE",
-                "OWN",
-                "OWNERSHIP",
-            ):
-                return True
+        grantees = [who.lower() for who in self._grant_authority_grantees(fqn)]
+        if any(who in principals for who in grantees):
+            return True
+        # SCIM lists only direct groups, so authority held by a parent group is checked in UC.
+        if self._caller_in_any_group([*self._grant_authority_grantees(fqn), *authorities], principals):
+            return True
         if fqn in self._owner_inspection_failed:
             raise PrivilegeInspectionError("Could not inspect ownership to verify grant authority.")
         return False
+
+    def _grant_authority_grantees(self, fqn: str) -> list[str]:
+        """Return the principals holding MANAGE (or ownership) on *fqn*, its schema or its catalog.
+
+        MANAGE on a schema or catalog covers every table below it, and the table's own
+        SHOW GRANTS lists only grants made directly on the table, so the parents are read
+        too. A parent whose grants the caller can't read contributes nothing (the caller
+        then can't hold MANAGE there either); a warehouse that doesn't answer still fails.
+        Memoized per request; names keep their original case for display.
+        """
+        if fqn not in self._grant_authority_cache:
+            catalog, schema, _table = fqn.split(".", 2)
+            grantees: list[str] = []
+            for kind, name in (("TABLE", fqn), ("SCHEMA", f"{catalog}.{schema}"), ("CATALOG", catalog)):
+                try:
+                    rows = self._show_grants(kind, name)
+                except PrivilegeInspectionError as error:
+                    if kind == "TABLE" or error.reason != "permissions":
+                        raise
+                    logger.debug("Could not read parent grants for the manage check", exc_info=True)
+                    continue
+                grantees.extend(
+                    row["principal"].strip()
+                    for row in rows
+                    if row["principal"].strip()
+                    and row["actiontype"].upper().replace(" ", "_") in _GRANT_AUTHORITY_PRIVILEGES
+                )
+            self._grant_authority_cache[fqn] = list(dict.fromkeys(grantees))
+        return self._grant_authority_cache[fqn]
+
+    def _caller_in_any_group(self, candidates: list[str], principals: set[str]) -> bool:
+        """Return whether the OBO caller belongs, directly or through nested groups, to any group in *candidates*.
+
+        Uses *is_account_group_member*, which Unity Catalog evaluates for the session user
+        including indirect membership; Unity Catalog grants only go to account groups. Users
+        and service principals, groups already matched directly, and names that can't be a
+        safe SQL literal are skipped. Raises :class:`PrivilegeInspectionError` when the check
+        is rejected, so an unknown answer never reads as a denial.
+        """
+        # Keep each name's original case for the check (the first spelling wins); match on lowercase.
+        spellings: dict[str, str] = {}
+        for candidate in candidates:
+            spellings.setdefault(candidate.strip().lower(), candidate.strip())
+        groups = [
+            (key, name)
+            for key, name in spellings.items()
+            if key
+            and key not in principals
+            and key not in self._group_membership_cache
+            and self._classify_principal(name) == "group"
+            and _is_safe_literal(name)
+        ][:_MAX_MEMBERSHIP_CHECKS]
+        if groups and self._warehouse_id:
+            if self._warehouse_unavailable is not None:
+                raise self._warehouse_unavailable
+            columns = ", ".join(
+                f"is_account_group_member('{escape_sql_string_strict(name)}') AS m{i}"
+                for i, (_key, name) in enumerate(groups)
+            )
+            try:
+                resp = self._run_sql(self._obo, f"SELECT {columns}")
+            except (StatementFailedError, PermissionDenied, NotFound, ValueError):
+                raise PrivilegeInspectionError("Could not check the caller's group membership.") from None
+            except WarehouseUnavailableError as e:
+                self._warehouse_unavailable = e
+                raise
+            except Exception as e:
+                # No definitive answer (5xx, network): transient, like _show_grants.
+                self._warehouse_unavailable = WarehouseUnavailableError(str(e))
+                raise PrivilegeInspectionError(
+                    "The SQL warehouse didn't answer while checking group membership.", reason="warehouse"
+                ) from None
+            row = (resp.result.data_array or [[]])[0] if resp.result else []
+            if len(row) != len(groups):
+                raise PrivilegeInspectionError("The SQL warehouse returned an incomplete group membership result.")
+            for (key, _name), value in zip(groups, row):
+                self._group_membership_cache[key] = str(value).strip().lower() == "true"
+        return any(self._group_membership_cache.get(c.strip().lower(), False) for c in candidates)
 
     def scheduler_can_read(self, fqn: str) -> bool:
         """Return whether the app SP can already ``SELECT`` from *fqn*.
@@ -876,16 +986,26 @@ class ScheduleGrantService:
         return bool(task_id) and task_id != self.app_sp_id()
 
     def _needs_no_grant(self, fqn: str) -> bool:
-        """The scheduler can already read *fqn* and so can the caller — nothing to grant.
+        """Both schedulers can already read *fqn* and so can the caller — nothing to grant.
 
-        Only the app SP's access can be probed. When scheduled runs execute as
-        a separate task-runner SP, its access is unknown and granting it needs
-        MANAGE, so this is never true there.
+        The app SP's and the caller's access are probed. A separate task-runner SP
+        can't be probed, so its SELECT (direct, inherited from the schema or catalog,
+        through a group, or by ownership) is inspected instead. This lets an
+        administrator grant the schedulers read access once, so readers can schedule
+        without holding MANAGE.
         """
-        if self._has_separate_task_runner():
-            return False
         self.prime_read_probes([fqn])
-        return self.scheduler_can_read(fqn) and self.user_can_read(fqn)
+        if not (self.scheduler_can_read(fqn) and self.user_can_read(fqn)):
+            return False
+        return not self._has_separate_task_runner() or self._runner_can_select(fqn)
+
+    def _runner_can_select(self, fqn: str) -> bool:
+        """Return whether the task-runner SP can read *fqn* (memoized per request)."""
+        runner_id = self._task_runner_principal()
+        key = (fqn, runner_id)
+        if key not in self._principal_select_cache:
+            self._principal_select_cache[key] = self._principal_can_select(fqn, runner_id)
+        return self._principal_select_cache[key]
 
     def can_schedule(self, fqn: str) -> bool:
         """Return whether a schedule on *fqn* can be saved by the OBO caller.
@@ -930,10 +1050,8 @@ class ScheduleGrantService:
         for owner in self._owners(fqn):
             holders.setdefault(owner, self._classify_principal(owner))
 
-        for row in self._show_grants("TABLE", fqn):
-            who = row["principal"]
-            if who and row["actiontype"].upper() in ("MANAGE", "OWN", "OWNERSHIP"):
-                holders.setdefault(who.strip(), self._classify_principal(who.strip()))
+        for who in self._grant_authority_grantees(fqn):
+            holders.setdefault(who, self._classify_principal(who))
 
         return [{"principal": p, "type": t} for p, t in holders.items()]
 
@@ -1191,7 +1309,10 @@ class ScheduleGrantService:
             granted.append(app_id)
 
         task_id = self.task_runner_sp_id()
-        if task_id and task_id != app_id:
+        # Skip the runner only when the no-grant gate already confirmed it can read the
+        # table. Otherwise the caller passed the gate by holding MANAGE, so granting
+        # (idempotent) is cheaper than inspecting the runner's privileges again.
+        if task_id and task_id != app_id and self._principal_select_cache.get((fqn, task_id)) is not True:
             self._grant_select(fqn, task_id)
             granted.append(task_id)
         return granted
