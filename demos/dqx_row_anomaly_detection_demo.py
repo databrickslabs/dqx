@@ -439,7 +439,14 @@ checks_combined = [
     )
 ]
 
-df_valid, df_quarantine = dq_engine.apply_checks_and_split(df_new, checks_combined)
+# Scoring runs the model, its feature contributions and the AI explanations, so do it once and save the
+# result. Every count and display below then reads the saved table instead of scoring again.
+scored_table = f"{catalog}.{schema_name}.sales_transactions_scored"
+dq_engine.apply_checks(df_new, checks_combined).write.mode("overwrite").saveAsTable(scored_table)
+df_scored = spark.table(scored_table)
+
+df_valid = dq_engine.get_valid(df_scored)
+df_quarantine = dq_engine.get_invalid(df_scored)
 
 display(df_quarantine)
 
@@ -469,9 +476,8 @@ print("   • The share flagged in another batch can differ; tune the cutoff bas
 
 anomaly = F.col("_dq_info").getItem(0).getField("anomaly")
 is_anomaly = F.coalesce(anomaly.getField("is_anomaly"), F.lit(False))
-# Keep the complete quarantine result for investigation. This separate view contains only anomaly flags,
-# while the union below retains every source row, including rule-only failures and duplicate IDs.
-df_scored = df_valid.unionByName(df_quarantine, allowMissingColumns=True)
+# df_scored holds every source row, including rule-only failures and duplicate IDs; df_anomaly_only keeps
+# just the rows the model flagged.
 assert df_new.exceptAll(df_scored.select(*df_new.columns)).count() == 0
 assert df_scored.select(*df_new.columns).exceptAll(df_new).count() == 0
 df_anomaly_only = df_scored.filter(is_anomaly)
@@ -557,34 +563,22 @@ display(df_anomaly_only.orderBy(severity_col.desc(), F.col("transaction_id").asc
 # MAGIC or above** (where `ai_query` is available). If `ai_query` is unavailable or no endpoint is
 # MAGIC reachable, explanations are skipped with a warning and scoring still completes.
 # MAGIC
-# MAGIC This cell just shows how to override the endpoint or turn explanations off — none of these
-# MAGIC kwargs are required.
+# MAGIC This cell reads the explanations from the results saved in Section 4. The comments show how to
+# MAGIC override the endpoint or turn explanations off; none of these options are required.
 
 # COMMAND ----------
-# DBTITLE 1,Apply checks (AI explanations are on by default)
+# DBTITLE 1,AI explanations (on by default)
 
-checks_with_ai = [
-    DQDatasetRule(
-        check_func=has_no_row_anomalies,
-        check_func_kwargs={
-            "model_name": model_name_auto,
-            "registry_table": registry_table,
-            # All optional — explanations + contributions are on by default:
-            # "enable_ai_explanation": False,                       # turn explanations off
-            # "ai_explanation_llm_model_config": {"model_name": "databricks-claude-sonnet-4-5"},  # override endpoint
-            # "redact_columns": ["region"],                         # keep sensitive names out of the prompt
-            # "max_groups": 500,                                    # bound eligible explanation groups per run
-        },
-    )
-]
+# All optional; add any of these to check_func_kwargs of has_no_row_anomalies:
+#   "enable_ai_explanation": False,                                           # turn explanations off
+#   "ai_explanation_llm_model_config": {"model_name": "databricks-claude-sonnet-4-5"},  # override endpoint
+#   "redact_columns": ["region"],                                             # keep sensitive names out of the prompt
+#   "max_groups": 500,                                                        # bound eligible explanation groups per run
 
-df_ai = dq_engine.apply_checks(df_new, checks_with_ai)
-
-anomaly = F.col("_dq_info").getItem(0).getField("anomaly")
 explanation = anomaly.getField("ai_explanation")
 print("🤖 Top anomalies with AI explanations:\n")
 display(
-    df_ai.filter(anomaly.getField("is_anomaly") == True)
+    df_anomaly_only
     .orderBy(anomaly.getField("severity_percentile").desc(), F.col("transaction_id").asc())
     .select(
         "transaction_id",
@@ -726,7 +720,11 @@ checks_manual = [
     )
 ]
 
-df_manual_valid, df_quarantine_manual = dq_engine.apply_checks_and_split(df_new, checks_manual)
+# As in Section 4, score once and save the result.
+scored_manual_table = f"{catalog}.{schema_name}.sales_transactions_scored_manual"
+dq_engine.apply_checks(df_new, checks_manual).write.mode("overwrite").saveAsTable(scored_manual_table)
+df_scored_manual = spark.table(scored_manual_table)
+df_quarantine_manual = dq_engine.get_invalid(df_scored_manual)
 
 print(f"⚠️  Manual model found {df_quarantine_manual.count()} anomalies")
 print(f"   (Auto model found {df_anomaly_only.count()} anomalies)")
@@ -776,28 +774,12 @@ print("\n💡 Different features → different anomalies. That’s expected.")
 # COMMAND ----------
 # DBTITLE 1,Advanced Options (Reference)
 
-# Score with feature contributions
-print("🔍 Scoring with feature contributions (explainability)...\n")
-
-checks_with_contrib = [
-    DQDatasetRule(
-        check_func=has_no_row_anomalies,
-        check_func_kwargs={
-            "model_name": model_name_manual,
-            "threshold": 95.0,
-            "enable_contributions": True,  # on by default; shown here for clarity
-            "registry_table": registry_table
-        }
-    )
-]
-
-df_with_contrib = dq_engine.apply_checks(df_new, checks_with_contrib)
-
-print("✅ Scored with feature contributions!")
-print("\n🎯 Top Anomalies with Explanations:\n")
+# Feature contributions are on by default ("enable_contributions": True), so the manual model's results
+# saved in Section 7 already include them.
+print("🎯 Top Anomalies with Explanations:\n")
 
 # Filter by _errors column (standard DQX pattern) to get flagged anomalies
-anomalies_explained = df_with_contrib.filter(
+anomalies_explained = df_scored_manual.filter(
     F.size(F.col("_errors")) > 0
 ).orderBy(
     F.col("_dq_info").getItem(0).getField("anomaly").getField("severity_percentile").desc(),
