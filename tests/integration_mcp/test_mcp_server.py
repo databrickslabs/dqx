@@ -405,6 +405,48 @@ def _assert_missing_column_is_reported_as_skipped(client: McpClient, table: str)
     assert "no_such_column_xyz" in first_error["columns"], first_error
 
 
+def _assert_one_summary_entry_per_check(run: dict, checks: list[dict]) -> None:
+    """Every check in the run fails on some row, so rule_summary has one fingerprinted entry per check."""
+    assert len(run["rule_summary"]) == len(checks), run["rule_summary"]
+    assert all(e["rule_fingerprint"] for e in run["rule_summary"]), run["rule_summary"]
+
+
+def _assert_rule_summary_keeps_same_named_rules_apart(client: McpClient, table: str) -> None:
+    """Two different rules that share a name get one rule_summary entry each, keyed by fingerprint.
+
+    DQX allows rules to share a name and tells them apart by rule_fingerprint. Grouping the summary
+    by name would merge them into a single entry with combined counts (1 error + 2 warnings here).
+    One rule is an error and the other a warning, so both result columns are summarized.
+    """
+    shared_name = "shared_rule_name"
+    checks = [
+        {
+            "name": shared_name,
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "customer_id"}},
+        },
+        {
+            "name": shared_name,
+            "criticality": "warn",
+            "check": {"function": "is_in_range", "arguments": {"column": "age", "min_limit": 0, "max_limit": 120}},
+        },
+    ]
+    result = client.call("run_checks", {"table_name": table, "checks": checks})
+    entries = [e for e in result["rule_summary"] if e["rule_name"] == shared_name]
+    assert len(entries) == 2, result["rule_summary"]
+    assert len({e["rule_fingerprint"] for e in entries}) == 2, entries
+    # customer_id NULL on 1 row (error), age out of range on 2 rows (warning); see the sample-table note above.
+    counts = sorted((e["error_count"], e["warning_count"]) for e in entries)
+    assert counts == [(0, 2), (1, 0)], entries
+    # The summary's fingerprints are the ones on the result rows, so entries can be joined back to them.
+    row_fingerprints = {
+        item["rule_fingerprint"]
+        for row in result["error_sample"]
+        for item in (row.get("_errors") or []) + (row.get("_warnings") or [])
+    }
+    assert {e["rule_fingerprint"] for e in entries} <= row_fingerprints, (entries, row_fingerprints)
+
+
 def _assert_failed_run_surfaces_error(client: McpClient) -> None:
     """A runner job that fails must report the task's OWN error, not the generic job-level message.
 
@@ -1078,6 +1120,9 @@ def test_mcp_server_end_to_end(workspace_auth, app_auth):
         assert run["invalid_rows"] == EXPECTED_INVALID_ROWS
         assert run["valid_rows"] == EXPECTED_TOTAL_ROWS - EXPECTED_INVALID_ROWS
         assert run["error_sample"] and run["rule_summary"]
+        # One summary entry per rule, each identified by its fingerprint.
+        _assert_one_summary_entry_per_check(run, checks)
+        _assert_rule_summary_keeps_same_named_rules_apart(client, table)
         _assert_foreign_key_violation_reads_reference_view(run)
 
         # 8b-8c. The rest of the reference-table behaviour: every adapted check function, bad and
