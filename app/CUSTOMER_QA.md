@@ -40,7 +40,7 @@ One Databricks Asset Bundle (`databricks.yml`) provisions everything in one `mak
 
 - **Databricks App** (FastAPI + React, single process, served by the Apps runtime)
 - **Serverless Job** for Spark work — the *task runner* — invoked for profiler, dry-run, and scheduled runs
-- **Lakebase Postgres project** (`postgres_projects.dqx_studio` + `postgres_roles.app_sp`) for OLTP state
+- **Lakebase Postgres project** (`postgres_projects.dqx_studio`, bound to the app as `dqx-lakebase`) for OLTP state
 - **Four UC schemas** derived from a storage prefix (default `dqx_studio`): `<prefix>`, `<prefix>_tmp`, `<prefix>_genie`, `<prefix>_demo`, under a customer-supplied catalog
 - **UC volume** (`<prefix>.wheels`) the app uses to ship the task-runner wheel (which pins DQX) into the job
 - **SQL warehouse** — managed by the bundle, or BYO (bring-your-own) if you already have one
@@ -284,7 +284,7 @@ Pre-empt these — we've heard them:
 - **"Can we run this in our own VPC?"** — Yes, automatically. It's a Databricks App in your workspace.
 - **"Does it work with Unity Catalog Federation?"** — UC Federation tables (foreign tables to Snowflake/BigQuery/Postgres) show up in the catalog tree and can be authored against. Performance depends on the federation source, not on DQX.
 - **"Can rules be promoted across environments (dev → prod)?"** — Today: export YAML from one deployment, commit, import to another. We don't have an automated promotion pipeline in the UI yet.
-- **"What if Lakebase isn't enabled in our workspace?"** — Remove the `postgres_projects`/`postgres_roles` blocks and set `lakebase_endpoint: "-"`. Migrations fall back to Delta automatically. The app still works.
+- **"What if Lakebase isn't enabled in our workspace?"** — Remove the `postgres_projects` block and the `dqx-lakebase` app resource and set `lakebase_endpoint: "-"`. Migrations fall back to Delta automatically. The app still works.
 - **"Why a service principal instead of just our personal token?"** — Scheduled runs at 3 AM can't carry a user token. We need a stable identity. The OBO model still ensures *interactive* requests use the user.
 
 ---
