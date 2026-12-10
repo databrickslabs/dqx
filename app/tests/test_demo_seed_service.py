@@ -18,9 +18,11 @@ import pytest
 from databricks_labs_dqx_app.backend.demo import manifest, redate
 from databricks_labs_dqx_app.backend.demo.seed_service import DemoSeedService
 from databricks_labs_dqx_app.backend.demo.status import DemoStatusStore
+from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.lifecycle_history import LifecycleHistoryService
 from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
 from databricks_labs_dqx_app.backend.services.resource_tagging_service import ResourceTaggingService, demo_tag_targets
+from databricks_labs_dqx_app.backend.sql_utils import quote_object_fqn
 
 
 DEMO_SCHEMA = "dqx_studio_demo"
@@ -104,6 +106,95 @@ def test_run_creates_all_rules_and_writes_terminal_status():
     assert deps["status"].set.called
     last = deps["status"].set.call_args_list[-1].args[0]
     assert last.state in {"succeeded", "failed"}
+
+
+def test_run_stamps_rule_tags_into_created_rule_metadata():
+    svc, deps = _svc()
+    _use_create_path(deps)
+    deps["monitored_tables"].register.return_value = MagicMock(binding_id="b1")
+    deps["binding_run"].run_binding.return_value = MagicMock(run_id="run1")
+    svc.run(user_email="admin@example.com", wipe_first=False, weeks=0)
+
+    created = {
+        call.kwargs["user_metadata"]["name"]: call.kwargs["user_metadata"]
+        for call in deps["registry"].create_rule.call_args_list
+    }
+    tagged = [spec for spec in manifest.RULES if spec.tags]
+    assert tagged, "expected tagged demo rules"
+    for spec in tagged:
+        metadata = created[spec.name]
+        for key, value in spec.tags.items():
+            assert metadata[key] == value, f"{spec.key}: tag {key!r} missing from user_metadata"
+        assert metadata["dimension"] == spec.dimension
+        assert metadata["severity"] == spec.severity
+
+
+def _run_minimal_seed(deps_override=None):
+    svc, deps = _svc()
+    deps["svc"] = svc
+    _use_create_path(deps)
+    deps["monitored_tables"].register.return_value = MagicMock(binding_id="b1")
+    deps["binding_run"].run_binding.return_value = MagicMock(run_id="run1")
+    if deps_override:
+        deps_override(deps)
+    svc.run(user_email="admin@example.com", wipe_first=False, weeks=0)
+    return deps
+
+
+def _object_tag_ddls(sql_mock) -> list[str]:
+    return [c.args[0] for c in sql_mock.execute.call_args_list if c.args and " SET TAGS (" in c.args[0]]
+
+
+def test_run_tags_every_demo_object_as_the_sp_without_a_caller():
+    ddls = _object_tag_ddls(_run_minimal_seed()["demo_sql"])
+    assert len(ddls) == len(manifest.OBJECT_TAGS)
+    assert "ALTER CATALOG `dqx` SET TAGS ('environment' = 'dev')" in ddls
+    assert any(d.startswith("ALTER SCHEMA `dqx`.`dqx_studio_demo` SET TAGS ('owner_team'") for d in ddls)
+    assert any(d.endswith(".customers SET TAGS ('layer' = 'gold')") for d in ddls)
+    assert any(".customers ALTER COLUMN `phone` SET TAGS ('personal_data' = 'phone')" in d for d in ddls)
+
+
+def test_run_tags_the_catalog_as_the_caller_when_set():
+    from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
+
+    obo_sql = create_autospec(SqlExecutor, instance=True)
+    deps = _run_minimal_seed(lambda deps: deps["svc"].set_tagging_sql(obo_sql))
+    assert [d for d in _object_tag_ddls(obo_sql) if d.startswith("ALTER CATALOG")] == [
+        "ALTER CATALOG `dqx` SET TAGS ('environment' = 'dev')"
+    ]
+    assert not any(d.startswith("ALTER CATALOG") for d in _object_tag_ddls(deps["demo_sql"]))
+
+
+def test_run_retries_a_table_tag_as_the_caller_when_the_sp_cannot_set_it():
+    from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
+
+    obo_sql = create_autospec(SqlExecutor, instance=True)
+
+    def sp_lacks_assign(deps):
+        deps["svc"].set_tagging_sql(obo_sql)
+
+        def execute(sql, *_a, **_k):
+            if "SET TAGS ('system.certification_status'" in sql:
+                raise RuntimeError("no ASSIGN on the tag policy")
+
+        deps["demo_sql"].execute.side_effect = execute
+
+    _run_minimal_seed(sp_lacks_assign)
+    retried = [d for d in _object_tag_ddls(obo_sql) if "system.certification_status" in d]
+    assert len(retried) == 3
+    assert not any("'layer'" in d for d in _object_tag_ddls(obo_sql))
+
+
+def test_run_continues_when_an_object_tag_cannot_be_set():
+    def fail_object_tags(deps):
+        def execute(sql, *_a, **_k):
+            if " SET TAGS (" in sql:
+                raise RuntimeError("tag policy rejects the value")
+
+        deps["demo_sql"].execute.side_effect = execute
+
+    deps = _run_minimal_seed(fail_object_tags)
+    assert deps["registry"].create_rule.called
 
 
 def test_build_source_data_tags_demo_schema_and_tables():
@@ -2065,3 +2156,109 @@ def test_saved_views_phase_is_a_noop_without_saved_views_service():
 
     assert result.saved_views == 0
     assert deps["status"].set.call_args_list[-1].args[0].state == "succeeded"
+
+
+def _label_definition_payloads(settings_mock) -> dict[str, dict]:
+    """The definitions the seed passed to ``add_label_definitions_if_absent``, keyed by label key."""
+    assert settings_mock.add_label_definitions_if_absent.call_count == 1
+    payloads = settings_mock.add_label_definitions_if_absent.call_args.args[0]
+    return {payload["key"]: payload for payload in payloads}
+
+
+def test_run_seeds_demo_label_definitions_before_publishing_rules():
+    # The label catalog must hold the demo's domain/pii definitions before the
+    # rules are created, so the rule editor offers the dropdown and toggle.
+    events: list[str] = []
+
+    def record_definitions(*_args, **_kwargs) -> list[str]:
+        events.append("definitions")
+        return ["domain", "pii"]
+
+    def record_rule(*_args, **_kwargs):
+        events.append("rule")
+        return (MagicMock(rule_id="r1"), None)
+
+    svc, deps = _svc(app_settings=create_autospec(AppSettingsService, instance=True))
+    _use_create_path(deps)
+    deps["registry"].create_rule.side_effect = record_rule
+    deps["app_settings"].add_label_definitions_if_absent.side_effect = record_definitions
+    deps["monitored_tables"].register.return_value = MagicMock(binding_id="b1")
+    deps["binding_run"].run_binding.return_value = MagicMock(run_id="run1")
+
+    svc.run(user_email="admin@example.com", wipe_first=False, weeks=0)
+
+    assert events[0] == "definitions"
+    assert "rule" in events
+    assert deps["app_settings"].add_label_definitions_if_absent.call_args.kwargs == {"user_email": "admin@example.com"}
+    definitions = _label_definition_payloads(deps["app_settings"])
+    assert set(definitions) == {"domain", "pii"}
+    assert definitions["domain"]["values"] == ["customer", "finance", "fulfillment"]
+    assert definitions["domain"]["allow_custom_values"] is False
+    assert definitions["pii"]["values"] == []
+    assert definitions["pii"]["allow_custom_values"] is False
+
+
+def test_demo_label_definitions_match_the_manifest():
+    settings = create_autospec(AppSettingsService, instance=True)
+    svc, deps = _svc(app_settings=settings)
+    _use_create_path(deps)
+    deps["monitored_tables"].register.return_value = MagicMock(binding_id="b1")
+    deps["binding_run"].run_binding.return_value = MagicMock(run_id="run1")
+
+    svc.run(user_email="admin@example.com", wipe_first=False, weeks=0)
+
+    definitions = _label_definition_payloads(settings)
+    assert set(definitions) == {spec.key for spec in manifest.TAG_DEFINITIONS}
+
+
+def test_run_skips_label_definitions_cleanly_without_app_settings():
+    # The minimal test graph has no settings service: the phase is a logged
+    # no-op and the rest of the seed still succeeds.
+    svc, deps = _svc()
+    _use_create_path(deps)
+    deps["monitored_tables"].register.return_value = MagicMock(binding_id="b1")
+    deps["binding_run"].run_binding.return_value = MagicMock(run_id="run1")
+
+    svc.run(user_email="admin@example.com", wipe_first=False, weeks=0)
+
+    assert deps["registry"].create_rule.call_count == len(manifest.RULES)
+    assert deps["status"].set.call_args_list[-1].args[0].state == "succeeded"
+
+
+def test_run_continues_when_label_definitions_cannot_be_written():
+    # Label definitions only drive the editor's pickers: a failed write is
+    # logged and the seed carries on to publish the rules.
+    settings = create_autospec(AppSettingsService, instance=True)
+    settings.add_label_definitions_if_absent.side_effect = RuntimeError("settings store unavailable")
+    svc, deps = _svc(app_settings=settings)
+    _use_create_path(deps)
+    deps["monitored_tables"].register.return_value = MagicMock(binding_id="b1")
+    deps["binding_run"].run_binding.return_value = MagicMock(run_id="run1")
+
+    svc.run(user_email="admin@example.com", wipe_first=False, weeks=0)
+
+    assert deps["registry"].create_rule.call_count == len(manifest.RULES)
+    assert deps["status"].set.call_args_list[-1].args[0].state == "succeeded"
+
+
+def test_run_applies_the_certification_and_domain_tags_to_the_demo_tables():
+    ddls = _object_tag_ddls(_run_minimal_seed()["demo_sql"])
+
+    def table_tag_ddl(table: str, key: str, value: str) -> str:
+        return f"ALTER TABLE {quote_object_fqn('dqx', DEMO_SCHEMA, table)} SET TAGS ('{key}' = '{value}')"
+
+    for table in ("customers", "orders", "payments"):
+        assert table_tag_ddl(table, "system.certification_status", "certified") in ddls
+    for table in ("shipments", "products"):
+        table_fqn = quote_object_fqn("dqx", DEMO_SCHEMA, table)
+        assert not any(d.startswith(f"ALTER TABLE {table_fqn} SET TAGS ('system.certification_status'") for d in ddls)
+
+    expected_domain = {
+        "customers": "sales",
+        "orders": "sales",
+        "payments": "finance",
+        "shipments": "supply_chain",
+        "products": "operations",
+    }
+    for table, value in expected_domain.items():
+        assert table_tag_ddl(table, "domain", value) in ddls

@@ -16,13 +16,10 @@ import {
   type EntityResultsOut,
 } from "@/lib/api";
 import { RESULTS_QUERY_OPTIONS } from "@/lib/results-invalidation";
-import { EditColumnsDropdown } from "@/components/data-table/EditColumnsDropdown";
-import { filterLayoutMenuConfig } from "@/components/data-table/filter-layout";
-import { useSavedViews } from "@/components/data-table/useSavedViews";
+import { useResultsView } from "@/components/results/useResultsView";
 import { EMPTY_FILTERS } from "@/components/monitored-tables/BindingResultsTab";
 import { monitoredTableOwner } from "@/components/monitored-tables/MonitoredTablesTable";
 import {
-  GLOBAL_RESULTS_FILTERS,
   buildGlobalResultsViewDefs,
 } from "@/components/results/global-results-view";
 import { AskGenieButton } from "@/components/results/AskGenieButton";
@@ -146,7 +143,7 @@ function GlobalResultsContent() {
       ),
     [baseResults, owners, products, topFilterOptions],
   );
-  const views = useSavedViews(SavedViewPage.global_results, viewDefs);
+  const { views, visibleElements, editViewSlot } = useResultsView(SavedViewPage.global_results, viewDefs);
   return (
     <FadeIn>
       <div className="space-y-6">
@@ -172,20 +169,15 @@ function GlobalResultsContent() {
             // Item 35: top-level facet dropdowns (Tables / Dimensions /
             // Severities / Rules) just below the overall score card.
             showTopLevelFilters
-            // Saved views own which bubbles show and every filter value
-            // (Edit View is Filters-only here — no columns).
+            // Saved views own which elements and bubbles show and every
+            // filter value. The elements ride on the view's column layout;
+            // their order is fixed (all pinned, so no drag handles).
             topFilterLayout={views.filterLayout.visibleKeys}
             topFilterValues={views.values}
             onTopFilterChange={views.setValue}
             topFilterOptions={topFilterOptions}
-            editViewSlot={
-              <EditColumnsDropdown
-                filters={filterLayoutMenuConfig(views.filterLayout, (key) =>
-                  t(GLOBAL_RESULTS_FILTERS[key].labelKey),
-                )}
-                savedViews={views.menuConfig}
-              />
-            }
+            visibleElements={visibleElements}
+            editViewSlot={editViewSlot}
             onBaseByTable={preverifyByTable}
             // No runPickerSlot: the picker is omitted (see the module
             // comment); the Average line is the server's as-of series over

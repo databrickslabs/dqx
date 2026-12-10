@@ -30,6 +30,36 @@ A check is **flagged as failing** when its pass rate drops below its
 `< 70%` badge) — that's separate from the numeric score, which always uses the
 raw pass rate.
 
+### Filter and score by tag
+
+The **Tags** filter on the Results, Tables, Collections and Rules pages lists
+the tags that apply there: rule tags, and the Unity Catalog tags of your
+catalogs, schemas and tables, grouped under **Rules**, **Tables**, **Schemas**
+and **Catalogs**. Click a tag key to see its values, or tick its checkbox to
+match any of them. An item matches when it matches any pick. A picked filter
+names its source, such as **Table tag · layer: gold**. On the Rules and Tables pages,
+turn on the **Tags** column under **Edit View** to see each item's tags. On Results,
+`<untagged>` matches checks without the tag, and **Columns** lists the
+Unity Catalog tags of the columns each check runs on.
+
+On Results, the **By tag** breakdown nests every tag in scope: a heading per
+source, each tag key with its totals, and the key's values under it. Use the
+arrow next to a name to expand or collapse it. Click a key or value to narrow
+the Tags filter to it, and click it again to clear the filter. The **Score by
+tag** chart draws a line, with a legend, for each value picked in the Tags
+filter. With nothing picked, it shows one line per value of a `domain` tag,
+looking first at table tags, then schema, catalog and rule tags.
+
+Rule tags are saved with each run, so editing a rule's tags later does not
+change earlier scores. Unity Catalog tags, including column tags, are read as
+they are today, so past runs are grouped by the current tags. A check counts
+toward every tag it carries, so totals across tags overlap.
+
+Use **Edit View** to hide the Tags filter, the tag charts or any other chart or
+breakdown, and save the layout as a view.
+The Results page and the **Results** tab of each rule, table and collection
+each have their own views.
+
 ## Investigate and act on a failure {#investigate-and-act-on-a-failure}
 
 The breakdowns are interactive: select a **dimension**, **severity**, **rule**,

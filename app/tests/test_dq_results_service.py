@@ -21,6 +21,7 @@ from datetime import datetime
 
 import pytest
 
+from databricks_labs_dqx_app.backend.tag_ids import CurrentTableTags
 from databricks_labs_dqx_app.backend.models import TrendPointOut
 from databricks_labs_dqx_app.backend.routes.v1.dq_results import _build_threshold_resolver
 from databricks_labs_dqx_app.backend.services.dq_results_service import (
@@ -31,6 +32,7 @@ from databricks_labs_dqx_app.backend.services.dq_results_service import (
     annotate_trend_versions,
     compute_entity_results,
     parse_check_rows,
+    with_current_tags,
 )
 
 FQN = "main.sales.orders"
@@ -53,6 +55,7 @@ def make_row(
     criticality: str | None = None,
     pass_threshold: int | None = None,
     check_granularity: str = "row",
+    tags: dict[str, str] | None = None,
 ) -> CheckResultRow:
     return CheckResultRow(
         table_fqn=fqn,
@@ -71,6 +74,7 @@ def make_row(
         criticality=criticality,
         pass_threshold=pass_threshold,
         check_granularity=check_granularity,
+        tags={key: (value,) for key, value in (tags or {}).items()},
     )
 
 
@@ -103,6 +107,40 @@ def expand_asof(rows: list[CheckResultRow]) -> list[CheckResultRow]:
 
 
 class TestParseCheckRows:
+    def test_parses_tags_json_into_rule_tag_ids_keeping_only_non_empty_strings(self):
+        base = {"input_location": FQN, "run_id": "r1", "run_date": "d", "input_row_count": "10"}
+        rows = parse_check_rows(
+            [
+                {**base, "check_name": "c1", "tags_json": json.dumps({"domain": "finance", "n": 1, "empty": ""})},
+                {**base, "check_name": "c2", "tags_json": "not json"},
+                {**base, "check_name": "c3", "tags_json": None},
+            ]
+        )
+        assert [r.tags for r in rows] == [{"rule:domain": ("finance",)}, {}, {}]
+
+    def test_with_current_tags_adds_table_and_checked_column_tags_and_keeps_rule_tags(self):
+        rows = [
+            make_row("c1", columns=("name", "phone"), tags={"rule:domain": "finance"}),
+            make_row("c2", columns=("id",)),
+            make_row("c3", fqn="main.other.t"),
+        ]
+        current = CurrentTableTags(
+            object_tags={"table:tier": "gold", "schema:pii": ""},
+            column_tags={"name": {"column:pii": "name"}, "phone": {"column:pii": "phone", "column:class.x": ""}},
+        )
+        tagged = with_current_tags(rows, {FQN: current})
+        assert [r.tags for r in tagged] == [
+            {
+                "table:tier": ("gold",),
+                "schema:pii": ("",),
+                "column:pii": ("name", "phone"),
+                "column:class.x": ("",),
+                "rule:domain": ("finance",),
+            },
+            {"table:tier": ("gold",), "schema:pii": ("",)},
+            {},
+        ]
+
     def test_parses_statement_shaped_strings_with_attribution(self):
         rows = parse_check_rows(
             [
@@ -643,6 +681,101 @@ class TestFacets:
         rows = [make_row("c1", failed=1, total=10)]
         out = compute_entity_results(rows, ResultFacets(dimensions=("Completeness",)))
         assert out.by_rule == []
+
+
+class TestTagResults:
+    def _rows(self):
+        return [
+            make_row("fin", failed=10, total=100, rule_id="r-fin", tags={"domain": "finance", "pii": "true"}),
+            make_row("cust", failed=40, total=100, rule_id="r-cust", tags={"domain": "customer"}),
+            make_row("plain", failed=0, total=100, rule_id="r-plain"),
+        ]
+
+    def test_by_tag_groups_each_key_with_an_untagged_group(self):
+        out = compute_entity_results(self._rows(), ResultFacets())
+        by_key: dict[str, dict[str | None, object]] = defaultdict(dict)
+        totals = {g.tag_key: g for g in out.by_tag if g.tag_any_value}
+        for g in out.by_tag:
+            if not g.tag_any_value:
+                by_key[g.tag_key][g.label] = g
+        assert set(by_key) == {"domain", "pii"}
+        assert set(by_key["domain"]) == {"finance", "customer", None}
+        assert by_key["domain"]["finance"].pass_rate == pytest.approx(0.9)
+        assert by_key["domain"]["customer"].pass_rate == pytest.approx(0.6)
+        # The None group holds the checks without the key.
+        assert by_key["domain"][None].rule_count == 1
+        assert set(by_key["pii"]) == {"true", None}
+        assert by_key["pii"][None].rule_count == 2
+        # Each key's total row holds every check carrying it.
+        assert totals["domain"].label is None
+        assert totals["domain"].rule_count == 2
+        assert totals["domain"].pass_rate == pytest.approx(0.75)
+        assert totals["pii"].rule_count == 1
+
+    def test_by_tag_is_empty_when_no_check_is_tagged(self):
+        out = compute_entity_results([make_row("plain", failed=0, total=100)], ResultFacets())
+        assert out.by_tag == []
+        assert out.trend_by_tag == []
+        assert out.tag_options == {}
+
+    def test_tag_options_include_historical_values_and_missing_key(self):
+        rows = [
+            make_row("old", run_id="r1", run_date="2026-07-01", tags={"domain": "finance"}),
+            make_row("new", run_id="r2", run_date="2026-07-08", tags={"domain": "customer"}),
+            make_row("plain", run_id="r2", run_date="2026-07-08"),
+        ]
+        out = compute_entity_results(rows, ResultFacets(), table_axis="by_table", axes="breakdown")
+        assert out.tag_options == {"domain": ["customer", "finance", None]}
+        assert {g.label for g in out.by_tag if not g.tag_any_value} == {"customer", None}
+
+    def test_missing_tag_value_filters_checks_and_can_be_ored_with_a_value(self):
+        rows = self._rows()
+        missing = compute_entity_results(rows, ResultFacets(tags=(("domain", None),)))
+        assert [g.label for g in missing.by_rule] == ["plain"]
+        assert [(g.tag_key, g.label) for g in missing.by_tag] == [("domain", None), ("pii", None)]
+        assert ("domain", None) in {(p.tag_key, p.series) for p in missing.trend_by_tag}
+        mixed = compute_entity_results(rows, ResultFacets(tags=(("domain", None), ("domain", "finance"))))
+        assert {g.label for g in mixed.by_rule} == {"fin", "plain"}
+
+    def test_tag_facet_ors_values_of_one_key(self):
+        facets = ResultFacets(tags=(("domain", "finance"), ("domain", "customer")))
+        out = compute_entity_results(self._rows(), facets)
+        assert {g.label for g in out.by_rule} == {"fin", "cust"}
+
+    def test_any_value_tag_facet_matches_every_value_of_the_key(self):
+        out = compute_entity_results(self._rows(), ResultFacets(tags_any=("domain",)))
+        assert {g.label for g in out.by_rule} == {"fin", "cust"}
+        missing_or_key = compute_entity_results(self._rows(), ResultFacets(tags_any=("pii",), tags=(("domain", None),)))
+        assert {g.label for g in missing_or_key.by_rule} == {"fin", "plain"}
+
+    def test_tag_facet_ors_different_keys(self):
+        facets = ResultFacets(tags=(("domain", "customer"), ("pii", "true")))
+        assert {g.label for g in compute_entity_results(self._rows(), facets).by_rule} == {"fin", "cust"}
+
+    def test_a_multi_value_column_tag_counts_under_each_value(self):
+        rows = [
+            CheckResultRow(FQN, "r1", "2026-07-01", "both", 10, 100, tags={"column:pii": ("name", "phone")}),
+            CheckResultRow(FQN, "r1", "2026-07-01", "plain", 0, 100),
+        ]
+        out = compute_entity_results(rows, ResultFacets())
+        assert {(g.label, g.check_count) for g in out.by_tag if not g.tag_any_value} == {
+            ("name", 1),
+            ("phone", 1),
+            (None, 1),
+        }
+        assert [g.check_count for g in out.by_tag if g.tag_any_value] == [1]
+        series = {p.series for p in out.trend_by_tag}
+        assert series == {"name", "phone", None}
+        picked = compute_entity_results(rows, ResultFacets(tags=(("column:pii", "phone"),)))
+        assert [g.label for g in picked.by_rule] == ["both"]
+
+    def test_trend_by_tag_has_one_series_per_value_of_each_key(self):
+        out = compute_entity_results(self._rows(), ResultFacets())
+        series = {(p.tag_key, p.series): p.pass_rate for p in out.trend_by_tag}
+        assert series[("domain", "finance")] == pytest.approx(0.9)
+        assert series[("domain", "customer")] == pytest.approx(0.6)
+        assert ("domain", None) in series
+        assert set(series) >= {("pii", "true"), ("pii", None)}
 
 
 class TestTableFacet:

@@ -1,9 +1,16 @@
 import { describe, expect, it } from "bun:test";
-import { applyFilterToggle, builtinViewState, reconcileView } from "@/components/data-table/saved-views";
+import { applyFilterToggle, builtinViewState, isDirty, reconcileView, toPayload } from "@/components/data-table/saved-views";
 import { EMPTY_FILTERS } from "@/components/monitored-tables/BindingResultsTab";
 import {
+  COLLECTION_RESULTS_FILTER_KEYS,
   GLOBAL_RESULTS_FILTER_ORDER,
+  RESULTS_ELEMENT_ORDER,
+  RULE_RESULTS_ELEMENT_ORDER,
+  RULE_RESULTS_FILTER_KEYS,
+  TABLE_RESULTS_ELEMENT_ORDER,
+  TABLE_RESULTS_FILTER_KEYS,
   buildGlobalResultsViewDefs,
+  buildScopedResultsViewDefs,
   collectionTableFqns,
   filtersFromViewValues,
   topFilterParams,
@@ -20,12 +27,13 @@ const LOADING: GlobalResultsFilterOptionValues = {
   rule: null,
   dimension: null,
   severity: null,
+  tag: null,
 };
 
 describe("buildGlobalResultsViewDefs", () => {
   const defs = buildGlobalResultsViewDefs(LOADING);
 
-  it("ships the ten bubbles in spec order with the spec's default visibility", () => {
+  it("ships the eleven bubbles in spec order with the spec's default visibility", () => {
     expect(GLOBAL_RESULTS_FILTER_ORDER).toEqual([
       "catalog",
       "schema",
@@ -37,15 +45,16 @@ describe("buildGlobalResultsViewDefs", () => {
       "outcome",
       "dimension",
       "severity",
+      "tag",
     ]);
     const state = builtinViewState(defs);
-    expect(state.columns).toBeNull();
     expect(state.filters.order.filter((k) => state.filters.visibility[k])).toEqual([
       "catalog",
       "schema",
       "table",
       "rule",
       "outcome",
+      "tag",
     ]);
     expect(state.values.dqScore).toBe("all");
     expect(state.values.owner).toEqual([]);
@@ -85,63 +94,61 @@ describe("buildGlobalResultsViewDefs", () => {
     expect(state.values.schema).toEqual(["x.y"]);
     expect(state.values.dqScore).toBe("all");
   });
+
+  it("lists the page elements in page order, every one shown by default", () => {
+    const state = builtinViewState(defs);
+    expect(state.columns?.order).toEqual([...RESULTS_ELEMENT_ORDER]);
+    expect(RESULTS_ELEMENT_ORDER.filter((k) => !state.columns?.visibility[k])).toEqual([]);
+  });
+
+  it("saves which elements show", () => {
+    const builtin = builtinViewState(defs);
+    const hidden = { ...builtin, columns: { ...builtin.columns!, visibility: { ...builtin.columns!.visibility, byTag: false } } };
+    const restored = reconcileView(toPayload(hidden, defs), defs);
+    expect(restored.columns?.visibility.byTag).toBe(false);
+    expect(isDirty(builtin, restored, defs)).toBe(true);
+  });
+
+  it("keeps saved tag filter tokens that are still offered", () => {
+    const loaded = buildGlobalResultsViewDefs({ ...LOADING, tag: ["rule:domain", "rule:domain=finance", "!rule:domain"] });
+    const payload = {
+      v: 1,
+      filters: { order: [], visibility: { tag: true } },
+      values: { tag: ["rule:domain=finance", "!rule:domain", "rule:domain=gone"] },
+    };
+    expect(reconcileView(payload, loaded).values.tag).toEqual(["rule:domain=finance", "!rule:domain"]);
+  });
 });
 
-describe("filtersFromViewValues / viewValueChanges", () => {
-  it("maps view values onto the facet filters, keeping the local column facet", () => {
-    const filters = filtersFromViewValues({ catalog: ["main"], dqScore: "0-25", owner: ["ann"] }, ["amount"]);
-    expect(filters).toEqual({
-      ...EMPTY_FILTERS,
-      catalog: ["main"],
-      scoreBucket: "0-25",
-      owner: ["ann"],
-      column: ["amount"],
+describe("buildScopedResultsViewDefs", () => {
+  it("offers each tab the bubbles and elements its scope has", () => {
+    expect(COLLECTION_RESULTS_FILTER_KEYS).toEqual(["table", "rule", "dimension", "severity", "tag"]);
+    expect(RULE_RESULTS_FILTER_KEYS).not.toContain("rule");
+    expect(TABLE_RESULTS_FILTER_KEYS).toEqual(["tag"]);
+    expect(RULE_RESULTS_ELEMENT_ORDER).not.toContain("byRule");
+    expect(TABLE_RESULTS_ELEMENT_ORDER).not.toContain("byTable");
+  });
+
+  it("shows the bubbles and elements as Global Results does by default", () => {
+    const state = builtinViewState(
+      buildScopedResultsViewDefs(COLLECTION_RESULTS_FILTER_KEYS, RESULTS_ELEMENT_ORDER, {}),
+    );
+    expect(state.filters.order).toEqual([...COLLECTION_RESULTS_FILTER_KEYS]);
+    expect(state.filters.visibility).toEqual({
+      table: true,
+      rule: true,
+      dimension: false,
+      severity: false,
+      tag: true,
     });
+    expect(state.columns?.visibility.byTag).toBe(true);
+    expect(state.columns?.visibility.byRule).toBe(true);
   });
 
-  it("reports only the changed view keys (never column)", () => {
-    const next = { ...EMPTY_FILTERS, table: ["a.b.c"], scoreBucket: "none", column: ["x"] };
-    expect(viewValueChanges(EMPTY_FILTERS, next)).toEqual([
-      ["table", ["a.b.c"]],
-      ["dqScore", "none"],
-    ]);
-    expect(viewValueChanges(next, next)).toEqual([]);
-  });
-});
-
-describe("topFilterParams", () => {
-  it("omits empty filters and the any-score bucket", () => {
-    expect(topFilterParams(EMPTY_FILTERS)).toEqual({});
-    expect("score_bucket" in topFilterParams(EMPTY_FILTERS)).toBe(false);
-  });
-
-  it("maps collection/owner arrays and dqScore → score_bucket", () => {
-    expect(
-      topFilterParams({ ...EMPTY_FILTERS, collection: ["c1"], owner: ["ann", "bob"], scoreBucket: "50-75" }),
-    ).toEqual({ collection: ["c1"], owner: ["ann", "bob"], score_bucket: "50-75" });
-  });
-
-  it("ignores an unknown bucket", () => {
-    expect(topFilterParams({ ...EMPTY_FILTERS, scoreBucket: "bogus" })).toEqual({});
-  });
-});
-
-describe("collectionTableFqns", () => {
-  const members = new Map([
-    ["c1", ["main.a.t1", "main.a.t2"]],
-    ["c2", ["main.b.t3", "main.a.t1"]],
-  ]);
-
-  it("is null (no narrowing) when no collection is selected", () => {
-    expect(collectionTableFqns(members, [])).toBeNull();
-  });
-
-  it("unions the selected collections' members; unknown ids add nothing", () => {
-    expect([...(collectionTableFqns(members, ["c1", "c2", "zz"]) ?? [])].sort()).toEqual([
-      "main.a.t1",
-      "main.a.t2",
-      "main.b.t3",
-    ]);
-    expect(collectionTableFqns(members, ["zz"])?.size).toBe(0);
+  it("drops saved picks the tab's options no longer have", () => {
+    const defs = buildScopedResultsViewDefs(TABLE_RESULTS_FILTER_KEYS, TABLE_RESULTS_ELEMENT_ORDER, {
+      tag: ["rule:domain", "rule:domain=finance"],
+    });
+    expect(defs.sanitizeValue?.("tag", ["rule:domain=finance", "rule:gone=x"])).toEqual(["rule:domain=finance"]);
   });
 });

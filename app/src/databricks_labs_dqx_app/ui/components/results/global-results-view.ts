@@ -1,3 +1,4 @@
+import type { ColumnLayoutDef } from "@/components/data-table/column-layout";
 import { DQ_SCORE_BUCKETS, DQ_SCORE_FILTER_ALL } from "@/components/data-table/filter-bar";
 import type { FilterLayoutDef } from "@/components/data-table/filter-layout";
 import {
@@ -22,7 +23,8 @@ export type GlobalResultsFilterKey =
   | "rule"
   | "outcome"
   | "dimension"
-  | "severity";
+  | "severity"
+  | "tag";
 
 export const GLOBAL_RESULTS_FILTER_ORDER: readonly GlobalResultsFilterKey[] = [
   "catalog",
@@ -35,6 +37,7 @@ export const GLOBAL_RESULTS_FILTER_ORDER: readonly GlobalResultsFilterKey[] = [
   "outcome",
   "dimension",
   "severity",
+  "tag",
 ];
 
 export const GLOBAL_RESULTS_FILTERS: Record<GlobalResultsFilterKey, FilterLayoutDef> = {
@@ -48,7 +51,76 @@ export const GLOBAL_RESULTS_FILTERS: Record<GlobalResultsFilterKey, FilterLayout
   outcome: { labelKey: "resultsUi.filterLabelAlerts", defaultVisible: true },
   dimension: { labelKey: "resultsUi.filterLabelDimension", defaultVisible: false },
   severity: { labelKey: "resultsUi.filterLabelSeverity", defaultVisible: false },
+  tag: { labelKey: "resultsUi.filterLabelTag", defaultVisible: true },
 };
+
+/**
+ * The Results page elements Edit View can show or hide, in page order. They
+ * ride on the saved view's column layout (Results has no table columns); the
+ * order is fixed, so the menu lists them without drag handles.
+ */
+export type ResultsElementKey =
+  | "scoreTrend"
+  | "scoreByDimension"
+  | "scoreBySeverity"
+  | "scoreByTag"
+  | "appliedCounts"
+  | "failedCounts"
+  | "byDimension"
+  | "bySeverity"
+  | "byTag"
+  | "byRule"
+  | "byTable"
+  | "byColumn";
+
+export const RESULTS_ELEMENT_ORDER: readonly ResultsElementKey[] = [
+  "scoreTrend",
+  "scoreByDimension",
+  "scoreBySeverity",
+  "scoreByTag",
+  "appliedCounts",
+  "failedCounts",
+  "byDimension",
+  "bySeverity",
+  "byTag",
+  "byRule",
+  "byTable",
+  "byColumn",
+];
+
+/** The elements of the Over time section (it hides when none of them shows). */
+export const OVER_TIME_ELEMENTS: readonly ResultsElementKey[] = [
+  "scoreTrend",
+  "scoreByDimension",
+  "scoreBySeverity",
+  "scoreByTag",
+  "appliedCounts",
+  "failedCounts",
+];
+
+/** Menu label (the element's title) per element. */
+export const RESULTS_ELEMENT_LABEL_KEYS: Record<ResultsElementKey, string> = {
+  scoreTrend: "resultsUi.averageDqScoreTitle",
+  scoreByDimension: "resultsUi.scoreByDimensionTitle",
+  scoreBySeverity: "resultsUi.scoreBySeverityTitle",
+  scoreByTag: "resultsUi.scoreByTagTitle",
+  appliedCounts: "resultsUi.appliedCountsTitle",
+  failedCounts: "resultsUi.failedCountsTitle",
+  byDimension: "resultsUi.byDimensionTitle",
+  bySeverity: "resultsUi.bySeverityTitle",
+  byTag: "resultsUi.byTagTitle",
+  byRule: "resultsUi.byRuleTitle",
+  byTable: "resultsUi.byTableTitle",
+  byColumn: "resultsUi.byColumnTitle",
+};
+
+/** Every element shows by default; Edit View hides them. */
+export const RESULTS_ELEMENTS: Record<ResultsElementKey, ColumnLayoutDef> = Object.fromEntries(
+  RESULTS_ELEMENT_ORDER.map((key) => [key, { toggleable: true, defaultVisible: true, defaultWidth: 0, resizable: false }]),
+) as Record<ResultsElementKey, ColumnLayoutDef>;
+
+/** Shown on surfaces without an Edit View (product and rule results): every element. */
+export const ALL_RESULTS_ELEMENTS: ReadonlySet<ResultsElementKey> = new Set(RESULTS_ELEMENT_ORDER);
 
 export const GLOBAL_RESULTS_EMPTY_VALUES: Record<GlobalResultsFilterKey, ViewValue> = {
   catalog: [],
@@ -61,6 +133,7 @@ export const GLOBAL_RESULTS_EMPTY_VALUES: Record<GlobalResultsFilterKey, ViewVal
   outcome: [],
   dimension: [],
   severity: [],
+  tag: [],
 };
 
 /** Set by breakdown-row clicks too, so hiding their bubble keeps the value (shown as a chip). */
@@ -69,6 +142,7 @@ export const GLOBAL_RESULTS_KEEP_VALUE_ON_HIDE: readonly GlobalResultsFilterKey[
   "rule",
   "dimension",
   "severity",
+  "tag",
 ];
 
 export const GLOBAL_RESULTS_OUTCOME_VALUES: readonly string[] = ["failed", "passed"];
@@ -80,14 +154,16 @@ export type GlobalResultsFilterOptionValues = Record<
 >;
 
 /**
- * Saved-view definitions of Global Results (Filters only, no columns). Memoise on
- * *options* and *reconcileValues* (which keeps cross-filter picks consistent).
+ * Saved-view definitions of Global Results: the page elements (as the column
+ * layout) and the filters. Memoise on *options* and *reconcileValues* (which
+ * keeps cross-filter picks consistent).
  */
 export function buildGlobalResultsViewDefs(
   options: GlobalResultsFilterOptionValues,
   reconcileValues?: (values: ViewValues) => ViewValues,
-): ViewDefs<never, GlobalResultsFilterKey> {
+): ViewDefs<ResultsElementKey, GlobalResultsFilterKey> {
   return {
+    columns: { defaultOrder: RESULTS_ELEMENT_ORDER, columns: RESULTS_ELEMENTS },
     filters: { defaultOrder: GLOBAL_RESULTS_FILTER_ORDER, filters: GLOBAL_RESULTS_FILTERS },
     emptyValues: GLOBAL_RESULTS_EMPTY_VALUES,
     keepValueOnHide: GLOBAL_RESULTS_KEEP_VALUE_ON_HIDE,
@@ -121,6 +197,7 @@ export function filtersFromViewValues(values: ViewValues, column: string[] = [])
     outcome: stringArrayValue(values.outcome),
     dimension: stringArrayValue(values.dimension),
     severity: stringArrayValue(values.severity),
+    tag: stringArrayValue(values.tag),
     column,
   };
 }
@@ -174,4 +251,66 @@ export function collectionTableFqns(
   const out = new Set<string>();
   for (const id of selected) for (const fqn of membersByCollection.get(id) ?? []) out.add(fqn);
   return out;
+}
+
+// ── Per-object Results tabs (a rule's, a table's, a collection's) ──────────
+// They reuse the Global Results elements and bubbles: each tab has its own
+// saved views, with the elements and filter bubbles that apply to its scope.
+
+/** The filter bubbles a per-object Results tab offers, in order. */
+export type ScopedResultsFilterKey = Extract<GlobalResultsFilterKey, "table" | "rule" | "dimension" | "severity" | "tag">;
+
+export const RULE_RESULTS_FILTER_KEYS: readonly ScopedResultsFilterKey[] = ["table", "dimension", "severity", "tag"];
+export const COLLECTION_RESULTS_FILTER_KEYS: readonly ScopedResultsFilterKey[] = [
+  "table",
+  "rule",
+  "dimension",
+  "severity",
+  "tag",
+];
+/** A table's tab: the tag bubble only; its other facets are set by clicking breakdown rows. */
+export const TABLE_RESULTS_FILTER_KEYS: readonly ScopedResultsFilterKey[] = ["tag"];
+
+/** The elements of a table's Results tab: one table, so no By table box. */
+export const TABLE_RESULTS_ELEMENT_ORDER: readonly ResultsElementKey[] = RESULTS_ELEMENT_ORDER.filter(
+  (key) => key !== "byTable",
+);
+/** The elements of a rule's Results tab: one rule, so no By rule box. */
+export const RULE_RESULTS_ELEMENT_ORDER: readonly ResultsElementKey[] = RESULTS_ELEMENT_ORDER.filter(
+  (key) => key !== "byRule",
+);
+
+const SCOPED_RESULTS_FILTERS: Record<ScopedResultsFilterKey, FilterLayoutDef> = {
+  table: GLOBAL_RESULTS_FILTERS.table,
+  rule: GLOBAL_RESULTS_FILTERS.rule,
+  dimension: GLOBAL_RESULTS_FILTERS.dimension,
+  severity: GLOBAL_RESULTS_FILTERS.severity,
+  tag: GLOBAL_RESULTS_FILTERS.tag,
+};
+
+const SCOPED_RESULTS_EMPTY_VALUES: Record<ScopedResultsFilterKey, ViewValue> = {
+  table: [],
+  rule: [],
+  dimension: [],
+  severity: [],
+  tag: [],
+};
+
+/**
+ * Saved-view definitions of a per-object Results tab: *elements* (as the
+ * column layout) and the *filterKeys* bubbles, shown or hidden by default as
+ * on Global Results. Memoise on *options*.
+ */
+export function buildScopedResultsViewDefs(
+  filterKeys: readonly ScopedResultsFilterKey[],
+  elements: readonly ResultsElementKey[],
+  options: Partial<Record<ScopedResultsFilterKey, readonly string[] | null>>,
+): ViewDefs<ResultsElementKey, ScopedResultsFilterKey> {
+  return {
+    columns: { defaultOrder: elements, columns: RESULTS_ELEMENTS },
+    filters: { defaultOrder: filterKeys, filters: SCOPED_RESULTS_FILTERS },
+    emptyValues: SCOPED_RESULTS_EMPTY_VALUES,
+    keepValueOnHide: filterKeys,
+    sanitizeValue: optionsSanitizer<ScopedResultsFilterKey>(options, SCOPED_RESULTS_EMPTY_VALUES),
+  };
 }

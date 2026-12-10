@@ -41,6 +41,7 @@ import {
   RESERVED_SEVERITY_KEY,
   getTag,
   colorFor,
+  freeTags,
   TagBadge,
   SeverityBadge,
   StatusBadge,
@@ -70,7 +71,7 @@ export type RulesTableSortKey =
   | "modified"
   | "mode";
 
-export type RulesTableColumnKey = RulesTableSortKey | "appliedTables" | "level" | "actions";
+export type RulesTableColumnKey = RulesTableSortKey | "appliedTables" | "level" | "tags" | "actions";
 type ColumnKey = RulesTableColumnKey;
 
 interface ColumnDef {
@@ -244,6 +245,34 @@ function NameCell({ r }: { r: RegistryRuleOut }) {
       )}
       <TruncatedCell text={name} className="font-medium text-sm" />
     </div>
+  );
+}
+
+/**
+ * A rule's tags (the ones the tag filter matches) as compact badges
+ * ("domain: finance"), colored like the custom tag's value when it has a color.
+ */
+function RuleTagsCell({ r, labelDefinitions }: { r: RegistryRuleOut; labelDefinitions: LabelColorDefinition[] }) {
+  const tags = Object.entries(freeTags(r)).sort(([a], [b]) => a.localeCompare(b));
+  if (tags.length === 0) return <span className="text-muted-foreground">—</span>;
+  const text = tags.map(([key, value]) => (value ? `${key}: ${value}` : key));
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="flex items-center gap-1 overflow-hidden whitespace-nowrap">
+          {tags.map(([key, value], i) => (
+            <span key={key} className="shrink-0">
+              <TagBadge label={text[i]} color={colorFor(labelDefinitions, key, value)} />
+            </span>
+          ))}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-md text-left">
+        {text.map((line) => (
+          <div key={line}>{line}</div>
+        ))}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -442,6 +471,16 @@ const COLUMNS: Record<ColumnKey, ColumnDef> = {
       return <SeverityBadge severity={severity} color={colorFor(ctx.labelDefinitions, RESERVED_SEVERITY_KEY, severity)} />;
     },
   },
+  tags: {
+    // The rule's own tags, which the tag filter matches on. Hidden by default.
+    labelKey: "rulesRegistry.colTags",
+    toggleable: true,
+    defaultVisible: false,
+    defaultWidth: 220,
+    sortable: false,
+    renderHeader: (label) => label,
+    renderCell: (r, ctx) => <RuleTagsCell r={r} labelDefinitions={ctx.labelDefinitions} />,
+  },
   actions: {
     labelKey: "rulesRegistry.colActions",
     // Hideable, but always rendered last (see orderedKeys in RulesTable).
@@ -473,6 +512,7 @@ const DEFAULT_ORDER: ColumnKey[] = [
   "level",
   "dimension",
   "severity",
+  "tags",
   "actions",
 ];
 
@@ -652,7 +692,7 @@ export function RulesTable<F extends string = string>({
   const { colOrder, colWidths, visibleKeys, toggleColumn, handleDragEnd, sensors, onResizeStart } = columnLayout;
 
   function handleHeaderClick(key: ColumnKey) {
-    if (key === "actions" || key === "appliedTables" || key === "level" || !COLUMNS[key].sortable) return;
+    if (key === "actions" || key === "appliedTables" || key === "level" || key === "tags" || !COLUMNS[key].sortable) return;
     onHeaderClick(key);
   }
 

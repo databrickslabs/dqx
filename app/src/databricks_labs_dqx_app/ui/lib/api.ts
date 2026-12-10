@@ -1774,6 +1774,8 @@ export interface EffectivePermissionsOut {
   is_owner?: boolean;
 }
 
+export type EntityResultsOutTagOptions = {[key: string]: (string | null)[]};
+
 /**
  * One breakdown row (by dimension / severity / rule / column / table).
  *
@@ -1787,7 +1789,10 @@ export interface EffectivePermissionsOut {
  * by_rule axis only (additive — the frozen registry rule id the group
  * is keyed on, so the UI can facet-filter by rule IDENTITY across
  * renames; None for legacy/untagged name-keyed groups and on every
- * other axis).
+ * other axis). *tag_key* is filled on the by_tag axis only — the tag key
+ * the group belongs to; *label* is then the tag value (None = the checks
+ * without that key), except on the key's total row (*tag_any_value* True,
+ * *label* None), which holds every check carrying the key.
  *
  * *pass_threshold* is the frozen per-run pass threshold (%) in effect for
  * the group — the value stamped on the NEWEST run pooled into the group
@@ -1799,6 +1804,8 @@ export interface GroupRowOut {
   label?: string | null;
   binding_id?: string | null;
   rule_id?: string | null;
+  tag_key?: string | null;
+  tag_any_value?: boolean | null;
   pass_rate?: number | null;
   /** Failed row-level tests */
   failed_tests?: number | null;
@@ -1831,10 +1838,14 @@ export interface GroupRowOut {
  * as-of carry-forward), it is draft if ANY contributing run was a draft —
  * the conservative choice so a mixed instant is never silently shown as
  * fully published.
+ *
+ * *tag_key* is set on the by-tag trend only: the tag key of the point's
+ * series (*series* is the tag value; None = checks without that key).
  */
 export interface TrendPointOut {
   run_date?: string | null;
   series?: string | null;
+  tag_key?: string | null;
   pass_rate?: number | null;
   rule_count?: number | null;
   /** Row-level tests (evaluated rows x row checks) */
@@ -1888,10 +1899,13 @@ export interface EntityResultsOut {
   by_column?: GroupRowOut[];
   by_table?: GroupRowOut[];
   by_rule?: GroupRowOut[];
+  by_tag?: GroupRowOut[];
+  tag_options?: EntityResultsOutTagOptions;
   trend?: TrendPointOut[];
   trend_by_dimension?: TrendPointOut[];
   trend_by_severity?: TrendPointOut[];
   trend_by_table?: TrendPointOut[];
+  trend_by_tag?: TrendPointOut[];
   trend_counts?: TrendCountPointOut[];
   trend_failures?: TrendFailurePointOut[];
   tables?: GroupRowOut[];
@@ -2728,6 +2742,19 @@ export interface MonitoredTableSummaryOut {
   severities?: string[];
   /** Distinct free-text custom tags (key=value) across applied registry rules, excluding reserved metadata keys. Used by the Table Spaces Add-tables picker. */
   custom_tags?: TagPairOut[];
+}
+
+export type MonitoredTableUcTagsOutTagsByTable = {[key: string]: {[key: string]: string}};
+
+/**
+ * Unity Catalog tags of the monitored tables, for the Studio tag filters.
+ *
+ * *tags_by_table* maps a table FQN to its tags: each tag id (``catalog:<key>``,
+ * ``schema:<key>`` or ``table:<key>``) maps to the tag value, ``""`` for a
+ * key-only tag. Column tags are not included.
+ */
+export interface MonitoredTableUcTagsOut {
+  tags_by_table?: MonitoredTableUcTagsOutTagsByTable;
 }
 
 export type MonitoredTableVersionOutStateJson = { [key: string]: unknown };
@@ -3784,6 +3811,9 @@ export const SavedViewPage = {
   collections: 'collections',
   schedules: 'schedules',
   global_results: 'global_results',
+  rule_results: 'rule_results',
+  table_results: 'table_results',
+  collection_results: 'collection_results',
 } as const;
 
 /**
@@ -4931,6 +4961,7 @@ export type GetGlobalResultsParams = {
   catalog?: string[] | null;
   schema?: string[] | null;
   outcome?: string[] | null;
+  tag?: string[] | null;
   collection?: string[] | null;
   owner?: string[] | null;
   score_bucket?: GetGlobalResultsScoreBucket;
@@ -4957,6 +4988,7 @@ export type GetRuleResultsParams = {
   rule?: string[] | null;
   column?: string[] | null;
   table?: string[] | null;
+  tag?: string[] | null;
   run_id?: string | null;
   axes?: string;
   include_drafts?: boolean;
@@ -4973,6 +5005,7 @@ export type GetProductResultsParams = {
   rule?: string[] | null;
   column?: string[] | null;
   table?: string[] | null;
+  tag?: string[] | null;
   run_id?: string | null;
   axes?: string;
   include_drafts?: boolean;
@@ -4984,6 +5017,7 @@ export type GetDqResultsFailedRowsParams = {
   severity?: string[] | null;
   rule?: string[] | null;
   column?: string[] | null;
+  tag?: string[] | null;
   run_id?: string | null;
   /**
    * @minimum 1
@@ -5004,6 +5038,7 @@ export type GetTableResultsParams = {
   severity?: string[] | null;
   rule?: string[] | null;
   column?: string[] | null;
+  tag?: string[] | null;
   run_id?: string | null;
   axes?: string;
   include_drafts?: boolean;
@@ -20645,6 +20680,226 @@ export const useRegisterMonitoredTable = <TError = AxiosError<HTTPValidationErro
     }
 
 /**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export const listMonitoredTableUcTags = (
+     options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<MonitoredTableUcTagsOut>> => {
+
+
+    return axios.get(
+      `/api/v1/monitored-tables/uc-tags`,options
+    );
+  }
+
+export const getListMonitoredTableUcTagsUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/monitored-tables/uc-tags`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getListMonitoredTableUcTagsQueryKey = () => {
+    return [
+    `/api/v1/monitored-tables/uc-tags`
+    ] as const;
+    }
+
+
+export const getListMonitoredTableUcTagsQueryOptions = <TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+) => {
+
+const {query: queryOptions, axios: axiosOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListMonitoredTableUcTagsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listMonitoredTableUcTags>>> = ({ signal }) => listMonitoredTableUcTags({ signal, ...axiosOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type ListMonitoredTableUcTagsQueryResult = NonNullable<Awaited<ReturnType<typeof listMonitoredTableUcTags>>>
+export type ListMonitoredTableUcTagsQueryError = AxiosError<HTTPValidationError>
+
+
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTags<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof listMonitoredTableUcTags>>,
+          TError,
+          Awaited<ReturnType<typeof listMonitoredTableUcTags>>
+        > , 'initialData'
+      >, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTags<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof listMonitoredTableUcTags>>,
+          TError,
+          Awaited<ReturnType<typeof listMonitoredTableUcTags>>
+        > , 'initialData'
+      >, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTags<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTags<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getListMonitoredTableUcTagsQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+export const getListMonitoredTableUcTagsSuspenseQueryOptions = <TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>( options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+) => {
+
+const {query: queryOptions, axios: axiosOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getListMonitoredTableUcTagsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof listMonitoredTableUcTags>>> = ({ signal }) => listMonitoredTableUcTags({ signal, ...axiosOptions });
+
+
+
+
+
+   return  queryOptionsBuilder({ queryKey, ...queryOptions, queryFn: queryOptions?.queryFn ?? queryFn}) as UseSuspenseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> } & { throwOnError?: ((this: never, error: TError) => boolean) & { readonly __inferenceOnly: never } }
+}
+
+export type ListMonitoredTableUcTagsSuspenseQueryResult = NonNullable<Awaited<ReturnType<typeof listMonitoredTableUcTags>>>
+export type ListMonitoredTableUcTagsSuspenseQueryError = AxiosError<HTTPValidationError>
+
+
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTagsSuspense<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options: { query:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTagsSuspense<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTagsSuspense<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Unity Catalog catalog, schema and table tags of every monitored table.
+ *
+ * Feeds the tag filters of the Tables and Collections pages. Read as the
+ * caller, so tags on objects they cannot see are absent. Best-effort: a read
+ * failure returns no tags rather than an error.
+ * @summary List Monitored Table Uc Tags
+ */
+export function useListMonitoredTableUcTagsSuspense<TData = Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError = AxiosError<HTTPValidationError>>(
+  options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof listMonitoredTableUcTags>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+ ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getListMonitoredTableUcTagsSuspenseQueryOptions(options)
+
+  const query = useSuspenseQuery(queryOptions, queryClient) as  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+/**
  * List rule applications, enriched with each monitored table's FQN and the rule's tags.
  *
  * Scoped reads power the lazy row expansions on the overviews: *binding_id*
@@ -30285,6 +30540,11 @@ export const useRefreshDqScores = <TError = AxiosError<HTTPValidationError>,
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
  *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
+ *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
  * UNIVERSE like *catalog* does: intersected, applied after the catalog
@@ -30366,6 +30626,11 @@ export type GetGlobalResultsQueryError = AxiosError<HTTPValidationError>
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
  *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
+ *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
  * UNIVERSE like *catalog* does: intersected, applied after the catalog
@@ -30399,6 +30664,11 @@ export function useGetGlobalResults<TData = Awaited<ReturnType<typeof getGlobalR
  * app-side like the other four facets (the rows it filters are already
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
+ *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
  *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
@@ -30434,6 +30704,11 @@ export function useGetGlobalResults<TData = Awaited<ReturnType<typeof getGlobalR
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
  *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
+ *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
  * UNIVERSE like *catalog* does: intersected, applied after the catalog
@@ -30461,6 +30736,11 @@ export function useGetGlobalResults<TData = Awaited<ReturnType<typeof getGlobalR
  * app-side like the other four facets (the rows it filters are already
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
+ *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
  *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
@@ -30525,6 +30805,11 @@ export type GetGlobalResultsSuspenseQueryError = AxiosError<HTTPValidationError>
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
  *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
+ *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
  * UNIVERSE like *catalog* does: intersected, applied after the catalog
@@ -30553,33 +30838,10 @@ export function useGetGlobalResultsSuspense<TData = Awaited<ReturnType<typeof ge
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
  *
- * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
- * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
- * UNIVERSE like *catalog* does: intersected, applied after the catalog
- * gate, and to every axis including by_table.
- *
- * Concurrent member runs of one run set are consolidated onto their
- * RUN-BATCH instant (``dq_run_set_members`` join) so the per-table trend
- * markers align; *as_of_batch* caps to a chosen batch's instant.
- *
- * Signals the scheduler on the way in (the Results page load), so a run
- * started with no page watching gets its score refreshed promptly.
- * @summary Get Global Results
- */
-export function useGetGlobalResultsSuspense<TData = Awaited<ReturnType<typeof getGlobalResults>>, TError = AxiosError<HTTPValidationError>>(
- params?: GetGlobalResultsParams, options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getGlobalResults>>, TError, TData>>, axios?: AxiosRequestConfig}
- , queryClient?: QueryClient
-  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * Results over every table tracked in dq_metrics that the caller can access.
- *
- * Tables in catalogs the caller cannot access are silently filtered
- * (never 403) — the same gate as the dq-score global endpoint.
- * Draft runs are excluded unless *include_drafts*. *table* (P7.2) is
- * the By-table cross-filter: a repeatable list of member FQNs, applied
- * app-side like the other four facets (the rows it filters are already
- * catalog-gated, so an inaccessible value simply matches nothing).
- * *outcome* keeps only ``passed`` or ``failed`` checks.
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
  *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
@@ -30608,6 +30870,44 @@ export function useGetGlobalResultsSuspense<TData = Awaited<ReturnType<typeof ge
  * app-side like the other four facets (the rows it filters are already
  * catalog-gated, so an inaccessible value simply matches nothing).
  * *outcome* keeps only ``passed`` or ``failed`` checks.
+ *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
+ *
+ * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
+ * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
+ * UNIVERSE like *catalog* does: intersected, applied after the catalog
+ * gate, and to every axis including by_table.
+ *
+ * Concurrent member runs of one run set are consolidated onto their
+ * RUN-BATCH instant (``dq_run_set_members`` join) so the per-table trend
+ * markers align; *as_of_batch* caps to a chosen batch's instant.
+ *
+ * Signals the scheduler on the way in (the Results page load), so a run
+ * started with no page watching gets its score refreshed promptly.
+ * @summary Get Global Results
+ */
+export function useGetGlobalResultsSuspense<TData = Awaited<ReturnType<typeof getGlobalResults>>, TError = AxiosError<HTTPValidationError>>(
+ params?: GetGlobalResultsParams, options?: { query?:Partial<UseSuspenseQueryOptions<Awaited<ReturnType<typeof getGlobalResults>>, TError, TData>>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient
+  ):  UseSuspenseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * Results over every table tracked in dq_metrics that the caller can access.
+ *
+ * Tables in catalogs the caller cannot access are silently filtered
+ * (never 403) — the same gate as the dq-score global endpoint.
+ * Draft runs are excluded unless *include_drafts*. *table* (P7.2) is
+ * the By-table cross-filter: a repeatable list of member FQNs, applied
+ * app-side like the other four facets (the rows it filters are already
+ * catalog-gated, so an inaccessible value simply matches nothing).
+ * *outcome* keeps only ``passed`` or ``failed`` checks.
+ *
+ * *tag* filters by tag id (see :func:`_parse_tag_facet`). Besides the rule
+ * tags frozen with each run, every check carries its table's CURRENT Unity
+ * Catalog catalog, schema and table tags and the current tags of the columns
+ * it checks, so those filter and group history by today's tags.
  *
  * *collection* (data-product ids), *owner* (owner_display_name -> owner ->
  * created_by) and *score_bucket* (cached DQ score) narrow the TABLE
