@@ -276,9 +276,10 @@ class LLMModelConfig:
     # name (the ``databricks/`` provider prefix, if present, is stripped before the ai_query call).
     model_name: str = "databricks/databricks-claude-sonnet-4-5"
     # Optional API key for the model, as plain text or as a *DQSecret* reference (recommended). A
-    # reference is resolved by *DQGenerator* / *DQProfiler* when they are created. Not required by
-    # foundational models.
-    api_key: str | DQSecret = ""
+    # reference is resolved by *DQGenerator* / *DQProfiler* when they are created with the *llm*
+    # extra installed. Not required by foundational models. Left out of the repr, so a resolved key
+    # is never printed.
+    api_key: str | DQSecret = field(default="", repr=False)
     # Optional API base URL for the model, as plain text or as a *DQSecret* reference. Not required
     # by foundational models. Used by the LLM rule-generation / profiler path; the anomaly
     # AI-explanation path runs via Spark SQL ``ai_query`` against a Databricks Model Serving

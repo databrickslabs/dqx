@@ -361,6 +361,14 @@ def test_llm_model_config_with_resolved_secrets_returns_resolved_copy():
     assert config.api_key == DQSecret("my_scope", "api_key")
 
 
+def test_llm_model_config_repr_leaves_out_api_key():
+    config = LLMModelConfig(model_name="custom-model", api_key="plain-key")
+
+    assert "plain-key" not in repr(config)
+    assert "plain-key" not in f"{config}"
+    assert "custom-model" in repr(config)
+
+
 def test_workspace_config_round_trips_llm_secret_references():
     model = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base="https://api.openai.com/v1")
     installation = MockInstallation()

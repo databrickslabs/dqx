@@ -99,8 +99,19 @@ def test_generator_resolves_llm_secret_references(mock_workspace_client, mock_sp
     mock_workspace_client.dbutils.secrets.get.return_value = "plain-key"
     llm_model_config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base="https://example.com/v1")
 
-    DQGenerator(mock_workspace_client, mock_spark, llm_model_config)
+    generator = DQGenerator(mock_workspace_client, mock_spark, llm_model_config)
 
     mock_workspace_client.dbutils.secrets.get.assert_called_once_with("my_scope", "api_key")
+    assert generator.llm_engine.model_config.api_key == "plain-key"
     # The reference in the caller's config is not replaced by its value.
     assert llm_model_config.api_key == DQSecret("my_scope", "api_key")
+
+
+def test_generator_does_not_resolve_llm_secrets_when_llm_is_disabled(mock_workspace_client, mock_spark, monkeypatch):
+    monkeypatch.setattr(generator_module, "LLM_ENABLED", False)
+    llm_model_config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"))
+
+    generator = DQGenerator(mock_workspace_client, mock_spark, llm_model_config)
+
+    assert generator.llm_engine is None
+    mock_workspace_client.dbutils.secrets.get.assert_not_called()

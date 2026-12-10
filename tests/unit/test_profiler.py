@@ -79,3 +79,13 @@ def test_profiler_resolves_llm_secret_references(mock_workspace_client, mock_spa
     mock_workspace_client.dbutils.secrets.get.assert_called_once_with("my_scope", "api_key")
     # The reference in the caller's config is not replaced by its value.
     assert llm_model_config.api_key == DQSecret("my_scope", "api_key")
+
+
+def test_profiler_does_not_resolve_llm_secrets_when_llm_is_disabled(mock_workspace_client, mock_spark, monkeypatch):
+    monkeypatch.setattr(profiler_module, "LLM_ENABLED", False)
+    llm_model_config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"))
+
+    profiler = DQProfiler(mock_workspace_client, mock_spark, llm_model_config)
+
+    assert profiler.llm_engine is None
+    mock_workspace_client.dbutils.secrets.get.assert_not_called()

@@ -79,7 +79,8 @@ class DQGenerator(DQEngineBase):
                 as a storage path; Unity Catalog tables are read through the workspace client. If
                 needed and not provided, a new session will be created on first use.
             llm_model_config: Optional LLM model configuration for AI-assisted rule generation.
-                An *api_key* or *api_base* given as a *DQSecret* reference is resolved here.
+                An *api_key* or *api_base* given as a *DQSecret* reference is resolved here when the
+                *llm* extra is installed.
             custom_check_functions: Optional dictionary of custom check functions.
         """
         super().__init__(workspace_client=workspace_client)
@@ -87,11 +88,14 @@ class DQGenerator(DQEngineBase):
 
         self.custom_check_functions = custom_check_functions
 
-        llm_model_config = (llm_model_config or LLMModelConfig()).with_resolved_secrets(
-            SecretResolver(workspace_client).resolve
-        )
+        # Secret references are resolved only when an LLM engine will use them.
         self.llm_engine = (
-            DQLLMEngine(model_config=llm_model_config, custom_check_functions=custom_check_functions)
+            DQLLMEngine(
+                model_config=(llm_model_config or LLMModelConfig()).with_resolved_secrets(
+                    SecretResolver(workspace_client).resolve
+                ),
+                custom_check_functions=custom_check_functions,
+            )
             if LLM_ENABLED
             else None
         )

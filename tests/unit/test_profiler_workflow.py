@@ -1,7 +1,8 @@
 """Unit tests for how the profiler workflow passes LLM credentials to the rules generator."""
 
 import logging
-from unittest.mock import create_autospec
+from typing import cast
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from pyspark.sql import SparkSession
@@ -15,7 +16,7 @@ from databricks.labs.dqx.profiler.profiler_runner import ProfilerRunner
 from databricks.labs.dqx.profiler.profiler_workflow import ProfilerWorkflow
 
 
-def _workflow_context(api_key, api_base):
+def _workflow_context(api_key: str | DQSecret, api_base: str | DQSecret) -> WorkflowContext:
     """Create a context that runs the profiler for a single run config with the given LLM credentials."""
     run_config = RunConfig()
     ctx = create_autospec(WorkflowContext, instance=True)
@@ -34,6 +35,13 @@ def _workflow_context(api_key, api_base):
     return ctx
 
 
+def _generator_model_config(ctx: WorkflowContext) -> LLMModelConfig:
+    """Return the LLM model configuration of the generator the workflow passed to the profiler."""
+    # *ctx* is an autospec mock typed as *WorkflowContext*, so its *run* is a mock with call records.
+    generator = cast(Mock, ctx.profiler.run).call_args.kwargs["generator"]
+    return generator.llm_engine.model_config
+
+
 def test_profile_resolves_secret_references():
     ctx = _workflow_context(api_key=DQSecret("my_scope", "api_key"), api_base=DQSecret("my_scope", "api_base"))
 
@@ -43,6 +51,10 @@ def test_profile_resolves_secret_references():
     ctx.workspace_client.dbutils.secrets.get.assert_any_call("my_scope", "api_key")
     ctx.workspace_client.dbutils.secrets.get.assert_any_call("my_scope", "api_base")
     ctx.profiler.run.assert_called_once()
+    # The generator gets the values that the secrets API returned.
+    model_config = _generator_model_config(ctx)
+    assert model_config.api_key == "plain-value"
+    assert model_config.api_base == "plain-value"
     # The references in the loaded config are not replaced by their values.
     assert ctx.config.llm_config.model.api_key == DQSecret("my_scope", "api_key")
 
@@ -55,6 +67,7 @@ def test_profile_reads_legacy_scope_key_string_as_secret_reference(caplog):
 
     ctx.workspace_client.dbutils.secrets.get.assert_called_once_with("my_scope", "api_key")
     assert any("llm_config.model.api_key" in r.message and "deprecated" in r.message for r in caplog.records)
+    assert _generator_model_config(ctx).api_key == "plain-value"
     assert ctx.config.llm_config.model.api_key == "my_scope/api_key"
 
 
@@ -67,13 +80,33 @@ def test_profile_uses_api_base_url_as_given():
     ctx.workspace_client.dbutils.secrets.get.assert_not_called()
     ctx.workspace_client.secrets.get_secret.assert_not_called()
     ctx.profiler.run.assert_called_once()
+    model_config = _generator_model_config(ctx)
+    assert model_config.api_key == "plain-api-key"
+    assert model_config.api_base == "https://example.com/serving-endpoints"
 
 
-@pytest.mark.parametrize("reference", ["my_scope/", "/api_key"])
+@pytest.mark.parametrize("reference", ["my_scope/", "/my_key"])
 def test_profile_rejects_malformed_legacy_secret_reference(reference):
     ctx = _workflow_context(api_key=reference, api_base="")
 
-    with pytest.raises(InvalidParameterError, match="non-empty scope and key"):
+    with pytest.raises(InvalidParameterError, match="llm_config.model.api_key looks like a legacy") as error:
         ProfilerWorkflow().profile(ctx)
 
+    assert reference.strip("/") not in str(error.value)
     ctx.workspace_client.dbutils.secrets.get.assert_not_called()
+
+
+def test_profile_keeps_unresolvable_legacy_value_out_of_the_error():
+    """A literal key that contains a slash is read as a legacy reference; the error must not echo it."""
+    literal_key = "AbCd/EfGh+IjKl=="
+    ctx = _workflow_context(api_key=literal_key, api_base="")
+    ctx.workspace_client.dbutils.secrets.get.side_effect = Exception("Secret does not exist")
+
+    with pytest.raises(InvalidParameterError, match="llm_config.model.api_key looks like a legacy") as error:
+        ProfilerWorkflow().profile(ctx)
+
+    for part in (literal_key, "AbCd", "EfGh+IjKl=="):
+        assert part not in str(error.value)
+    # Raised 'from None', so the resolver's error (which names the parts) is not shown in tracebacks.
+    assert error.value.__suppress_context__
+    ctx.profiler.run.assert_not_called()

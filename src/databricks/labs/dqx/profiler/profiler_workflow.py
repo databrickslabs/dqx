@@ -5,8 +5,10 @@ from dataclasses import replace
 from databricks.labs.dqx.checks_resolver import resolve_custom_check_functions_from_path
 from databricks.labs.dqx.config import DQSecret, RunConfig
 from databricks.labs.dqx.contexts.workflow_context import WorkflowContext
+from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.installer.workflow_task import Workflow, workflow_task
 from databricks.labs.dqx.profiler.generator import DQGenerator
+from databricks.labs.dqx.secrets import SecretResolver
 
 logger = logging.getLogger(__name__)
 
@@ -84,39 +86,54 @@ class ProfilerWorkflow(Workflow):
         llm_model_config = ctx.config.llm_config.model if ctx.config.llm_config else None
 
         if llm_model_config:
+            resolver = SecretResolver(ctx.workspace_client)
             # A copy, so the secret references in the loaded config are never replaced by their values.
             llm_model_config = replace(
                 llm_model_config,
-                api_key=ProfilerWorkflow._legacy_secret_reference("api_key", llm_model_config.api_key),
-                api_base=ProfilerWorkflow._legacy_secret_reference("api_base", llm_model_config.api_base),
+                api_key=ProfilerWorkflow._resolve_legacy_secret_reference(
+                    "api_key", llm_model_config.api_key, resolver
+                ),
+                api_base=ProfilerWorkflow._resolve_legacy_secret_reference(
+                    "api_base", llm_model_config.api_base, resolver
+                ),
             )
 
         custom_check_functions = resolve_custom_check_functions_from_path(run_config.custom_check_functions)
-        # DQGenerator resolves the secret references.
+        # DQGenerator resolves the remaining (DQSecret) references.
         return DQGenerator(ctx.workspace_client, ctx.spark, llm_model_config, custom_check_functions)
 
     @staticmethod
-    def _legacy_secret_reference(field_name: str, value: str | DQSecret) -> str | DQSecret:
-        """Read a legacy plain *scope/key* string from the configuration file as a secret reference.
+    def _resolve_legacy_secret_reference(
+        field_name: str, value: str | DQSecret, resolver: SecretResolver
+    ) -> str | DQSecret:
+        """Resolve a legacy plain *scope/key* string from the configuration file as a secret reference.
 
         Earlier releases treated any *api_key* / *api_base* string containing a slash as a
         *scope/key* reference. That form is still accepted here so existing installations keep
         working, except for URLs, which are now used as given.
 
         Args:
-            field_name: Name of the configuration field, for the deprecation warning.
+            field_name: Name of the configuration field, for the deprecation warning and errors.
             value: The configured value.
+            resolver: Resolver used to fetch the secret value.
 
         Returns:
-            A *DQSecret* for a legacy *scope/key* string, otherwise *value* unchanged.
+            The secret value for a legacy *scope/key* string, otherwise *value* unchanged.
 
         Raises:
-            InvalidParameterError: If a legacy reference has an empty scope or key.
+            InvalidParameterError: If a legacy reference cannot be parsed or resolved. The message
+                names only the field, because the string may be a literal key that contains a slash.
         """
         if isinstance(value, str) and "/" in value and "://" not in value:
             logger.warning(
                 f"llm_config.model.{field_name} is set to a 'scope/key' string. This form is deprecated: "
                 f"set it to a secret reference with 'scope' and 'key' fields instead."
             )
-            return DQSecret.from_reference(value)
+            try:
+                return resolver.resolve(DQSecret.from_reference(value))
+            except InvalidParameterError:
+                raise InvalidParameterError(
+                    f"llm_config.model.{field_name} looks like a legacy 'scope/key' secret reference "
+                    f"but could not be parsed or resolved."
+                ) from None
         return value
