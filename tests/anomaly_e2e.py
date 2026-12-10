@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from zipfile import ZipFile
@@ -204,4 +205,17 @@ def safe_packaged_task_failure(task: RunTask, output: RunOutput | None) -> dict[
             name: hashlib.sha256(message.encode()).hexdigest() for name, message in messages.items() if message
         },
         "diagnostics": worker_traceback("\n".join(message for message in messages.values() if message)),
+        "error_classes": spark_error_classes(message for message in messages.values() if message),
     }
+
+
+# A Spark error class is an uppercase identifier in brackets, e.g. [ISOLATION_STARTUP_FAILURE.GENERIC]. It names
+# the failure without carrying any of the message, so it is safe to log where the message itself is not.
+_SPARK_ERROR_CLASS = re.compile(r"\[([A-Z][A-Z0-9_]{2,80}(?:\.[A-Z][A-Z0-9_]{0,80}){0,3})\]")
+_SCANNED_MESSAGE_CHARS = 20_000
+
+
+def spark_error_classes(messages: Iterable[str]) -> list[str]:
+    """Return the distinct Spark error classes named in *messages*, at most ten."""
+    found = {match for message in messages for match in _SPARK_ERROR_CLASS.findall(message[:_SCANNED_MESSAGE_CHARS])}
+    return sorted(found)[:10]

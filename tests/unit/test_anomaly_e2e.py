@@ -342,6 +342,28 @@ def test_task_failure_uses_available_message_channels_without_payloads(channel: 
     assert "SENSITIVE_NAME" not in json.dumps(failure)
 
 
+def test_task_failure_names_the_spark_error_class_without_its_message() -> None:
+    message = (
+        "pyspark.errors.exceptions.connect.SparkException: [ISOLATION_STARTUP_FAILURE.GENERIC] Failed to start "
+        "isolated execution environment for SENSITIVE_PATH. SQLSTATE: XXKSS"
+    )
+    task = RunTask(
+        task_key="train",
+        state=RunState(life_cycle_state=RunLifeCycleState.INTERNAL_ERROR, result_state=RunResultState.FAILED),
+    )
+    failure = safe_packaged_task_failure(task, RunOutput(error=message, error_trace=f"Traceback\n{message}"))
+    assert failure["error_classes"] == ["ISOLATION_STARTUP_FAILURE.GENERIC"]
+    assert "SENSITIVE_PATH" not in json.dumps(failure)
+
+
+def test_a_failure_without_a_spark_error_class_reports_none() -> None:
+    task = RunTask(
+        task_key="score",
+        state=RunState(life_cycle_state=RunLifeCycleState.TERMINATED, result_state=RunResultState.TIMEDOUT),
+    )
+    assert safe_packaged_task_failure(task, None)["error_classes"] == []
+
+
 @pytest.mark.parametrize(
     "failure",
     [
