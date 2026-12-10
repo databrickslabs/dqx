@@ -567,6 +567,28 @@ async def test_startup_reports_missing_bootstrap_bindings(
 
 
 @pytest.mark.asyncio
+async def test_startup_reports_a_lakebase_binding_to_a_different_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    monkeypatch.setenv("DATABRICKS_WAREHOUSE_ID", "warehouse-id")
+    monkeypatch.setenv("PGDATABASE", "databricks_postgres")
+    monkeypatch.setattr(
+        startup,
+        "conf",
+        AppConfig(
+            _env_file=None,
+            lakebase_endpoint="projects/p/branches/b/endpoints/e",
+            lakebase_database_name="custom_db",
+        ),
+    )
+
+    assert await startup.start_studio(FastAPI()) is None
+    step = setup_runtime.report().step(SetupStepId.LAKEBASE)
+    assert step.code == "lakebase_database_mismatch"
+    assert "lakebase_database_id" in step.summary
+
+
+@pytest.mark.asyncio
 async def test_startup_bootstrap_needs_only_lakebase_and_warehouse(
     resources: ActiveResources, monkeypatch: pytest.MonkeyPatch
 ) -> None:
