@@ -15,7 +15,7 @@ from tests.anomaly_e2e import PackagedAnomalyCase, safe_packaged_result, safe_pa
 logger = logging.getLogger(__name__)
 
 
-@pytest.mark.timeout(3900)
+@pytest.mark.timeout(5700)
 def test_run_anomaly_distributed_scoring_notebook(
     ws: WorkspaceClient, packaged_anomaly_case: PackagedAnomalyCase
 ) -> None:
@@ -25,7 +25,7 @@ def test_run_anomaly_distributed_scoring_notebook(
     polling_completed = False
     try:
         try:
-            run = waiter.result(timeout=timedelta(minutes=60))
+            run = waiter.result(timeout=timedelta(minutes=90))
         except OperationFailed:
             run = ws.jobs.get_run(run_id=waiter.run_id)
         polling_completed = True

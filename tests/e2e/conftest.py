@@ -336,7 +336,10 @@ def packaged_anomaly_case(
     ws.jobs.update(
         job_id=job.job_id,
         new_settings=JobSettings(
-            timeout_seconds=3600,
+            # Training plus the full scoring matrix takes about 30 minutes on serverless in a quiet workspace
+            # and close to 60 in a busy CI one (cost-optimised STANDARD mode starts each task slowly), so an
+            # hour cut the score task off. 90 minutes leaves room while staying inside the 2h e2e job.
+            timeout_seconds=5400,
             performance_target=PerformanceTarget.STANDARD if serverless else None,
         ),
     )
