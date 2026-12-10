@@ -486,9 +486,10 @@ def test_run_dqx_anomaly_demo(ws, make_notebook, make_schema, make_job, library_
     job = make_job(tasks=[Task(task_key=task_key, notebook_task=notebook_task)])
 
     # These train a model and score with contributions + AI explanations (both on by default), which
-    # makes them among the slowest e2e demos; a cold serverless start can exceed 30 minutes. Use a
-    # 45-minute wait, still well within the e2e CI job's 2h wrapper.
-    run_job_and_validate(ws, job.job_id, task_key, timeout=timedelta(minutes=45))
+    # makes them among the slowest e2e demos. The row anomaly detection demo alone takes about 44
+    # minutes on serverless, so a 45-minute wait timed it out on a slow start. Use a 60-minute wait,
+    # still within the e2e CI job's 2h wrapper.
+    run_job_and_validate(ws, job.job_id, task_key, timeout=timedelta(minutes=60))
 
 
 def test_dbt_demo(make_schema, library_ref, debug_env, ws):
