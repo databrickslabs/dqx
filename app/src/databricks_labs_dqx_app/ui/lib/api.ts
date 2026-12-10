@@ -1339,6 +1339,7 @@ export interface ExtraParams {
   run_id_overwrite?: string | null;
   suppress_skipped?: boolean;
   variables?: ExtraParamsVariables;
+  resolve_ref_tables_from_ref_dfs?: boolean;
 }
 
 /**

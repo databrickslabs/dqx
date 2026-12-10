@@ -1037,14 +1037,29 @@ _SUBQUERY_CHECK = {
 }
 
 
-def _analysing_df(failing_text: str | None = None) -> MagicMock:
+class _ClassifiedAnalysisException(AnalysisException):
+    """An AnalysisException carrying a fixed Spark error class, as Spark raises for classified errors."""
+
+    def __init__(self, error_class: str) -> None:
+        super().__init__("cannot resolve")
+        self._error_class = error_class
+
+    def getCondition(self) -> str:
+        return self._error_class
+
+    def getErrorClass(self) -> str:
+        return self._error_class
+
+
+def _analysing_df(failing_text: str | None = None, error_class: str | None = None) -> MagicMock:
     """A DataFrame mock whose lazy *agg(...).schema* fails when any aggregate column mentions *failing_text*."""
     df = create_autospec(DataFrame, instance=True)
 
     def agg(*cols: object) -> MagicMock:
         aggregated = MagicMock()
         if failing_text is not None and any(failing_text in str(col) for col in cols):
-            type(aggregated).schema = PropertyMock(side_effect=AnalysisException("cannot resolve"))
+            failure = _ClassifiedAnalysisException(error_class) if error_class else AnalysisException("cannot resolve")
+            type(aggregated).schema = PropertyMock(side_effect=failure)
         return aggregated
 
     df.agg.side_effect = agg
@@ -1083,6 +1098,24 @@ class TestPrepareEvaluatedRows:
         assert "eu_not_null" not in message
         assert "missing_col" not in message
         assert "\n" not in message and "\r" not in message
+
+    def test_unanalysable_filter_error_names_the_spark_error_class_and_hint(self, evaluated_rows_module):
+        quoted_unit = {**_FILTERED_CHECK, "filter": "order_ts < dateadd('year', -3, current_date)"}
+        df = _analysing_df(failing_text="dateadd", error_class="INVALID_PARAMETER_VALUE.DATETIME_UNIT")
+        with pytest.raises(InvalidCheckError) as exc_info:
+            evaluated_rows_module.prepare_evaluated_rows(df, [quoted_unit])
+        message = str(exc_info.value)
+        assert "(Spark error: INVALID_PARAMETER_VALUE.DATETIME_UNIT)" in message
+        assert "dateadd(YEAR, -3, current_date())" in message
+        assert "order_ts" not in message
+
+    def test_unclassified_analysis_error_is_reported_as_unknown(self, evaluated_rows_module):
+        bad = {**_FILTERED_CHECK, "filter": "missing_col = 1"}
+        df = _analysing_df(failing_text="missing_col")
+        with pytest.raises(InvalidCheckError) as exc_info:
+            evaluated_rows_module.prepare_evaluated_rows(df, [bad])
+        assert "(Spark error: UNKNOWN)." in str(exc_info.value)
+        assert "Hint" not in str(exc_info.value)
 
     def test_unanalysable_observed_metric_fails_the_run(self, evaluated_rows_module):
         df = _analysing_df(failing_text="check_evaluated_rows")
