@@ -189,7 +189,7 @@ def make_is_in_profile(ctx: DQProfileContext) -> DQProfile | None:
     max_distinct_ratio = ctx.options.get(PROFILE_OPTION_DISTINCT_RATIO, 0.0)
 
     col = ctx.df.columns[0]
-    distinct_values = [row[0] for row in ctx.df.select(col).distinct().collect()]
+    distinct_values = [row[0] for row in ctx.df.select(F.col(quote_column_name(col))).distinct().collect()]
     distinct_count = len(distinct_values)
     if distinct_count == 0:
         # The df passed here has nulls already dropped by the caller. If distinct_count is 0,
@@ -528,13 +528,13 @@ def _make_min_max_profile_with_outlier_removal(
     column_alias = df.columns[0]
     if isinstance(column_type, T.DateType):
         # Convert DateType to timestamp, then to bigint epoch seconds.
-        cast_df = df.select(F.col(column_alias).cast("timestamp").cast("bigint").alias(column_alias))
+        cast_df = df.select(F.col(quote_column_name(column_alias)).cast("timestamp").cast("bigint").alias(column_alias))
         aggregates = _get_aggregates(cast_df, column_alias)
     elif isinstance(column_type, (T.TimestampType, T.TimestampNTZType)):
         # Cast to timestamp first for TimestampNTZType compatibility (e.g. Spark Connect), then to a
         # double epoch (fractional seconds) rather than bigint so sub-second precision survives the
         # aggregation and is reconstructed below via datetime.fromtimestamp(float(...)).
-        cast_df = df.select(F.col(column_alias).cast("timestamp").cast("double").alias(column_alias))
+        cast_df = df.select(F.col(quote_column_name(column_alias)).cast("timestamp").cast("double").alias(column_alias))
         aggregates = _get_aggregates(cast_df, column_alias)
     else:
         aggregates = {
@@ -569,11 +569,12 @@ def _get_aggregates(df: DataFrame, column_name: str) -> dict[str, Any]:
     Returns:
         A dictionary containing the aggregates for the column.
     """
+    column = F.col(quote_column_name(column_name))
     agg_df = df.agg(
-        F.min(column_name).alias("min_value"),
-        F.max(column_name).alias("max_value"),
-        F.mean(column_name).alias("mean_value"),
-        F.stddev(column_name).alias("stddev_value"),
+        F.min(column).alias("min_value"),
+        F.max(column).alias("max_value"),
+        F.mean(column).alias("mean_value"),
+        F.stddev(column).alias("stddev_value"),
     )
     return agg_df.collect()[0].asDict()
 
@@ -602,7 +603,7 @@ def _make_min_max_profile_without_outlier_removal(
     max_value = profiler_metrics.get("max")
 
     if min_value is None or max_value is None:
-        col = df.columns[0]
+        col = F.col(quote_column_name(df.columns[0]))
         agg_df = df.agg(F.min(col).alias("min_value"), F.max(col).alias("max_value"))
         if isinstance(column_type, (T.TimestampType, T.TimestampNTZType)):
             # Render with six fractional-second digits (always emitted, including .000000) so full
@@ -879,7 +880,10 @@ def make_has_no_outliers_profile(ctx: DQProfileContext) -> DQProfile | None:
         logger.info(f"Column '{column_name}' has no non-null values. Skipping `has_no_outliers` profile generation")
         return None
 
-    bounds = calculate_median_absolute_deviation_bounds(ctx.df, column_name)
+    # Reference the single column of ctx.df by its quoted label rather than by column_name, which is a dotted path
+    # for nested fields and may itself contain dots.
+    column_ref = quote_column_name(ctx.df.columns[0])
+    bounds = calculate_median_absolute_deviation_bounds(ctx.df, column_ref)
     if bounds is None:
         logger.info(
             f"MAD bounds were not calculated for column '{column_name}'. Skipping `has_no_outliers` profile generation"
@@ -900,8 +904,8 @@ def make_has_no_outliers_profile(ctx: DQProfileContext) -> DQProfile | None:
         )
         return None
 
-    below_lower_bound_expr = F.col(column_name) < get_limit_expr(lower_bound)
-    above_upper_bound_expr = F.col(column_name) > get_limit_expr(upper_bound)
+    below_lower_bound_expr = F.col(column_ref) < get_limit_expr(lower_bound)
+    above_upper_bound_expr = F.col(column_ref) > get_limit_expr(upper_bound)
     outside_bounds_expr = below_lower_bound_expr | above_upper_bound_expr
     outliers_count = ctx.df.filter(outside_bounds_expr).count()
 

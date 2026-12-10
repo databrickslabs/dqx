@@ -7,6 +7,7 @@ from pyspark.sql import types as T
 
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.profiler.common import is_geospatial, is_text
+from databricks.labs.dqx.utils import quote_column_name
 
 
 DQProfileColumnMetricFunc = Callable[[T.StructField, str], Column | None]
@@ -114,7 +115,7 @@ def empty_count(field: T.StructField, column_label: str) -> Column:
     Profiling column metric for empty count. Applicable for text columns only, otherwise returns literal *0* for
     backward compatibility.
     """
-    return F.count_if(F.col(column_label) == "") if is_text(field.dataType) else F.lit(0)
+    return F.count_if(F.col(quote_column_name(column_label)) == "") if is_text(field.dataType) else F.lit(0)
 
 
 @register_profile_column_metric("count_distinct")
@@ -125,4 +126,4 @@ def count_distinct(field: T.StructField, column_label: str) -> Column | None:
     """
     if is_geospatial(field.dataType):
         return None
-    return F.countDistinct(column_label)
+    return F.countDistinct(F.col(quote_column_name(column_label)))
