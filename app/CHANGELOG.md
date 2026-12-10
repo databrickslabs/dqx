@@ -1,5 +1,11 @@
 # DQX Studio changelog
 
+## 0.1.4 (unreleased)
+
+### Fixes
+
+- After a deploy or restart, Studio answers immediately with its "checking" screen instead of the proxy returning 502 for up to a minute. Startup checks now run in the background after the server starts accepting requests. A failed startup check is retried up to three times (after 10s and 30s) before the Verify again step appears ([#1822](https://github.com/databrickslabs/dqx/pull/1822)).
+
 ## 0.1.3
 
 Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB and Marketplace.

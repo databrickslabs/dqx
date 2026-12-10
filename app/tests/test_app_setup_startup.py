@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import BinaryIO
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -24,10 +24,18 @@ from databricks_labs_dqx_app.backend.setup.resources import (
     LakebaseConnection,
     VolumeLocation,
 )
-from databricks_labs_dqx_app.backend.setup.models import SetupReport, SetupState, SetupStep, SetupStepId, StepState
+from databricks_labs_dqx_app.backend.setup.models import (
+    SetupActionId,
+    SetupReport,
+    SetupState,
+    SetupStep,
+    SetupStepId,
+    StepState,
+)
 from databricks_labs_dqx_app.backend.setup.runtime import setup_runtime
 from databricks_labs_dqx_app.backend.setup.verification_memo import VerificationMemo
 from databricks_labs_dqx_app.backend.startup import (
+    ReconcilePolicy,
     StartupContext,
     activate_studio,
     deactivate_studio,
@@ -264,6 +272,7 @@ async def test_successful_startup_metadata_refresh_seeds_genie_cache(
     monkeypatch.setattr(startup, "_stop_background_services", AsyncMock())
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         bound = await captured["binder"].bind(resources)
@@ -300,6 +309,7 @@ async def test_startup_does_not_activate_when_required_view_fails(
     monkeypatch.setattr(startup, "_stop_background_services", AsyncMock())
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         bound = await captured["binder"].bind(resources)
@@ -339,6 +349,7 @@ async def test_first_metadata_dimension_failure_blocks_activation_until_retry(
     captured, metadata_dims, _ = _patch_metadata_activation(monkeypatch, resources, tables_exist=False)
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         bound = await captured["binder"].bind(resources)
@@ -363,6 +374,7 @@ async def test_metadata_dimension_refresh_failure_keeps_activation_when_tables_e
     captured, metadata_dims, workspace = _patch_metadata_activation(monkeypatch, resources, tables_exist=True)
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         bound = await captured["binder"].bind(resources)
@@ -399,6 +411,7 @@ async def test_startup_reconciles_studio_resource_tags(
     monkeypatch.setattr(startup.conf, "tag_bundle_owned_resources", include_bundle_resources)
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         bound = await captured["binder"].bind(resources)
@@ -438,6 +451,7 @@ async def test_startup_tags_the_genie_space_right_after_ensuring_it(
     monkeypatch.setattr(startup, "_stop_background_services", AsyncMock())
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         bound = await captured["binder"].bind(resources)
@@ -459,6 +473,7 @@ async def test_startup_exposes_orchestrator_for_setup_routes(resources: ActiveRe
     _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
 
     lifecycle = await startup.start_studio(app)
+    await lifecycle.reconciled()
 
     assert lifecycle is not None
     assert app.state.setup_orchestrator is orchestrator
@@ -494,6 +509,7 @@ async def test_startup_without_storage_configuration_opens_lakebase_and_waits_fo
     monkeypatch.setattr(startup, "SqlExecutor", sql_executor)
 
     lifecycle = await startup.start_studio(app)
+    await lifecycle.reconciled()
 
     report = setup_runtime.report()
     assert lifecycle is not None
@@ -532,6 +548,7 @@ async def test_startup_reports_invalid_deployment_audience_on_configuration_step
     monkeypatch.setattr(startup, "TaskRunnerJobManager", lambda *_args, **_kwargs: MagicMock())
 
     lifecycle = await startup.start_studio(app)
+    await lifecycle.reconciled()
 
     report = setup_runtime.report()
     assert lifecycle is not None
@@ -602,6 +619,7 @@ async def test_startup_bootstrap_needs_only_lakebase_and_warehouse(
     monkeypatch.setattr(startup, "conf", AppConfig.model_validate({"job_id": " 29 "}))
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     await startup.stop_studio(lifecycle)
 
@@ -630,6 +648,7 @@ async def test_rebinding_deactivates_the_previous_context_and_stop_closes_lakeba
     )
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     first = await captured["binder"].bind(resources)
     await first.activation.activate()
@@ -685,24 +704,40 @@ async def test_startup_logs_lakebase_connection_failure(
 
 
 @pytest.mark.asyncio
-async def test_startup_cleans_open_context_when_reconciliation_is_cancelled(
+async def test_stop_cancels_in_flight_reconciliation_and_closes_lakebase_once(
     resources: ActiveResources, monkeypatch
 ) -> None:
     from databricks_labs_dqx_app.backend import startup
 
     pg_executor = MagicMock()
+    reconcile_started = asyncio.Event()
+    reconcile_cancelled: list[bool] = []
     orchestrator = MagicMock()
-    orchestrator.reconcile = AsyncMock(side_effect=asyncio.CancelledError)
+
+    async def wait_forever() -> None:
+        reconcile_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            reconcile_cancelled.append(True)
+            raise
+
+    orchestrator.reconcile = AsyncMock(side_effect=wait_forever)
     _patch_startup(monkeypatch, resources, pg_executor=pg_executor, orchestrator=orchestrator)
 
-    with pytest.raises(asyncio.CancelledError):
-        await startup.start_studio(FastAPI())
+    lifecycle = await startup.start_studio(FastAPI())
+    assert lifecycle is not None
+    await reconcile_started.wait()
 
+    await startup.stop_studio(lifecycle)
+    await startup.stop_studio(lifecycle)
+
+    assert reconcile_cancelled == [True]
     pg_executor.close.assert_called_once_with()
 
 
 @pytest.mark.asyncio
-async def test_startup_cleans_bound_context_when_reconciliation_is_cancelled(
+async def test_stop_cleans_bound_context_when_reconciliation_is_cancelled(
     resources: ActiveResources, monkeypatch
 ) -> None:
     from databricks_labs_dqx_app.backend import startup
@@ -711,23 +746,255 @@ async def test_startup_cleans_bound_context_when_reconciliation_is_cancelled(
     stop_background = AsyncMock()
     orchestrator = MagicMock()
     captured = _patch_startup(monkeypatch, resources, pg_executor=pg_executor, orchestrator=orchestrator)
+    bound_and_activated = asyncio.Event()
 
-    async def bind_activate_and_cancel() -> None:
+    async def bind_activate_and_wait() -> None:
         bound = await captured["binder"].bind(resources)
         await bound.activation.activate()
-        raise asyncio.CancelledError
+        bound_and_activated.set()
+        await asyncio.Event().wait()
 
-    orchestrator.reconcile = AsyncMock(side_effect=bind_activate_and_cancel)
+    orchestrator.reconcile = AsyncMock(side_effect=bind_activate_and_wait)
     monkeypatch.setattr(startup, "_run_post_migration_startup", AsyncMock())
     monkeypatch.setattr(startup, "_stop_background_services", stop_background)
 
-    with pytest.raises(asyncio.CancelledError):
-        await startup.start_studio(FastAPI())
+    lifecycle = await startup.start_studio(FastAPI())
+    assert lifecycle is not None
+    await bound_and_activated.wait()
+    assert startup.application_runtime.require_resources() == resources
+
+    await startup.stop_studio(lifecycle)
 
     stop_background.assert_awaited_once()
     pg_executor.close.assert_called_once_with()
     with pytest.raises(RuntimeError, match="resources are not ready"):
         startup.application_runtime.require_resources()
+
+
+@pytest.mark.asyncio
+async def test_start_studio_returns_while_reconciliation_is_still_in_progress(
+    resources: ActiveResources, monkeypatch
+) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    release = asyncio.Event()
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=release.wait)
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+
+    lifecycle = await startup.start_studio(FastAPI())
+
+    assert lifecycle is not None
+    assert setup_runtime.report().state == SetupState.CHECKING
+    release.set()
+    await lifecycle.reconciled()
+    orchestrator.reconcile.assert_awaited_once()
+    await startup.stop_studio(lifecycle)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconciliation_is_not_published_as_a_failure(resources: ActiveResources, monkeypatch) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=asyncio.CancelledError)
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+
+    lifecycle = await startup.start_studio(FastAPI())
+
+    assert lifecycle is not None
+    await lifecycle.reconciled()
+    assert setup_runtime.report().state == SetupState.CHECKING
+    await startup.stop_studio(lifecycle)
+
+
+@pytest.fixture
+def startup_log_capture(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    """Capture records from the startup logger, which does not propagate to the root logger."""
+    from databricks_labs_dqx_app.backend import startup
+
+    startup.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=startup.logger.name):
+            yield caplog
+    finally:
+        startup.logger.removeHandler(caplog.handler)
+
+
+def _retry_policy(sleeps: list[float]) -> ReconcilePolicy:
+    """Return the default retry policy with a fake sleep that records each wait instead of sleeping."""
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    return ReconcilePolicy(sleep=fake_sleep)
+
+
+def _error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.levelno == logging.ERROR]
+
+
+@pytest.mark.asyncio
+async def test_failing_reconciliation_is_retried_until_it_succeeds_without_publishing(
+    resources: ActiveResources, monkeypatch, startup_log_capture: pytest.LogCaptureFixture
+) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    sleeps: list[float] = []
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=[RuntimeError("first"), RuntimeError("second"), None])
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+
+    lifecycle = await startup.start_studio(FastAPI(), reconcile_policy=_retry_policy(sleeps))
+    assert lifecycle is not None
+    await lifecycle.reconciled()
+
+    assert orchestrator.reconcile.await_count == 3
+    assert sleeps == [10.0, 30.0]
+    assert len(_error_records(startup_log_capture)) == 2
+    report = setup_runtime.report()
+    assert report.state == SetupState.CHECKING
+    assert report.steps == ()
+    await startup.stop_studio(lifecycle)
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_that_fails_every_attempt_publishes_one_retryable_step(
+    resources: ActiveResources, monkeypatch, startup_log_capture: pytest.LogCaptureFixture
+) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    sleeps: list[float] = []
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=RuntimeError("grant statement failed"))
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+
+    lifecycle = await startup.start_studio(FastAPI(), reconcile_policy=_retry_policy(sleeps))
+    assert lifecycle is not None
+    await lifecycle.reconciled()
+
+    assert orchestrator.reconcile.await_count == 3
+    assert sleeps == [10.0, 30.0]
+    errors = _error_records(startup_log_capture)
+    assert len(errors) == 3
+    assert all(record.exc_info is not None for record in errors)
+    report = setup_runtime.report()
+    assert report.state == SetupState.SETUP_REQUIRED
+    assert report.current_step == SetupStepId.ACTIVATION
+    assert [step.code for step in report.steps] == ["setup_reconcile_failed"]
+    assert report.steps[0].actions == (SetupActionId.VERIFY_AGAIN,)
+    await startup.stop_studio(lifecycle)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_a_retry_wait_cancels_without_publishing(resources: ActiveResources, monkeypatch) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    waiting = asyncio.Event()
+
+    async def blocking_sleep(_delay: float) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=RuntimeError("transient"))
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+
+    lifecycle = await startup.start_studio(FastAPI(), reconcile_policy=ReconcilePolicy(sleep=blocking_sleep))
+    assert lifecycle is not None
+    await waiting.wait()
+
+    await startup.stop_studio(lifecycle)
+
+    orchestrator.reconcile.assert_awaited_once()
+    report = setup_runtime.report()
+    assert report.state == SetupState.CHECKING
+    assert report.steps == ()
+
+
+@pytest.mark.asyncio
+async def test_stop_reports_a_reconciliation_failure_once(resources: ActiveResources, monkeypatch) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    class FatalReconcileError(BaseException):
+        """Stands in for a failure that escapes the Exception-based retry loop."""
+
+    pg_executor = MagicMock()
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=FatalReconcileError("fatal"))
+    _patch_startup(monkeypatch, resources, pg_executor=pg_executor, orchestrator=orchestrator)
+
+    lifecycle = await startup.start_studio(FastAPI())
+    assert lifecycle is not None
+    await lifecycle.reconciled()
+
+    with pytest.raises(RuntimeError, match="shutdown cleanup failed"):
+        await startup.stop_studio(lifecycle)
+    await startup.stop_studio(lifecycle)
+
+    pg_executor.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_slow_reconciliation_attempt_logs_one_warning_and_is_not_cancelled(
+    resources: ActiveResources, monkeypatch, startup_log_capture: pytest.LogCaptureFixture
+) -> None:
+    from databricks_labs_dqx_app.backend import startup
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_reconcile() -> None:
+        started.set()
+        await release.wait()
+
+    orchestrator = MagicMock()
+    orchestrator.reconcile = AsyncMock(side_effect=slow_reconcile)
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+    policy = ReconcilePolicy(sleep=asyncio.sleep, hung_warning_seconds=0)
+
+    lifecycle = await startup.start_studio(FastAPI(), reconcile_policy=policy)
+    assert lifecycle is not None
+    await started.wait()
+    # The watchdog's zero-second wait fires on the next loop iteration; yield until its warning appears.
+    for _ in range(100):
+        if any(record.levelno == logging.WARNING for record in startup_log_capture.records):
+            break
+        await asyncio.sleep(0)
+    release.set()
+    await lifecycle.reconciled()
+
+    warnings = [record for record in startup_log_capture.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "still running" in warnings[0].getMessage()
+    orchestrator.reconcile.assert_awaited_once()
+    assert _error_records(startup_log_capture) == []
+    assert setup_runtime.report().steps == ()
+    await startup.stop_studio(lifecycle)
+
+
+@pytest.mark.asyncio
+async def test_fastapi_lifespan_yields_before_startup_reconciliation_completes(
+    resources: ActiveResources, monkeypatch
+) -> None:
+    from databricks_labs_dqx_app.backend import app as app_module
+
+    release = asyncio.Event()
+    finished: list[bool] = []
+    orchestrator = MagicMock()
+
+    async def reconcile() -> None:
+        await release.wait()
+        finished.append(True)
+
+    orchestrator.reconcile = AsyncMock(side_effect=reconcile)
+    _patch_startup(monkeypatch, resources, orchestrator=orchestrator)
+
+    async with app_module.lifespan(FastAPI()):
+        assert finished == []
+        assert setup_runtime.report().state == SetupState.CHECKING
+
+    assert finished == []
 
 
 @pytest.mark.asyncio
@@ -754,6 +1021,7 @@ async def test_binder_builds_collaborators_for_bound_resources(
     monkeypatch.setattr(startup, "SqlExecutor", capture_sql)
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         assert captured["bootstrap"] == _bootstrap(resources)
@@ -791,6 +1059,7 @@ async def test_configuration_resolver_reads_and_locks_saved_choices(
     monkeypatch.setattr(startup, "conf", AppConfig.model_validate({}))
 
     lifecycle = await startup.start_studio(FastAPI())
+    await lifecycle.reconciled()
     assert lifecycle is not None
     try:
         resolved = captured["configuration"].resolve()
@@ -873,6 +1142,7 @@ async def test_deployment_storage_binds_lazily_through_the_real_resolver_and_bin
     harness = _deployment_startup(monkeypatch, "main")
 
     lifecycle = await startup.start_studio(harness.app)
+    await lifecycle.reconciled()
 
     report = setup_runtime.report()
     bound = harness.app.state.setup_orchestrator.bound
@@ -896,6 +1166,7 @@ async def test_failed_rebind_leaves_no_stale_binding_and_recovers(
 
     harness = _deployment_startup(monkeypatch, "main")
     lifecycle = await startup.start_studio(harness.app)
+    await lifecycle.reconciled()
     assert lifecycle is not None
     orchestrator = harness.app.state.setup_orchestrator
     await orchestrator.bound.activation.activate()
