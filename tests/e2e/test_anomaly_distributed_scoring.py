@@ -10,12 +10,17 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import DatabricksError, OperationFailed
 from databricks.sdk.service.jobs import PerformanceTarget, RunResultState, RunTask
 
-from tests.anomaly_e2e import PackagedAnomalyCase, safe_packaged_result, safe_packaged_task_failure
+from tests.anomaly_e2e import (
+    PackagedAnomalyCase,
+    packaged_task_timings,
+    safe_packaged_result,
+    safe_packaged_task_failure,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pytest.mark.timeout(5700)
+@pytest.mark.timeout(6600)
 def test_run_anomaly_distributed_scoring_notebook(
     ws: WorkspaceClient, packaged_anomaly_case: PackagedAnomalyCase
 ) -> None:
@@ -25,7 +30,7 @@ def test_run_anomaly_distributed_scoring_notebook(
     polling_completed = False
     try:
         try:
-            run = waiter.result(timeout=timedelta(minutes=90))
+            run = waiter.result(timeout=timedelta(minutes=105))
         except OperationFailed:
             run = ws.jobs.get_run(run_id=waiter.run_id)
         polling_completed = True
@@ -37,6 +42,7 @@ def test_run_anomaly_distributed_scoring_notebook(
                 _cancel_anomaly_run(ws, waiter.run_id)
             except BaseException:
                 logger.error("Packaged anomaly run cancellation did not confirm termination before cleanup")
+    logger.info(f"Packaged anomaly task timings: {json.dumps(packaged_task_timings(run.tasks or []), sort_keys=True)}")
     if packaged_anomaly_case.serverless:
         assert run.effective_performance_target == PerformanceTarget.STANDARD
     assert run.tasks and len(run.tasks) == 3, "All packaged anomaly tasks must be present"

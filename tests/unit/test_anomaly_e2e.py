@@ -27,6 +27,7 @@ from tests.anomaly_e2e import (
     PACKAGED_MODEL_CONFIGS,
     PackagedAnomalyCase,
     packaged_anomaly_tasks,
+    packaged_task_timings,
     safe_packaged_result,
     safe_packaged_task_failure,
     wheel_manifest,
@@ -75,7 +76,7 @@ def test_packaged_tasks_share_artifact_and_reload_in_new_tasks(serverless: bool)
     assert [task.task_key for task in tasks] == ["train", "score", "score_without_shap"]
     assert tasks[1].depends_on and tasks[1].depends_on[0].task_key == "train"
     assert tasks[2].depends_on and tasks[2].depends_on[0].task_key == "score"
-    assert [task.timeout_seconds for task in tasks] == [1800, 2700, 1200]
+    assert [task.timeout_seconds for task in tasks] == [1800, 4200, 1800]
     for task in tasks:
         assert task.notebook_task and task.notebook_task.base_parameters
         assert task.notebook_task.base_parameters["wheel_sha256"] == parameters["wheel_sha256"]
@@ -354,6 +355,34 @@ def test_task_failure_names_the_spark_error_class_without_its_message() -> None:
     failure = safe_packaged_task_failure(task, RunOutput(error=message, error_trace=f"Traceback\n{message}"))
     assert failure["error_classes"] == ["ISOLATION_STARTUP_FAILURE.GENERIC"]
     assert "SENSITIVE_PATH" not in json.dumps(failure)
+
+
+def test_task_timings_show_a_retried_attempt_and_durations_in_seconds() -> None:
+    train = RunTask(
+        task_key="train",
+        attempt_number=0,
+        state=RunState(result_state=RunResultState.SUCCESS),
+        queue_duration=0,
+        setup_duration=61_000,
+        execution_duration=720_400,
+        run_duration=781_400,
+    )
+    failed_score = RunTask(
+        task_key="score",
+        attempt_number=0,
+        state=RunState(result_state=RunResultState.FAILED, state_message="SENSITIVE_STATE"),
+        execution_duration=30_000,
+    )
+    retried_score = RunTask(task_key="score", attempt_number=1, state=RunState(result_state=RunResultState.TIMEDOUT))
+    timings = packaged_task_timings([train, failed_score, retried_score])
+    assert [(t["task"], t["attempt"], t["result"]) for t in timings] == [
+        ("train", 0, "SUCCESS"),
+        ("score", 0, "FAILED"),
+        ("score", 1, "TIMEDOUT"),
+    ]
+    assert (timings[0]["setup_s"], timings[0]["execution_s"], timings[0]["run_s"]) == (61.0, 720.4, 781.4)
+    assert timings[2]["execution_s"] is None
+    assert "SENSITIVE_STATE" not in json.dumps(timings)
 
 
 def test_a_failure_without_a_spark_error_class_reports_none() -> None:

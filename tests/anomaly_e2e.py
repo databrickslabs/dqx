@@ -85,7 +85,9 @@ def packaged_anomaly_tasks(
     """Train, score, then exercise a fresh client process without SHAP."""
     if not serverless and not cluster_id:
         raise ValueError("Classic packaged anomaly tests require the configured cluster")
-    timeout_seconds = {"train": 1800, "score": 2700, "score_without_shap": 1200}
+    # The score task runs the whole scoring matrix and takes close to 45 minutes on serverless in CI, where
+    # cost-optimised STANDARD mode starts each task slowly, so it gets 70; the job timeout bounds the total.
+    timeout_seconds = {"train": 1800, "score": 4200, "score_without_shap": 1800}
     return [
         Task(
             task_key=phase,
@@ -182,6 +184,30 @@ def _safe_environment(client: object, case: PackagedAnomalyCase) -> dict[str, ob
         revision=case.revision,
         source=str(source),
     )
+
+
+def packaged_task_timings(tasks: list[RunTask]) -> list[dict[str, object]]:
+    """Return each task attempt's key, result and durations in seconds, and nothing from its messages.
+
+    A serverless task that fails can be retried by the platform, which shows up here as a second attempt of the
+    same key, so this separates a slow task from a retried one.
+    """
+
+    def seconds(milliseconds: int | None) -> float | None:
+        return round(milliseconds / 1000, 1) if milliseconds is not None else None
+
+    return [
+        {
+            "task": task.task_key if task.task_key in {"train", "score", "score_without_shap"} else "unknown",
+            "attempt": task.attempt_number,
+            "result": task.state.result_state.value if task.state and task.state.result_state else None,
+            "queue_s": seconds(task.queue_duration),
+            "setup_s": seconds(task.setup_duration),
+            "execution_s": seconds(task.execution_duration),
+            "run_s": seconds(task.run_duration),
+        }
+        for task in tasks
+    ]
 
 
 def safe_packaged_task_failure(task: RunTask, output: RunOutput | None) -> dict[str, object]:
