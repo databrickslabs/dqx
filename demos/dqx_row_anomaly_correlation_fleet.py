@@ -103,6 +103,8 @@
 # MAGIC
 # MAGIC **Note**: On ML Runtime or Serverless most dependencies are already present.
 # MAGIC
+# MAGIC **Permissions**: the demo writes tables and registers models in the catalog and schema you choose below (default `main.default`), so you need `USE CATALOG`, `USE SCHEMA`, `CREATE TABLE` and `CREATE MODEL` there, for example on a schema you own.
+# MAGIC
 
 # COMMAND ----------
 # DBTITLE 1,Install DQX

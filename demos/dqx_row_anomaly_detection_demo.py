@@ -58,6 +58,8 @@
 # MAGIC
 # MAGIC **Note**: If you are using ML Runtime or Serverless compute, most dependencies are already pre-installed.
 # MAGIC
+# MAGIC **Permissions**: the demo writes tables and registers models in the catalog and schema you choose below (default `main.default`), so you need `USE CATALOG`, `USE SCHEMA`, `CREATE TABLE` and `CREATE MODEL` there, for example on a schema you own.
+# MAGIC
 
 # COMMAND ----------
 # DBTITLE 1,Prerequisites: Install DQX with Anomaly Support
@@ -407,6 +409,10 @@ print(f"   Injected rule issues: ~{int(total_new * dq_issue_rate)} ({dq_issue_ra
 new_table = f"{catalog}.{schema_name}.sales_transactions_new"
 df_new.write.mode("overwrite").saveAsTable(new_table)
 print(f"✅ Independent scoring batch saved to: {new_table}")
+
+# Score from the saved table, as you would in production: Spark scores a table in parallel, while a
+# small in-memory DataFrame like the one generated above is scored several times more slowly.
+df_new = spark.table(new_table)
 
 # COMMAND ----------
 
