@@ -1425,6 +1425,26 @@ class TestDataContractGeneratorContractLoading(DataContractGeneratorTestBase):
         with pytest.raises(ODCSContractError, match=r"'2024-13-01' isn't a valid date"):
             generator.generate_rules_from_contract(contract=contract, process_text_rules=False)
 
+    @pytest.mark.parametrize(
+        "earlier_text",
+        [
+            "# old example 2023-02-29\n",
+            "    description: don't use 2023-02-29 as an example\n",
+        ],
+    )
+    def test_impossible_date_names_failing_value_not_earlier_text(self, generator, tmp_path, earlier_text):
+        """Test that an impossible date in a comment or string is not blamed for the failing bound."""
+        contract_text = self._CONTRACT_WITH_IMPOSSIBLE_DATE.replace("2024-13-01", "2024-02-30")
+        if earlier_text.startswith("#"):
+            contract_text = earlier_text + contract_text
+        else:
+            contract_text = contract_text.replace("    status: active\n", "    status: active\n" + earlier_text)
+        contract_path = tmp_path / "contract.yaml"
+        contract_path.write_text(contract_text, encoding="utf-8")
+
+        with pytest.raises(ODCSContractError, match=r"'2024-02-30' isn't a valid date"):
+            generator.generate_rules_from_contract(contract_file=str(contract_path), process_text_rules=False)
+
 
 class TestDataContractGeneratorSchemaValidation(DataContractGeneratorTestBase):
     """Tests for schema validation rule generation (has_valid_schema, physicalType)."""
