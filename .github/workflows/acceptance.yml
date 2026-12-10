@@ -27,7 +27,6 @@ jobs:
 
   integration:
     needs: not-a-fork
-    if: false  # TEMP for PR 1489 e2e diagnosis: revert before merge
     environment: tool
     runs-on:
       group: larger-runners
@@ -90,7 +89,6 @@ jobs:
 
   integration_serverless:
     needs: not-a-fork
-    if: false  # TEMP for PR 1489 e2e diagnosis: revert before merge
     environment: tool
     runs-on:
       group: larger-runners

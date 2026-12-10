@@ -350,14 +350,3 @@ def packaged_anomaly_case(
         serverless,
         None if serverless else ws.config.cluster_id,
     )
-
-
-# TEMP for PR 1489 e2e diagnosis: revert before merge.
-PACKAGED_ANOMALY_TEST = "test_run_anomaly_distributed_scoring_notebook"
-
-
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Run only the packaged anomaly e2e test while its CI-only failure is diagnosed."""
-    keep = [item for item in items if item.name == PACKAGED_ANOMALY_TEST]
-    config.hook.pytest_deselected(items=[item for item in items if item.name != PACKAGED_ANOMALY_TEST])
-    items[:] = keep
