@@ -76,7 +76,7 @@ from databricks_labs_dqx_app.backend.setup.configuration import (
     SetupConfigurationStore,
     resolve_configuration,
 )
-from databricks_labs_dqx_app.backend.setup.errors import RequiredViewSetupError
+from databricks_labs_dqx_app.backend.setup.errors import LakebaseDatabaseMismatchError, RequiredViewSetupError
 from databricks_labs_dqx_app.backend.setup.job_manager import TaskRunnerJobManager
 from databricks_labs_dqx_app.backend.setup.models import (
     SetupActionId,
@@ -426,6 +426,9 @@ async def stop_studio(lifecycle: StudioLifecycle | None) -> None:
 def _resolve_bootstrap() -> BootstrapResources | None:
     try:
         lakebase = resolve_lakebase_connection(conf, os.environ)
+    except LakebaseDatabaseMismatchError as exc:
+        _publish_unavailable(SetupStepId.LAKEBASE, "lakebase_database_mismatch", str(exc))
+        return None
     except Exception:
         lakebase = None
     if lakebase is None:
