@@ -29,3 +29,14 @@ class AppServicePrincipalChosenError(InvalidParameterError):
 
     def __init__(self) -> None:
         super().__init__("The task-runner job needs a service principal other than the app's own.")
+
+
+class LakebaseDatabaseMismatchError(InvalidParameterError):
+    """The app's Lakebase binding points at a different database than the one it connects to."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The app's Lakebase binding is for a different database than DQX_LAKEBASE_DATABASE_NAME, so the app "
+            "can't create its schema. Point the bundle variables lakebase_database_id and lakebase_database_name "
+            "at the same database, then redeploy."
+        )
