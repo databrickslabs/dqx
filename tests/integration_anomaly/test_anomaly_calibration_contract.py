@@ -13,7 +13,7 @@ from databricks.labs.dqx.anomaly.core import (
     fit_isolation_forest,
 )
 from databricks.labs.dqx.config import AnomalyParams, IsolationForestConfig
-from databricks.labs.dqx.anomaly.segment_utils import build_baseline_key
+from databricks.labs.dqx.anomaly.segment_utils import build_baseline_key, collect_baseline_group_keys
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRegistry
 from databricks.labs.dqx.anomaly.transformers import SparkFeatureMetadata
 from databricks.labs.dqx.engine import DQEngine
@@ -102,18 +102,19 @@ def test_small_known_groups_remain_scored_after_registry_reload(ws, spark, quick
 
 
 def test_a_group_the_training_split_missed_is_still_scored(ws, spark, quick_model_factory):
-    # One "rare" row among 100: with train_ratio=0.5 the split may put it in training or in
-    # validation. Either way the group exists in the training table, so it must be recorded as known
-    # and its rows scored with the global calibration, never treated as a new group.
+    # One "rare" row among 401, and training capped at 20 rows: the rare row is almost never among them.
+    # Either way the group exists in the training table, so it must be recorded as known and its rows
+    # scored with the global calibration, never treated as a new group.
     model, registry, _ = quick_model_factory(
         spark,
         columns=["amount"],
         baseline_by=["region"],
-        train_data=[("common", 10.0 + (i % 3)) for i in range(100)] + [("rare", 11.0)],
+        train_data=[("common", 10.0 + (i % 3)) for i in range(400)] + [("rare", 11.0)],
         train_schema="region string, amount double",
         params=AnomalyParams(
             sample_fraction=1.0,
-            train_ratio=0.5,
+            max_rows=20,
+            train_ratio=1.0,
             algorithm_config=IsolationForestConfig(num_trees=10, random_seed=42),
         ),
     )
@@ -139,6 +140,29 @@ def test_a_group_the_training_split_missed_is_still_scored(ws, spark, quick_mode
         else:
             assert info["is_new_baseline"] is True
             assert info["score"] is None
+
+
+def test_group_keys_are_collected_once_per_group_including_a_one_row_group(spark):
+    # 6,000 rows over two large groups and one row of a third: the collection must return three keys, so a
+    # limit sized for distinct groups is never filled by repeats of the same key.
+    rows = [("north", 1.0)] * 3000 + [("south", 1.0)] * 3000 + [("east", 1.0)]
+    df = spark.createDataFrame(rows, "region string, amount double")
+
+    keys = collect_baseline_group_keys(df, ["region"], limit=10)
+
+    assert set(keys) == {build_baseline_key({"region": name}) for name in ("north", "south", "east")}
+
+
+def test_a_grouping_at_the_ceiling_trains(spark, quick_model_factory):
+    model, _, _ = quick_model_factory(
+        spark,
+        columns=["amount"],
+        baseline_by=["customer"],
+        train_data=[(f"c{i}", float(i % 7)) for i in range(5000)],
+        train_schema="customer string, amount double",
+        params=AnomalyParams(sample_fraction=1.0, train_ratio=1.0),
+    )
+    assert model
 
 
 def test_a_grouping_above_the_ceiling_is_refused(spark, quick_model_factory):

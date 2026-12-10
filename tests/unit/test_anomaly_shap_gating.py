@@ -249,3 +249,32 @@ def test_a_row_the_global_curve_flags_is_not_given_an_invented_group_explanation
         [grouped_model], matrix, GROUPED_FEATURES, np.array([30.0]), GLOBAL_CURVE, 95.0, keys=GROUPED_KEYS, gate=gate
     )
     assert flagged_globally.by_column == [{"amount": None, "quantity": None}]
+
+
+def test_a_row_below_its_group_baseline_is_explained_as_much_as_one_above(grouped_model):
+    """Deviation counts in either direction: -0.3 and -0.1 attribute exactly as +0.3 and +0.1 do."""
+    explained = _attribute(grouped_model, GROUPED_FEATURES, [[100.0, -0.3, 2.0, -0.1]])
+    assert explained.by_column == [{"amount": 75.0, "quantity": 25.0}]
+
+
+def test_a_real_column_ending_in_the_suffix_is_not_taken_for_a_group_comparison(grouped_model):
+    """Here *amount_rel_baseline* is a source column of its own, not a derived feature, so it is no evidence."""
+    keys = AttributionKeys(
+        blocks={"amount": [0], "amount_rel_baseline": [1], "quantity": [2, 3]},
+        labels=["amount", "amount_rel_baseline", "quantity", "quantity vs its group baseline"],
+    )
+    matrix = pd.DataFrame([[100.0, 0.3, 2.0, 0.0]], columns=GROUPED_FEATURES)
+    gate = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE)
+    explained = compute_gated_shap_contributions(
+        [grouped_model], matrix, GROUPED_FEATURES, np.array([0.5]), GLOBAL_CURVE, 95.0, keys=keys, gate=gate
+    )
+    assert explained.by_column == [{"amount": None, "amount_rel_baseline": None, "quantity": None}]
+
+
+def test_a_row_the_pooled_model_explains_keeps_its_own_explanation(grouped_model):
+    """The fallback fills only an empty map; a row with pooled evidence is never re-attributed."""
+    row = [140.0, 0.3, 2.0, 0.1]  # amount far from the population: the pooled model has its own evidence
+    without_group_features = _attribute(grouped_model, ["amount", "amount_x", "quantity", "quantity_x"], [row])
+    with_group_features = _attribute(grouped_model, GROUPED_FEATURES, [row])
+    assert any(share for share in without_group_features.by_column[0].values())
+    assert with_group_features.by_column == without_group_features.by_column

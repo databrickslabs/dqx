@@ -16,7 +16,10 @@ def test_a_single_model_reports_no_confidence_spread(ws, spark, quick_model_fact
         train_data=[(100.0 + (i % 7), 2.0 + (i % 3)) for i in range(200)],
         profile=profile,
         params=AnomalyParams(
-            sample_fraction=1.0, train_ratio=1.0, algorithm_config=IsolationForestConfig(random_seed=42)
+            sample_fraction=1.0,
+            train_ratio=1.0,
+            ensemble_size=None,
+            algorithm_config=IsolationForestConfig(random_seed=42),
         ),
     )
     source = spark.createDataFrame([(101.0, 2.0), (900.0, 9.0)], "amount double, quantity double")

@@ -85,7 +85,9 @@ def test_default_flags_and_displayed_severity_follow_the_threshold(ws, spark, de
     source = spark.createDataFrame(
         [
             (105.0, "web", "DE", False, START + datetime.timedelta(hours=5)),
-            (5000.0, "store", "IT", True, START + datetime.timedelta(hours=7)),
+            # A missing amount: its null indicator was set on one training row in 240, so the row is isolated
+            # almost at once and must be flagged at every threshold.
+            (None, "store", "IT", True, START + datetime.timedelta(hours=7)),
         ],
         SCHEMA,
     )
@@ -99,6 +101,7 @@ def test_default_flags_and_displayed_severity_follow_the_threshold(ws, spark, de
         # value carries the threshold's single decimal, so it never reads above its verdict.
         assert info["is_anomaly"] is (severity >= threshold)
         assert abs(severity * 10 - round(severity * 10)) < 1e-6
+    assert infos[None]["is_anomaly"] is True
 
 
 # The default path's engineered features other than one-hot indicators, in model order, as (source, name).
