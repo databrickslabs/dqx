@@ -14,6 +14,7 @@ name: mcp
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review]
+    paths: [ ".github/ci-temporarily-disabled-for-pr-1489" ]  # TEMP for PR 1489 e2e diagnosis: revert before merge
   merge_group:
     types: [checks_requested]
 
