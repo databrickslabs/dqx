@@ -3,17 +3,21 @@ import CodeMirror from "@uiw/react-codemirror";
 import { sql } from "@codemirror/lang-sql";
 import { linter, type Diagnostic } from "@codemirror/lint";
 import { autocompletion, type CompletionContext } from "@codemirror/autocomplete";
-import { EditorView } from "@codemirror/view";
+import { EditorView, Decoration, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import { RangeSetBuilder } from "@codemirror/state";
 import { findRefRanges, findUnknownRefs } from "@/lib/columnRefs";
 import { useTranslation } from "react-i18next";
 import { useResolvedTheme } from "@/hooks/use-resolved-theme";
 
 export type PredicateEditorDeclaredColumn = { name: string; family: string };
+export type PredicateEditorDeclaredParameter = { name: string; type?: string };
 
 type Props = {
   value: string;
   onChange: (value: string) => void;
   declaredColumns: PredicateEditorDeclaredColumn[];
+  /** Apply-time `{{parameter}}` tokens — known refs, colored separately from columns. */
+  declaredParameters?: PredicateEditorDeclaredParameter[];
   placeholder?: string;
   disabled?: boolean;
   /** When true, the editor starts one line tall and grows with its content
@@ -21,6 +25,48 @@ type Props = {
    * (a short WHERE clause) so it isn't a big empty box by default. */
   autoHeight?: boolean;
 };
+
+/**
+ * Colours for {{column}} / {{parameter}} placeholders. A base theme, because only
+ * base themes support the &light / &dark selectors (EditorView.theme throws on them).
+ */
+const placeholderTheme = EditorView.baseTheme({
+  ".cm-dqx-column-ref": { color: "#2563eb", fontWeight: "600" },
+  ".cm-dqx-param-ref": { color: "#b45309", fontWeight: "600" },
+  "&dark .cm-dqx-column-ref": { color: "#60a5fa" },
+  "&dark .cm-dqx-param-ref": { color: "#fbbf24" },
+  // The SQL highlighter wraps the name inside a placeholder in its own token span,
+  // and the dark theme colours identifiers (red), so only the braces took the
+  // placeholder colour. The whole {{name}} keeps the mark's colour.
+  ".cm-dqx-column-ref *, .cm-dqx-param-ref *": { color: "inherit" },
+});
+
+function placeholderHighlightPlugin(columnNames: Set<string>, paramNames: Set<string>) {
+  const columnMark = Decoration.mark({ class: "cm-dqx-column-ref" });
+  const paramMark = Decoration.mark({ class: "cm-dqx-param-ref" });
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.build(view);
+      }
+      update(update: ViewUpdate) {
+        if (update.docChanged || update.viewportChanged) {
+          this.decorations = this.build(update.view);
+        }
+      }
+      build(view: EditorView) {
+        const builder = new RangeSetBuilder<Decoration>();
+        for (const ref of findRefRanges(view.state.doc.toString())) {
+          if (paramNames.has(ref.name)) builder.add(ref.from, ref.to, paramMark);
+          else if (columnNames.has(ref.name)) builder.add(ref.from, ref.to, columnMark);
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
 
 /**
  * Real code editor for the SQL predicate field, ported from dqlake's
@@ -31,7 +77,15 @@ type Props = {
  * guard (`validateSqlPredicate`) stays a separate check layered on top by the
  * caller.
  */
-export function PredicateEditor({ value, onChange, declaredColumns, placeholder, disabled, autoHeight }: Props) {
+export function PredicateEditor({
+  value,
+  onChange,
+  declaredColumns,
+  declaredParameters = [],
+  placeholder,
+  disabled,
+  autoHeight,
+}: Props) {
   const { t } = useTranslation();
   // Item 14: the editor was hard-locked to CodeMirror's default light theme
   // regardless of the app's own dark mode. `@uiw/react-codemirror` always
@@ -44,13 +98,15 @@ export function PredicateEditor({ value, onChange, declaredColumns, placeholder,
   // app's theme switch restyles the editor immediately.
   const resolvedTheme = useResolvedTheme();
   const slotNames = useMemo(() => declaredColumns.map((c) => c.name), [declaredColumns]);
+  const paramNames = useMemo(() => declaredParameters.map((p) => p.name), [declaredParameters]);
+  const knownNames = useMemo(() => [...slotNames, ...paramNames], [slotNames, paramNames]);
 
   const unknownRefLinter = useMemo(
     () =>
       linter((view) => {
         const text = view.state.doc.toString();
         const diagnostics: Diagnostic[] = [];
-        const unknown = new Set(findUnknownRefs(text, slotNames));
+        const unknown = new Set(findUnknownRefs(text, knownNames));
         for (const ref of findRefRanges(text)) {
           if (unknown.has(ref.name)) {
             diagnostics.push({
@@ -63,7 +119,7 @@ export function PredicateEditor({ value, onChange, declaredColumns, placeholder,
         }
         return diagnostics;
       }, { delay: 300 }),
-    [slotNames, t],
+    [knownNames, t],
   );
 
   const slotCompletion = useMemo(
@@ -74,28 +130,44 @@ export function PredicateEditor({ value, onChange, declaredColumns, placeholder,
             const before = context.matchBefore(/\{\{[a-zA-Z0-9_]*$/);
             if (!before) return null;
             const head = before.text.slice(2);
+            const columnOpts = declaredColumns
+              .filter((c) => c.name.startsWith(head))
+              .map((c) => ({
+                label: c.name,
+                detail: c.family,
+                apply: (view: EditorView, _completion: unknown, from: number, to: number) => {
+                  const hasClosing = view.state.sliceDoc(to, to + 2) === "}}";
+                  const insert = hasClosing ? c.name : `${c.name}}}`;
+                  view.dispatch({
+                    changes: { from, to, insert },
+                    selection: { anchor: from + c.name.length + 2 },
+                  });
+                },
+                type: "variable",
+              }));
+            const paramOpts = declaredParameters
+              .filter((p) => p.name.startsWith(head))
+              .map((p) => ({
+                label: p.name,
+                detail: p.type ?? "parameter",
+                apply: (view: EditorView, _completion: unknown, from: number, to: number) => {
+                  const hasClosing = view.state.sliceDoc(to, to + 2) === "}}";
+                  const insert = hasClosing ? p.name : `${p.name}}}`;
+                  view.dispatch({
+                    changes: { from, to, insert },
+                    selection: { anchor: from + p.name.length + 2 },
+                  });
+                },
+                type: "constant",
+              }));
             return {
               from: before.from + 2,
-              options: declaredColumns
-                .filter((c) => c.name.startsWith(head))
-                .map((c) => ({
-                  label: c.name,
-                  detail: c.family,
-                  apply: (view: EditorView, _completion: unknown, from: number, to: number) => {
-                    const hasClosing = view.state.sliceDoc(to, to + 2) === "}}";
-                    const insert = hasClosing ? c.name : `${c.name}}}`;
-                    view.dispatch({
-                      changes: { from, to, insert },
-                      selection: { anchor: from + c.name.length + 2 },
-                    });
-                  },
-                  type: "variable",
-                })),
+              options: [...columnOpts, ...paramOpts],
             };
           },
         ],
       }),
-    [declaredColumns],
+    [declaredColumns, declaredParameters],
   );
 
   const fontSizeTheme = useMemo(
@@ -110,6 +182,11 @@ export function PredicateEditor({ value, onChange, declaredColumns, placeholder,
     [autoHeight],
   );
 
+  const highlight = useMemo(
+    () => placeholderHighlightPlugin(new Set(slotNames), new Set(paramNames)),
+    [slotNames, paramNames],
+  );
+
   return (
     <CodeMirror
       value={value}
@@ -120,7 +197,7 @@ export function PredicateEditor({ value, onChange, declaredColumns, placeholder,
       height={autoHeight ? undefined : "132px"}
       placeholder={placeholder}
       theme={resolvedTheme}
-      extensions={[sql(), unknownRefLinter, slotCompletion, fontSizeTheme, EditorView.lineWrapping]}
+      extensions={[sql(), unknownRefLinter, slotCompletion, fontSizeTheme, placeholderTheme, highlight, EditorView.lineWrapping]}
       className="border rounded-md overflow-hidden"
       basicSetup={{ foldGutter: false }}
     />

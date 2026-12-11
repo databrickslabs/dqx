@@ -244,13 +244,17 @@ def create_optimizer_training_set_with_stats(
         # Convert data_summary_stats to JSON string format expected by dspy.Example
         data_summary_stats_json = json.dumps(example_data["data_summary_stats"])
 
+        # The stats examples carry no schema; the input is still set so the few-shot
+        # demos have the same inputs as real calls (which may pass Unity Catalog context).
+        schema_info = example_data.get("schema_info")
         example = dspy.Example(
             business_description=example_data.get("business_description", ""),
             data_summary_stats=data_summary_stats_json,
+            schema_info=json.dumps(schema_info) if schema_info else "",
             available_functions=json.dumps(get_required_check_functions_definitions(custom_check_functions)),
             quality_rules=example_data["quality_rules"],
             reasoning=example_data["reasoning"],
-        ).with_inputs("business_description", "data_summary_stats", "available_functions")
+        ).with_inputs("business_description", "data_summary_stats", "schema_info", "available_functions")
 
         examples.append(example)
 

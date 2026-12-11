@@ -69,6 +69,10 @@ def test_audience_never_gets_genie_select_or_main_access(bundle: dict) -> None:
     assert _UC_AUDIENCE not in _grants(bundle, "schemas", "main_schema")
 
 
+def test_deployer_has_no_main_schema_grant(bundle: dict) -> None:
+    assert "${workspace.current_user.userName}" not in _grants(bundle, "schemas", "main_schema")
+
+
 def test_uc_grants_never_name_workspace_groups(bundle: dict) -> None:
     for schema in bundle["resources"]["schemas"].values():
         principals = {grant["principal"] for grant in schema["grants"]}
@@ -93,15 +97,8 @@ def test_app_is_shared_with_audience_and_admins(bundle: dict) -> None:
     assert "genie" in bundle["resources"]["apps"]["dqx-studio"]["user_api_scopes"]
 
 
-def test_dashboard_is_readable_by_audience_and_admins(bundle: dict) -> None:
-    permissions = next(iter(bundle["resources"]["dashboards"].values()))["permissions"]
-    assert {"level": "CAN_READ", "group_name": "${var.studio_user_group}"} in permissions
-    assert {"level": "CAN_READ", "group_name": "${var.admin_group}"} in permissions
-
-
-def test_app_sp_can_manage_bundle_dashboard(bundle: dict) -> None:
-    permissions = next(iter(bundle["resources"]["dashboards"].values()))["permissions"]
-    assert {"level": "CAN_MANAGE", "service_principal_name": _APP_SP} in permissions
+def test_bundle_ships_no_dashboard(bundle: dict) -> None:
+    assert "dashboards" not in bundle["resources"]
 
 
 def test_app_warehouse_binding_grants_can_manage(bundle: dict) -> None:
@@ -116,16 +113,21 @@ def test_app_env_has_no_volume_binding(bundle: dict) -> None:
     assert {"DQX_CATALOG", "DQX_PREFIX", "DQX_DEMO_SCHEMA", "DQX_USER_GROUPS"} <= env
 
 
-def _deploy_command(*make_args: str) -> str:
-    repo_root = _BUNDLE.parents[1]
+def _deploy_plan(*make_args: str, target: str = "dev") -> str:
+    """Return the commands `make -n app-deploy` would run, as one text block."""
     result = subprocess.run(
-        ["make", "-n", "app-deploy", "PROFILE=x", "TARGET=dev", *make_args],
-        cwd=repo_root,
+        ["make", "-n", "app-deploy", "PROFILE=x", f"TARGET={target}", *make_args],
+        cwd=_BUNDLE.parents[1],
         capture_output=True,
         text=True,
         check=True,
     )
-    return next(line for line in result.stdout.splitlines() if "bundle deploy" in line)
+    return result.stdout
+
+
+def _deploy_command(*make_args: str) -> str:
+    # "bundle deploy " (with the space) so it doesn't also match `bundle deployment unbind`.
+    return next(line for line in _deploy_plan(*make_args).splitlines() if "bundle deploy " in line)
 
 
 @pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
@@ -157,3 +159,31 @@ class TestMakeDeployVariables:
         command = _deploy_command()
         assert "studio_" not in command
         assert "prefix" not in command
+
+
+def test_app_binds_lakebase_instead_of_declaring_a_postgres_role(bundle: dict) -> None:
+    # A bundle-declared postgres role keys its immutable role_id on the app SP's
+    # client ID. The CLI can't resolve that while it plans an app update, so every
+    # deploy that ships new app source would drop and recreate the role, and the
+    # new role can't touch the tables the old one created.
+    assert "postgres_roles" not in bundle["resources"]
+    bindings = {item["name"]: item for item in bundle["resources"]["apps"]["dqx-studio"]["resources"]}
+    lakebase = bindings["dqx-lakebase"]["postgres"]
+    # Referencing the project resource (not plain variables) makes the bundle create
+    # the Lakebase project before it binds it to the app on a fresh target.
+    branch = "${resources.postgres_projects.dqx_studio.default_branch}"
+    assert lakebase == {
+        "branch": branch,
+        "database": f"{branch}/databases/${{var.lakebase_database_id}}",
+        "permission": "CAN_CONNECT_AND_CREATE",
+    }
+    assert bundle["variables"]["lakebase_database_id"]["default"] == "databricks-postgres"
+
+
+def test_every_bundle_variable_has_a_default(bundle: dict) -> None:
+    # A variable without a default fails every direct-CLI command, fresh installs
+    # included, with the CLI's generic "no value assigned to required variable" error.
+    # Upgrade safety for Studio 0.1.2's Lakebase role lives in make app-deploy / make.ps1
+    # (automatic unbind) and DEPLOYMENT.md, not in a required variable.
+    required = [name for name, spec in bundle["variables"].items() if "default" not in (spec or {})]
+    assert required == []

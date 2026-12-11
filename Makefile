@@ -153,6 +153,21 @@ app-integration: ## Run opt-in Studio setup integration tests (requires PROFILE=
 	@test -n "$(PROFILE)" || (echo "Usage: make app-integration PROFILE=<databricks-profile>"; exit 1)
 	cd app && DATABRICKS_CONFIG_PROFILE=$(PROFILE) uv run --exact --group test --with "databricks-labs-pytester~=0.7.4" pytest tests/integration/ --studio-integration -v
 
+# Browser tests against a running Studio deployment — a manual pre-release step
+# (see app/DEVELOPMENT.md). The target must be a real DQX Studio instance;
+# there is no mocked backend. A fresh deployment is fine: the setup project runs
+# first and completes the setup wizard, and every other project depends on it.
+# The app URL is looked up from PROFILE + APP (default dqx-studio); BASE_URL
+# overrides it, e.g. BASE_URL=http://localhost:9001 for app-start-dev.
+# SUITE=setup runs only setup; SUITE=smoke runs setup and the read-only checks;
+# the default also runs the journeys, which create and delete real objects.
+# Extra Playwright flags go through ARGS, e.g. ARGS="--headed".
+app-e2e: ## Run Playwright e2e tests against a deployed app (PROFILE=<p> [APP=<name>] [SUITE=setup|smoke] [ARGS=...])
+	@test -n "$(PROFILE)$(BASE_URL)" || (echo "Usage: make app-e2e PROFILE=<databricks-profile> [APP=<app-name>] [SUITE=setup|smoke]"; exit 1)
+	cd app && node_modules/.bin/playwright install chromium
+	cd app && DQX_E2E_PROFILE=$(PROFILE) DQX_E2E_APP=$(APP) DQX_E2E_BASE_URL=$(BASE_URL) \
+	  node_modules/.bin/playwright test -c e2e/playwright.config.ts $(if $(SUITE),--project=$(SUITE)) $(ARGS)
+
 # Start the local dev loop (foreground). ``scripts/dev.py`` spawns
 # uvicorn (FastAPI, port 9002) and vite (port 9001) and wires vite's
 # built-in proxy so the documented http://localhost:9001 URL works
@@ -193,6 +208,7 @@ open('.build/openapi.json', 'w').write(json.dumps(app.openapi(), indent=2))"
 app-check: ## Type-check app: tsc -b (TypeScript) + basedpyright (Python) + bun UI unit tests
 	@echo "🔍 Checking TypeScript..."
 	cd app && bun run tsc -b --incremental
+	cd app && bun run tsc -p e2e
 	@echo "🔍 Checking Python..."
 	# basedpyright lives in the app ``dev`` dependency group — do not use
 	# root ``UV_RUN`` (``--all-extras``) here; the app has no extras and that
@@ -269,6 +285,13 @@ mcp-test: ## Run MCP server pytest suite (K=<expr> filter)
 # + ``--level error`` config lives in mcp-server/pyproject.toml [tool.basedpyright].
 mcp-check: ## Type-check the MCP server with basedpyright (standard mode, errors only)
 	cd mcp-server && uv run --with basedpyright basedpyright --level error server
+
+# The lean server environment has no Spark/DQX imports. Use the root test environment
+# for the runner tests; they inject mocks and never start Spark or call a workspace. The tests
+# skip when runner imports are unavailable, so import them first: a broken dependency fails here.
+mcp-runner-test: ## Test runner reference handling and cleanup without a live Spark session
+	PYTHONPATH=mcp-server/runner/src $(UV_RUN) python -c "import dqx_mcp_runner.runner, databricks.labs.dqx.engine, pyspark.sql"
+	$(UV_RUN) pytest -c mcp-server/pyproject.toml mcp-server/tests/test_runner_reference_views.py -q
 
 # One-command MCP server deploy (parity with app-deploy). Ensures the runner-wheel volume
 # exists, deploys the bundle (app + runner job + setup job), runs the one-time setup job (UC
@@ -354,12 +377,13 @@ mcp-destroy: ## Tear down the MCP server (app, job, schema, volumes). Requires P
 
 ##@ App deploy (require PROFILE=<databricks-profile>; most also need TARGET=<bundle-target>)
 
-# Minimum Databricks CLI version required to deploy. The ``postgres_roles``
-# resource in ``app/databricks.yml`` (one-button Lakebase provisioning) was
-# added in CLI v1.4.0 (https://github.com/databricks/cli/pull/5467); older
-# CLIs reject the unknown field at ``bundle validate`` with a confusing
-# error deep inside the deploy. Fail fast here with an actionable message.
-DATABRICKS_MIN_VERSION := 1.4.0
+# Minimum Databricks CLI version required to deploy. v1.17.0 is the newest release
+# Studio's bundle is tested on, and it includes the direct-engine Lakebase fixes the
+# bundle relies on (v1.15.0 stopped silently ignoring edits to duration fields such
+# as the Lakebase project's default endpoint suspend_timeout_duration). The one-time legacy-role
+# unbind overlay also needs the postgres_roles resource type (v1.4.0+). Older CLIs
+# fail deep inside the deploy, so fail fast here with an actionable message.
+DATABRICKS_MIN_VERSION := 1.17.0
 
 # Preflight: assert the CLI exists and is new enough. Used as a prerequisite
 # of app-deploy / app-bind so the version gate runs before any build or
@@ -374,16 +398,16 @@ app-check-cli: ## Verify the Databricks CLI meets the minimum version for deploy
 	  fi; \
 	  if [ "$$(printf '%s\n%s\n' "$(DATABRICKS_MIN_VERSION)" "$$ver" | sort -V | head -1)" != "$(DATABRICKS_MIN_VERSION)" ]; then \
 	    echo "ERROR: Databricks CLI v$$ver is too old; v$(DATABRICKS_MIN_VERSION)+ is required to deploy DQX Studio."; \
-	    echo "       app/databricks.yml uses the 'postgres_roles' resource (one-button Lakebase),"; \
-	    echo "       which older CLIs reject at 'bundle validate' with an unknown-field error."; \
+	    echo "       Older CLIs silently ignore edits to Lakebase duration settings, such as the"; \
+	    echo "       project's default endpoint suspend timeout (suspend_timeout_duration)."; \
 	    echo "       Upgrade:  brew upgrade databricks   (or https://docs.databricks.com/dev-tools/cli/install.html)"; \
 	    exit 1; \
 	  fi; \
 	  echo "✓ Databricks CLI v$$ver (>= $(DATABRICKS_MIN_VERSION))"
 
 # Full deploy: build, bundle deploy, and start the app. ``bundle deploy``
-# creates the SQL warehouse, schemas, volume, Lakebase project + endpoint +
-# app-SP Postgres role, and applies all Unity Catalog grants natively — there
+# creates the SQL warehouse, schemas, volume, Lakebase project + endpoint (bound
+# to the app), and applies all Unity Catalog grants natively — there
 # is no post-deploy grant script and no one-time bind step.
 #
 # ONE-TIME prerequisite per catalog (the bundle does not manage the pre-existing
@@ -406,15 +430,29 @@ app-check-cli: ## Verify the Databricks CLI meets the minimum version for deploy
 #
 # FORCE=1 appends ``--force`` to ``bundle deploy``. Use it when the deploy
 # aborts because a resource was modified in the workspace UI since the last
-# deploy (e.g. "dashboard ... has been modified remotely") — ``--force``
-# overwrites the remote copy with the bundle's local definition. This DROPS
-# any in-UI edits, so only set it once you've confirmed the local version is
-# the one you want to ship.
+# deploy (e.g. "job ... has been modified remotely") — ``--force``overwrites
+# the remote copy with the bundle's local definition. This DROPS any in-UI
+# edits, so only set it once you've confirmed the local version is the one
+# you want to ship.
 app-deploy: app-check-cli $(if $(filter release,$(TARGET)),,app-build) ## Deploy and start app; release target uses prebuilt tag (FORCE=1 to overwrite remote edits)
 	@test -n "$(PROFILE)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
 	@test -n "$(TARGET)" || (echo "Usage: make app-deploy PROFILE=<databricks-profile> TARGET=<bundle-target>"; exit 1)
-	cd app && databricks bundle deploy -p $(PROFILE) -t $(TARGET) $(if $(FORCE),--force) $(STUDIO_BUNDLE_VARS)
-	cd app && databricks bundle run $(APP_NAME) -p $(PROFILE) -t $(TARGET) $(STUDIO_BUNDLE_VARS)
+	@# One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2). With the
+	@# overlay declaring the old role, bundle summary shows an id for app_sp only when
+	@# it is still in bundle state; then unbind it, which forgets the role without
+	@# dropping it. Other installs skip the unbind. See app/scripts/legacy_lakebase_role.yml.
+	@# The trap removes the overlay on any exit, so the deploy below never includes it.
+	@# The grep matches the id shape a 0.1.2 deploy stores in state
+	@# (projects/<project>/branches/<branch>/roles/sp-<uuid>); only app_sp has a roles id.
+	cd app && trap 'rm -f target.legacy-lakebase-role.yml' EXIT INT TERM HUP && \
+	  cp scripts/legacy_lakebase_role.yml target.legacy-lakebase-role.yml && \
+	  summary="$$(databricks bundle summary -p "$(PROFILE)" -t "$(TARGET)" --force-pull -o json $(STUDIO_BUNDLE_VARS))" && \
+	  if printf '%s\n' "$$summary" | grep -Eq '"id": *"projects/[^"]*/roles/'; then \
+	    echo "Unbinding the Studio 0.1.2 Lakebase role from bundle state (the role itself is kept)"; \
+	    databricks bundle deployment unbind app_sp -p "$(PROFILE)" -t "$(TARGET)" $(STUDIO_BUNDLE_VARS); \
+	  fi
+	cd app && databricks bundle deploy -p "$(PROFILE)" -t "$(TARGET)" $(if $(FORCE),--force) $(STUDIO_BUNDLE_VARS)
+	cd app && databricks bundle run $(APP_NAME) -p "$(PROFILE)" -t "$(TARGET)" $(STUDIO_BUNDLE_VARS)
 
 APP_NAME ?= dqx-studio
 
@@ -494,4 +532,4 @@ fork-sync: ## Mirror a fork PR to a branch in the main repo for full CI (PR=<num
 	./.github/scripts/fork-sync-pr.sh $(PR)
 
 .DEFAULT: all
-.PHONY: help all clean dev lint fmt test integration e2e perf anomaly coverage combine-coverage docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies
+.PHONY: help all clean dev lint fmt test integration e2e perf anomaly coverage combine-coverage docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-e2e app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies
