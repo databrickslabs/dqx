@@ -4946,13 +4946,19 @@ When using custom message expressions:
 </Tabs>
 
 ## SQL escaping for checked columns
-Most rules accept a `column` argument that can be a column name or a SQL expression. DQX automatically back-quotes column names that are not valid SQL identifiers (e.g. `Customer Name` or `Päivämäärä`) on a best-effort basis. Columns that cannot be resolved are reported as skipped rather than failing a run.
+Most rules accept a `column` argument that can be a column name or a SQL expression. DQX automatically back-quotes column names that are not valid bare SQL identifiers (e.g. `Customer Name`, `gross-margin`, or `Päivämäärä`) on a best-effort basis. Columns that cannot be resolved are reported as skipped rather than failing a run. The same backtick rules apply to other column-referencing arguments (such as `columns`, `ref_columns`, `group_by`, `time_column`, and similar).
 
-Because column names and a SQL expression cannot always be differentiated, some ambiguous cases are not back-quoted automatically: 
-* A name that contains expression characters such as parentheses (e.g. `amount (usd)`)
-* An operator-free expression that is treated as a name (e.g. `col not null`). 
+Because column names and SQL expressions cannot always be differentiated, some ambiguous cases are not back-quoted automatically and must be wrapped in backticks, just like in Spark SQL:
+* Names containing expression characters: parentheses `()`, brackets `[]` or `{}`, commas `,`, semicolons `;`, quotes (`'`, `"`, `` ` ``), or `*` (e.g. `` `amount (usd)` ``)
+* Names containing operators surrounded by spaces, such as `a - b` (`-`, `+`, `/`, `%`, `<`, `>`, `=`, `!`, `&`, `|`, `~`, `^`)
+* Names containing a literal dot `.` (e.g. `` `a.b` ``), because unquoted `a.b` resolves as field `b` inside struct `a`
+* Operator-free SQL expressions (e.g. `col not null` is treated as a column name; use [`sql_expression`](#using-sql-expressions) for SQL expressions)
 
-When working with these cases, back-quote the column name when defining the check.
+For nested fields, back-quote **only the segment that needs it**, not the entire dotted path (e.g. ``fielda.`amount (usd)` `` or ``fielda.`a.b` ``). When in doubt, back-quoting a column name (per segment for nested fields) is always the safest option.
+
+<Admonition type="tip" title="YAML quoting">
+In YAML, a value that starts with a backtick must be wrapped in quotes (e.g. `column: "`amount (usd)`"`), otherwise YAML fails to parse.
+</Admonition>
 
 <Tabs>
 <TabItem value="YAML" label="YAML">
@@ -4964,17 +4970,28 @@ When working with these cases, back-quote the column name when defining the chec
     arguments:
       column: "`amount (usd)`"
 
-- name: col_not_null_is_null_or_empty
+- name: dotted_col_is_not_null
   check:
-    function: is_not_null_and_not_empty
+    function: is_not_null
     arguments:
-      column: "`col not null`"
+      column: "`a.b`"
+
+# Back-quote only the nested segment that needs it
+- name: nested_amount_is_not_null
+  check:
+    function: is_not_null
+    arguments:
+      column: "fielda.`amount (usd)`"
+
+- name: operator_col_is_not_null
+  check:
+    function: is_not_null
+    arguments:
+      column: "`a - b`"
 ```
 </TabItem>
 <TabItem value="Python" label="Python">
 ```python
-import yaml
-import pyspark.sql.functions as F
 from databricks.labs.dqx.rule import DQRowRule
 from databricks.labs.dqx import check_funcs
 
@@ -4986,9 +5003,20 @@ checks = [
     column="`amount (usd)`",
   ),
   DQRowRule(
-    name="col_not_null_is_null_or_empty",
-    check_func=check_funcs.is_not_null_and_not_empty,
-    column="`col not null`",
+    name="dotted_col_is_not_null",
+    check_func=check_funcs.is_not_null,
+    column="`a.b`",
+  ),
+  # Back-quote only the nested segment that needs it
+  DQRowRule(
+    name="nested_amount_is_not_null",
+    check_func=check_funcs.is_not_null,
+    column="fielda.`amount (usd)`",
+  ),
+  DQRowRule(
+    name="operator_col_is_not_null",
+    check_func=check_funcs.is_not_null,
+    column="`a - b`",
   ),
 ]
 ```
