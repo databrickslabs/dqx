@@ -1390,6 +1390,61 @@ class TestDataContractGeneratorContractLoading(DataContractGeneratorTestBase):
         """Fails when a datacontract-cli upgrade renames the attribute DQX reads for string contracts."""
         assert "_data_contract_str" in vars(DataContract(data_contract_str="kind: DataContract"))
 
+    # An unquoted impossible date is resolved by PyYAML as a timestamp, which raises a bare
+    # ValueError while loading; both load paths must report it as an ODCSContractError instead.
+    _CONTRACT_WITH_IMPOSSIBLE_DATE = """
+    kind: DataContract
+    apiVersion: v3.0.2
+    id: impossible-date
+    name: impossible-date
+    version: 1.0.0
+    status: active
+    schema:
+      - name: test_table
+        physicalType: table
+        properties:
+          - name: d
+            physicalType: DATE
+            logicalType: date
+            logicalTypeOptions:
+              maximum: 2024-13-01
+    """
+
+    def test_impossible_unquoted_date_in_contract_file_raises_odcs_error(self, generator, tmp_path):
+        """Test that an impossible unquoted date in a contract file names the bad value."""
+        contract_path = tmp_path / "contract.yaml"
+        contract_path.write_text(self._CONTRACT_WITH_IMPOSSIBLE_DATE, encoding="utf-8")
+
+        with pytest.raises(ODCSContractError, match=r"'2024-13-01' isn't a valid date"):
+            generator.generate_rules_from_contract(contract_file=str(contract_path), process_text_rules=False)
+
+    def test_impossible_unquoted_date_in_datacontract_object_raises_odcs_error(self, generator):
+        """Test that an impossible unquoted date in a DataContract object names the bad value."""
+        contract = DataContract(data_contract_str=self._CONTRACT_WITH_IMPOSSIBLE_DATE)
+
+        with pytest.raises(ODCSContractError, match=r"'2024-13-01' isn't a valid date"):
+            generator.generate_rules_from_contract(contract=contract, process_text_rules=False)
+
+    @pytest.mark.parametrize(
+        "earlier_text",
+        [
+            "# old example 2023-02-29\n",
+            "    description: don't use 2023-02-29 as an example\n",
+        ],
+    )
+    def test_impossible_date_names_failing_value_not_earlier_text(self, generator, tmp_path, earlier_text):
+        """Test that an impossible date in a comment or string is not blamed for the failing bound."""
+        contract_text = self._CONTRACT_WITH_IMPOSSIBLE_DATE.replace("2024-13-01", "2024-02-30")
+        if earlier_text.startswith("#"):
+            contract_text = earlier_text + contract_text
+        else:
+            contract_text = contract_text.replace("    status: active\n", "    status: active\n" + earlier_text)
+        contract_path = tmp_path / "contract.yaml"
+        contract_path.write_text(contract_text, encoding="utf-8")
+
+        with pytest.raises(ODCSContractError, match=r"'2024-02-30' isn't a valid date"):
+            generator.generate_rules_from_contract(contract_file=str(contract_path), process_text_rules=False)
+
 
 class TestDataContractGeneratorSchemaValidation(DataContractGeneratorTestBase):
     """Tests for schema validation rule generation (has_valid_schema, physicalType)."""
