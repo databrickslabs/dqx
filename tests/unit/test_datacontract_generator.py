@@ -4690,6 +4690,10 @@ class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGenerator
             ({"maxLength": True}, "maxLength must be an integer of 0 or more, got 'True'"),
             ({"minLength": -1}, "minLength must be an integer of 0 or more, got '-1'"),
             ({"maxLength": 2.5}, "maxLength must be an integer of 0 or more, got '2.5'"),
+            ({"minLength": 5.0}, "minLength must be an integer of 0 or more, got '5.0'"),
+            ({"minLength": False}, "minLength must be an integer of 0 or more, got 'False'"),
+            ({"maxLength": [5]}, "maxLength must be an integer of 0 or more, got '[5]'"),
+            ({"maxLength": {"value": 5}}, "maxLength must be an integer of 0 or more, got '{'value': 5}'"),
             ({"minLength": 10, "maxLength": 5}, "minLength 10 is greater than maxLength 5"),
         ],
     )
