@@ -1541,6 +1541,21 @@ class DataContractRulesGenerator(DQEngineBase):
         if min_length is None and max_length is None:
             return []
 
+        # ODCS defines both as integers of 0 or more; checking that keeps contract values out of the SQL.
+        for option, value in (("minLength", min_length), ("maxLength", max_length)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                logger.warning(
+                    f"Skipping string length on '{sanitize_for_logging(column)}': {option} must be an integer of 0 "
+                    f"or more, got '{sanitize_for_logging(str(value))}'."
+                )
+                return []
+        if min_length is not None and max_length is not None and min_length > max_length:
+            logger.warning(
+                f"Skipping string length on '{sanitize_for_logging(column)}': minLength {min_length} is greater "
+                f"than maxLength {max_length}."
+            )
+            return []
+
         if min_length is not None and max_length is not None and min_length == max_length:
             return [
                 {
