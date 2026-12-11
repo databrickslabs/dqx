@@ -566,6 +566,10 @@ class ScheduleGrantService:
         privileges the caller needs. Direct grants that include one of them are returned as they are;
         otherwise group-granted privileges are merged in, so a SELECT granted to a group isn't lost
         behind a direct USE SCHEMA.
+
+        The REST response is already filtered to *principal* by the server: each assignment is named
+        after the principal or the group (including nested groups) that holds the privilege, so every
+        assignment counts.
         """
         privileges: set[str] = set()
         page_token: str | None = None
@@ -574,8 +578,6 @@ class ScheduleGrantService:
             while True:
                 resp = self._sp_ws.grants.get_effective(kind.lower(), name, principal=principal, page_token=page_token)
                 for assignment in resp.privilege_assignments or []:
-                    if (assignment.principal or "").strip().casefold() != principal.casefold():
-                        continue
                     privileges.update(p.privilege.value for p in assignment.privileges or [] if p.privilege is not None)
                 page_token = resp.next_page_token
                 if not page_token:
@@ -585,12 +587,12 @@ class ScheduleGrantService:
                 seen.add(page_token)
         except Exception:
             # Never accept a partial REST result after an inspection failure.
+            # A principal-filtered SHOW GRANTS is resolved by the server: rows name the
+            # principal or the group (including nested groups) holding each privilege, and
+            # include privileges inherited from parents. Every row therefore counts, which
+            # matters because a non-admin app SP can't read another SP's group memberships.
             rows = self._show_grants(kind, name, principal)
-            direct = {
-                row["actiontype"].upper().replace(" ", "_")
-                for row in rows
-                if row["principal"].strip().casefold() == principal.casefold()
-            }
+            direct = {row["actiontype"].upper().replace(" ", "_") for row in rows}
             if direct & satisfying:
                 return direct
             principals = self._scheduler_principals(principal)

@@ -426,6 +426,53 @@ def test_group_select_counts_when_runner_has_direct_usage_and_rest_is_unavailabl
     assert result.missing_grants == []
 
 
+def test_runner_group_grants_count_when_its_groups_are_not_visible_and_rest_is_unavailable(
+    service: ScheduleGrantService, obo: WorkspaceClient, sp: WorkspaceClient
+) -> None:
+    """A non-admin app SP can't read the runner's groups, but a principal-filtered SHOW GRANTS
+    already returns the grants the runner holds through groups, named after the group."""
+    sp.grants.get_effective.side_effect = PermissionDenied("not visible")
+    sp.service_principals.list.side_effect = lambda *, filter: iter(
+        [ServicePrincipal(application_id=filter.split('"')[1])]
+    )
+    sp.tables.get.return_value = TableInfo(owner="someone-else@example.com")
+    obo.tables.get.return_value = TableInfo(owner="alice@example.com")
+    grants = {
+        "CATALOG": [["schedulers", "USE CATALOG", "CATALOG", "cat"]],
+        "SCHEMA": [["schedulers", "USE SCHEMA", "SCHEMA", "cat.sch"], ["schedulers", "SELECT", "SCHEMA", "cat.sch"]],
+        "TABLE": [["schedulers", "SELECT", "SCHEMA", "cat.sch"]],
+    }
+
+    def sql(*, statement: str, **kwargs: object) -> StatementResponse:
+        if not statement.startswith("SHOW GRANTS"):
+            return sql_response()
+        kind = next(k for k in ("CATALOG", "SCHEMA", "TABLE") if f" ON {k} " in statement)
+        return sql_response(rows=grants[kind] if "`runner-sp`" in statement else [])
+
+    obo.statement_execution.execute_statement.side_effect = sql
+    result = service.reference_preflight([FQN])[0]
+    assert not result.access_unverified
+    assert result.missing_grants == []
+
+
+def test_runner_without_grants_still_needs_them_when_rest_is_unavailable(
+    service: ScheduleGrantService, obo: WorkspaceClient, sp: WorkspaceClient
+) -> None:
+    sp.grants.get_effective.side_effect = PermissionDenied("not visible")
+    sp.service_principals.list.side_effect = lambda *, filter: iter(
+        [ServicePrincipal(application_id=filter.split('"')[1])]
+    )
+    sp.tables.get.return_value = TableInfo(owner="someone-else@example.com")
+    sp.schemas.get.return_value = SchemaInfo(owner="someone-else@example.com")
+    sp.catalogs.get.return_value = CatalogInfo(owner="someone-else@example.com")
+    obo.tables.get.return_value = TableInfo(owner="alice@example.com")
+    obo.schemas.get.return_value = SchemaInfo(owner="someone-else@example.com")
+    obo.catalogs.get.return_value = CatalogInfo(owner="someone-else@example.com")
+    obo.statement_execution.execute_statement.return_value = sql_response(rows=[])
+    result = service.reference_preflight([FQN])[0]
+    assert [g["privilege"] for g in result.missing_grants] == ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
+
+
 @pytest.mark.parametrize("securable", ["table", "schema"])
 def test_runner_owning_the_table_or_schema_counts_as_readable(
     service: ScheduleGrantService, obo: WorkspaceClient, sp: WorkspaceClient, securable: str
@@ -453,6 +500,22 @@ def test_runner_not_owning_the_table_still_needs_select(
     obo.tables.get.return_value = TableInfo(owner="alice@example.com")
     result = service.reference_preflight([FQN])[0]
     assert [g["privilege"] for g in result.missing_grants] == ["SELECT"]
+
+
+def test_runner_privileges_held_through_a_group_count(
+    service: ScheduleGrantService, obo: WorkspaceClient, sp: WorkspaceClient
+) -> None:
+    # A principal-filtered effective-grants response names the group that holds each
+    # privilege, not the principal asked about.
+    privileges = {"catalog": [Privilege.USE_CATALOG], "schema": [Privilege.USE_SCHEMA, Privilege.SELECT], "table": []}
+    sp.grants.get_effective.side_effect = lambda kind, name, *, principal, page_token=None: effective(
+        "schedulers-group", privileges[kind]
+    )
+    sp.tables.get.return_value = TableInfo(owner="someone-else@example.com")
+    obo.tables.get.return_value = TableInfo(owner="alice@example.com")
+    result = service.reference_preflight([FQN])[0]
+    assert not result.access_unverified
+    assert result.missing_grants == []
 
 
 def test_polling_via_public_read_probe(service: ScheduleGrantService, obo: WorkspaceClient) -> None:
