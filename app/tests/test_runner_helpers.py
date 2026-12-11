@@ -34,6 +34,13 @@ def runner_module():
 
 
 @pytest.fixture
+def row_serialization_module():
+    import dqx_task_runner.row_serialization as m  # type: ignore[import-not-found]
+
+    return m
+
+
+@pytest.fixture
 def evaluated_rows_module():
     import dqx_task_runner.evaluated_rows as m  # type: ignore[import-not-found]
 
@@ -441,7 +448,7 @@ class TestWriteSqlQuarantineRecords:
 
 
 # ---------------------------------------------------------------------------
-# _jsonable / _row_json / _sample_rows — sample_invalid_json built in Spark
+# jsonable / row_json / sample_rows — sample_invalid_json built in Spark
 # ---------------------------------------------------------------------------
 
 
@@ -459,86 +466,86 @@ def _spark_type(name: str) -> DataType:
 
 
 class TestSampleRowJson:
-    """``_jsonable`` / ``_row_json`` build the ``sample_invalid_json`` payload in Spark.
+    """``jsonable`` / ``row_json`` build the ``sample_invalid_json`` payload in Spark.
 
     The expressions are built with Spark Connect columns, so no Spark session is needed; the tests
     check the generated expression rather than running it.
     """
 
-    def test_geometry_is_serialised_as_hex_ewkb(self, runner_module):
+    def test_geometry_is_serialised_as_hex_ewkb(self, row_serialization_module):
         from pyspark.sql import functions as F
 
-        expr = runner_module._jsonable(F.col("location"), _spark_type("geometry"))
+        expr = row_serialization_module.jsonable(F.col("location"), _spark_type("geometry"))
 
         assert str(expr) == "Column<'hex(CallFunction('st_asewkb', location))'>"
 
-    def test_geography_is_serialised_as_hex_wkb(self, runner_module):
+    def test_geography_is_serialised_as_hex_wkb(self, row_serialization_module):
         from pyspark.sql import functions as F
 
-        expr = runner_module._jsonable(F.col("area"), _spark_type("geography"))
+        expr = row_serialization_module.jsonable(F.col("area"), _spark_type("geography"))
 
         assert str(expr) == "Column<'hex(CallFunction('st_asbinary', area))'>"
 
-    def test_time_is_cast_to_string(self, runner_module):
+    def test_time_is_cast_to_string(self, row_serialization_module):
         from pyspark.sql import functions as F
 
-        expr = runner_module._jsonable(F.col("t"), _spark_type("time"))
+        expr = row_serialization_module.jsonable(F.col("t"), _spark_type("time"))
 
         assert str(expr) == "Column<'CAST(t AS STRING)'>"
 
-    def test_other_types_are_left_to_to_json(self, runner_module):
+    def test_other_types_are_left_to_to_json(self, row_serialization_module):
         from pyspark.sql import functions as F
         from pyspark.sql.types import DateType, DecimalType, TimestampType
 
         for t in (TimestampType(), DateType(), DecimalType(10, 2)):
-            assert str(runner_module._jsonable(F.col("v"), t)) == str(F.col("v"))
+            assert str(row_serialization_module.jsonable(F.col("v"), t)) == str(F.col("v"))
 
-    def test_nested_geospatial_values_are_converted(self, runner_module):
+    def test_nested_geospatial_values_are_converted(self, row_serialization_module):
         from pyspark.sql import functions as F
         from pyspark.sql.types import ArrayType, MapType, StringType, StructField, StructType
 
         geometry = _spark_type("geometry")
-        array_expr = str(runner_module._jsonable(F.col("a"), ArrayType(geometry)))
-        map_expr = str(runner_module._jsonable(F.col("m"), MapType(StringType(), geometry)))
+        array_expr = str(row_serialization_module.jsonable(F.col("a"), ArrayType(geometry)))
+        map_expr = str(row_serialization_module.jsonable(F.col("m"), MapType(StringType(), geometry)))
         struct_type = StructType([StructField("g", geometry), StructField("id", StringType())])
-        struct_expr = str(runner_module._jsonable(F.col("s"), struct_type))
+        struct_expr = str(row_serialization_module.jsonable(F.col("s"), struct_type))
 
         assert "transform(a" in array_expr and "st_asewkb" in array_expr
         assert "transform_values(m" in map_expr and "st_asewkb" in map_expr
         assert "st_asewkb" in struct_expr and "CASE WHEN" in struct_expr.upper()
 
-    def test_row_json_keeps_null_fields(self, runner_module):
+    def test_row_json_keeps_null_fields(self, row_serialization_module):
         from pyspark.sql.types import LongType, StructField, StructType
 
         df = MagicMock(name="df")
         df.schema = StructType([StructField("id", LongType()), StructField("location", _spark_type("geometry"))])
 
-        expr = str(runner_module._row_json(df))
+        expr = str(row_serialization_module.row_json(df))
 
         assert expr == (
             "Column<'to_json(struct(`id` AS id, hex(CallFunction('st_asewkb', `location`)) AS location), "
             "map(ignoreNullFields, false))'>"
         )
 
-    def test_row_json_quotes_top_level_column_names(self, runner_module):
+    def test_row_json_quotes_top_level_column_names(self, row_serialization_module):
         from pyspark.sql.types import LongType, StructField, StructType
 
         df = MagicMock(name="df")
         df.schema = StructType([StructField("a.b", LongType()), StructField("x`y", LongType())])
 
-        expr = str(runner_module._row_json(df))
+        expr = str(row_serialization_module.row_json(df))
 
         # Dots and backticks stay part of one top-level column name instead of a nested field reference.
         assert expr == "Column<'to_json(struct(`a.b` AS a.b, `x``y` AS x`y), map(ignoreNullFields, false))'>"
 
-    def test_sample_rows_parses_the_json_built_in_spark(self, runner_module):
+    def test_sample_rows_parses_the_json_built_in_spark(self, row_serialization_module):
         df = MagicMock(name="df")
         df.schema.fields = []
         df.limit.return_value.select.return_value.collect.return_value = [
             ('{"id":1,"location":"0101000020E6100000000000000000F03F0000000000000040","note":null}',)
         ]
 
-        rows = runner_module._sample_rows(df)
+        rows = row_serialization_module.sample_rows(df)
 
         df.limit.assert_called_once_with(10)
         assert rows == [{"id": 1, "location": "0101000020E6100000000000000000F03F0000000000000040", "note": None}]
@@ -618,6 +625,51 @@ class TestQuarantineRowData:
 
         assert self._write_row_level(runner_module, schema) == expected
         assert self._write_sql(runner_module, schema) == expected
+
+
+# ---------------------------------------------------------------------------
+# DateTimeEncoder — Python-side JSON of Spark-collected values
+# ---------------------------------------------------------------------------
+
+
+class TestDateTimeEncoder:
+    """``DateTimeEncoder`` handles the values Spark collects that stdlib JSON rejects."""
+
+    def test_datetime_and_date_use_isoformat(self, runner_module):
+        from datetime import date, datetime
+
+        payload = {"ts": datetime(2026, 11, 20, 9, 0, 0), "d": date(2026, 11, 20)}
+
+        assert json.loads(json.dumps(payload, cls=runner_module.DateTimeEncoder)) == {
+            "ts": "2026-11-20T09:00:00",
+            "d": "2026-11-20",
+        }
+
+    def test_decimal_becomes_float(self, runner_module):
+        from decimal import Decimal
+
+        dumped = json.dumps({"amount": Decimal("10.50")}, cls=runner_module.DateTimeEncoder)
+
+        assert json.loads(dumped) == {"amount": 10.5}
+
+    def test_bytes_like_values_become_base64(self, runner_module):
+        payload = {
+            "b": bytes.fromhex("00163e0b2f1a1ee4a1b2c3d4e5f60708"),
+            "ba": bytearray(b"AB"),
+            "mv": memoryview(b"\x00\x01"),
+            "empty": b"",
+        }
+
+        assert json.loads(json.dumps(payload, cls=runner_module.DateTimeEncoder)) == {
+            "b": "ABY+Cy8aHuShssPU5fYHCA==",
+            "ba": "QUI=",
+            "mv": "AAE=",
+            "empty": "",
+        }
+
+    def test_unsupported_types_still_raise(self, runner_module):
+        with pytest.raises(TypeError):
+            json.dumps({"s": {1, 2}}, cls=runner_module.DateTimeEncoder)
 
 
 # ---------------------------------------------------------------------------
