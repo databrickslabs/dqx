@@ -4965,18 +4965,35 @@ When using custom message expressions:
 </Tabs>
 
 ## SQL escaping for checked columns
-Most rules accept a `column` argument that can be a column name or a SQL expression. DQX automatically back-quotes column names that are not valid bare SQL identifiers (e.g. `Customer Name`, `gross-margin`, or `Päivämäärä`) on a best-effort basis. Columns that cannot be resolved are reported as skipped rather than failing a run. The same backtick rules apply to other column-referencing arguments (such as `columns`, `ref_columns`, `group_by`, `time_column`, and similar).
+Most rules accept a `column` argument that can be a column name or a SQL expression. For these arguments, DQX automatically back-quotes column names that are not valid bare SQL identifiers (e.g. `Customer Name`, `gross-margin`, or `Päivämäärä`) on a best-effort basis.
+
+Other column-referencing arguments vary by check: some accept Spark column references, while others match plain names exactly. The automatic quoting described here does not apply to every argument; see the exceptions below.
+
+When the engine detects an unresolved checked `column` or `columns` reference during validation, it skips the check. Other column-referencing arguments may raise errors during evaluation.
 
 Because column names and SQL expressions cannot always be differentiated, some ambiguous cases are not back-quoted automatically and must be wrapped in backticks, just like in Spark SQL:
-* Names containing expression characters: parentheses `()`, brackets `[]` or `{}`, commas `,`, semicolons `;`, quotes (`'`, `"`, `` ` ``), or `*` (e.g. `` `amount (usd)` ``)
-* Names containing operators surrounded by spaces, such as `a - b` (`-`, `+`, `/`, `%`, `<`, `>`, `=`, `!`, `&`, `|`, `~`, `^`)
-* Names containing a literal dot `.` (e.g. `` `a.b` ``), because unquoted `a.b` resolves as field `b` inside struct `a`
-* Operator-free SQL expressions (e.g. `col not null` is treated as a column name; use [`sql_expression`](#using-sql-expressions) for SQL expressions)
 
-For nested fields, back-quote **only the segment that needs it**, not the entire dotted path (e.g. ``fielda.`amount (usd)` `` or ``fielda.`a.b` ``). When in doubt, back-quoting a column name (per segment for nested fields) is always the safest option.
+* Names containing expression characters: parentheses `()`, brackets `[]` or `{}`, commas `,`, semicolons `;`, quotes (`'`, `"`, `` ` ``), or `*` (e.g. `` `amount (usd)` ``). A backtick inside a name must be doubled (e.g. a column named ``a`b`` is written ```` `a``b` ````)
+* Names containing an operator next to whitespace on either side, such as `a - b` or `a -b` (`-`, `+`, `/`, `%`, `<`, `>`, `=`, `!`, `&`, `|`, `~`, `^`)
+* Names containing a literal dot `.` (e.g. `` `a.b` ``), because unquoted `a.b` resolves as field `b` inside struct `a`
+
+Operator-free SQL expressions such as `col not null` are treated as column names by this automatic quoting heuristic. To evaluate such an expression as SQL, use [`sql_expression`](#using-sql-expressions). Back-quoting it instead refers to a column literally named `col not null`.
+
+For nested fields, quote each segment separately, back-quoting every segment that needs it rather than the entire dotted path (e.g. ``fielda.`amount (usd)` ``, ``fielda.`a.b` ``, or ``` `parent name`.`amount (usd)` ```). Once a reference contains backticks, DQX passes it through without automatically quoting any remaining segments.
+
+Arguments that take a SQL expression, such as `limit`, `min_limit`, `max_limit`, `value` and `base_timestamp`, are never back-quoted automatically. Reference columns whose names are not valid bare SQL identifiers with backticks, including names with spaces (e.g. `` min_limit: "`amount (usd)`" ``).
+
+<Admonition type="warning" title="Arguments matched by name">
+Some arguments use exact name matching during evaluation:
+
+* `compare_datasets` `exclude_columns`: a back-quoted name is ignored, so the excluded column is still compared.
+* `has_valid_schema` `exclude_columns`: entries must exactly match the names supplied in `columns`, including any backticks. When `columns` is omitted, use plain names from the DataFrame schema.
+* `has_no_aggr_outliers` `time_column`: use the plain column name. A back-quoted name raises a column lookup error and can abort the run.
+* `has_no_outliers` `column`: use the plain column name. A back-quoted name raises a column lookup error and can abort the run.
+</Admonition>
 
 <Admonition type="tip" title="YAML quoting">
-In YAML, a value that starts with a backtick must be wrapped in quotes (e.g. `column: "`amount (usd)`"`), otherwise YAML fails to parse.
+In YAML, a value that starts with a backtick must be wrapped in quotes (e.g. `` column: "`amount (usd)`" ``), otherwise YAML fails to parse.
 </Admonition>
 
 <Tabs>
