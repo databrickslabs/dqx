@@ -101,19 +101,30 @@ class TestComputeFingerprint:
         b = runner_module._compute_fingerprint(list(checks))
         assert a == b
 
-    def test_fallback_hash_used_when_dqx_helper_raises(self, runner_module, monkeypatch):
-        # Force the ``compute_rule_set_fingerprint_by_metadata`` import path
-        # to throw; the helper must fall back to a SHA-256 over canonical JSON.
-        import databricks.labs.dqx.rule_fingerprint as rf
+    def test_matches_the_backend_fingerprint_without_a_spark_session(self, runner_module):
+        from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
+        from pyspark.sql import SparkSession
+
+        assert SparkSession.getActiveSession() is None
+        checks = [
+            {
+                "name": "schema_matches",
+                "criticality": "error",
+                "check": {"function": "has_valid_schema", "arguments": {"expected_schema": "id BIGINT, amount DOUBLE"}},
+            },
+            {"check": {"function": "has_valid_schema", "arguments": {"expected_schema": "id BIGINT"}}},
+            {"criticality": "warn", "check": {"function": "is_not_null", "for_each_column": ["id", "amount"]}},
+        ]
+        assert runner_module._compute_fingerprint(checks) == compute_rule_set_fingerprint_by_metadata(checks)
+
+    def test_fingerprint_failure_raises(self, runner_module, monkeypatch):
+        import databricks.labs.dqx.rule_fingerprint as rule_fingerprint
 
         monkeypatch.setattr(
-            rf,
-            "compute_rule_set_fingerprint_by_metadata",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+            rule_fingerprint, "compute_rule_set_fingerprint_by_metadata", MagicMock(side_effect=RuntimeError("boom"))
         )
-        fp = runner_module._compute_fingerprint([{"check": {"function": "x"}}])
-        assert fp is not None
-        assert len(fp) == 64
+        with pytest.raises(RuntimeError, match="boom"):
+            runner_module._compute_fingerprint([{"check": {"function": "x"}}])
 
 
 # ---------------------------------------------------------------------------

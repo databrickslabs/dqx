@@ -30,17 +30,20 @@ from databricks_labs_dqx_app.backend.registry_models import (
     RESERVED_COLUMN_PASS_THRESHOLDS_KEY,
     RESERVED_MAPPED_COLUMNS_KEY,
     RESERVED_RULE_METADATA_KEYS,
+    SCAN_MODE_DEFAULT,
     SCHEDULE_KIND_DEFAULT,
     AppliedRule,
     ColumnMappingGroup,
     MonitoredTable,
     MonitoredTableStatus,
+    ScanMode,
     ScheduleKind,
     get_rule_dimension,
     get_rule_name,
     get_rule_pass_threshold,
     get_rule_severity,
     normalize_schedule_sample_size,
+    parse_scan_mode,
     parse_schedule_sample_size,
 )
 from databricks.sdk import WorkspaceClient
@@ -245,6 +248,7 @@ class MonitoredTableService:
         # same schema as ``dq_profiling_results`` — the ``last_run_at``
         # write-on-complete derivation reads it off the same executor.
         self._validation_runs_table = profiling_sql.fqn("dq_validation_runs")
+        self._scan_state_tables = [profiling_sql.fqn("dq_row_results"), profiling_sql.fqn("dq_dataset_check_state")]
         self._select_cols = self._build_select_cols()
         self._applied_select_cols = self._build_applied_select_cols()
 
@@ -267,8 +271,9 @@ class MonitoredTableService:
             f"{prefix}owner_display_name, "
             # lifecycle rationale (row[15..16]).
             f"{prefix}pending_rationale, {prefix}last_decision_rationale, "
-            # schedule_sample_size appended last (row[17]).
-            f"{prefix}schedule_sample_size"
+            # schedule_sample_size (row[17]), then scan mode and row key (row[18..19]).
+            f"{prefix}schedule_sample_size, {prefix}schedule_scan_mode, "
+            f"{self._sql.select_json_text(f'{prefix}row_key_columns')} AS row_key_columns"
         )
 
     def _build_applied_select_cols(self) -> str:
@@ -487,14 +492,14 @@ class MonitoredTableService:
             sql += " WHERE " + " AND ".join(clauses)
         sql += f" ORDER BY mt.updated_at DESC LIMIT {_MONITORED_TABLE_LIST_LIMIT}"
         rows = self._sql.query(sql)
-        # Base columns end with schedule_sample_size (index 17), so the
-        # score-cache LEFT-JOIN columns follow at 18..21, and the
-        # version_state_json at 22.
+        # Base columns end with row_key_columns (index 19), so the
+        # score-cache LEFT-JOIN columns follow at 20..23, and the
+        # version_state_json at 24.
         tables = [
             (
                 self._row_to_table(row),
-                parse_cached_score(row[18], row[19], row[20], row[21]),
-                _parse_snapshot_check_count(row[22]),
+                parse_cached_score(row[20], row[21], row[22], row[23]),
+                _parse_snapshot_check_count(row[24]),
             )
             for row in rows
         ]
@@ -1042,6 +1047,7 @@ class MonitoredTableService:
         user_email: str,
         schedule_kind: ScheduleKind = SCHEDULE_KIND_DEFAULT,
         schedule_sample_size: int | None = None,
+        schedule_scan_mode: ScanMode = SCAN_MODE_DEFAULT,
     ) -> MonitoredTable:
         """Set (or clear) the binding's run schedule (P21 item 14).
 
@@ -1060,6 +1066,7 @@ class MonitoredTableService:
 
         Raises:
             RuntimeError: *binding_id* does not exist.
+            ValueError: An incremental schedule is sampled.
         """
         table = self._get(binding_id)
         if table is None:
@@ -1068,12 +1075,16 @@ class MonitoredTableService:
         tz = schedule_tz if cron is not None else None
         kind = schedule_kind if schedule_kind in get_args(ScheduleKind) else SCHEDULE_KIND_DEFAULT
         sample = normalize_schedule_sample_size(schedule_sample_size) if cron is not None else None
+        scan_mode = parse_scan_mode(schedule_scan_mode) if cron is not None else SCAN_MODE_DEFAULT
+        if scan_mode == "incremental" and sample:
+            raise ValueError("An incremental schedule reads every changed row; it can't be sampled.")
         e = escape_sql_string(binding_id)
         self._sql.execute(
             f"UPDATE {self._table} SET schedule_cron = {self._opt_str(cron)}, "
             f"schedule_tz = {self._opt_str(tz)}, "
             f"schedule_kind = {self._opt_str(kind)}, "
             f"schedule_sample_size = {sample if sample is not None else 'NULL'}, "
+            f"schedule_scan_mode = {self._opt_str(scan_mode)}, "
             f"updated_by = {self._opt_str(user_email)}, updated_at = now() "
             f"WHERE binding_id = '{e}'"
         )
@@ -1081,16 +1092,47 @@ class MonitoredTableService:
         table.schedule_tz = tz
         table.schedule_kind = kind
         table.schedule_sample_size = sample
+        table.schedule_scan_mode = scan_mode
         table.updated_by = user_email
         logger.info(
-            "Updated monitored table %s (binding_id=%s) schedule (cron=%s, tz=%s, kind=%s, sample=%s, by %s)",
+            "Updated monitored table %s (binding_id=%s) schedule (cron=%s, tz=%s, kind=%s, sample=%s, scan=%s, by %s)",
             table.table_fqn,
             binding_id,
             cron,
             tz,
             kind,
             sample,
+            scan_mode,
             user_email,
+        )
+        return table
+
+    def update_row_key_columns(self, binding_id: str, columns: list[str], user_email: str) -> MonitoredTable:
+        """Set the columns that identify a row for incremental scans (empty clears them).
+
+        Used only when the table has no primary key constraint. Like the schedule, this is operational
+        config and does not change the binding's review status.
+
+        Raises:
+            RuntimeError: *binding_id* does not exist.
+            ValueError: A column name is blank or repeated.
+        """
+        cleaned = [c.strip() for c in columns]
+        if any(not c for c in cleaned) or len(set(cleaned)) != len(cleaned):
+            raise ValueError("Row key columns must be non-empty and unique.")
+        table = self._get(binding_id)
+        if table is None:
+            raise RuntimeError(f"Monitored table not found: {binding_id}.")
+        e = escape_sql_string(binding_id)
+        self._sql.execute(
+            f"UPDATE {self._table} SET row_key_columns = {self._sql.json_literal_expr(json.dumps(cleaned))}, "
+            f"updated_by = {self._opt_str(user_email)}, updated_at = now() "
+            f"WHERE binding_id = '{e}'"
+        )
+        table.row_key_columns = cleaned
+        table.updated_by = user_email
+        logger.info(
+            "Set monitored table %s (binding_id=%s) row key columns (by %s)", table.table_fqn, binding_id, user_email
         )
         return table
 
@@ -1203,7 +1245,10 @@ class MonitoredTableService:
     # ------------------------------------------------------------------
 
     def delete(self, binding_id: str, user_email: str) -> None:
-        """Delete a monitored table binding and its applied rules.
+        """Delete a monitored table binding, its applied rules, and its stored incremental-scan state.
+
+        The incremental-scan state (*dq_row_results*, *dq_dataset_check_state*) is deleted first, so a failed
+        delete leaves the binding in place to retry.
 
         TODO(Phase 3C): once the materializer exists, de-materialize (or at
         minimum orphan-flag) any ``dq_resolved_rules`` rows whose
@@ -1215,6 +1260,8 @@ class MonitoredTableService:
         binding = self._get(binding_id)
         if binding is None:
             raise RuntimeError(f"Monitored table not found: {binding_id}")
+        for table in self._scan_state_tables:
+            self._profiling_sql.delete(table, where={"table_fqn": binding.table_fqn})
         self._sql.delete(self._applied_table, where={"binding_id": binding_id})
         self._sql.delete(self._table, where={"binding_id": binding_id})
         logger.info("Deleted monitored table %s (binding_id=%s, by %s)", binding.table_fqn, binding_id, user_email)
@@ -1367,7 +1414,23 @@ class MonitoredTableService:
             pending_rationale=row[15] if len(row) > 15 else None,
             last_decision_rationale=row[16] if len(row) > 16 else None,
             schedule_sample_size=parse_schedule_sample_size(row[17] if len(row) > 17 else None),
+            schedule_scan_mode=parse_scan_mode(row[18] if len(row) > 18 else None),
+            row_key_columns=self._parse_row_key_columns(row[19] if len(row) > 19 else None),
         )
+
+    @staticmethod
+    def _parse_row_key_columns(raw: object) -> list[str]:
+        """Coerce a stored ``row_key_columns`` cell to a list of column names."""
+        if isinstance(raw, list):
+            parsed: object = raw
+        elif isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                return []
+        else:
+            return []
+        return [str(c) for c in parsed if isinstance(c, str) and c] if isinstance(parsed, list) else []
 
     def _row_to_applied_rule(self, row: list[str]) -> AppliedRule:
         return AppliedRule(

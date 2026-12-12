@@ -5,6 +5,17 @@
  */
 import type { ScheduleKind } from "@/components/common/ScheduleEditor";
 import type { DataProductOut, MonitoredTableOut } from "@/lib/api";
+import { DEFAULT_SCAN_MODE, sampleSizeForScanMode, type ScanMode } from "@/lib/scan-mode";
+
+/** Scan mode of a schedule created on the New schedule page for a target without one. */
+export const NEW_SCHEDULE_SCAN_MODE: ScanMode = "incremental";
+
+/** Scan mode and sample size to seed the form with: the target's existing schedule, else the new-schedule defaults. */
+export function initialScan(target: Pick<ScheduleTarget, "existing">): { scanMode: ScanMode; sampleSize: number } {
+  return target.existing
+    ? { scanMode: target.existing.scanMode, sampleSize: target.existing.sampleSize }
+    : { scanMode: NEW_SCHEDULE_SCAN_MODE, sampleSize: 0 };
+}
 
 /** Prefix of synthetic cross-table-check members, which have no source table. */
 const SQL_CHECK_PREFIX = "__sql_check__/";
@@ -16,6 +27,7 @@ export interface ExistingSchedule {
   kind: ScheduleKind | null;
   /** Rows each run samples; 0 = the whole table. */
   sampleSize: number;
+  scanMode: ScanMode;
 }
 
 export interface ScheduleTarget {
@@ -31,18 +43,28 @@ export interface ScheduleTarget {
   existing: ExistingSchedule | null;
 }
 
-function existingSchedule(entity: {
+/** The schedule fields a monitored table or collection carries. */
+interface ScheduleFields {
   schedule_cron?: string | null;
   schedule_tz?: string | null;
   schedule_kind?: ScheduleKind | null;
   schedule_sample_size?: number | null;
-}): ExistingSchedule | null {
+  schedule_scan_mode?: ScanMode | null;
+}
+
+/** Scan mode and sample size to seed a Scheduling tab with: the entity's schedule, else the new-schedule defaults. */
+export function scheduleInitialScan(entity: ScheduleFields): { scanMode: ScanMode; sampleSize: number } {
+  return initialScan({ existing: existingSchedule(entity) });
+}
+
+function existingSchedule(entity: ScheduleFields): ExistingSchedule | null {
   if (!entity.schedule_cron) return null;
   return {
     cron: entity.schedule_cron,
     timezone: entity.schedule_tz || "UTC",
     kind: entity.schedule_kind ?? null,
     sampleSize: entity.schedule_sample_size ?? 0,
+    scanMode: entity.schedule_scan_mode ?? DEFAULT_SCAN_MODE,
   };
 }
 
@@ -69,6 +91,29 @@ export function collectionTarget(product: DataProductOut, detail: string): Sched
       .map((member) => member.table_fqn)
       .filter((fqn) => !!fqn && !fqn.startsWith(SQL_CHECK_PREFIX)),
     existing: existingSchedule(product),
+  };
+}
+
+/** The schedule fields the New schedule page saves; incremental schedules always read every changed row. */
+export function schedulePayload(
+  cron: string,
+  timezone: string,
+  kind: ScheduleKind,
+  sampleSize: number,
+  scanMode: ScanMode,
+): {
+  schedule_cron: string;
+  schedule_tz: string;
+  schedule_kind: ScheduleKind;
+  schedule_sample_size: number;
+  schedule_scan_mode: ScanMode;
+} {
+  return {
+    schedule_cron: cron,
+    schedule_tz: timezone,
+    schedule_kind: kind,
+    schedule_sample_size: sampleSizeForScanMode(scanMode, sampleSize),
+    schedule_scan_mode: scanMode,
   };
 }
 

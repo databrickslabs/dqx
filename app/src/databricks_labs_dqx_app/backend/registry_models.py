@@ -289,6 +289,17 @@ MonitoredTableStatus = Literal["draft", "pending_approval", "approved", "rejecte
 ScheduleKind = Literal["profiling_only", "dq_only", "profiling_and_dq"]
 SCHEDULE_KIND_DEFAULT: ScheduleKind = "dq_only"
 
+# How a run reads its table: every row, or only rows changed since the last
+# scan (Change Data Feed). Default ``full`` matches the column default.
+ScanMode = Literal["full", "incremental"]
+SCAN_MODE_DEFAULT: ScanMode = "full"
+
+
+def parse_scan_mode(value: object) -> ScanMode:
+    """Read a stored scan mode, treating anything unknown as ``full``."""
+    return "incremental" if value == "incremental" else "full"
+
+
 # Upper bound on a schedule's sample size, matching the manual run endpoints'
 # ``sample_size`` ceiling so the two surfaces accept the same range.
 MAX_SCHEDULE_SAMPLE_SIZE = 10_000_000
@@ -363,6 +374,14 @@ class MonitoredTable(BaseModel):
         ge=0,
         le=MAX_SCHEDULE_SAMPLE_SIZE,
         description="Rows a scheduled run samples. None or 0 = scan the whole table (the default).",
+    )
+    schedule_scan_mode: ScanMode = Field(
+        default=SCAN_MODE_DEFAULT,
+        description="How a scheduled run reads the table: every row, or only rows changed since the last scan.",
+    )
+    row_key_columns: list[str] = Field(
+        default_factory=list,
+        description="Columns that identify a row, used by incremental scans when the table has no primary key.",
     )
     last_profiled_at: datetime | None = None
     last_run_at: datetime | None = Field(
@@ -517,6 +536,10 @@ class DataProduct(BaseModel):
         ge=0,
         le=MAX_SCHEDULE_SAMPLE_SIZE,
         description="Rows a scheduled run samples per member table. None or 0 = scan the whole table.",
+    )
+    schedule_scan_mode: ScanMode = Field(
+        default=SCAN_MODE_DEFAULT,
+        description="How a scheduled run reads each member table: every row, or only rows changed since the last scan.",
     )
     status: DataProductStatus = "draft"
     version: int = Field(default=0, description="0 until first approval; bumped ONLY on approve")

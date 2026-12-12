@@ -6,6 +6,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import type { UseMutationOptions, UseMutationResult, UseQueryOptions, UseQueryResult } from "@tanstack/react-query";
 import axios from "axios";
 import type { AxiosError, AxiosRequestConfig, AxiosResponse } from "axios";
+import type { DatasetCheckModes } from "./scan-mode";
 import type {
   BatchImportRegistryRulesIn,
   BatchImportRegistryRulesOut,
@@ -199,6 +200,13 @@ export interface ValidationRunSummaryOut {
    *  task-runner job id (from getWorkspaceHost) to build a deep link to the
    *  run page. Null for runs predating job-run tracking. */
   job_run_id?: number | null;
+  /** Incremental-scan provenance; null for runs not requested as incremental. */
+  scan_mode?: string | null;
+  start_version?: number | null;
+  end_version?: number | null;
+  changed_rows?: number | null;
+  fallback_reason?: string | null;
+  dataset_check_modes?: DatasetCheckModes | null;
   checks: Record<string, unknown>[];
   review_status?: string | null;
   review_status_is_default?: boolean;

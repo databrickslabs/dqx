@@ -11,6 +11,7 @@ Parameters are received as command-line arguments (``--key value``).
 """
 
 import argparse
+import functools
 import json
 import logging
 import sys
@@ -19,6 +20,7 @@ import re
 from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
+from collections.abc import Callable
 from typing import Any, cast
 
 from databricks.sdk import WorkspaceClient
@@ -26,6 +28,8 @@ from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import ArrayType, DataType, MapType, StructType
 
+
+from dqx_task_runner import incremental
 from dqx_task_runner.evaluated_rows import (
     EVALUATED_ROWS_METRIC,
     EvaluatedRowsPlan,
@@ -457,6 +461,8 @@ def _read_view_with_retry(
             return df
         except Exception as e:
             last_error = e
+            if incremental.cdf_fallback_reason(e) is not None:
+                raise
             if attempt < max_retries - 1:
                 logger.warning(
                     "View %s not accessible (attempt %d/%d), retrying in %.1fs: %s",
@@ -664,6 +670,22 @@ def _run_dryrun(
 
     start = time.time()
 
+    if config.get("scan") and not config.get("is_sql_check"):
+        _run_scan(
+            spark,
+            ws,
+            view_fqn,
+            config,
+            result_catalog,
+            result_schema,
+            run_id,
+            requesting_user,
+            run_type=run_type,
+            custom_metrics=custom_metrics,
+            job_run_id=job_run_id,
+        )
+        return
+
     if config.get("is_sql_check"):
         _warn_if_window_skipped(sample_interval_minutes, source_table_fqn)
         _run_dryrun_sql_check(
@@ -802,6 +824,950 @@ def _run_dryrun(
         result_table,
         run_id,
         run_type,
+        error_rows,
+        warning_rows,
+    )
+
+
+_SCAN_RESULT_SCHEMA = (
+    "run_id STRING, requesting_user STRING, source_table_fqn STRING, "
+    "view_fqn STRING, checks_json STRING, sample_size INT, "
+    "total_rows BIGINT, valid_rows BIGINT, invalid_rows BIGINT, error_rows BIGINT, warning_rows BIGINT, "
+    "error_summary_json STRING, sample_invalid_json STRING, "
+    "status STRING, error_message STRING, "
+    "run_type STRING, rule_set_fingerprint STRING, "
+    "scan_mode STRING, start_version BIGINT, end_version BIGINT, base_run_id STRING, changed_rows BIGINT, "
+    "fallback_reason STRING, schema_hash STRING, scan_state_json STRING, dataset_check_modes STRING"
+)
+
+
+def _spark_string_literal(value: str) -> str:
+    """Quote *value* as a Spark SQL string literal."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+class _Marker:
+    """The row of a state table that records which run last wrote the table's state, and at which version."""
+
+    def __init__(self, table: str, key_column: str) -> None:
+        self.table = table
+        self.key_column = key_column
+
+
+class _ScanContext:
+    """Inputs shared by the full and incremental passes of one scan."""
+
+    def __init__(
+        self,
+        spark: SparkSession,
+        ws: WorkspaceClient,
+        config: dict[str, Any],
+        result_catalog: str,
+        result_schema: str,
+        run_id: str,
+        observer_name: str,
+        custom_metrics: list[str],
+        schema: Any = None,
+    ) -> None:
+        from databricks.labs.dqx.checks_serializer import deserialize_checks
+
+        scan = config["scan"]
+        self.spark = spark
+        self.ws = ws
+        self.scan = scan
+        self.checks: list[dict[str, Any]] = config.get("checks", [])
+        self.source_table_fqn = str(config.get("source_table_fqn", ""))
+        self.fingerprint = _compute_fingerprint(self.checks) or ""
+        self.reference_time = datetime.fromisoformat(str(scan["reference_time"]))
+        self.rules = incremental.with_reference_time(deserialize_checks(self.checks), self.reference_time)
+        self.key_columns: list[str] = [str(c) for c in scan.get("row_key") or []]
+        self.end_version = int(scan["end_version"])
+        self.run_id = run_id
+        self.observer_name = observer_name
+        self.custom_metrics = custom_metrics
+        self.result_catalog = result_catalog
+        self.result_schema = result_schema
+        self.state_table = f"{result_catalog}.{result_schema}.{incremental.STATE_TABLE}"
+        self.dataset_table = f"{result_catalog}.{result_schema}.{incremental.DATASET_STATE_TABLE}"
+        self.tracked = incremental.tracked_dataset_checks(self.rules, schema, spark) if self.key_columns else {}
+        self.uncertainty_threshold = (
+            float(scan.get("uncertainty_threshold", incremental.UNCERTAINTY_THRESHOLD_PERCENT_DEFAULT)) / 100
+        )
+        self.tracked_rules = [rule for rule in self.rules if rule.name in self.tracked]
+        self.untracked_dataset_rules = [
+            rule for rule in incremental.dataset_rules_of(self.rules) if rule.name not in self.tracked
+        ]
+        row_rules = incremental.row_rules_of(self.rules)
+        self.row_names = [rule.name for rule in row_rules]
+        self.state_names = [*self.row_names, *self.tracked]
+        self.filters = [(rule.name, str(rule.filter)) for rule in row_rules if rule.filter and rule.filter.strip()]
+        self.filters += [(r.name, str(r.effective_filter)) for r in self.tracked_rules if r.effective_filter]
+        self.filtered = [name for name, _ in self.filters]
+        self.row_marker = _Marker(self.state_table, "row_key")
+        self.dataset_marker = _Marker(self.dataset_table, "check_name")
+        self.pinned: dict[str, int] = {}
+
+    def pin_stored_state(self) -> None:
+        """Pin the stored states to their current table versions; the incremental pass reads only those.
+
+        The pass validates the markers at these versions and is lazy (its results are read after the state is
+        written), so every read must see the same snapshot.
+        """
+        tables = [self.state_table, self.dataset_table] if self.tracked else [self.state_table]
+        self.pinned = {
+            table: int(self.spark.sql(f"DESCRIBE HISTORY {_quote_fqn(table)} LIMIT 1").collect()[0]["version"])
+            for table in tables
+        }
+
+    def _read_state(self, table: str) -> DataFrame:
+        version = self.pinned.get(table)
+        if version is None:
+            return self.spark.table(table)
+        return self.spark.read.option("versionAsOf", version).table(table)
+
+    def stored_state(self) -> DataFrame:
+        return self._read_state(self.state_table).where(
+            (F.col("table_fqn") == self.source_table_fqn)
+            & (F.col("rule_fingerprint") == self.fingerprint)
+            & (F.col("row_key") != incremental.STATE_MARKER_KEY)
+        )
+
+    def stored_dataset_state(self) -> DataFrame:
+        return self._read_state(self.dataset_table).where(
+            (F.col("table_fqn") == self.source_table_fqn)
+            & (F.col("rule_fingerprint") == self.fingerprint)
+            & (F.col("check_name") != incremental.STATE_MARKER_KEY)
+        )
+
+    def read_marker(self, marker: _Marker, at_pin: bool = False) -> tuple[str, int | None] | None:
+        """Return the (run id, version) that last wrote *marker*'s state for these rules, or None.
+
+        The version is None while a run holds a pending claim on the state. With *at_pin*, the marker is read
+        at the table version *pin_stored_state* pinned, otherwise at the latest version.
+        """
+        pinned = self.pinned.get(marker.table) if at_pin else None
+        as_of = f" VERSION AS OF {int(pinned)}" if pinned is not None else ""
+        rows = self.spark.sql(
+            f"SELECT run_id, source_version FROM {_quote_fqn(marker.table)}{as_of} "
+            f"WHERE table_fqn = :table_fqn AND rule_fingerprint = :fingerprint AND {marker.key_column} = :marker",
+            args={
+                "table_fqn": self.source_table_fqn,
+                "fingerprint": self.fingerprint,
+                "marker": incremental.STATE_MARKER_KEY,
+            },
+        ).collect()
+        if len(rows) != 1:
+            return None
+        version = rows[0]["source_version"]
+        return str(rows[0]["run_id"]), int(version) if version is not None else None
+
+    def state_marker(self) -> tuple[str, int | None] | None:
+        return self.read_marker(self.row_marker)
+
+    def markers(self) -> list[_Marker]:
+        """The markers this rule set's state is written under: the per-row one, plus the dataset one when tracked."""
+        return [self.row_marker, self.dataset_marker] if self.tracked else [self.row_marker]
+
+    def state_is(self, run_id: str, version: int | None) -> bool:
+        """Whether every marker of this rule set's state names *run_id* at *version*."""
+        return all(self.read_marker(marker) == (run_id, version) for marker in self.markers())
+
+    def marker_row(self) -> DataFrame:
+        """The state row recording that this run wrote the table's state at its end version."""
+        return self.spark.createDataFrame(
+            [(incremental.STATE_MARKER_KEY, [], [], [], self.reference_time, self.end_version, self.run_id)],
+            schema=(
+                "row_key STRING, errors ARRAY<STRING>, warnings ARRAY<STRING>, evaluated ARRAY<STRING>, "
+                "reference_time TIMESTAMP, source_version BIGINT, run_id STRING"
+            ),
+        )
+
+    def dataset_marker_row(self) -> DataFrame:
+        """The dataset-check state row recording that this run wrote it at its end version."""
+        return self.spark.createDataFrame(
+            [(incremental.STATE_MARKER_KEY, "", "", None, None, None)],
+            schema="check_name STRING, group_key STRING, item STRING, count BIGINT, sum STRING, sketch BINARY",
+        )
+
+    def state_rows(self, checked: DataFrame) -> DataFrame:
+        return incremental.state_rows(
+            checked,
+            self.state_names,
+            self.filters,
+            self.key_columns,
+            self.reference_time,
+            self.end_version,
+            self.run_id,
+        )
+
+    def initial_dataset_state(self, full_df: DataFrame) -> DataFrame | None:
+        """The state of every tracked dataset check over the whole table, or None when there is none."""
+        states = [
+            check.initialize(full_df).select(F.lit(name).alias("check_name"), "*")
+            for name, check in self.tracked.items()
+        ]
+        return functools.reduce(DataFrame.unionByName, states) if states else None
+
+    def approximate(self, uncertain: list[str]) -> list[str]:
+        """The tracked checks whose verdict comes from a sketch, except those re-run because it was uncertain."""
+        return [name for name, check in self.tracked.items() if check.is_approximate and name not in uncertain]
+
+    def dataset_modes(self, full_table: list[str], uncertain: list[str]) -> str | None:
+        """How this scan evaluated its dataset checks, given those it re-ran on the full table."""
+        dataset_names = [rule.name for rule in incremental.dataset_rules_of(self.rules)]
+        return incremental.dataset_check_modes(
+            [name for name in dataset_names if name not in full_table],
+            [name for name in dataset_names if name in full_table],
+            self.approximate(uncertain),
+            uncertain,
+        )
+
+
+class _ScanOutcome:
+    """What a scan pass computed, ready to be persisted; *write_state* applies its state."""
+
+    def __init__(
+        self,
+        *,
+        mode: str,
+        observed: dict[str, Any],
+        extra_metrics: dict[str, Any],
+        invalid_df: DataFrame,
+        state_totals: incremental.CheckTotals | None,
+        write_state: Callable[[], None] | None,
+        changed_rows: int | None = None,
+        fallback_reason: str | None = None,
+        dataset_modes: str | None = None,
+    ) -> None:
+        self.mode = mode
+        self.observed = observed
+        self.extra_metrics = extra_metrics
+        self.invalid_df = invalid_df
+        self.state_totals = state_totals
+        self.write_state = write_state
+        self.changed_rows = changed_rows
+        self.fallback_reason = fallback_reason
+        self.dataset_modes = dataset_modes
+
+
+_STATE_COLUMNS = (
+    "row_key",
+    "errors",
+    "warnings",
+    "evaluated",
+    "reference_time",
+    "source_version",
+    "run_id",
+)
+_DATASET_STATE_COLUMNS = ("check_name", "group_key", "item", "count", "sum", "sketch")
+
+
+def _full_scan_pass(
+    ctx: _ScanContext, full_df: DataFrame, evaluated_rows: EvaluatedRowsPlan, fallback_reason: str | None
+) -> _ScanOutcome:
+    """Check the whole table at the pinned version; its state is rebuilt when it has a row key."""
+    from databricks.labs.dqx.engine import DQEngine
+    from databricks.labs.dqx.metrics_observer import DQMetricsObserver
+
+    observer = DQMetricsObserver(
+        name=ctx.observer_name,
+        custom_metrics=_with_observed_evaluated_rows(ctx.custom_metrics, evaluated_rows) or None,
+        id_overwrite=ctx.run_id,
+    )
+    engine = DQEngine(workspace_client=ctx.ws, spark=ctx.spark, observer=observer)
+    checked, observation = cast("tuple[Any, Any]", engine.apply_checks(full_df, ctx.rules))
+    invalid_df = engine.get_invalid(checked)
+    invalid_df.count()
+    observed: dict[str, Any] = dict(observation.get) if observation is not None else {}
+    observed = with_separate_evaluated_rows(full_df, evaluated_rows, observed)
+
+    state_totals = None
+    write_state = None
+    if ctx.key_columns and not evaluated_rows.separate_filters:
+        state = ctx.state_rows(checked)
+        state_totals, unique = incremental.totals_from_state(state, ctx.state_names, ctx.filtered)
+        if unique:
+            write_state = functools.partial(_write_rebuild_state, ctx, state, ctx.initial_dataset_state(full_df))
+        else:
+            state_totals = None
+            fallback_reason = fallback_reason or "row_key_not_unique"
+    elif ctx.key_columns:
+        fallback_reason = fallback_reason or "subquery_filter"
+
+    extra: dict[str, Any] = {"source_version": str(ctx.end_version)}
+    if fallback_reason:
+        extra["fallback_reason"] = fallback_reason
+    return _ScanOutcome(
+        mode="full",
+        observed=observed,
+        extra_metrics=extra,
+        invalid_df=invalid_df,
+        state_totals=state_totals,
+        write_state=write_state,
+        fallback_reason=fallback_reason,
+    )
+
+
+def _incremental_guard(ctx: _ScanContext, at_pin: bool = False) -> str | None:
+    """Return why the base run's state can't be folded into now, or None when it can.
+
+    The base run must still be the table's latest successful state run, and the stored per-row state and,
+    when the rules have tracked dataset checks, the stored dataset-check state must be exactly the state that
+    run wrote. With *at_pin*, the states are checked at the versions the scan pinned and reads.
+    """
+    runs_table = _quote_fqn(f"{ctx.result_catalog}.{ctx.result_schema}.dq_validation_runs")
+    latest = ctx.spark.sql(
+        f"SELECT run_id FROM {runs_table} WHERE source_table_fqn = :table_fqn AND status = 'SUCCESS' "
+        "AND end_version IS NOT NULL AND scan_state_json IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+        args={"table_fqn": ctx.source_table_fqn},
+    ).collect()
+    base_run_id = str(ctx.scan.get("base_run_id"))
+    if not latest or latest[0]["run_id"] != base_run_id:
+        return "base_run_superseded"
+    base_version = int(ctx.scan["start_version"]) - 1
+    row_marker = ctx.read_marker(ctx.row_marker, at_pin)
+    reason = incremental.state_marker_reason(ctx.run_id, base_run_id, base_version, row_marker)
+    if reason is None and ctx.tracked:
+        marker = ctx.read_marker(ctx.dataset_marker, at_pin)
+        reason = incremental.dataset_marker_reason(ctx.run_id, base_run_id, base_version, marker)
+    return reason
+
+
+class _TrackedPass:
+    """What the tracked dataset checks contribute to an incremental scan.
+
+    Attributes:
+        flags: Per re-checked row: *row_key*, *recomputed* (tracked checks re-checked for it), *flipped* (whether
+            a group it belongs to flipped verdict), *newly_failing*, and the tracked checks it fails now
+            (*d_errors*, *d_warnings*).
+        results: The re-checked rows with their row-check and recomputed dataset-check results.
+        state_changes: Dataset-check state rows to write (*is_deleted* for removed items).
+        full_table: Tracked checks whose rows were all re-checked, because their single verdict is failing or
+            uncertain.
+        uncertain: Sketch-evaluated checks re-run on the full table because a verdict was too likely wrong.
+    """
+
+    def __init__(
+        self,
+        flags: DataFrame | None,
+        results: DataFrame | None,
+        state_changes: DataFrame,
+        full_table: list[str],
+        uncertain: list[str],
+    ) -> None:
+        self.flags = flags
+        self.results = results
+        self.state_changes = state_changes
+        self.full_table = full_table
+        self.uncertain = uncertain
+
+
+def _tracked_pass(ctx: _ScanContext, full_df: DataFrame, changes: DataFrame, post: DataFrame) -> _TrackedPass:
+    """Fold every signed change into the state of the tracked dataset checks and re-check the rows that need it.
+
+    Rows are re-checked, by reading the table at the pinned version, when their group flips verdict, or when
+    their group fails and has changed rows (so changed rows get the check's message). A group is a unique key,
+    a *group_by* group, or the whole table. The checks are re-run over whole groups, so their results are
+    exactly those of a full scan.
+
+    A sketch-evaluated check whose verdict for any touched group is wrong with a probability above the scan's
+    uncertainty threshold is uncertain: every row is re-checked with it, as a full scan would, and its state is
+    rebuilt from the table, which resets its deleted-value counts.
+
+    Raises:
+        incremental.ScanFallback: A whole-table verdict flipped (*global_verdict_changed*); every row's result
+            changes, so the scan is redone in full.
+    """
+    from databricks.labs.dqx.engine import DQEngine
+    from databricks.labs.dqx.utils import quote_column_name
+
+    signed = incremental.signed_changes(changes, full_df.columns)
+    stored = ctx.stored_dataset_state()
+    has_post_rows = bool(post.limit(1).count())
+    marked = full_df
+    needed: list[tuple[str, Column, Column]] = []
+    state_changes: list[DataFrame] = []
+    full_table: list[str] = []
+    uncertain: list[str] = []
+    for index, (name, check) in enumerate(ctx.tracked.items()):
+        delta = check.delta(signed)
+        stored_check = stored.where(F.col("check_name") == name)
+        before = stored_check.join(delta.select("group_key").distinct(), "group_key", "left_semi")
+        after = check.merge(before, delta)
+        if check.is_approximate and incremental.is_uncertain(check.evaluate(after), ctx.uncertainty_threshold):
+            uncertain.append(name)
+            full_table.append(name)
+            state_changes.append(incremental.dataset_state_changes(name, stored_check, check.initialize(full_df)))
+            needed.append((name, F.lit(True), F.lit(True)))
+            continue
+        state_changes.append(incremental.dataset_state_changes(name, before, after))
+        verdicts = incremental.verdict_changes(check.evaluate(before), check.evaluate(after))
+        flip = F.col("was").isNotNull() & F.col("now").isNotNull() & (F.col("was") != F.col("now"))
+        if check.is_global:
+            rows = verdicts.select(flip.alias("flipped"), F.coalesce(F.col("now"), F.lit(False)).alias("now")).collect()
+            if any(row["flipped"] for row in rows):
+                raise incremental.ScanFallback("global_verdict_changed")
+            if has_post_rows and any(row["now"] for row in rows):
+                full_table.append(name)
+                needed.append((name, F.lit(True), F.lit(False)))
+            continue
+        posted = post.select(check.group_key().alias("group_key")).distinct().withColumn("_dqx_posted", F.lit(True))
+        groups = (
+            verdicts.join(posted, "group_key", "left")
+            .where(flip | (F.coalesce(F.col("now"), F.lit(False)) & F.col("_dqx_posted").isNotNull()))
+            .select(
+                F.col("group_key").alias(f"_dqx_g{index}"),
+                F.lit(True).alias(f"_dqx_n{index}"),
+                flip.alias(f"_dqx_f{index}"),
+            )
+        )
+        if groups.limit(1).count():
+            marked = marked.withColumn(f"_dqx_g{index}", check.group_key()).join(
+                F.broadcast(groups), f"_dqx_g{index}", "left"
+            )
+            needed.append(
+                (
+                    name,
+                    F.coalesce(F.col(f"_dqx_n{index}"), F.lit(False)),
+                    F.coalesce(F.col(f"_dqx_f{index}"), F.lit(False)),
+                )
+            )
+
+    changes_out = functools.reduce(DataFrame.unionByName, state_changes)
+    if not needed:
+        return _TrackedPass(None, None, changes_out, full_table, uncertain)
+
+    recomputed = F.filter(F.array(*[F.when(n, F.lit(name)) for name, n, _ in needed]), lambda x: x.isNotNull())
+    flipped_names = F.filter(F.array(*[F.when(f, F.lit(name)) for name, _, f in needed]), lambda x: x.isNotNull())
+    rows = marked.where(functools.reduce(lambda a, b: a | b, [n for _, n, _ in needed])).select(
+        "*", recomputed.alias("_dqx_recomputed"), flipped_names.alias("_dqx_flipped")
+    )
+    engine = DQEngine(workspace_client=ctx.ws, spark=ctx.spark)
+    checked = cast(DataFrame, engine.apply_checks(rows, [*incremental.row_rules_of(ctx.rules), *ctx.tracked_rules]))
+    tracked_names = list(ctx.tracked)
+    d_errors = F.array_intersect(incremental.names_in("_errors", tracked_names), F.col("_dqx_recomputed"))
+    d_warnings = F.array_intersect(incremental.names_in("_warnings", tracked_names), F.col("_dqx_recomputed"))
+    kept_names = F.array_union(
+        F.array(*[F.lit(n) for n in ctx.row_names]).cast("array<string>"), F.col("_dqx_recomputed")
+    )
+    flagged = checked.select(
+        "*",
+        incremental.row_key_column(ctx.key_columns).alias("_dqx_row_key"),
+        d_errors.alias("_dqx_d_errors"),
+        d_warnings.alias("_dqx_d_warnings"),
+    )
+    flags = flagged.select(
+        F.col("_dqx_row_key").alias("row_key"),
+        F.col("_dqx_recomputed").alias("recomputed"),
+        (F.size("_dqx_flipped") > 0).alias("flipped"),
+        (F.size(F.array_intersect(F.array_union("_dqx_d_errors", "_dqx_d_warnings"), F.col("_dqx_flipped"))) > 0).alias(
+            "newly_failing"
+        ),
+        F.col("_dqx_d_errors").alias("d_errors"),
+        F.col("_dqx_d_warnings").alias("d_warnings"),
+    )
+    results = flagged.select(
+        *[F.col(quote_column_name(c)) for c in full_df.columns],
+        F.col("_dqx_row_key").alias("row_key"),
+        incremental.keep_results(F.col("_errors"), kept_names).alias("_errors"),
+        incremental.keep_results(F.col("_warnings"), kept_names).alias("_warnings"),
+        incremental.keep_results(F.col("_errors"), F.col("_dqx_recomputed")).alias("_dqx_tracked_errors"),
+        incremental.keep_results(F.col("_warnings"), F.col("_dqx_recomputed")).alias("_dqx_tracked_warnings"),
+    )
+    return _TrackedPass(flags, results, changes_out, full_table, uncertain)
+
+
+def _incremental_scan_pass(ctx: _ScanContext, full_df: DataFrame) -> _ScanOutcome:
+    """Check only the rows changed in the scan's version range and fold them into the base totals.
+
+    Computes everything, validates the fold against the table's row count, and writes nothing.
+
+    Raises:
+        incremental.ScanFallback: The fold can't be trusted; the caller redoes the scan in full.
+    """
+    from databricks.labs.dqx.engine import DQEngine
+    from databricks.labs.dqx.metrics_observer import DQMetricsObserver
+
+    ctx.pin_stored_state()
+    reason = _incremental_guard(ctx, at_pin=True)
+    if reason is not None:
+        raise incremental.ScanFallback(reason)
+    base = incremental.totals_from_json(str(ctx.scan["base_state"]))
+
+    changes = _read_view_with_retry(spark=ctx.spark, view_fqn=str(ctx.scan["changes_view_fqn"]))
+    latest = incremental.latest_changes(changes, ctx.key_columns)
+    post = latest.where(F.col("_change_type").isin(*incremental.POST_CHANGE_TYPES)).drop(
+        *incremental.CDF_COLUMNS, incremental.ROW_KEY_COLUMN
+    )
+    row_rules = incremental.row_rules_of(ctx.rules)
+    batch_observer = DQMetricsObserver(
+        name=ctx.observer_name, custom_metrics=ctx.custom_metrics or None, id_overwrite=ctx.run_id
+    )
+    engine = DQEngine(workspace_client=ctx.ws, spark=ctx.spark, observer=batch_observer)
+    batch_checked, batch_observation = cast("tuple[Any, Any]", engine.apply_checks(post, row_rules))
+
+    changed_keys = latest.select(
+        F.col(incremental.ROW_KEY_COLUMN).alias("row_key"),
+        (~F.col("_change_type").isin(*incremental.POST_CHANGE_TYPES)).alias("is_deleted"),
+    )
+    stored = ctx.stored_state()
+    new_state = ctx.state_rows(batch_checked)
+    tracked = _tracked_pass(ctx, full_df, changes, post) if ctx.tracked else None
+    touched_keys = changed_keys.select("row_key")
+    state_changes = changed_keys.join(new_state, "row_key", "left")
+    if tracked is not None and tracked.flags is not None:
+        new_state, restated = _restate_with_dataset_flags(ctx, stored, new_state, changed_keys, tracked.flags)
+        touched_keys = touched_keys.unionByName(restated.select("row_key"))
+        state_changes = changed_keys.join(new_state, "row_key", "left").unionByName(
+            restated.withColumn("is_deleted", F.lit(False))
+        )
+        new_state = new_state.unionByName(restated)
+    removed, _ = incremental.totals_from_state(
+        stored.join(touched_keys, "row_key", "left_semi"), ctx.state_names, ctx.filtered
+    )
+    added, unique = incremental.totals_from_state(new_state, ctx.state_names, ctx.filtered)
+    if not unique:
+        raise incremental.ScanFallback("row_key_not_unique")
+    batch_observed: dict[str, Any] = dict(batch_observation.get) if batch_observation is not None else {}
+    changed_rows = changed_keys.count()
+
+    folded = incremental.fold(base, added, removed)
+    if folded.input_row_count != full_df.count():
+        raise incremental.ScanFallback("row_count_mismatch")
+
+    key = incremental.row_key_column(ctx.key_columns)
+    combined = batch_checked
+    if tracked is not None and tracked.results is not None and tracked.flags is not None:
+        tracked_results = tracked.results.select(
+            "row_key", F.col("_dqx_tracked_errors").alias("_errors"), F.col("_dqx_tracked_warnings").alias("_warnings")
+        )
+        newly_failing = (
+            tracked.results.join(tracked.flags.where("newly_failing").select("row_key"), "row_key", "left_semi")
+            .join(changed_keys.select("row_key"), "row_key", "left_anti")
+            .drop("row_key", "_dqx_tracked_errors", "_dqx_tracked_warnings")
+        )
+        combined = incremental.with_dataset_results(combined, tracked_results, key).unionByName(newly_failing)
+    issues = incremental.DatasetIssues()
+    dataset_entries: list[dict[str, Any]] = []
+    if ctx.untracked_dataset_rules:
+        dataset_observer = DQMetricsObserver(name=ctx.observer_name, id_overwrite=ctx.run_id)
+        dataset_engine = DQEngine(workspace_client=ctx.ws, spark=ctx.spark, observer=dataset_observer)
+        dataset_checked, dataset_observation = cast(
+            "tuple[Any, Any]", dataset_engine.apply_checks(full_df, ctx.untracked_dataset_rules)
+        )
+        dataset_invalid = dataset_engine.get_invalid(dataset_checked)
+        dataset_invalid.count()
+        dataset_observed = dict(dataset_observation.get) if dataset_observation is not None else {}
+        flagged = dataset_invalid.withColumn("row_key", key)
+        post_state = (
+            stored.select("row_key", "errors", "warnings")
+            .join(touched_keys, "row_key", "left_anti")
+            .unionByName(new_state.select("row_key", "errors", "warnings"))
+        )
+        issues = incremental.dataset_issues(
+            flagged.select(
+                "row_key",
+                F.col("_errors").isNotNull().alias("d_err"),
+                F.col("_warnings").isNotNull().alias("d_warn"),
+            ),
+            post_state,
+        )
+        dataset_entries = json.loads(dataset_observed.get("check_metrics") or "[]")
+        combined = incremental.with_dataset_results(combined, flagged, key)
+    invalid_df = engine.get_invalid(combined)
+
+    uncertain = tracked.uncertain if tracked else []
+    approximate = ctx.approximate(uncertain)
+    state_entries = [
+        incremental.check_entry(rule, rule.name in approximate) for rule in [*row_rules, *ctx.tracked_rules]
+    ]
+    observed = incremental.observed_metrics(
+        folded,
+        state_entries,
+        dataset_entries,
+        issues,
+        ctx.filtered,
+        incremental.filtered_names(ctx.rules),
+    )
+    extra = {**incremental.batch_metrics(batch_observed), "source_version": str(ctx.end_version)}
+    full_table = [rule.name for rule in ctx.untracked_dataset_rules] + (tracked.full_table if tracked else [])
+    return _ScanOutcome(
+        mode="incremental",
+        observed=observed,
+        extra_metrics=extra,
+        invalid_df=invalid_df,
+        state_totals=folded,
+        write_state=functools.partial(
+            _write_incremental_state, ctx, state_changes, tracked.state_changes if tracked else None
+        ),
+        changed_rows=changed_rows,
+        dataset_modes=ctx.dataset_modes(full_table, uncertain),
+    )
+
+
+def _restate_with_dataset_flags(
+    ctx: _ScanContext, stored: DataFrame, new_state: DataFrame, changed_keys: DataFrame, flags: DataFrame
+) -> tuple[DataFrame, DataFrame]:
+    """Add the re-checked tracked dataset results to the changed rows' state, and restate unchanged rows that flipped.
+
+    Returns:
+        The changed rows' new state, and the new state of the unchanged rows in a group that flipped verdict.
+    """
+    errors = incremental.restate(F.col("errors"), F.col("recomputed"), F.col("d_errors"))
+    warnings = incremental.restate(F.col("warnings"), F.col("recomputed"), F.col("d_warnings"))
+    empty = F.array().cast("array<string>")
+
+    def with_flags(state: DataFrame) -> DataFrame:
+        return (
+            state.join(flags, "row_key", "left")
+            .withColumn("recomputed", F.coalesce(F.col("recomputed"), empty))
+            .withColumn("d_errors", F.coalesce(F.col("d_errors"), empty))
+            .withColumn("d_warnings", F.coalesce(F.col("d_warnings"), empty))
+            .withColumn("errors", errors)
+            .withColumn("warnings", warnings)
+        )
+
+    changed = with_flags(new_state).select(*new_state.columns)
+    restated = (
+        with_flags(stored.join(flags.where("flipped").select("row_key"), "row_key", "left_semi"))
+        .join(changed_keys.select("row_key"), "row_key", "left_anti")
+        .withColumn("source_version", F.lit(ctx.end_version).cast("bigint"))
+        .withColumn("run_id", F.lit(ctx.run_id))
+        .select(*new_state.columns)
+    )
+    return changed, restated
+
+
+def _replace_state(ctx: _ScanContext, state: DataFrame) -> None:
+    """Replace the table's per-row state, and its marker, with *state* in one write."""
+    state.select(*_STATE_COLUMNS).unionByName(ctx.marker_row()).select(
+        F.lit(ctx.source_table_fqn).alias("table_fqn"),
+        F.lit(ctx.fingerprint).alias("rule_fingerprint"),
+        *_STATE_COLUMNS,
+    ).write.format("delta").mode("overwrite").option(
+        "replaceWhere", f"table_fqn = {_spark_string_literal(ctx.source_table_fqn)}"
+    ).saveAsTable(
+        ctx.state_table
+    )
+
+
+def _replace_dataset_state(ctx: _ScanContext, state: DataFrame) -> None:
+    """Replace the table's dataset-check state, and its marker, with *state* in one write."""
+    state.select(*_DATASET_STATE_COLUMNS).unionByName(ctx.dataset_marker_row()).select(
+        F.lit(ctx.source_table_fqn).alias("table_fqn"),
+        F.lit(ctx.fingerprint).alias("rule_fingerprint"),
+        *_DATASET_STATE_COLUMNS,
+        F.lit(ctx.end_version).cast("bigint").alias("source_version"),
+        F.lit(ctx.run_id).alias("run_id"),
+    ).write.format("delta").mode("overwrite").option(
+        "replaceWhere", f"table_fqn = {_spark_string_literal(ctx.source_table_fqn)}"
+    ).saveAsTable(
+        ctx.dataset_table
+    )
+
+
+def _update_marker(
+    ctx: _ScanContext, marker: _Marker, assignment: str, condition: str, args: dict[str, object]
+) -> None:
+    ctx.spark.sql(
+        f"UPDATE {_quote_fqn(marker.table)} SET {assignment} "
+        f"WHERE table_fqn = :table_fqn AND rule_fingerprint = :fingerprint AND {marker.key_column} = :marker "
+        f"AND {condition}",
+        args={
+            "table_fqn": ctx.source_table_fqn,
+            "fingerprint": ctx.fingerprint,
+            "marker": incremental.STATE_MARKER_KEY,
+            "run_id": ctx.run_id,
+            **args,
+        },
+    )
+
+
+def _without_conflict(ctx: _ScanContext, write: Callable[[], None]) -> bool:
+    """Run *write*; return False instead of raising when it lost to a concurrent Delta transaction."""
+    try:
+        write()
+    except Exception as exc:
+        if not incremental.is_concurrency_conflict(exc):
+            raise
+        logger.warning("State write of run %s lost to a concurrent writer: %s", ctx.run_id, exc)
+        return False
+    return True
+
+
+def _claim_marker(ctx: _ScanContext, marker: _Marker, condition: str, args: dict[str, object]) -> bool:
+    """Turn *marker* into this run's pending claim where *condition* holds; return whether it now is."""
+    claim = functools.partial(_update_marker, ctx, marker, "run_id = :run_id, source_version = NULL", condition, args)
+    return _without_conflict(ctx, claim) and ctx.read_marker(marker) == (ctx.run_id, None)
+
+
+def _write_incremental_state(ctx: _ScanContext, changes: DataFrame, dataset_changes: DataFrame | None) -> None:
+    """Fold changed rows into the stored state: claim the markers, apply the rows, commit the markers.
+
+    A claim only succeeds while its marker names the base run at its version. Each MERGE reads its own
+    table's marker in the same statement and changes nothing unless it is still this run's pending claim.
+    The commits only succeed while every marker still is. A write that loses at any step stops, and the
+    caller's check of the markers sends the run to a full rebuild.
+    """
+    base = {"base_run_id": str(ctx.scan.get("base_run_id")), "base_version": int(ctx.scan["start_version"]) - 1}
+    for marker in ctx.markers():
+        if not _claim_marker(ctx, marker, "run_id = :base_run_id AND source_version = :base_version", base):
+            return
+    if not _without_conflict(ctx, functools.partial(_merge_rows, ctx, changes)):
+        return
+    if dataset_changes is not None and not _without_conflict(
+        ctx, functools.partial(_merge_dataset_state, ctx, dataset_changes)
+    ):
+        return
+    if not ctx.state_is(ctx.run_id, None):
+        return
+    for marker in reversed(ctx.markers()):
+        commit = functools.partial(
+            _update_marker,
+            ctx,
+            marker,
+            "source_version = :end_version",
+            "run_id = :run_id AND source_version IS NULL",
+            {"end_version": ctx.end_version},
+        )
+        if not _without_conflict(ctx, commit):
+            return
+
+
+def _write_rebuild_state(ctx: _ScanContext, state: DataFrame, dataset_state: DataFrame | None) -> None:
+    """Claim each marker from whatever it currently is, then replace the dataset-check state and the per-row state.
+
+    Each replace writes its table's marker in the same write, per-row state last. Two rebuilds that interleave
+    can leave the tables written by different runs; then neither run's markers all name it, so neither is a
+    base for later folds.
+    """
+    for marker in ctx.markers():
+        current = ctx.read_marker(marker)
+        if current is not None and not _claim_marker(
+            ctx,
+            marker,
+            "run_id = :current_run_id AND source_version <=> :current_version",
+            {"current_run_id": current[0], "current_version": current[1]},
+        ):
+            return
+    if dataset_state is not None and not _without_conflict(
+        ctx, functools.partial(_replace_dataset_state, ctx, dataset_state)
+    ):
+        return
+    _without_conflict(ctx, functools.partial(_replace_state, ctx, state))
+
+
+def _merge_rows(ctx: _ScanContext, changes: DataFrame) -> None:
+    """Apply changed rows to the per-row state in one MERGE, only while the marker is this run's pending claim.
+
+    The MERGE's source reads the marker, so ownership and the row changes are one Delta transaction.
+    """
+    view = f"_dqx_state_changes_{_validate_run_id(ctx.run_id).replace('-', '_')}"
+    state = _quote_fqn(ctx.state_table)
+    changes.createOrReplaceTempView(view)
+    ctx.spark.sql(
+        f"MERGE INTO {state} t USING (SELECT c.* FROM {view} c WHERE EXISTS (SELECT 1 FROM {state} m "
+        "WHERE m.table_fqn = :table_fqn AND m.rule_fingerprint = :fingerprint AND m.row_key = :marker "
+        "AND m.run_id = :run_id AND m.source_version IS NULL)) s "
+        "ON t.table_fqn = :table_fqn AND t.rule_fingerprint = :fingerprint AND t.row_key = s.row_key "
+        "WHEN MATCHED AND s.is_deleted THEN DELETE "
+        "WHEN MATCHED THEN UPDATE SET errors = s.errors, warnings = s.warnings, evaluated = s.evaluated, "
+        "reference_time = s.reference_time, source_version = s.source_version, run_id = s.run_id "
+        "WHEN NOT MATCHED AND NOT s.is_deleted THEN INSERT "
+        "(table_fqn, rule_fingerprint, row_key, errors, warnings, evaluated, reference_time, source_version, run_id) "
+        "VALUES (:table_fqn, :fingerprint, s.row_key, s.errors, s.warnings, s.evaluated, s.reference_time, "
+        "s.source_version, s.run_id)",
+        args={
+            "table_fqn": ctx.source_table_fqn,
+            "fingerprint": ctx.fingerprint,
+            "marker": incremental.STATE_MARKER_KEY,
+            "run_id": ctx.run_id,
+        },
+    )
+
+
+def _merge_dataset_state(ctx: _ScanContext, changes: DataFrame) -> None:
+    """Apply the tracked checks' state changes in one MERGE, only while its marker is this run's pending claim."""
+    view = f"_dqx_dataset_state_changes_{_validate_run_id(ctx.run_id).replace('-', '_')}"
+    state = _quote_fqn(ctx.dataset_table)
+    changes.createOrReplaceTempView(view)
+    ctx.spark.sql(
+        f"MERGE INTO {state} t USING (SELECT c.* FROM {view} c WHERE EXISTS (SELECT 1 FROM {state} m "
+        "WHERE m.table_fqn = :table_fqn AND m.rule_fingerprint = :fingerprint AND m.check_name = :marker "
+        "AND m.run_id = :run_id AND m.source_version IS NULL)) s "
+        "ON t.table_fqn = :table_fqn AND t.rule_fingerprint = :fingerprint AND t.check_name = s.check_name "
+        "AND t.group_key = s.group_key AND t.item = s.item "
+        "WHEN MATCHED AND s.is_deleted THEN DELETE "
+        "WHEN MATCHED THEN UPDATE SET count = s.count, sum = s.sum, sketch = s.sketch, "
+        "source_version = :end_version, run_id = :run_id "
+        "WHEN NOT MATCHED AND NOT s.is_deleted THEN INSERT "
+        "(table_fqn, rule_fingerprint, check_name, group_key, item, count, sum, sketch, source_version, run_id) "
+        "VALUES (:table_fqn, :fingerprint, s.check_name, s.group_key, s.item, s.count, s.sum, s.sketch, "
+        ":end_version, :run_id)",
+        args={
+            "table_fqn": ctx.source_table_fqn,
+            "fingerprint": ctx.fingerprint,
+            "marker": incremental.STATE_MARKER_KEY,
+            "run_id": ctx.run_id,
+            "end_version": ctx.end_version,
+        },
+    )
+
+
+def _delete_run_rows(spark: SparkSession, table: str, run_id: str, condition: str = "") -> None:
+    """Delete what an earlier attempt of *run_id* wrote to *table*, so a retry never duplicates rows."""
+    spark.sql(f"DELETE FROM {_quote_fqn(table)} WHERE run_id = :run_id{condition}", args={"run_id": run_id})
+
+
+def _scan_outcome(ctx: _ScanContext, full_df: DataFrame, evaluated_rows: EvaluatedRowsPlan) -> _ScanOutcome:
+    """Compute the scan: incremental when planned and possible, else full with the reason."""
+    fallback_reason = ctx.scan.get("fallback_reason")
+    if ctx.scan.get("mode") == "incremental":
+        if evaluated_rows.separate_filters:
+            fallback_reason = "subquery_filter"
+        else:
+            try:
+                return _incremental_scan_pass(ctx, full_df)
+            except incremental.ScanFallback as fallback:
+                fallback_reason = fallback.reason
+            except Exception as exc:
+                fallback_reason = incremental.cdf_fallback_reason(exc)
+                if fallback_reason is None:
+                    raise
+        logger.warning("Incremental scan of run %s falls back to a full scan: %s", ctx.run_id, fallback_reason)
+    return _full_scan_pass(ctx, full_df, evaluated_rows, fallback_reason)
+
+
+def _write_scan_state(ctx: _ScanContext, outcome: _ScanOutcome) -> bool:
+    """Write the outcome's state, if any, and return whether every stored state marker now names this run."""
+    if outcome.write_state is None:
+        return False
+    outcome.write_state()
+    return ctx.state_is(ctx.run_id, ctx.end_version)
+
+
+def _run_scan(
+    spark: SparkSession,
+    ws: WorkspaceClient,
+    view_fqn: str,
+    config: dict[str, Any],
+    result_catalog: str,
+    result_schema: str,
+    run_id: str,
+    requesting_user: str,
+    *,
+    run_type: str,
+    custom_metrics: list[str],
+    job_run_id: int | None = None,
+) -> None:
+    """Run a version-pinned scan: incremental when the plan allows, else full.
+
+    *view_fqn* reads the table at the pinned end version. Nothing is written until the scan is
+    computed and validated. The state is written first (an incremental write claims the state markers,
+    applies the per-row and dataset-check changes and commits the markers) and must then be this run's
+    (every marker names this run at its end version); an incremental write that lost a claim is redone
+    as a full rebuild, and a run whose state still isn't its own is recorded as no base for later folds.
+    Quarantine and metrics then replace what an earlier attempt of the same run wrote, and the success
+    record goes last.
+    """
+    start = time.time()
+    full_df = _read_view_with_retry(spark, view_fqn)
+    ctx = _ScanContext(
+        spark,
+        ws,
+        config,
+        result_catalog,
+        result_schema,
+        run_id,
+        _observer_run_name(run_type),
+        custom_metrics,
+        schema=full_df.schema,
+    )
+    evaluated_rows = prepare_evaluated_rows(full_df, ctx.checks)
+    outcome = _scan_outcome(ctx, full_df, evaluated_rows)
+    if outcome.mode == "incremental":
+        reason = _incremental_guard(ctx)
+        if reason is not None:
+            logger.warning("Incremental scan of run %s falls back to a full scan: %s", run_id, reason)
+            outcome = _full_scan_pass(ctx, full_df, evaluated_rows, reason)
+    state_is_base = _write_scan_state(ctx, outcome)
+    if not state_is_base and outcome.mode == "incremental":
+        logger.warning("State of run %s was changed concurrently; rebuilding it with a full scan", run_id)
+        outcome = _full_scan_pass(ctx, full_df, evaluated_rows, "concurrent_state_write")
+        state_is_base = _write_scan_state(ctx, outcome)
+    if outcome.write_state is not None and not state_is_base:
+        outcome.fallback_reason = outcome.fallback_reason or "concurrent_state_write"
+
+    observed = outcome.observed
+    total_rows = int(observed.get("input_row_count", 0) or 0)
+    valid_rows = int(observed.get("valid_row_count", 0) or 0)
+    error_rows = int(observed.get("error_row_count", 0) or 0)
+    warning_rows = int(observed.get("warning_row_count", 0) or 0)
+    sample_invalid = _sample_rows(outcome.invalid_df)
+    result_row = spark.createDataFrame(
+        [
+            (
+                run_id,
+                requesting_user,
+                ctx.source_table_fqn,
+                view_fqn,
+                _json_dumps(ctx.checks),
+                0,
+                total_rows,
+                valid_rows,
+                total_rows - valid_rows,
+                error_rows,
+                warning_rows,
+                _json_dumps(_check_metrics_to_error_summary(observed.get("check_metrics"))),
+                _json_dumps(sample_invalid),
+                "SUCCESS",
+                None,
+                run_type,
+                ctx.fingerprint,
+                outcome.mode,
+                int(ctx.scan["start_version"]) if outcome.mode == "incremental" else None,
+                ctx.end_version,
+                ctx.scan.get("base_run_id") if outcome.mode == "incremental" else None,
+                outcome.changed_rows,
+                outcome.fallback_reason,
+                ctx.scan.get("schema_hash"),
+                (
+                    incremental.totals_to_json(outcome.state_totals)
+                    if state_is_base and outcome.state_totals is not None
+                    else None
+                ),
+                outcome.dataset_modes if outcome.mode == "incremental" else None,
+            )
+        ],
+        schema=_SCAN_RESULT_SCHEMA,
+    )
+    _delete_run_rows(spark, f"{result_catalog}.{result_schema}.dq_quarantine_records", run_id)
+    _write_quarantine_records(
+        spark, outcome.invalid_df, run_id, ctx.source_table_fqn, requesting_user, result_catalog, result_schema
+    )
+    _delete_run_rows(spark, f"{result_catalog}.{result_schema}.dq_metrics", run_id)
+    _persist_observed_metrics(
+        spark=spark,
+        observed={**observed, **outcome.extra_metrics},
+        run_id=run_id,
+        run_name=ctx.observer_name,
+        input_location=ctx.source_table_fqn,
+        quarantine_location=f"{result_catalog}.{result_schema}.dq_quarantine_records",
+        checks_location=f"{result_catalog}.{result_schema}.dq_quality_rules",
+        rule_set_fingerprint=ctx.fingerprint,
+        user_metadata=_aggregate_rule_labels(ctx.checks) or None,
+        result_catalog=result_catalog,
+        result_schema=result_schema,
+    )
+    runs_table = f"{result_catalog}.{result_schema}.dq_validation_runs"
+    _delete_run_rows(spark, runs_table, run_id, " AND status <> 'RUNNING'")
+    result_row = _stamp_run_provenance(result_row, job_run_id=job_run_id, duration_seconds=time.time() - start)
+    result_row.writeTo(runs_table).append()
+    logger.info(
+        "Scan results written (run_id=%s, mode=%s, fallback=%s, errors=%d, warnings=%d)",
+        run_id,
+        outcome.mode,
+        outcome.fallback_reason,
         error_rows,
         warning_rows,
     )
@@ -1116,25 +2082,22 @@ def _write_sql_quarantine_records(
 
 
 def _compute_fingerprint(checks: list[dict[str, Any]]) -> str | None:
-    """Compute a deterministic SHA-256 fingerprint of the rule set.
+    """Computes the rule set fingerprint with DQX's *compute_rule_set_fingerprint_by_metadata*.
 
-    Delegates to DQX's ``compute_rule_set_fingerprint_by_metadata`` so the
-    value matches what the library produces in its own end-to-end paths,
-    enabling cross-tool comparison. Returns ``None`` for an empty rule set.
+    The app backend plans incremental runs with the same function, so the stored and planned
+    values match. Failures raise rather than store a fingerprint the backend can't match.
+
+    Args:
+        checks: The check dictionaries the run applies.
+
+    Returns:
+        A hex-encoded SHA-256 hash string, or None for an empty rule set.
     """
     if not checks:
         return None
-    try:
-        from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
+    from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 
-        return compute_rule_set_fingerprint_by_metadata(checks)
-    except Exception:
-        # Older DQX versions (or unexpected check shapes) — fall back to a
-        # stable local hash so metrics rows still get a fingerprint.
-        import hashlib
-
-        canon = json.dumps(checks, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canon.encode()).hexdigest()
+    return compute_rule_set_fingerprint_by_metadata(checks)
 
 
 _CUSTOM_METRIC_RE = re.compile(r"^[A-Za-z0-9_(),.\s'\"\-+*/=<>!|&%:?\[\]]+ as [A-Za-z_][A-Za-z0-9_]*$")

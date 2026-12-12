@@ -119,6 +119,7 @@ import { Pagination } from "@/components/Pagination";
 import { StatusBadge } from "@/components/RegistryRuleBadges";
 import { PermissionsTab } from "@/components/permissions/PermissionsTab";
 import { invalidateAfterMonitoredTableChange } from "@/lib/monitored-table-invalidation";
+import { DEFAULT_RUN_SCAN_MODE, fallbackReasonLabel, type ScanMode } from "@/lib/scan-mode";
 import { invalidateResultsAfterRuleApplicationChange } from "@/lib/results-invalidation";
 import {
   exportMonitoredTable,
@@ -1149,18 +1150,26 @@ function RunTableAction({
   // fire a second save-then-run while the first save is still in flight.
   const [runDraftBusy, setRunDraftBusy] = useState(false);
 
-  const handleRun = (source: "approved" | "draft", sampleSize: number | undefined, version?: number) => {
+  const handleRun = (
+    source: "approved" | "draft",
+    sampleSize: number | undefined,
+    version?: number,
+    scanMode: ScanMode = "full",
+  ) => {
     runMutation.mutate(
       {
         // `sample_size: undefined` is dropped from the JSON body, so the
         // backend receives None and resolves the configured draft default —
         // draft runs are never accidentally sent as full-table (sample_size 0).
         bindingId,
-        data: { source, version, sample_size: sampleSize },
+        data: { source, version, sample_size: sampleSize, scan_mode: scanMode },
       },
       {
         onSuccess: (resp) => {
           onRunStarted?.(resp.data.run_set_id);
+          if (scanMode === "incremental" && resp.data.fallback_reason) {
+            toast.info(t("scan.toastFallback", { reason: fallbackReasonLabel(resp.data.fallback_reason, t) }));
+          }
           toast.success(t("monitoredTables.toastRunStarted"), {
             action: {
               label: t("monitoredTables.toastRunStartedViewAction"),
@@ -1170,6 +1179,11 @@ function RunTableAction({
           });
         },
         onError: (err: unknown) => {
+          const status = (err as { response?: { status?: number } })?.response?.status;
+          if (scanMode === "incremental" && (status === 409 || status === 423)) {
+            toast.info(t(status === 409 ? "scan.toastNoChanges" : "scan.toastRunInProgress"));
+            return;
+          }
           toast.error(extractApiError(err, t("monitoredTables.toastRunFailed")), { duration: 6000 });
         },
       },
@@ -1207,7 +1221,7 @@ function RunTableAction({
   const demotedActionable = draftIsPrimary
     ? hasApproved && !noRulesRunNow
     : canRunDraft && !noRulesRunDraft;
-  const menuHasActionable = versions.length > 0 || demotedActionable;
+  const menuHasActionable = versions.length > 0 || demotedActionable || (hasApproved && !noRulesRunNow);
 
   const approvedDisabled = !hasApproved || noRulesRunNow || busy;
   // Even when enabled, the approved run shows a tooltip naming the version it
@@ -1239,7 +1253,7 @@ function RunTableAction({
       <TooltipTrigger asChild>
         <span className={cn(approvedDisabled && "cursor-not-allowed")}>
           <Button
-            onClick={() => handleRun("approved", 0)}
+            onClick={() => handleRun("approved", 0, undefined, DEFAULT_RUN_SCAN_MODE)}
             disabled={approvedDisabled}
             className="gap-2 rounded-r-none"
           >
@@ -1270,7 +1284,7 @@ function RunTableAction({
     </Tooltip>
   );
 
-  const runNowMenuItem = (
+  const approvedMenuItem = (label: string, scanMode: ScanMode) => (
     <Tooltip>
       <TooltipTrigger asChild>
         <span className={cn(approvedDisabled && "cursor-not-allowed")}>
@@ -1278,16 +1292,19 @@ function RunTableAction({
             disabled={approvedDisabled}
             onSelect={(e) => {
               e.preventDefault();
-              handleRun("approved", 0);
+              handleRun("approved", 0, undefined, scanMode);
             }}
           >
-            {t("monitoredTables.runNowApprovedOption")}
+            {label}
           </DropdownMenuItem>
         </span>
       </TooltipTrigger>
       {approvedTooltip && <TooltipContent side="left">{approvedTooltip}</TooltipContent>}
     </Tooltip>
   );
+
+  const runNowMenuItem = approvedMenuItem(t("monitoredTables.runNowApprovedOption"), DEFAULT_RUN_SCAN_MODE);
+  const runFullMenuItem = approvedMenuItem(t("scan.runFull"), "full");
 
   const runDraftMenuItem = (
     <Tooltip>
@@ -1326,6 +1343,7 @@ function RunTableAction({
           <DropdownMenuContent align="end">
             {/* The action NOT shown as primary is demoted here at the top. */}
             {draftIsPrimary ? runNowMenuItem : runDraftMenuItem}
+            {runFullMenuItem}
             {versions.length > 0 && <DropdownMenuSeparator />}
             {versions.map((v: MonitoredTableVersionOut) => (
               <DropdownMenuItem
