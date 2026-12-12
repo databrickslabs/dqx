@@ -4682,6 +4682,47 @@ class TestDataContractGeneratorQualityAndLengthConstraints(DataContractGenerator
         finally:
             os.unlink(temp_path)
 
+    @pytest.mark.parametrize(
+        "options, reason",
+        [
+            ({"minLength": "5"}, "minLength must be an integer of 0 or more, got '5'"),
+            ({"maxLength": "10 OR 1=1"}, "maxLength must be an integer of 0 or more, got '10 OR 1=1'"),
+            ({"maxLength": True}, "maxLength must be an integer of 0 or more, got 'True'"),
+            ({"minLength": -1}, "minLength must be an integer of 0 or more, got '-1'"),
+            ({"maxLength": 2.5}, "maxLength must be an integer of 0 or more, got '2.5'"),
+            ({"minLength": 5.0}, "minLength must be an integer of 0 or more, got '5.0'"),
+            ({"minLength": False}, "minLength must be an integer of 0 or more, got 'False'"),
+            ({"maxLength": [5]}, "maxLength must be an integer of 0 or more, got '[5]'"),
+            ({"maxLength": {"value": 5}}, "maxLength must be an integer of 0 or more, got '{'value': 5}'"),
+            ({"minLength": 10, "maxLength": 5}, "minLength 10 is greater than maxLength 5"),
+        ],
+    )
+    def test_invalid_length_bounds_are_skipped_with_warning(self, generator, caplog, options, reason):
+        """Test that minLength/maxLength that aren't integers of 0 or more, or are in reverse order, are skipped."""
+        contract_dict = self.create_basic_contract(
+            properties=[
+                {
+                    "name": "code",
+                    "physicalType": "STRING",
+                    "logicalType": "string",
+                    "logicalTypeOptions": options,
+                }
+            ]
+        )
+
+        temp_path = self.create_test_contract_file(custom_contract=contract_dict)
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                rules = generator.generate_rules_from_contract(
+                    contract_file=temp_path, generate_schema_validation=False, process_text_rules=False
+                )
+
+            assert not rules
+            assert f"Skipping string length on 'code': {reason}." in caplog.messages
+        finally:
+            os.unlink(temp_path)
+
     def test_field_with_logical_type_options_but_no_constraints(self, generator):
         """Test field with logicalTypeOptions but no min/max constraints."""
         contract_dict = self.create_basic_contract(
