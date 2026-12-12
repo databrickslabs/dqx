@@ -1,5 +1,9 @@
 # DQX Studio changelog
 
+## 0.1.4
+
+Pins DQX Core 0.17.2 for the app and the task runner, on both DAB and Marketplace (unchanged from 0.1.3).
+
 ## 0.1.3
 
 Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB and Marketplace.
