@@ -1,5 +1,7 @@
 import pytest
+from databricks.labs.blueprint.installation import MockInstallation
 from databricks.labs.dqx.config import (
+    DQSecret,
     WorkspaceConfig,
     RunConfig,
     BaseChecksStorageConfig,
@@ -333,12 +335,67 @@ def test_llm_model_config_budget_overrides():
 
 
 def test_llm_model_config_api_base_stored_verbatim():
-    # api_base is consumed by the LLM rule-generation / profiler path (URL or a
-    # secret_scope/secret_key reference resolved downstream); the anomaly AI-explanation path
-    # uses model_name -> a Databricks Model Serving endpoint and ignores api_base. It is stored
-    # as-is with no validation here.
+    # api_base is consumed by the LLM rule-generation / profiler path (URL, a DQSecret reference,
+    # or a legacy secret_scope/secret_key string read by the profiler workflow); the anomaly
+    # AI-explanation path uses model_name -> a Databricks Model Serving endpoint and ignores
+    # api_base. It is stored as-is with no validation here.
     assert LLMModelConfig(api_base="my_scope/my_key").api_base == "my_scope/my_key"
     assert LLMModelConfig(api_base="https://api.openai.com").api_base == "https://api.openai.com"
+
+
+def test_llm_model_config_accepts_secret_references():
+    config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base=DQSecret("my_scope", "api_base"))
+    assert config.api_key == DQSecret("my_scope", "api_key")
+    assert config.api_base == DQSecret("my_scope", "api_base")
+
+
+def test_llm_model_config_with_resolved_secrets_returns_resolved_copy():
+    config = LLMModelConfig(
+        model_name="custom-model", api_key=DQSecret("my_scope", "api_key"), api_base="https://api.openai.com"
+    )
+
+    resolved = config.with_resolved_secrets(lambda value: "plain-key" if isinstance(value, DQSecret) else value)
+
+    assert resolved == LLMModelConfig(model_name="custom-model", api_key="plain-key", api_base="https://api.openai.com")
+    # The reference in the original config is not replaced by its value.
+    assert config.api_key == DQSecret("my_scope", "api_key")
+
+
+def test_llm_model_config_repr_leaves_out_api_key():
+    config = LLMModelConfig(model_name="custom-model", api_key="plain-key")
+
+    assert "plain-key" not in repr(config)
+    assert "plain-key" not in f"{config}"
+    assert "custom-model" in repr(config)
+
+
+def test_workspace_config_round_trips_llm_secret_references():
+    model = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base="https://api.openai.com/v1")
+    installation = MockInstallation()
+
+    installation.save(WorkspaceConfig(run_configs=[RunConfig()], llm_config=LLMConfig(model=model)))
+
+    assert installation.load(WorkspaceConfig).llm_config.model == model
+
+
+def test_workspace_config_loads_llm_credentials_from_config_file():
+    # A secret reference is an object with scope and key; a plain string is kept as a string.
+    installation = MockInstallation(
+        {
+            "config.yml": {
+                "version": 1,
+                "run_configs": [{"name": "default"}],
+                "llm_config": {
+                    "model": {"api_key": {"scope": "my_scope", "key": "api_key"}, "api_base": "my_scope/api_base"}
+                },
+            }
+        }
+    )
+
+    model = installation.load(WorkspaceConfig).llm_config.model
+
+    assert model.api_key == DQSecret("my_scope", "api_key")
+    assert model.api_base == "my_scope/api_base"
 
 
 # Test LLMConfig

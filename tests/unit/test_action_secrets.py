@@ -9,6 +9,12 @@ from databricks.sdk import WorkspaceClient
 from databricks.labs.dqx.actions.secrets import SecretResolver
 from databricks.labs.dqx.config import DQSecret
 from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.secrets import SecretResolver as SharedSecretResolver
+
+
+def test_secret_resolver_keeps_its_previous_import_path() -> None:
+    """The resolver moved to *dqx.secrets*; the *dqx.actions.secrets* import must keep working."""
+    assert SecretResolver is SharedSecretResolver
 
 
 def test_resolve_plain_string_returns_unchanged() -> None:

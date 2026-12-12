@@ -1,7 +1,7 @@
 import pyspark.sql.types as T
 import pytest
 
-from databricks.labs.dqx.config import InputConfig
+from databricks.labs.dqx.config import DQSecret, InputConfig, LLMModelConfig
 from databricks.labs.dqx.errors import MissingParameterError, InvalidConfigError
 from databricks.labs.dqx.profiler.profiler import DQProfiler
 import databricks.labs.dqx.profiler.profiler as profiler_module
@@ -68,3 +68,24 @@ def test_profile_builder_registry_has_expected_builders():
     assert "null_or_empty" in PROFILE_BUILDER_REGISTRY
     assert "is_in" in PROFILE_BUILDER_REGISTRY
     assert "min_max" in PROFILE_BUILDER_REGISTRY
+
+
+def test_profiler_resolves_llm_secret_references(mock_workspace_client, mock_spark):
+    mock_workspace_client.dbutils.secrets.get.return_value = "plain-key"
+    llm_model_config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base="https://example.com/v1")
+
+    DQProfiler(mock_workspace_client, mock_spark, llm_model_config)
+
+    mock_workspace_client.dbutils.secrets.get.assert_called_once_with("my_scope", "api_key")
+    # The reference in the caller's config is not replaced by its value.
+    assert llm_model_config.api_key == DQSecret("my_scope", "api_key")
+
+
+def test_profiler_does_not_resolve_llm_secrets_when_llm_is_disabled(mock_workspace_client, mock_spark, monkeypatch):
+    monkeypatch.setattr(profiler_module, "LLM_ENABLED", False)
+    llm_model_config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"))
+
+    profiler = DQProfiler(mock_workspace_client, mock_spark, llm_model_config)
+
+    assert profiler.llm_engine is None
+    mock_workspace_client.dbutils.secrets.get.assert_not_called()
