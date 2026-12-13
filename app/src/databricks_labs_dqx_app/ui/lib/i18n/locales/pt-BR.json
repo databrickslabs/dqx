@@ -72,6 +72,11 @@
           "unknown": "Não foi possível executar estes comandos. Copie-os e execute-os no SQL Editor (na barra lateral do Databricks), ou envie-os ao proprietário do catálogo ou do esquema."
         }
       }
+    },
+    "approvalNotice": {
+      "title": "Não será executado até ser aprovado",
+      "descriptionTable": "As execuções agendadas usam as regras aprovadas mais recentes, e esta tabela ainda não tem nenhuma. Você pode salvar o agendamento agora; ele começará a ser executado quando a tabela for aprovada.",
+      "descriptionCollection": "As execuções agendadas usam a versão aprovada mais recente, e esta coleção ainda não tem nenhuma. Você pode salvar o agendamento agora; ele começará a ser executado quando a coleção for aprovada."
     }
   },
   "lifecycle": {
@@ -1659,6 +1664,7 @@
     "ownerPlaceholder": "Responsável",
     "statusDraft": "Rascunho",
     "statusPendingApproval": "Aguardando aprovação",
+    "pendingBannerBody": "As alterações desta regra foram enviadas e aguardam a revisão de um aprovador. Elas só terão efeito após a aprovação.",
     "statusApproved": "Aprovada",
     "statusRejected": "Rejeitada",
     "statusDeprecated": "Descontinuada",
@@ -1831,6 +1837,7 @@
     "toastUpdated": "Regra atualizada.",
     "saveFailed": "Falha ao salvar a regra.",
     "toastSavedSubmitFailed": "A regra foi salva, mas não foi possível enviá-la para revisão: {{error}}",
+    "toastSavedApproveFailed": "A regra foi salva, mas não foi possível aprová-la: {{error}}",
     "submitNoRevisionTooltip": "Nada a revisar — esta alteração passa a valer assim que você salvar. Somente mudanças na lógica ou nos metadados da regra criam uma nova versão para aprovar.",
     "dialogSrDescription": "Crie ou edite uma regra de qualidade de dados reutilizável.",
     "createTitle": "Nova regra do registro",
@@ -1959,13 +1966,14 @@
     "lowcodeValueParametersHeader": "Parâmetros",
     "lowcodeValueColumnsAndParameters": "Colunas e parâmetros",
     "lowcodeValueClearColumn": "Usar um valor literal",
-    "lowcodeValueNoColumns": "Nenhuma coluna compatível",
+    "lowcodeValueNoColumns": "Nenhuma variável compatível",
     "lowcodeQuantileTitle": "Quantil (0–1)",
     "lowcodeGroupByLabel": "Agrupar por",
     "lowcodeFilterLabel": "Filtro",
     "lowcodeGroupByPlaceholder": "Escolha colunas para agrupar…",
     "lowcodeGroupByNoColumns": "Declare colunas primeiro para habilitar o agrupamento",
     "lowcodeGroupBySearch": "Buscar colunas…",
+    "lowcodeValueSearchPlaceholder": "Pesquisar variáveis…",
     "lowcodeGroupByEmpty": "Nenhuma coluna correspondente.",
     "lowcodeGroupByClear": "Limpar seleção",
     "lowcodeJoinsLabel": "Junções",
@@ -2127,7 +2135,8 @@
     "filterDimensions": "Dimensões",
     "filterSeverities": "Severidades",
     "filterOwners": "Proprietários",
-    "filterLabels": "Rótulos"
+    "filterLabels": "Rótulos",
+    "actionEditAndApprove": "Editar e aprovar"
   },
   "monitoredTables": {
     "breadcrumb": "Tabelas",
@@ -3486,7 +3495,9 @@
     "pickCollectionTitle": "Adicionar coleção",
     "pickCollectionDescription": "Escolha a coleção que este agendamento executa. Todas as tabelas dela são executadas no agendamento.",
     "pickCollectionSearch": "Buscar coleções",
-    "pickCollectionEmpty": "Nenhuma coleção corresponde."
+    "pickCollectionEmpty": "Nenhuma coleção corresponde.",
+    "awaitingApproval": "Aguardando aprovação",
+    "awaitingApprovalHint": "Este agendamento começa a ser executado quando tiver uma versão aprovada."
   },
   "tableChanges": {
     "pendingTitle": "Alterações pendentes",
@@ -3530,10 +3541,22 @@
     "onlyChanges": "Mostrar só as alterações",
     "unchangedLines_one": "{{count}} linha inalterada",
     "unchangedLines_other": "{{count}} linhas inalteradas",
+    "unchangedChecks_one": "{{count}} verificação inalterada",
+    "unchangedChecks_other": "{{count}} verificações inalteradas",
     "approvedVersion": "Aprovada (v{{version}})",
     "filterByStatus": "Filtrar por status",
     "draftAt": "Rascunho ({{at}})",
-    "loading": "Carregando o histórico…"
+    "loading": "Carregando o histórico…",
+    "checkRollup": {
+      "modified_one": "{{count}} verificação modificada",
+      "modified_other": "{{count}} verificações modificadas",
+      "added_one": "{{count}} verificação adicionada",
+      "added_other": "{{count}} verificações adicionadas",
+      "removed_one": "{{count}} verificação removida",
+      "removed_other": "{{count}} verificações removidas"
+    },
+    "renamed": "renomeado {{from}} → {{to}}",
+    "unnamedCheck": "Verificação sem nome"
   },
   "savedViews": {
     "title": "Visualizações salvas",
@@ -3587,6 +3610,5 @@
       "share": "Não foi possível compartilhar a visualização",
       "shareDuplicate": "Já existe uma visualização da organização com este nome. Renomeie-a primeiro.",
       "payloadTooLarge": "Esta visualização é grande demais para ser salva. Remova alguns valores de filtro e tente novamente."
-    }
-  }
+    }  }
 }

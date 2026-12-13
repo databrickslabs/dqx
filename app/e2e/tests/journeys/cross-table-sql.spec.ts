@@ -8,7 +8,7 @@ import { openStudio, saveAndSubmitNewRule, startNewRule } from "../../support/ui
 // Journeys for cross-table SQL checks: rules with no column variables whose
 // query spans other tables. Studio stores them under the synthetic table name
 // "__sql_check__/<rule name>" and runs them alongside the table they're applied
-// to. A dataset-level query returns one boolean "condition" row — true means
+// to. A table-level query returns one boolean "condition" row — true means
 // the data fails. Here: every nation's region must be one of regions 0–2,
 // which is false for the 10 nations in regions 3 and 4, so the check fails.
 
@@ -46,7 +46,7 @@ test.describe("Cross-table SQL checks", () => {
     test.setTimeout(15 * 60_000);
     const name = e2eName("nations-in-known-regions", testInfo.workerIndex);
 
-    const ruleId = await test.step("write the query as a dataset-level SQL rule", async () => {
+    const ruleId = await test.step("write the query as a table-level SQL rule", async () => {
       const panel = await startNewRule(page, {
         name,
         description: "Every nation belongs to one of the first three regions.",
@@ -58,7 +58,7 @@ test.describe("Cross-table SQL checks", () => {
       await panel.getByRole("button", { name: "Remove" }).first().click();
       await panel.locator(".cm-content").first().click();
       await page.keyboard.type(QUERY);
-      await panel.getByRole("radio", { name: "Dataset-level" }).click();
+      await panel.getByRole("radio", { name: "Table-level" }).click();
       const id = await saveAndSubmitNewRule(page);
       cleanup.rule(id);
       const rule = await studio.getRule(id);
@@ -74,7 +74,7 @@ test.describe("Cross-table SQL checks", () => {
       const runId = await runFromTablePage(page, studio, bindingId, /^Run draft$/);
       cleanup.defer(`cancel run ${runId}`, () => studio.cancelRun(runId));
       expect(await studio.waitForRunStatus(runId)).toBe("SUCCESS");
-      // A failing dataset-level check flags every row of the table it runs with.
+      // A failing table-level check flags every row of the table it runs with.
       const results = await studio.runResults(runId);
       expect(results.error_summary.map((e) => e.error)).toContain(name);
     });
