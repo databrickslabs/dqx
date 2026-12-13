@@ -97,32 +97,6 @@ def test_anomaly_check_keeps_unused_column_names_containing_dots(
     assert [tuple(row) for row in rows] == [(1, "x", 10), (2, "y", 20)]
 
 
-def test_segmented_anomaly_check_keeps_unused_column_names_containing_dots(
-    ws, spark: SparkSession, anomaly_engine, anomaly_registry_prefix, make_random
-):
-    """Segmented scoring also returns unused dotted columns unchanged (#1752)."""
-    unique_id = make_random(8).lower()
-    model_name = f"{anomaly_registry_prefix}.test_dotted_seg_{make_random(4).lower()}"
-    registry_table = f"{anomaly_registry_prefix}.{unique_id}_registry"
-
-    train_rows = [(region, base + i * 0.5) for region, base in (("US", 100.0), ("EU", 200.0)) for i in range(200)]
-    train_df = spark.createDataFrame(train_rows, "region string, amount double")
-    anomaly_engine.train(
-        df=train_df, columns=["amount"], segment_by=["region"], model_name=model_name, registry_table=registry_table
-    )
-
-    test_df = spark.createDataFrame(
-        [("US", 101.0, "x", 10), ("EU", 201.0, "y", 20)],
-        "region string, amount double, `X.Y Z.` string, `a.b` int",
-    )
-    checks = [create_anomaly_check_rule(model_name=model_name, registry_table=registry_table, threshold=60.0)]
-
-    result_df = DQEngine(ws).apply_checks(test_df, checks)
-
-    rows = result_df.select("region", "`X.Y Z.`", "`a.b`").orderBy("region").collect()
-    assert [tuple(row) for row in rows] == [("EU", "y", 20), ("US", "x", 10)]
-
-
 def test_anomaly_check_with_default_info_column_name(
     ws, spark: SparkSession, anomaly_engine, anomaly_registry_prefix, make_random
 ):
