@@ -1419,7 +1419,13 @@
     "runSetFilterChip": "Filtrado por el conjunto de ejecuciones {{runSetId}}…",
     "failureToastTitle": "Error en la ejecución: {{table}}",
     "failureToastAction": "Ver en el historial",
-    "refresh": "Actualizar"
+    "refresh": "Actualizar",
+    "canceledOption": "Cancelada",
+    "cancelRun": "Cancelar ejecución",
+    "cancelRunButton": "Cancelar",
+    "runCanceled": "Ejecución cancelada",
+    "failedCancelRun": "Error al cancelar la ejecución",
+    "canceledBy": "por {{user}}"
   },
   "aiAssistant": {
     "title": "Generar reglas",

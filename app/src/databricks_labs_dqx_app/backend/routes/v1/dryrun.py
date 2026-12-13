@@ -643,6 +643,7 @@ def cancel_dry_run(
     run_id: str,
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     job_svc: Annotated[JobService, Depends(get_job_service)],
+    view_svc: Annotated[ViewService, Depends(get_view_service)],
     app_conf: Annotated[AppConfig, Depends(get_conf)],
     sql: Annotated[SqlExecutor, Depends(get_sp_sql_executor)],
     user_role: CurrentUserRole,
@@ -703,6 +704,12 @@ def cancel_dry_run(
             error_message=f"Canceled by {canceling_user}",
             canceled_by=canceling_user,
         )
+        if meta.view_fqn and "tmp_view_" in meta.view_fqn:
+            try:
+                view_svc.drop_view(meta.view_fqn)
+                logger.info("Cleaned up temporary view after cancel: %s", meta.view_fqn)
+            except Exception as cleanup_err:
+                logger.warning("Failed to clean up view %s after cancel: %s", meta.view_fqn, cleanup_err)
         return {"status": "canceled", "run_id": run_id}
     except HTTPException:
         raise
