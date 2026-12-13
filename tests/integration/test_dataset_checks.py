@@ -2517,19 +2517,40 @@ def test_dataset_compare(spark: SparkSession, set_utc_timezone):
     assertDataFrameEqual(actual, expected, checkRowOrder=False)
 
 
-def test_compare_datasets_with_excluded_column_name_containing_dots(spark: SparkSession):
+@pytest.mark.parametrize("excluded_column", ["x.y z.", "`x.y z.`"])
+def test_compare_datasets_with_excluded_column_name_containing_dots(spark: SparkSession, excluded_column: str):
     # The excluded column is still selected into the output; a dot in its name used to be read as a field path.
+    # The back-quoted spelling must match the plain column name, or the column would be compared instead.
     df = spark.createDataFrame([[1, "a", 10], [2, "b", 20]], "id long, name string, `x.y z.` int")
     df_ref = spark.createDataFrame([[1, "a", 99], [2, "c", 20]], "id long, name string, `x.y z.` int")
 
     condition, apply = compare_datasets(
-        columns=["id"], ref_columns=["id"], ref_df_name="df_ref", exclude_columns=["x.y z."]
+        columns=["id"], ref_columns=["id"], ref_df_name="df_ref", exclude_columns=[excluded_column]
     )
     rows = apply(df, spark, {"df_ref": df_ref}).select("id", "`x.y z.`", condition).orderBy("id").collect()
 
     assert [(row[0], row[1]) for row in rows] == [(1, 10), (2, 20)]
     assert rows[0][2] is None  # the only difference is in the excluded column
     assert '"name"' in rows[1][2]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"row_filter": "id > 0"}, {"abs_tolerance": 0.5}, {"raise_on_duplicate_keys": True}],
+    ids=["lazy_pairing", "exact_value_pairing", "tolerance", "unique_keys"],
+)
+def test_compare_datasets_with_compared_column_name_containing_dots(spark: SparkSession, options: dict):
+    # A compared column is referenced while pairing, joining and diffing rows; a dot in its name used to be read
+    # as a field path on every one of those paths.
+    df = spark.createDataFrame([[1, 10], [2, 20]], "id long, `x.y z.` int")
+    df_ref = spark.createDataFrame([[1, 10], [2, 25]], "id long, `x.y z.` int")
+
+    condition, apply = compare_datasets(columns=["id"], ref_columns=["id"], ref_df_name="df_ref", **options)
+    rows = apply(df, spark, {"df_ref": df_ref}).select("id", "`x.y z.`", condition).orderBy("id").collect()
+
+    assert [(row[0], row[1]) for row in rows] == [(1, 10), (2, 20)]
+    assert rows[0][2] is None
+    assert json.loads(rows[1][2])["changed"] == {"x.y z.": {"df": "20", "ref": "25"}}
 
 
 def test_compare_datasets_with_diff_col_names_and_check_missing(spark: SparkSession, set_utc_timezone):

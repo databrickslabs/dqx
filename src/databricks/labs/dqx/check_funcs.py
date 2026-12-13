@@ -28,6 +28,7 @@ from databricks.labs.dqx.utils import (
     normalize_col_str,
     normalize_column_expr,
     quote_column_name,
+    unquote_column_name,
     get_columns_as_strings,
     get_template_placeholders,
     replace_template,
@@ -3742,8 +3743,14 @@ def compare_datasets(
     # convert all input columns to strings
     pk_column_names = get_columns_as_strings(columns, allow_simple_expressions_only=True)
     ref_pk_column_names = get_columns_as_strings(ref_columns, allow_simple_expressions_only=True)
+    # Excluded names are matched against df.columns, so unwrap a back-quoted entry (e.g. "`x.y`") to its plain name.
     exclude_column_names = (
-        get_columns_as_strings(exclude_columns, allow_simple_expressions_only=True) if exclude_columns else []
+        [
+            unquote_column_name(col)
+            for col in get_columns_as_strings(exclude_columns, allow_simple_expressions_only=True)
+        ]
+        if exclude_columns
+        else []
     )
     check_alias = normalize_col_str(f"datasets_diff_pk_{'_'.join(pk_column_names)}_ref_{'_'.join(ref_pk_column_names)}")
 
@@ -3876,11 +3883,11 @@ def compare_datasets(
             for col, ref_col in zip(pk_column_names, ref_pk_column_names)
         ]
 
-        # make sure original columns + condition column are present in the output; skipped (e.g. excluded) columns
-        # are never compared, so quote them to keep a dot in their name from breaking the check
+        # make sure original columns + condition column are present in the output; compared and skipped columns
+        # are exact top-level names, so quote them to keep a dot in a name from being read as a field path
         return results.select(
             *coalesced_pk_columns,
-            *[F.col(f"df.{col}").alias(col) for col in compare_columns],
+            *[F.col(f"df.{quote_column_name(col)}").alias(col) for col in compare_columns],
             *[F.col(f"df.{quote_column_name(col)}").alias(col) for col in skipped_columns],
             F.col(condition_col),
         )
@@ -4752,10 +4759,10 @@ def _pairing_value_order(df: DataFrame, ref_df: DataFrame, compare_columns: list
     """
     order = [
         (
-            F.col(col).asc_nulls_first()
+            F.col(quote_column_name(col)).asc_nulls_first()
             if isinstance(df.schema[col].dataType, types.NumericType)
             and isinstance(ref_df.schema[col].dataType, types.NumericType)
-            else F.col(col).cast("string").asc_nulls_first()
+            else F.col(quote_column_name(col)).cast("string").asc_nulls_first()
         )
         for col in compare_columns
     ]
@@ -4858,8 +4865,11 @@ def _add_exact_value_pairing_columns(
     name, and the in-scope-key column name (flagging keys with at least one in-scope source row). The
     caller threads both names into _match_paired_rows rather than reconstructing them.
     """
-    source_value_columns = [*pk_column_names, *compare_columns]
-    ref_value_columns = [*ref_pk_column_names, *compare_columns]
+    # Compared columns are exact top-level names, so quote them to keep a dot in a name from being read as a
+    # field path. Matching keys are left as given because they may be nested paths such as "struct.field".
+    quoted_compare_columns = [quote_column_name(col) for col in compare_columns]
+    source_value_columns = [*pk_column_names, *quoted_compare_columns]
+    ref_value_columns = [*ref_pk_column_names, *quoted_compare_columns]
     source_count_col = f"__source_value_count_{unique_id}"
     ref_count_col = f"__ref_value_count_{unique_id}"
     opposite_count_col = f"__opposite_value_count_{unique_id}"
@@ -4879,7 +4889,7 @@ def _add_exact_value_pairing_columns(
         .join(
             ref_counts.alias("ref_df"),
             on=_build_join_condition(pk_column_names, ref_pk_column_names, null_safe_row_matching)
-            & _build_join_condition(compare_columns, compare_columns, True),
+            & _build_join_condition(quoted_compare_columns, quoted_compare_columns, True),
             how="left_outer",
         )
         .select(
@@ -4892,7 +4902,7 @@ def _add_exact_value_pairing_columns(
         .join(
             source_counts.alias("ref_df"),
             on=_build_join_condition(ref_pk_column_names, pk_column_names, null_safe_row_matching)
-            & _build_join_condition(compare_columns, compare_columns, True),
+            & _build_join_condition(quoted_compare_columns, quoted_compare_columns, True),
             how="left_outer",
         )
         .select(
@@ -4996,8 +5006,8 @@ def _match_paired_rows(
     # Excluded rows may absorb references only for keys with no in-scope source rows.
     join_condition &= F.col(f"df.{pairing_scope_col}") | (F.col(f"df.{in_scope_key_col}") == 0)
     for column in compare_columns:
-        join_condition &= (F.col(f"df.{pairing_phase_col}") == 0) | F.col(f"df.{column}").eqNullSafe(
-            F.col(f"ref_df.{column}")
+        join_condition &= (F.col(f"df.{pairing_phase_col}") == 0) | F.col(f"df.{quote_column_name(column)}").eqNullSafe(
+            F.col(f"ref_df.{quote_column_name(column)}")
         )
     return df.join(ref_df, on=join_condition, how="full_outer" if check_missing_records else "left_outer")
 
@@ -5136,8 +5146,8 @@ def _add_row_diffs(
 def _add_numeric_tolerance_condition(
     col_name: str, abs_tolerance: float, rel_tolerance: float, null_safe_column_value_matching: bool | None = None
 ) -> Column:
-    df_col = F.col(f"df.{col_name}")
-    ref_col = F.col(f"ref_df.{col_name}")
+    df_col = F.col(f"df.{quote_column_name(col_name)}")
+    ref_col = F.col(f"ref_df.{quote_column_name(col_name)}")
 
     # Handle NULL cases explicitly based on null_safe_column_value_matching
     if null_safe_column_value_matching:
@@ -5251,6 +5261,8 @@ def _add_column_diffs(
     if compare_columns:
         for col_name in compare_columns:
             is_numeric = isinstance(df.schema[col_name].dataType, types.NumericType)
+            df_col = F.col(f"df.{quote_column_name(col_name)}")
+            ref_col = F.col(f"ref_df.{quote_column_name(col_name)}")
 
             if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and is_numeric:
                 # Absolute and relative difference
@@ -5258,11 +5270,7 @@ def _add_column_diffs(
                     col_name, abs_tolerance, rel_tolerance, null_safe_column_value_matching
                 )
             else:
-                condition = (
-                    ~F.col(f"df.{col_name}").eqNullSafe(F.col(f"ref_df.{col_name}"))
-                    if null_safe_column_value_matching
-                    else F.col(f"df.{col_name}") != F.col(f"ref_df.{col_name}")
-                )
+                condition = ~df_col.eqNullSafe(ref_col) if null_safe_column_value_matching else df_col != ref_col
 
             columns_changed.append(
                 F.when(
@@ -5270,8 +5278,8 @@ def _add_column_diffs(
                     F.struct(
                         F.lit(col_name).alias("col_changed"),
                         F.struct(
-                            F.col(f"df.{col_name}").cast("string").alias("df"),
-                            F.col(f"ref_df.{col_name}").cast("string").alias("ref"),
+                            df_col.cast("string").alias("df"),
+                            ref_col.cast("string").alias("ref"),
                         ).alias("diff"),
                     ),
                 ).otherwise(None)

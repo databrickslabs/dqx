@@ -482,7 +482,8 @@ class DQProfiler(DQEngineBase):
         field_type = field.dataType
 
         # A top-level name is quoted so dots in it are not read as a field path; a nested field from
-        # get_columns_or_fields is already a dotted path ("struct.field") and is selected as one.
+        # get_columns_or_fields is already a dotted path ("struct.field") and is selected as one. If a table has
+        # both a top-level column literally named "s.f" and a struct "s" with field "f", the top-level column wins.
         column_ref = quote_column_name(field_name) if field_name in df.columns else field_name
         column_df = df.select(F.col(column_ref)).dropna()
         column_label = column_df.columns[0]

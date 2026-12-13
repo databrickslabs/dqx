@@ -69,6 +69,10 @@ def test_profiler_profiles_column_names_containing_dots(spark, ws):
         )
         in profiles
     )
+    # The trailing-dot name also goes through the profile builders; it has a null, so is_not_null is not proposed.
+    trailing_dot_profiles = [profile for profile in profiles if profile.column == "X.Y Z."]
+    assert trailing_dot_profiles
+    assert all(profile.name != "is_not_null" for profile in trailing_dot_profiles)
 
     sampled_stats, _ = DQProfiler(ws).profile(
         inp_df,
