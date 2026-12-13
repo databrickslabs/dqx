@@ -1,6 +1,6 @@
 from enum import Enum
 
-from open_data_contract_standard.model import DataQuality  # type: ignore
+from open_data_contract_standard.model import DataQuality
 
 from databricks.labs.dqx.utils import sanitize_for_logging
 

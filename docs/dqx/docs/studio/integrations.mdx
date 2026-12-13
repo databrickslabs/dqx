@@ -4,6 +4,8 @@ title: Load checks outside the app
 ---
 
 import Admonition from '@theme/Admonition';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
 import { FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
 
 # Load checks outside the app
@@ -20,6 +22,12 @@ API reads directly.
 
 Point `LakebaseChecksStorageConfig` at the view and pass the table you want the
 rules for as `run_config_name`:
+
+Studio's Lakebase is either a Lakebase database instance or a Lakebase Autoscaling project (for example,
+when Studio is installed with its bundle). Pick the tab that matches yours:
+
+<Tabs>
+<TabItem value="instance" label="Database instance" default>
 
 ```python
 from databricks.sdk import WorkspaceClient
@@ -41,6 +49,36 @@ checks: list[dict] = engine.load_checks(
 checked_df = engine.apply_checks_by_metadata(df, checks)
 ```
 
+</TabItem>
+<TabItem value="autoscaling" label="Lakebase Autoscaling">
+
+```python
+from databricks.sdk import WorkspaceClient
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.config import LakebaseChecksStorageConfig
+
+engine = DQEngine(WorkspaceClient())
+
+checks: list[dict] = engine.load_checks(
+    LakebaseChecksStorageConfig(
+        # <lakebase-database>.<studio-schema>.dq_rules_core
+        location="databricks_postgres.dqx_studio.dq_rules_core",
+        # Studio's read/write endpoint
+        endpoint="projects/<project>/branches/<branch>/endpoints/<endpoint>",
+        run_config_name="main.sales.orders",        # the table the rules apply to
+    )
+)
+
+# Run the Studio-authored rules against your own DataFrame
+checked_df = engine.apply_checks_by_metadata(df, checks)
+```
+
+To find the endpoint name, list the branch's endpoints with the Databricks CLI:
+`databricks postgres list-endpoints projects/<project>/branches/<branch>`.
+
+</TabItem>
+</Tabs>
+
 Only **approved** rules are loaded — drafts and rejected rules are never returned. You get the
 table's current approved set, so no version pinning is needed. There's no argument for loading a single
 rule; if you want just one, filter the returned list in your own code. 
@@ -53,8 +91,14 @@ of a table name.
 outside the app — an engineer, or a pipeline's service principal — needs an
 administrator to grant two things:
 
-- **`CAN_USE`** on the Lakebase database instance, so the reader can connect to it
-  (see the Databricks [database instance permissions](https://docs.databricks.com/aws/en/oltp/) docs).
+- Permission to connect:
+  - on a **database instance**, **`CAN_USE`** on the instance (see the Databricks
+    [database instance permissions](https://docs.databricks.com/aws/en/oltp/) docs);
+  - on a **Lakebase Autoscaling** project, **`CAN USE`** on the project (see
+    [project permissions](https://docs.databricks.com/aws/en/oltp/projects/manage-project-permissions)),
+    plus a Postgres role for the reader's identity. Create it with `databricks_create_role` (see
+    [Postgres roles](https://docs.databricks.com/aws/en/oltp/projects/postgres-roles)), for example
+    `SELECT databricks_create_role('<service-principal-application-id>', 'SERVICE_PRINCIPAL');`.
 - A Postgres `SELECT` on the view:
 
   ```sql

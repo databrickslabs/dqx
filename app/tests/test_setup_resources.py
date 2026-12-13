@@ -7,6 +7,7 @@ from databricks.labs.dqx.errors import InvalidParameterError
 from databricks_labs_dqx_app.backend.config import AppConfig
 from databricks_labs_dqx_app.backend.runtime import Runtime
 from databricks_labs_dqx_app.backend.setup.audience import resolve_audience
+from databricks_labs_dqx_app.backend.setup.errors import LakebaseDatabaseMismatchError
 from databricks_labs_dqx_app.backend.setup.resources import (
     ActiveResources,
     BootstrapResources,
@@ -62,6 +63,31 @@ def test_endpoint_lakebase_values_are_normalized() -> None:
         password=None,
         schema="dqx_studio",
     )
+
+
+def test_endpoint_lakebase_accepts_a_binding_to_the_same_database() -> None:
+    config = AppConfig(
+        _env_file=None,
+        lakebase_endpoint="projects/p/branches/b/endpoints/e",
+        lakebase_database_name="databricks_postgres",
+    )
+
+    result = resolve_lakebase_connection(config, {"PGDATABASE": "databricks_postgres"})
+
+    assert result is not None
+    assert result.database == "databricks_postgres"
+
+
+def test_endpoint_lakebase_rejects_a_binding_to_a_different_database() -> None:
+    """The binding grants CONNECT/CREATE on its database, so the app can't use another one."""
+    config = AppConfig(
+        _env_file=None,
+        lakebase_endpoint="projects/p/branches/b/endpoints/e",
+        lakebase_database_name="custom_db",
+    )
+
+    with pytest.raises(LakebaseDatabaseMismatchError, match="lakebase_database_id"):
+        resolve_lakebase_connection(config, {"PGDATABASE": "databricks_postgres"})
 
 
 def test_platform_lakebase_values_are_normalized() -> None:
