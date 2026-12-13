@@ -72,6 +72,11 @@
           "unknown": "Impossibile eseguire questi comandi. Copiali ed eseguili nel SQL Editor (nella barra laterale di Databricks), oppure inviali al proprietario del catalogo o dello schema."
         }
       }
+    },
+    "approvalNotice": {
+      "title": "Non verrà eseguita finché non viene approvata",
+      "descriptionTable": "Le esecuzioni pianificate usano le ultime regole approvate e questa tabella non ne ha ancora. Puoi salvare la pianificazione ora; inizierà a essere eseguita quando la tabella sarà approvata.",
+      "descriptionCollection": "Le esecuzioni pianificate usano l'ultima versione approvata e questa raccolta non ne ha ancora. Puoi salvare la pianificazione ora; inizierà a essere eseguita quando la raccolta sarà approvata."
     }
   },
   "lifecycle": {
@@ -1659,6 +1664,7 @@
     "ownerPlaceholder": "Responsabile",
     "statusDraft": "Bozza",
     "statusPendingApproval": "In attesa di approvazione",
+    "pendingBannerBody": "Le modifiche a questa regola sono state inviate e sono in attesa della revisione di un approvatore. Non avranno effetto finché non saranno approvate.",
     "statusApproved": "Approvata",
     "statusRejected": "Rifiutata",
     "statusDeprecated": "Deprecata",
@@ -1831,6 +1837,7 @@
     "toastUpdated": "Regola aggiornata.",
     "saveFailed": "Impossibile salvare la regola.",
     "toastSavedSubmitFailed": "La regola è stata salvata, ma non è stato possibile inviarla in revisione: {{error}}",
+    "toastSavedApproveFailed": "La regola è stata salvata, ma non è stato possibile approvarla: {{error}}",
     "submitNoRevisionTooltip": "Nulla da revisionare: questa modifica ha effetto appena la salvi. Solo le modifiche alla logica o ai metadati della regola creano una nuova versione da approvare.",
     "dialogSrDescription": "Crea o modifica una regola di qualità dei dati riutilizzabile.",
     "createTitle": "Nuova regola del registro",
@@ -1959,13 +1966,14 @@
     "lowcodeValueParametersHeader": "Parametri",
     "lowcodeValueColumnsAndParameters": "Colonne e parametri",
     "lowcodeValueClearColumn": "Usa un valore letterale",
-    "lowcodeValueNoColumns": "Nessuna colonna compatibile",
+    "lowcodeValueNoColumns": "Nessuna variabile compatibile",
     "lowcodeQuantileTitle": "Quantile (0–1)",
     "lowcodeGroupByLabel": "Raggruppa per",
     "lowcodeFilterLabel": "Filtro",
     "lowcodeGroupByPlaceholder": "Scegli le colonne per cui raggruppare…",
     "lowcodeGroupByNoColumns": "Dichiara prima le colonne per abilitare il raggruppamento",
     "lowcodeGroupBySearch": "Cerca colonne…",
+    "lowcodeValueSearchPlaceholder": "Cerca variabili…",
     "lowcodeGroupByEmpty": "Nessuna colonna corrispondente.",
     "lowcodeGroupByClear": "Cancella selezione",
     "lowcodeJoinsLabel": "Join",
@@ -2127,7 +2135,8 @@
     "filterDimensions": "Dimensioni",
     "filterSeverities": "Gravità",
     "filterOwners": "Proprietari",
-    "filterLabels": "Etichette"
+    "filterLabels": "Etichette",
+    "actionEditAndApprove": "Modifica e approva"
   },
   "monitoredTables": {
     "breadcrumb": "Tabelle",
@@ -3486,7 +3495,9 @@
     "pickCollectionTitle": "Aggiungi raccolta",
     "pickCollectionDescription": "Scegli la raccolta eseguita da questa pianificazione. Tutte le sue tabelle vengono eseguite secondo la pianificazione.",
     "pickCollectionSearch": "Cerca raccolte",
-    "pickCollectionEmpty": "Nessuna raccolta corrisponde."
+    "pickCollectionEmpty": "Nessuna raccolta corrisponde.",
+    "awaitingApproval": "In attesa di approvazione",
+    "awaitingApprovalHint": "Questa pianificazione inizierà a essere eseguita quando avrà una versione approvata."
   },
   "tableChanges": {
     "pendingTitle": "Modifiche in sospeso",
@@ -3530,10 +3541,22 @@
     "onlyChanges": "Mostra solo le modifiche",
     "unchangedLines_one": "{{count}} riga invariata",
     "unchangedLines_other": "{{count}} righe invariate",
+    "unchangedChecks_one": "{{count}} controllo invariato",
+    "unchangedChecks_other": "{{count}} controlli invariati",
     "approvedVersion": "Approvata (v{{version}})",
     "filterByStatus": "Filtra per stato",
     "draftAt": "Bozza ({{at}})",
-    "loading": "Caricamento della cronologia…"
+    "loading": "Caricamento della cronologia…",
+    "checkRollup": {
+      "modified_one": "{{count}} controllo modificato",
+      "modified_other": "{{count}} controlli modificati",
+      "added_one": "{{count}} controllo aggiunto",
+      "added_other": "{{count}} controlli aggiunti",
+      "removed_one": "{{count}} controllo rimosso",
+      "removed_other": "{{count}} controlli rimossi"
+    },
+    "renamed": "rinominato {{from}} → {{to}}",
+    "unnamedCheck": "Controllo senza nome"
   },
   "savedViews": {
     "title": "Viste salvate",
@@ -3587,6 +3610,5 @@
       "share": "Impossibile condividere la vista",
       "shareDuplicate": "Esiste già una vista dell'organizzazione con questo nome. Rinominala prima.",
       "payloadTooLarge": "Questa vista è troppo grande per essere salvata. Rimuovi alcuni valori dei filtri e riprova."
-    }
-  }
+    }  }
 }

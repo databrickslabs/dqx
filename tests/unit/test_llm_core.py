@@ -211,6 +211,27 @@ def test_dspy_rule_generation_with_schema_inference_forward_filters_unsafe_sql()
 # --- DspyRuleUsingDataStats integration (mock generator) ---
 
 
+def test_dspy_rule_using_data_stats_forward_passes_the_schema_to_the_generator():
+    mock_gen = Mock()
+    mock_gen.return_value = _make_mock_prediction("[]")
+    schema_info = '{"columns": [{"name": "id", "type": "int", "comment": "primary key"}]}'
+
+    module = DspyRuleUsingDataStats(generator=mock_gen)
+    module.forward(data_summary_stats="{}", available_functions="[]", schema_info=schema_info)
+
+    assert mock_gen.call_args.kwargs["schema_info"] == schema_info
+
+
+def test_dspy_rule_using_data_stats_forward_defaults_to_an_empty_schema():
+    mock_gen = Mock()
+    mock_gen.return_value = _make_mock_prediction("[]")
+
+    module = DspyRuleUsingDataStats(generator=mock_gen)
+    module.forward(data_summary_stats="{}", available_functions="[]")
+
+    assert mock_gen.call_args.kwargs["schema_info"] == ""
+
+
 def test_dspy_rule_using_data_stats_forward_filters_unsafe_sql():
     unsafe_rules = json.dumps(
         [{"check": {"function": "sql_query", "arguments": {"query": "INSERT INTO bad VALUES (1)"}}}]

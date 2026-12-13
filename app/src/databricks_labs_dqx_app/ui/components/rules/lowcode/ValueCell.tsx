@@ -175,7 +175,7 @@ function ColumnAwareInput({
       </PopoverAnchor>
       <PopoverContent className="w-56 p-0" align="start">
         <Command>
-          <CommandInput placeholder={t("rulesRegistry.lowcodeGroupBySearch")} />
+          <CommandInput placeholder={t("rulesRegistry.lowcodeValueSearchPlaceholder")} />
           <CommandList>
             <CommandEmpty>{t("rulesRegistry.lowcodeValueNoColumns")}</CommandEmpty>
             {allowColumnRef && (
@@ -219,7 +219,7 @@ function ParamGroup({ params, onPick }: { params: ParamOption[]; onPick: (name: 
         <CommandItem
           key={p.name}
           value={`{{${p.name}}}`}
-          className={cn(PARAM_PLACEHOLDER_CLASS, "text-xs")}
+          className="font-mono text-xs"
           onSelect={() => onPick(p.name)}
         >
           {`{{${p.name}}}`}
@@ -501,7 +501,7 @@ function ChipInput({
         </PopoverTrigger>
         <PopoverContent className="w-56 p-0" align="start">
           <Command>
-            <CommandInput placeholder={t("rulesRegistry.lowcodeGroupBySearch")} />
+            <CommandInput placeholder={t("rulesRegistry.lowcodeValueSearchPlaceholder")} />
             <CommandList>
               <CommandEmpty>{t("rulesRegistry.lowcodeValueNoColumns")}</CommandEmpty>
               {allowColumnRef && (

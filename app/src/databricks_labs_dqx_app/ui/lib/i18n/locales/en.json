@@ -72,6 +72,11 @@
           "unknown": "These commands couldn't be run. Copy them and run them in the SQL Editor (in the Databricks sidebar), or send them to the owner of the catalog or schema."
         }
       }
+    },
+    "approvalNotice": {
+      "title": "Won't run until approved",
+      "descriptionTable": "Scheduled runs use the latest approved rules, and this table has none yet. You can save the schedule now; it starts running once the table is approved.",
+      "descriptionCollection": "Scheduled runs use the latest approved version, and this collection has none yet. You can save the schedule now; it starts running once the collection is approved."
     }
   },
   "lifecycle": {
@@ -1659,6 +1664,7 @@
     "ownerPlaceholder": "Owner",
     "statusDraft": "Draft",
     "statusPendingApproval": "Pending approval",
+    "pendingBannerBody": "This rule's changes have been submitted and are awaiting an approver's review. They won't take effect until approved.",
     "statusApproved": "Approved",
     "statusRejected": "Rejected",
     "statusDeprecated": "Deprecated",
@@ -1766,6 +1772,7 @@
     "applyModalApplyButton": "Apply",
     "applyModalToastSummary": "Applied to {{applied}} table(s); {{needsMapping}} need column mapping — open each table to finish.",
     "actionApprove": "Approve",
+    "actionEditAndApprove": "Edit and approve",
     "actionReject": "Reject",
     "actionRevoke": "Revoke",
     "actionDeprecate": "Deprecate",
@@ -1831,6 +1838,7 @@
     "toastUpdated": "Rule updated.",
     "saveFailed": "Failed to save rule.",
     "toastSavedSubmitFailed": "Rule saved, but it could not be submitted for review: {{error}}",
+    "toastSavedApproveFailed": "Rule saved, but it could not be approved: {{error}}",
     "submitNoRevisionTooltip": "Nothing to review — this change takes effect as soon as you save it. Only edits to the rule's logic or metadata create a new version to approve.",
     "dialogSrDescription": "Create or edit a reusable data quality rule.",
     "createTitle": "New registry rule",
@@ -1959,13 +1967,14 @@
     "lowcodeValueParametersHeader": "Parameters",
     "lowcodeValueColumnsAndParameters": "Columns & parameters",
     "lowcodeValueClearColumn": "Use a literal value instead",
-    "lowcodeValueNoColumns": "No compatible columns",
+    "lowcodeValueNoColumns": "No compatible variables",
     "lowcodeQuantileTitle": "Quantile (0–1)",
     "lowcodeGroupByLabel": "Group by",
     "lowcodeFilterLabel": "Filter",
     "lowcodeGroupByPlaceholder": "Pick columns to group by…",
     "lowcodeGroupByNoColumns": "Declare columns first to enable grouping",
     "lowcodeGroupBySearch": "Search columns…",
+    "lowcodeValueSearchPlaceholder": "Search variables…",
     "lowcodeGroupByEmpty": "No matching columns.",
     "lowcodeGroupByClear": "Clear selection",
     "lowcodeJoinsLabel": "Joins",
@@ -3440,6 +3449,8 @@
     "empty": "No schedules match these filters.",
     "duplicateWarning": "This table also runs through a scheduled collection.",
     "viewRuns": "View runs",
+    "awaitingApproval": "Waiting for approval",
+    "awaitingApprovalHint": "This schedule starts running once it has an approved version.",
     "newSchedule": "New schedule",
     "kind": "Runs",
     "updatedAt": "Last updated",
@@ -3530,10 +3541,22 @@
     "onlyChanges": "Only show changes",
     "unchangedLines_one": "{{count}} unchanged line",
     "unchangedLines_other": "{{count}} unchanged lines",
+    "unchangedChecks_one": "{{count}} unchanged check",
+    "unchangedChecks_other": "{{count}} unchanged checks",
     "approvedVersion": "Approved (v{{version}})",
     "filterByStatus": "Filter by status",
     "draftAt": "Draft ({{at}})",
-    "loading": "Loading history…"
+    "loading": "Loading history…",
+    "checkRollup": {
+      "modified_one": "{{count}} check modified",
+      "modified_other": "{{count}} checks modified",
+      "added_one": "{{count}} check added",
+      "added_other": "{{count}} checks added",
+      "removed_one": "{{count}} check removed",
+      "removed_other": "{{count}} checks removed"
+    },
+    "renamed": "renamed {{from}} → {{to}}",
+    "unnamedCheck": "Unnamed check"
   },
   "savedViews": {
     "title": "Saved Views",

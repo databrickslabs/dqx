@@ -1226,6 +1226,13 @@ class TestCreateAndUpdateContinued:
         assert excinfo.value.status_code == 400
 
 
+def _not_running(*binding_ids: str) -> MagicMock:
+    """A version service whose served approved versions run the rule on *binding_ids*."""
+    version_svc = MagicMock()
+    version_svc.bindings_running_rule.return_value = list(binding_ids)
+    return version_svc
+
+
 class TestDelete:
     def test_delete_success(self):
         svc = MagicMock()
@@ -1235,6 +1242,8 @@ class TestDelete:
             "r1",
             svc=svc,
             apply_rules=apply_rules,
+            version_svc=_not_running(),
+            collections=MagicMock(),
             user_email="alice@x",
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
@@ -1253,6 +1262,8 @@ class TestDelete:
                 "r1",
                 svc=svc,
                 apply_rules=apply_rules,
+                version_svc=_not_running(),
+                collections=MagicMock(),
                 user_email="alice@x",
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
@@ -1269,12 +1280,39 @@ class TestDelete:
                 "r1",
                 svc=svc,
                 apply_rules=apply_rules,
+                version_svc=_not_running(),
+                collections=MagicMock(),
                 user_email="alice@x",
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
             )
         assert excinfo.value.status_code == 409
+        svc.delete.assert_not_called()
+
+    def test_delete_a_rule_an_approved_version_still_runs_raises_409(self):
+        # Removed in an unapproved draft, the rule still runs in the table's approved version.
+        svc = MagicMock()
+        apply_rules = MagicMock()
+        apply_rules.count_applications_for_rule.return_value = 0
+        collections = MagicMock()
+        collections.pinned_member_versions.return_value = {("b9", 2)}
+        version_svc = _not_running("b1", "b2")
+        with pytest.raises(HTTPException) as excinfo:
+            delete_registry_rule(
+                "r1",
+                svc=svc,
+                apply_rules=apply_rules,
+                version_svc=version_svc,
+                collections=collections,
+                user_email="alice@x",
+                role=UserRole.ADMIN,
+                principal_ids=frozenset(),
+                perms=MagicMock(),
+            )
+        assert excinfo.value.status_code == 409
+        assert "approved checks of 2 monitored table(s)" in str(excinfo.value.detail)
+        version_svc.bindings_running_rule.assert_called_once_with("r1", {("b9", 2)})
         svc.delete.assert_not_called()
 
 
