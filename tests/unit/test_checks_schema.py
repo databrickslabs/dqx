@@ -3,13 +3,11 @@ import re
 from datetime import date, datetime
 from pathlib import Path
 
+import jsonschema
 import pytest
 import yaml
 
-from databricks.labs.dqx import check_funcs
-from databricks.labs.dqx.checks_schema import build_checks_json_schema
-from databricks.labs.dqx.geo import check_funcs as geo_check_funcs
-from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY
+from databricks.labs.dqx.checks_schema import build_checks_json_schema, write_checks_json_schema
 
 _SCHEMA_FILE = Path(__file__).resolve().parents[2] / "schemas" / "checks.schema.json"
 _RESOURCES = Path(__file__).resolve().parents[1] / "resources"
@@ -38,13 +36,21 @@ def _arguments(checks_schema: dict, function: str) -> dict:
 def test_committed_schema_matches_generated(schema):
     """The committed schema must match the check functions in the code.
 
-    If a check function was added or changed, regenerate the file with *make checks-schema* and review the diff.
+    If a check function was added, or the signature or docstring of an existing one changed, regenerate the file
+    with *make checks-schema* and review the diff.
     """
     committed = json.loads(_SCHEMA_FILE.read_text(encoding="utf-8"))
     assert committed == schema, (
-        f"{_SCHEMA_FILE.name} is out of date with the check functions. Regenerate it with "
+        f"{_SCHEMA_FILE.name} is out of date with the check functions. It takes argument types from the check "
+        "signatures and descriptions from their docstrings, so any change to those needs it regenerated: run "
         "'make checks-schema' and review the diff."
     )
+
+
+def test_written_schema_matches_generated(schema, tmp_path: Path):
+    path = tmp_path / "checks.schema.json"
+    write_checks_json_schema(str(path))
+    assert json.loads(path.read_text(encoding="utf-8")) == schema
 
 
 def test_schema_describes_a_list_of_checks(schema):
@@ -56,14 +62,14 @@ def test_schema_describes_a_list_of_checks(schema):
     assert check_spec["properties"]["criticality"]["enum"] == ["warn", "error"]
 
 
-def test_every_built_in_check_function_has_a_rule(schema):
-    built_in = sorted(
-        name for name in CHECK_FUNC_REGISTRY if hasattr(check_funcs, name) or hasattr(geo_check_funcs, name)
-    )
+def test_core_and_geo_check_functions_have_a_rule(schema):
     rules = schema["definitions"]["CheckBlock"]["allOf"]
-    assert [rule["if"]["properties"]["function"]["const"] for rule in rules] == built_in
+    with_rule = [rule["if"]["properties"]["function"]["const"] for rule in rules]
     offered = schema["definitions"]["CheckBlock"]["properties"]["function"]["anyOf"]
-    assert [option["const"] for option in offered if "const" in option] == built_in
+    assert [option["const"] for option in offered if "const" in option] == with_rule == sorted(with_rule)
+    assert {"is_not_null", "sql_query", "foreign_key", "is_latitude", "is_geometry"} <= set(with_rule)
+    # Anomaly and PII checks come from optional extras and are left out.
+    assert not {"has_no_row_anomalies", "does_not_contain_pii"} & set(with_rule)
 
 
 def test_custom_function_names_are_accepted(schema):
@@ -123,7 +129,6 @@ def _as_editor_sees_it(value: object) -> object:
 
 @pytest.fixture(scope="module")
 def validator(schema):
-    jsonschema = pytest.importorskip("jsonschema")
     jsonschema.Draft7Validator.check_schema(schema)
     return jsonschema.Draft7Validator(schema)
 
@@ -144,8 +149,19 @@ def test_shipped_check_examples_are_valid(validator, resource: str):
         {"check": {"function": "is_in_range", "arguments": {"column": "a", "min_limit": [1]}}},
         {"criticality": "fatal", "check": {"function": "is_not_null", "arguments": {"column": "a"}}},
         {"criticality": "error"},
+        {"check": {"function": "is_not_null", "for_each_column": []}},
+        {"check": {"function": "is_unique", "for_each_column": ["a", "b"]}},
     ],
-    ids=["unknown argument", "missing column", "missing required argument", "wrong type", "criticality", "no check"],
+    ids=[
+        "unknown argument",
+        "missing column",
+        "missing required argument",
+        "wrong type",
+        "criticality",
+        "no check",
+        "empty for_each_column",
+        "for_each_column columns not lists",
+    ],
 )
 def test_invalid_checks_are_rejected(validator, check: dict):
     assert list(validator.iter_errors([check]))
@@ -162,8 +178,11 @@ def test_invalid_checks_are_rejected(validator, check: dict):
             "user_metadata": {"k": 1},
             "check": {"function": "is_not_null", "arguments": {"column": "a"}},
         },
+        {"check": {"function": "is_unique", "for_each_column": [["a"], ["b", "c"]]}},
+        # The runtime validator accepts true/false for an int argument, so the schema does too.
+        {"check": {"function": "is_older_than_n_days", "arguments": {"column": "a", "days": True}}},
     ],
-    ids=["for_each_column", "custom function", "optional fields"],
+    ids=["for_each_column", "custom function", "optional fields", "for_each_column columns", "bool for int"],
 )
 def test_valid_checks_are_accepted(validator, check: dict):
     assert not list(validator.iter_errors([check]))

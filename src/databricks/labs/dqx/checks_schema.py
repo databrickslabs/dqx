@@ -6,11 +6,14 @@ mistakes while checks are written. A generated copy is committed at *schemas/che
 """
 
 import inspect
+import json
 import re
+import sys
 import types
 from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Literal, get_args, get_origin
 
 from pydantic.json_schema import JsonSchemaValue, models_json_schema
@@ -20,7 +23,7 @@ from databricks.labs.dqx.checks_validator import CheckSpec
 from databricks.labs.dqx.geo import check_funcs as geo_check_funcs
 from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY, Criticality
 
-__all__ = ["build_checks_json_schema"]
+__all__ = ["build_checks_json_schema", "write_checks_json_schema"]
 
 JSON_SCHEMA_DRAFT = "http://json-schema.org/draft-07/schema#"
 # Parameters that *for_each_column* fills in, so they are not required when it is set.
@@ -84,6 +87,10 @@ def build_checks_json_schema() -> JsonSchemaValue:
 
     functions = _built_in_check_functions()
     check_block = definitions["CheckBlock"]
+    # CheckBlock rejects an empty for_each_column in a field validator, which pydantic does not emit as a constraint.
+    for option in check_block["properties"]["for_each_column"]["anyOf"]:
+        if option.get("type") == "array":
+            option["minItems"] = 1
     check_block["properties"]["function"] = {
         "description": "Name of the check function.",
         "anyOf": [
@@ -139,6 +146,9 @@ def _function_rule(name: str, func: Callable) -> JsonSchemaValue:
         arguments["required"] = other_required
 
     then: JsonSchemaValue = {"description": _summary(func), "properties": {"arguments": arguments}}
+    if "columns" in column_params:
+        # Each for_each_column entry fills *columns*, so it is a list of columns itself.
+        then["properties"]["for_each_column"] = {"items": {"type": "array"}}
     if column_params:
         # The column is given either in *arguments* or by *for_each_column*.
         then["anyOf"] = [
@@ -186,7 +196,8 @@ def _scalar_schema(annotation: object) -> JsonSchemaValue:
     if annotation is bool:
         return {"type": "boolean"}
     if annotation is int:
-        return {"type": "integer"}
+        # The runtime validator (CheckSpec._matches_type) also accepts true/false for an int parameter.
+        return {"type": ["integer", "boolean"]}
     if isinstance(annotation, type) and issubclass(annotation, _NUMBER_TYPES):
         return {"type": "number"}
     if isinstance(annotation, type) and (
@@ -230,3 +241,17 @@ def _argument_descriptions(func: Callable) -> dict[str, str]:
         elif current:
             descriptions[current] = f"{descriptions[current]} {stripped}".strip()
     return {name: _plain_text(description) for name, description in descriptions.items()}
+
+
+def write_checks_json_schema(path: str) -> None:
+    """
+    Write the JSON schema built by *build_checks_json_schema* to a file.
+
+    Args:
+        path: Path of the file to write, e.g. *schemas/checks.schema.json*.
+    """
+    Path(path).write_text(json.dumps(build_checks_json_schema(), indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    write_checks_json_schema(sys.argv[1])

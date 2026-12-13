@@ -393,7 +393,8 @@
           "anyOf": [
             {
               "items": {},
-              "type": "array"
+              "type": "array",
+              "minItems": 1
             },
             {
               "type": "null"
@@ -775,6 +776,11 @@
                 "required": [
                   "ref_columns"
                 ]
+              },
+              "for_each_column": {
+                "items": {
+                  "type": "array"
+                }
               }
             },
             "anyOf": [
@@ -882,6 +888,11 @@
                 "required": [
                   "ref_columns"
                 ]
+              },
+              "for_each_column": {
+                "items": {
+                  "type": "array"
+                }
               }
             },
             "anyOf": [
@@ -930,7 +941,10 @@
                     "description": "column to check; can be a string column name or a column expression"
                   },
                   "dimension": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "required dimension of the geometries"
                   },
                   "convert_column": {
@@ -1065,11 +1079,17 @@
                     "description": "Number of standard deviations that defines the outlier band (default: 3.0). Must be positive."
                   },
                   "lookback_num_intervals": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "Number of preceding time-grain buckets used to build the rolling baseline (default: 14). Must be >= 2."
                   },
                   "warmup_num_intervals": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "Minimum number of historical buckets required before the check fires (default: 7). Must satisfy 1 <= warmup_num_intervals <= lookback_num_intervals."
                   },
                   "time_interval": {
@@ -1165,7 +1185,10 @@
                     "description": "timestamp or date column to check; can be a string column name or a column expression"
                   },
                   "window_minutes": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "size of the time window in minutes that defines the expected data grain (for example 1440 for daily)"
                   },
                   "group_by": {
@@ -1309,7 +1332,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "string"
@@ -1703,7 +1729,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -1831,7 +1860,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -1959,7 +1991,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2065,7 +2100,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2171,7 +2209,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2185,7 +2226,10 @@
                   "srid": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "null"
@@ -2256,7 +2300,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2270,7 +2317,10 @@
                   "srid": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "null"
@@ -2341,7 +2391,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2355,7 +2408,10 @@
                   "srid": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "null"
@@ -2426,7 +2482,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2440,7 +2499,10 @@
                   "srid": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "null"
@@ -2509,7 +2571,10 @@
                     "description": "column to check; can be a string column name or a column expression containing timestamp values"
                   },
                   "max_age_minutes": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "maximum age in minutes before data is considered stale"
                   },
                   "base_timestamp": {
@@ -2576,17 +2641,26 @@
                     "description": "Column name (str) or Column expression containing timestamps to check."
                   },
                   "window_minutes": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "Time window in minutes to check for data arrival."
                   },
                   "min_records_per_window": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "Minimum number of records expected per time window."
                   },
                   "lookback_windows": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "null"
@@ -2729,7 +2803,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -2890,7 +2967,10 @@
                   "resolution": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "string"
@@ -2972,7 +3052,10 @@
                   "resolution": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "string"
@@ -3178,7 +3261,10 @@
                   "distance": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -3395,7 +3481,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -3598,7 +3687,10 @@
                   "min_limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -3615,7 +3707,10 @@
                   "max_limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -3840,7 +3935,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -4260,7 +4358,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -4349,7 +4450,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -4414,7 +4518,10 @@
                     "description": "column to check; can be a string column name or a column expression"
                   },
                   "offset": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "offset (in seconds) to add to the current timestamp at time of execution"
                   },
                   "curr_timestamp": {
@@ -4535,7 +4642,10 @@
                     "description": "column to check; can be a string column name or a column expression"
                   },
                   "offset": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "offset (in seconds) to add to the current timestamp at time of execution"
                   },
                   "curr_timestamp": {
@@ -4598,7 +4708,10 @@
                   "min_limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -4615,7 +4728,10 @@
                   "max_limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -4682,7 +4798,10 @@
                   "limit": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -5111,7 +5230,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -5181,7 +5303,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -5251,7 +5376,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -5321,7 +5449,10 @@
                   "value": {
                     "anyOf": [
                       {
-                        "type": "integer"
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
                       },
                       {
                         "type": "number"
@@ -5443,7 +5574,10 @@
                     "description": "second column to check; can be a string column name or a column expression"
                   },
                   "days": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "number of days"
                   },
                   "negate": {
@@ -5485,7 +5619,10 @@
                     "description": "column to check; can be a string column name or a column expression"
                   },
                   "days": {
-                    "type": "integer",
+                    "type": [
+                      "integer",
+                      "boolean"
+                    ],
                     "description": "number of days"
                   },
                   "curr_date": {
@@ -5679,6 +5816,11 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              "for_each_column": {
+                "items": {
+                  "type": "array"
+                }
               }
             },
             "anyOf": [
