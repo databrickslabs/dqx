@@ -1,6 +1,7 @@
 """Behavioural tests for task-runner job reconciliation."""
 
 import uuid
+from collections.abc import Callable
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
@@ -16,6 +17,7 @@ from databricks.sdk.service.jobs import (
     JobPermissions,
     JobRunAs,
     JobSettings,
+    JobsAPI,
 )
 
 from databricks_labs_dqx_app.backend.setup.job_manager import (
@@ -33,6 +35,53 @@ def manager() -> TaskRunnerJobManager:
     workspace = MagicMock(name="WorkspaceClient")
     workspace.jobs.list.return_value = []
     return TaskRunnerJobManager(workspace=workspace, setup_user="admin@example.com")
+
+
+class FakeJobsApi:
+    """In-memory store for one job's tags, behaving like the Jobs API's get and update.
+
+    Like the real service, ``update`` merges ``new_settings.tags`` into the existing map, so a key
+    left out of the update survives; ``fields_to_remove=["tags"]`` empties the map first.
+    Only tags are modelled.
+    """
+
+    def __init__(self, tags: dict[str, str]) -> None:
+        self.tags = dict(tags)
+
+    def get(self, job_id: int) -> Job:
+        return Job(job_id=job_id, settings=JobSettings(tags=dict(self.tags)))
+
+    def update(
+        self,
+        job_id: int,
+        *,
+        fields_to_remove: list[str] | None = None,
+        new_settings: JobSettings | None = None,
+    ) -> None:
+        if fields_to_remove and "tags" in fields_to_remove:
+            self.tags = {}
+        if new_settings is not None and new_settings.tags:
+            self.tags.update(new_settings.tags)
+
+
+@pytest.fixture
+def make_job_manager() -> Callable[[dict[str, str]], TaskRunnerJobManager]:
+    """Return a factory for managers whose Jobs API holds one job with the given tags.
+
+    The Jobs API is an autospec of the real ``JobsAPI``, so calls must match its signature.
+    Tests read the job's resulting tags back through ``workspace.jobs.get``.
+    """
+
+    def make(tags: dict[str, str]) -> TaskRunnerJobManager:
+        fake = FakeJobsApi(tags)
+        jobs = create_autospec(JobsAPI, instance=True)
+        jobs.get.side_effect = fake.get
+        jobs.update.side_effect = fake.update
+        workspace = create_autospec(WorkspaceClient, instance=True)
+        workspace.jobs = jobs
+        return TaskRunnerJobManager(workspace=workspace, setup_user="admin@example.com")
+
+    return make
 
 
 def managed_job(job_id: int) -> Job:
@@ -191,19 +240,47 @@ def test_grant_audience_view_grants_only_the_groups_still_missing(manager: TaskR
     assert entry.group_name == "dq-admins"
 
 
-def test_remove_legacy_discovery_tags_strips_both_and_keeps_other_tags(manager: TaskRunnerJobManager) -> None:
-    manager.workspace.jobs.get.return_value = Job(
-        settings=JobSettings(
-            tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner", "owner": "dp"}
-        )
+def test_remove_legacy_discovery_tags_removes_both_legacy_tags_and_keeps_the_app_tag(
+    make_job_manager: Callable[[dict[str, str]], TaskRunnerJobManager],
+) -> None:
+    """Older installs adopt a job carrying both legacy tags, so both must be gone and only they are removed."""
+    manager = make_job_manager({"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner"})
+
+    manager.remove_legacy_discovery_tags(42)
+
+    assert manager.workspace.jobs.get(42).settings.tags == {"app": "dqx-studio"}
+
+
+def test_remove_legacy_discovery_tags_keeps_tags_added_by_users(
+    make_job_manager: Callable[[dict[str, str]], TaskRunnerJobManager],
+) -> None:
+    manager = make_job_manager(
+        {
+            "app": "dqx-studio",
+            "dqx_studio_managed": "true",
+            "dqx_component": "task_runner",
+            "owner": "data-platform",
+            "cost_center": "finance",
+        }
     )
 
     manager.remove_legacy_discovery_tags(42)
 
-    kwargs = manager.workspace.jobs.update.call_args.kwargs
-    assert kwargs["job_id"] == 42
-    assert kwargs["new_settings"].tags == {"app": "dqx-studio", "owner": "dp"}
-    assert kwargs["new_settings"].tasks is None
+    assert manager.workspace.jobs.get(42).settings.tags == {
+        "app": "dqx-studio",
+        "owner": "data-platform",
+        "cost_center": "finance",
+    }
+
+
+def test_remove_legacy_discovery_tags_clears_a_job_that_only_had_legacy_tags(
+    make_job_manager: Callable[[dict[str, str]], TaskRunnerJobManager],
+) -> None:
+    manager = make_job_manager({"dqx_studio_managed": "true", "dqx_component": "task_runner"})
+
+    manager.remove_legacy_discovery_tags(42)
+
+    assert manager.workspace.jobs.get(42).settings.tags == {}
 
 
 def test_remove_legacy_discovery_tags_writes_nothing_when_absent(manager: TaskRunnerJobManager) -> None:
@@ -270,57 +347,58 @@ def test_configure_forwards_every_declared_parameter_to_the_runner(manager: Task
         assert f"{{{{job.parameters.{name}}}}}" in task_args
 
 
-def test_configure_preserves_external_job_tags(manager: TaskRunnerJobManager) -> None:
+def test_configure_preserves_external_job_tags(
+    make_job_manager: Callable[[dict[str, str]], TaskRunnerJobManager],
+) -> None:
     """Reconciliation retains ownership, cost, and governance tags set outside Studio."""
-    manager.workspace.jobs.get.return_value = Job(
-        settings=JobSettings(
-            tags={
-                "owner": "data-platform",
-                "cost_center": "finance",
-                "governance": "regulated",
-                "dqx_studio_managed": "false",
-            }
-        )
+    manager = make_job_manager(
+        {
+            "owner": "data-platform",
+            "cost_center": "finance",
+            "governance": "regulated",
+            "dqx_studio_managed": "false",
+        }
     )
 
     manager.configure(42, ["/Volumes/c/s/v/runner.whl"])
 
-    settings = manager.workspace.jobs.update.call_args.kwargs["new_settings"]
-    assert settings.timeout_seconds == 4 * 60 * 60
-    assert settings.tags == {
+    assert manager.workspace.jobs.get(42).settings.tags == {
         "owner": "data-platform",
         "cost_center": "finance",
         "governance": "regulated",
         "dqx_studio_managed": "false",
         "app": "dqx-studio",
     }
+    settings = manager.workspace.jobs.update.call_args.kwargs["new_settings"]
+    assert settings.timeout_seconds == 4 * 60 * 60
 
 
-def test_configure_removes_the_tags_older_releases_discover_jobs_by(manager: TaskRunnerJobManager) -> None:
+def test_configure_removes_the_tags_older_releases_discover_jobs_by(
+    make_job_manager: Callable[[dict[str, str]], TaskRunnerJobManager],
+) -> None:
     """A job created by an earlier build loses both discovery tags, so 0.1.2 installs can't adopt it."""
-    manager.workspace.jobs.get.return_value = Job(
-        settings=JobSettings(
-            tags={"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner", "owner": "dp"}
-        )
+    manager = make_job_manager(
+        {"app": "dqx-studio", "dqx_studio_managed": "true", "dqx_component": "task_runner", "owner": "dp"}
     )
 
     manager.configure(42, ["/Volumes/c/s/v/runner.whl"])
 
-    tags = manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags
-    assert tags == {"app": "dqx-studio", "owner": "dp"}
+    assert manager.workspace.jobs.get(42).settings.tags == {"app": "dqx-studio", "owner": "dp"}
 
 
-def test_configure_keeps_discovery_tag_keys_with_values_studio_did_not_set(manager: TaskRunnerJobManager) -> None:
+def test_configure_keeps_discovery_tag_keys_with_values_studio_did_not_set(
+    make_job_manager: Callable[[dict[str, str]], TaskRunnerJobManager],
+) -> None:
     """Only the legacy Studio values are removed; a customer's own values for those keys stay."""
-    manager.workspace.jobs.get.return_value = Job(
-        settings=JobSettings(tags={"dqx_component": "ingest", "dqx_studio_managed": "false"})
-    )
+    manager = make_job_manager({"dqx_component": "ingest", "dqx_studio_managed": "false"})
 
     manager.configure(42, [])
 
-    tags = manager.workspace.jobs.update.call_args.kwargs["new_settings"].tags
-    assert tags["dqx_component"] == "ingest"
-    assert tags["dqx_studio_managed"] == "false"
+    assert manager.workspace.jobs.get(42).settings.tags == {
+        "dqx_component": "ingest",
+        "dqx_studio_managed": "false",
+        "app": "dqx-studio",
+    }
 
 
 @pytest.mark.parametrize(

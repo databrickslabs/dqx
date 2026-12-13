@@ -9,6 +9,7 @@ multiple schemas, recursive type validation, DECIMAL validation, and error paths
 """
 
 import contextlib
+import datetime
 import logging
 import os
 import tempfile
@@ -52,6 +53,18 @@ def _flagged_names(row: Row) -> set[str]:
     """Return the set of check names present in a row's _errors array (empty set if none)."""
     errors = row["_errors"]
     return {e["name"] for e in errors} if errors else set()
+
+
+def _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) -> dict[int, set[str]]:
+    """Apply the rules with ANSI on, where a malformed text value would fail the run without try_cast."""
+    original_ansi_enabled = spark.conf.get("spark.sql.ansi.enabled")
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        checked = DQEngine(ws, spark).apply_checks_by_metadata(test_df, rules)
+        rows = checked.select("row_id", "_errors").collect()
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", original_ansi_enabled)
+    return {row["row_id"]: _flagged_names(row) for row in rows}
 
 
 def _assert_flagged_only(flagged_by_row: dict[int, set[str]], check_name: str, expected_row_ids: set[int]) -> None:
@@ -459,6 +472,23 @@ class TestDataContractIntegration:
 
     def test_generated_format_rules_apply_on_spark(self, ws, spark):
         """Rules generated from logicalTypeOptions format pass valid values and fail invalid ones on Spark."""
+        string_formats = ["email", "uuid", "uri", "ipv4", "ipv6"]
+        valid_strings = [
+            "user@example.com",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "https://example.com/path",
+            "192.168.1.1",
+            "2001:db8::1",
+        ]
+        # Other valid forms: an uppercase UUID, and a URI that isn't a web address
+        other_valid_strings = [
+            "first.last@example.co.uk",
+            "123E4567-E89B-12D3-A456-426614174000",
+            "urn:isbn:0451450523",
+            "10.0.0.255",
+            "::1",
+        ]
+        invalid_strings = ["user-at-example", "123e4567", "example.com", "999.168.1.1", "2001:db8::zzzz"]
         contract = {
             "kind": "DataContract",
             "apiVersion": "v3.0.2",
@@ -495,6 +525,15 @@ class TestDataContractIntegration:
                             "logicalType": "time",
                             "logicalTypeOptions": {"format": "HH:mm:ss"},
                         },
+                        *(
+                            {
+                                "name": f"{string_format}_value",
+                                "physicalType": "STRING",
+                                "logicalType": "string",
+                                "logicalTypeOptions": {"format": string_format},
+                            }
+                            for string_format in string_formats
+                        ),
                     ],
                 },
             ],
@@ -508,13 +547,14 @@ class TestDataContractIntegration:
         )
         test_df = spark.createDataFrame(
             [
-                ["valid", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30:00"],
-                ["invalid", "2024-13-45", "2024-01-15", "2024-01-15 10:30:00", "25:61:00"],
-                ["time_not_a_time", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "abc"],
-                ["time_missing_seconds", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30"],
-                ["null", None, None, None, None],
+                ["valid", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30:00", *valid_strings],
+                ["invalid", "2024-13-45", "2024-01-15", "2024-01-15 10:30:00", "25:61:00", *invalid_strings],
+                ["time_not_a_time", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "abc", *other_valid_strings],
+                ["time_missing_seconds", "2024-01-15", "15/01/24", "2024-01-15T10:30:00.123", "10:30", *valid_strings],
+                ["null", None, None, None, None, *[None] * len(string_formats)],
             ],
-            "case: string, event_date: string, short_date: string, event_ts: string, start_time: string",
+            "case: string, event_date: string, short_date: string, event_ts: string, start_time: string, "
+            + ", ".join(f"{string_format}_value: string" for string_format in string_formats),
         )
 
         checked_df = DQEngine(ws, spark).apply_checks_by_metadata(test_df, rules)
@@ -527,6 +567,7 @@ class TestDataContractIntegration:
                 "event_ts_valid_timestamp_format",
                 "short_date_valid_date_format",
                 "start_time_valid_time_format",
+                *(f"{string_format}_value_valid_{string_format}_format" for string_format in string_formats),
             },
             "time_not_a_time": {"start_time_valid_time_format"},
             "time_missing_seconds": {"start_time_valid_time_format"},
@@ -689,6 +730,589 @@ class TestDataContractIntegration:
                 process_text_rules=False,
             )
         assert "scale" in str(exc_info.value).lower() or "precision" in str(exc_info.value).lower()
+
+
+def test_generated_array_size_rules_apply_on_spark(ws, spark):
+    """Array minItems and maxItems rules pass valid sizes and nulls and fail invalid ones on Spark."""
+    contract = {
+        "kind": "DataContract",
+        "apiVersion": "v3.0.2",
+        "id": "test:array_sizes",
+        "name": "Array Sizes",
+        "version": "1.0.0",
+        "status": "active",
+        "schema": [
+            {
+                "name": "records",
+                "physicalType": "table",
+                "properties": [
+                    {
+                        "name": "min_only",
+                        "physicalType": "ARRAY<STRING>",
+                        "logicalType": "array",
+                        "logicalTypeOptions": {"minItems": 2},
+                    },
+                    {
+                        "name": "max_only",
+                        "physicalType": "ARRAY<STRING>",
+                        "logicalType": "array",
+                        "logicalTypeOptions": {"maxItems": 3},
+                    },
+                    {
+                        "name": "bounded",
+                        "physicalType": "ARRAY<STRING>",
+                        "logicalType": "array",
+                        "logicalTypeOptions": {"minItems": 1, "maxItems": 2},
+                    },
+                ],
+            },
+        ],
+    }
+    rules = _generate_rules_from_temp_contract(
+        ws,
+        spark,
+        contract,
+        process_text_rules=False,
+        generate_schema_validation=False,
+    )
+    test_df = spark.createDataFrame(
+        [
+            ["valid", ["a", "b"], ["x"], ["1"]],
+            ["too_few", ["a"], ["x"], []],
+            ["too_many", ["a", "b"], ["x", "y", "z", "w"], ["1", "2", "3"]],
+            ["null", None, None, None],
+        ],
+        "case: string, min_only: array<string>, max_only: array<string>, bounded: array<string>",
+    )
+
+    checked_df = DQEngine(ws, spark).apply_checks_by_metadata(test_df, rules)
+
+    flagged_by_case = {row["case"]: _flagged_names(row) for row in checked_df.select("case", "_errors").collect()}
+    assert flagged_by_case == {
+        "valid": set(),
+        "too_few": {"min_only_too_few_items", "bounded_invalid_size"},
+        "too_many": {"max_only_too_many_items", "bounded_invalid_size"},
+        "null": set(),
+    }
+
+
+class TestDataContractRangeRulesIntegration:
+    """Range rules generated from logicalTypeOptions bounds, applied on Spark."""
+
+    def test_generated_range_rules_flag_only_out_of_range_rows(self, ws, spark, set_utc_timezone):
+        """Range rules generated from logicalTypeOptions flag only the rows outside the bounds, on Spark."""
+        properties = [
+            ("qty", "INT", "integer", {"minimum": 0}),
+            ("price", "DOUBLE", "number", {"maximum": 100.5}),
+            ("pct", "DOUBLE", "number", {"minimum": 0.0, "maximum": 1.0}),
+            ("shipped", "DATE", "date", {"minimum": "2020-01-01"}),
+            ("created", "TIMESTAMP", "timestamp", {"maximum": "2030-01-01T00:00:00"}),
+            ("Päivämäärä", "DOUBLE", "number", {"minimum": 0}),
+            # Stored as text: compared through try_cast, so a malformed value can't fail the run under ANSI
+            ("shipped_text", "STRING", "date", {"minimum": "2020-01-01"}),
+        ]
+        contract = {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": "test:ranges",
+            "name": "Ranges",
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [
+                {
+                    "name": "orders",
+                    "physicalType": "table",
+                    "properties": [
+                        {"name": name, "physicalType": physical, "logicalType": logical, "logicalTypeOptions": options}
+                        for name, physical, logical, options in properties
+                    ],
+                },
+            ],
+        }
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.createDataFrame(
+            [
+                # On the bounds
+                [1, 0, 100.5, 0.0, datetime.date(2020, 1, 1), datetime.datetime(2030, 1, 1), 0.0, "2020-01-01"],
+                # Inside the bounds (a malformed date string is left to a format rule)
+                [2, 5, 1.0, 1.0, datetime.date(2024, 6, 1), datetime.datetime(2024, 1, 1, 10), 50.0, "not a date"],
+                # Just outside the bounds
+                [
+                    3,
+                    -1,
+                    100.6,
+                    1.01,
+                    datetime.date(2019, 12, 31),
+                    datetime.datetime(2030, 1, 1, 0, 0, 1),
+                    -0.1,
+                    "2019-12-31",
+                ],
+                [4, None, None, None, None, None, None, None],
+            ],
+            "row_id int, qty int, price double, pct double, shipped date, created timestamp, `Päivämäärä` double, "
+            "shipped_text string",
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+        assert flagged_by_row == {
+            1: set(),
+            2: set(),
+            3: {
+                "qty_below_minimum",
+                "price_above_maximum",
+                "pct_out_of_range",
+                "shipped_below_minimum",
+                "created_above_maximum",
+                "Päivämäärä_below_minimum",
+                "shipped_text_below_minimum",
+            },
+            4: set(),
+        }
+
+    def test_generated_exclusive_bound_rules_flag_values_on_the_bound(self, ws, spark, set_utc_timezone):
+        """Strict rules from exclusiveMinimum/exclusiveMaximum (both ODCS forms) flag values on or past the bound."""
+        properties = [
+            ("qty", "INT", "integer", {"minimum": 0, "exclusiveMinimum": True}),  # ODCS v3.0.x form
+            ("ratio", "DOUBLE", "number", {"exclusiveMinimum": 0, "exclusiveMaximum": 1.0}),  # ODCS v3.1.0+ form
+            ("price", "INT", "integer", {"exclusiveMaximum": 5.5}),  # a decimal bound on an integer column
+            ("shipped", "DATE", "date", {"exclusiveMinimum": "2020-01-01"}),
+            ("created", "TIMESTAMP", "timestamp", {"exclusiveMaximum": "2030-01-01T00:00:00"}),
+            ("shipped_text", "STRING", "date", {"exclusiveMinimum": "2020-01-01"}),
+        ]
+        contract = {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": "test:exclusive_ranges",
+            "name": "Exclusive Ranges",
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [
+                {
+                    "name": "orders",
+                    "physicalType": "table",
+                    "properties": [
+                        {"name": name, "physicalType": physical, "logicalType": logical, "logicalTypeOptions": options}
+                        for name, physical, logical, options in properties
+                    ],
+                },
+            ],
+        }
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.createDataFrame(
+            [
+                # On the bounds: only the strict rules flag these (price 5 is below 5.5)
+                [1, 0, 1.0, 5, datetime.date(2020, 1, 1), datetime.datetime(2030, 1, 1), "2020-01-01"],
+                # Inside the bounds (a malformed date string is left to a format rule)
+                [2, 5, 0.5, 5, datetime.date(2024, 6, 1), datetime.datetime(2024, 1, 1, 10), "not a date"],
+                # Past the bounds
+                [3, -1, 1.5, 6, datetime.date(2019, 12, 31), datetime.datetime(2030, 1, 2), "2019-12-31"],
+                [4, None, None, None, None, None, None],
+                # On the exclusive minimum of ratio, which the rows above only test on its maximum
+                [5, None, 0.0, None, None, None, None],
+            ],
+            "row_id int, qty int, ratio double, price int, shipped date, created timestamp, shipped_text string",
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+        strict_rules = {
+            "qty_at_or_below_exclusive_minimum",
+            "ratio_at_or_above_exclusive_maximum",
+            "shipped_at_or_below_exclusive_minimum",
+            "created_at_or_above_exclusive_maximum",
+            "shipped_text_at_or_below_exclusive_minimum",
+        }
+        assert flagged_by_row == {
+            1: strict_rules,
+            2: set(),
+            3: strict_rules | {"price_at_or_above_exclusive_maximum"},
+            4: set(),
+            5: {"ratio_at_or_below_exclusive_minimum"},
+        }
+
+    def test_timestamp_bounds_are_read_in_the_default_timezone(self, ws, spark, set_utc_timezone):
+        """Timestamp bounds without an offset are read in defaultTimezone (UTC by default), as ODCS says, on Spark."""
+        properties = [
+            # 09:00 in Sydney (UTC+11 in January) is 22:00 UTC the day before
+            ("starts", "TIMESTAMP", {"minimum": "2024-01-01T09:00:00", "defaultTimezone": "Australia/Sydney"}),
+            # Text values with their own offset are compared as instants
+            ("ends_text", "STRING", {"maximum": "2024-06-30T00:00:00"}),
+            # A date bound on a timestamp is midnight at the start of that day
+            ("closed", "TIMESTAMP", {"maximum": "2024-12-31"}),
+        ]
+        contract = {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": "test:timestamp-bounds",
+            "name": "Timestamp bounds",
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [
+                {
+                    "name": "events",
+                    "physicalType": "table",
+                    "properties": [
+                        {
+                            "name": name,
+                            "physicalType": physical,
+                            "logicalType": "timestamp",
+                            "logicalTypeOptions": options,
+                        }
+                        for name, physical, options in properties
+                    ],
+                },
+            ],
+        }
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.createDataFrame(
+            [
+                # On the bounds
+                [
+                    1,
+                    datetime.datetime(2023, 12, 31, 22, 0),
+                    "2024-06-30T02:00:00+02:00",
+                    datetime.datetime(2024, 12, 31),
+                ],
+                # Just outside the bounds
+                [
+                    2,
+                    datetime.datetime(2023, 12, 31, 21, 59, 59),
+                    "2024-06-30T00:00:01Z",
+                    datetime.datetime(2024, 12, 31, 10, 0),
+                ],
+                [3, None, None, None],
+            ],
+            "row_id int, starts timestamp, ends_text string, closed timestamp",
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+        assert flagged_by_row == {
+            1: set(),
+            2: {"starts_below_minimum", "ends_text_above_maximum", "closed_above_maximum"},
+            3: set(),
+        }
+
+    def test_timestamp_ntz_bounds_flag_the_same_rows_in_any_session_time_zone(self, ws, spark, set_utc_timezone):
+        """Bounds on wall-clock timestamps flag the same rows in any session time zone.
+
+        Covers a TIMESTAMP_NTZ column and a text column whose timestamps have no time zone (timezone: false).
+        """
+        contract = {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": "test:timestamp-ntz-bounds",
+            "name": "Timestamp NTZ bounds",
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [
+                {
+                    "name": "events",
+                    "physicalType": "table",
+                    "properties": [
+                        {
+                            "name": "seen",
+                            "physicalType": "TIMESTAMP_NTZ",
+                            "logicalType": "timestamp",
+                            # 18:00 at +02:00 is 16:00 in UTC, the default time zone
+                            "logicalTypeOptions": {
+                                "minimum": "2024-01-01T12:00:00",
+                                "maximum": "2024-01-01T18:00:00+02:00",
+                            },
+                        },
+                        {
+                            "name": "seen_text",
+                            "physicalType": "STRING",
+                            "logicalType": "timestamp",
+                            "logicalTypeOptions": {
+                                "minimum": "2024-01-01T12:00:00",
+                                "maximum": "2024-01-01T18:00:00+02:00",
+                                "timezone": False,
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.sql(
+            "SELECT * FROM VALUES "
+            "(1, TIMESTAMP_NTZ'2024-01-01 12:00:00', '2024-01-01T12:00:00'), "
+            "(2, TIMESTAMP_NTZ'2024-01-01 16:00:00', '2024-01-01T16:00:00'), "
+            "(3, TIMESTAMP_NTZ'2024-01-01 11:59:59', '2024-01-01T11:59:59'), "
+            "(4, TIMESTAMP_NTZ'2024-01-01 16:00:01', '2024-01-01T16:00:01'), "
+            "(5, CAST(NULL AS TIMESTAMP_NTZ), CAST(NULL AS STRING)) AS t(row_id, seen, seen_text)"
+        )
+
+        original_time_zone = spark.conf.get("spark.sql.session.timeZone")
+        try:
+            for time_zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+                spark.conf.set("spark.sql.session.timeZone", time_zone)
+                flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+                assert flagged_by_row == {
+                    1: set(),
+                    2: set(),
+                    3: {"seen_out_of_range", "seen_text_out_of_range"},
+                    4: {"seen_out_of_range", "seen_text_out_of_range"},
+                    5: set(),
+                }, time_zone
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", original_time_zone)
+
+    def test_integer_text_bounds_compare_exactly(self, ws, spark, set_utc_timezone):
+        """Bounds on integers stored as text flag a value just past them.
+
+        As doubles, 9007199254740993 equals 2^53, so a DOUBLE cast would let it through; DECIMAL(38, 6) doesn't, and it
+        keeps a fraction, so '-0.4' isn't rounded up to the minimum of 0.
+        """
+        contract = {
+            "kind": "DataContract",
+            "apiVersion": "v3.2.0",
+            "id": "test:range-precision",
+            "name": "Range precision",
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [
+                {
+                    "name": "sample",
+                    "physicalType": "table",
+                    "properties": [
+                        {
+                            "name": "text_count",
+                            "physicalType": "STRING",
+                            "logicalType": "integer",
+                            "logicalTypeOptions": {"minimum": 0, "maximum": 9007199254740992},
+                        },
+                    ],
+                },
+            ],
+        }
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.sql(
+            "SELECT * FROM VALUES "
+            "(1, '9007199254740992'), (2, '9007199254740993'), (3, 'not a number'), (4, '-0.4') "
+            "AS sample(row_id, text_count)"
+        )
+
+        assert _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) == {
+            1: set(),
+            2: {"text_count_out_of_range"},
+            3: set(),
+            4: {"text_count_out_of_range"},
+        }
+
+    def test_range_rules_on_names_needing_escaping_compare_the_named_column(self, ws, spark, set_utc_timezone):
+        """Property names that look like SQL are back-quoted, so the range check compares the column they name."""
+        contract = {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": "test:escaped-range-names",
+            "name": "Escaped range names",
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [
+                {
+                    "name": "orders",
+                    "physicalType": "table",
+                    "properties": [
+                        # Stored as text: compared through try_cast on the quoted name
+                        {
+                            "name": "amount (usd)",
+                            "physicalType": "STRING",
+                            "logicalType": "integer",
+                            "logicalTypeOptions": {"minimum": 0},
+                        },
+                        # A name that reads as an expression, which must not be evaluated
+                        {
+                            "name": "v - (SELECT 1000)",
+                            "physicalType": "INT",
+                            "logicalType": "integer",
+                            "logicalTypeOptions": {"maximum": 10},
+                        },
+                    ],
+                },
+            ],
+        }
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.createDataFrame(
+            [[1, "5", 5], [2, "-1", 500], [3, None, None]],
+            "row_id int, `amount (usd)` string, `v - (SELECT 1000)` int",
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+        assert flagged_by_row == {
+            1: set(),
+            2: {"amount (usd)_below_minimum", "v - (SELECT 1000)_above_maximum"},
+            3: set(),
+        }
+
+    @staticmethod
+    def _range_contract(contract_id: str, properties: list[dict]) -> dict:
+        """Return a contract with one schema holding *properties*."""
+        return {
+            "kind": "DataContract",
+            "apiVersion": "v3.1.0",
+            "id": contract_id,
+            "name": contract_id,
+            "version": "1.0.0",
+            "status": "active",
+            "schema": [{"name": "events", "physicalType": "table", "properties": properties}],
+        }
+
+    def test_text_dates_in_their_format_are_range_checked(self, ws, spark, set_utc_timezone):
+        """Text dates written in the field's format are parsed with it, so the bound applies to them."""
+        contract = self._range_contract(
+            "test:formatted-text-dates",
+            [
+                {
+                    "name": "shipped",
+                    "physicalType": "STRING",
+                    "logicalType": "date",
+                    "logicalTypeOptions": {"format": "dd/MM/yyyy", "minimum": "2020-01-01"},
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        range_rules = [rule for rule in rules if rule["name"] == "shipped_below_minimum"]
+        test_df = spark.createDataFrame(
+            [[1, "01/01/2021"], [2, "31/12/1999"], [3, "not a date"], [4, None]], "row_id int, shipped string"
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, range_rules)
+        assert flagged_by_row == {1: set(), 2: {"shipped_below_minimum"}, 3: set(), 4: set()}
+
+    def test_text_timestamps_are_read_value_by_value_in_any_session_time_zone(self, ws, spark, set_utc_timezone):
+        """A text timestamp with an offset keeps it; one without is read in defaultTimezone, whatever the session."""
+        contract = self._range_contract(
+            "test:per-value-text-timestamps",
+            [
+                {
+                    "name": "seen",
+                    "physicalType": "STRING",
+                    "logicalType": "timestamp",
+                    # 09:00 in Tokyo is 00:00 UTC
+                    "logicalTypeOptions": {"minimum": "2024-01-01T09:00:00", "defaultTimezone": "Asia/Tokyo"},
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.createDataFrame(
+            [
+                [1, "2024-01-01 10:00:00"],  # 10:00 in Tokyo
+                [2, "2024-01-01 08:00:00"],  # 08:00 in Tokyo, before the bound
+                [3, "2024-01-01T01:00:00+00:00"],
+                [4, "2023-12-31T23:59:59Z"],
+                [5, "not a timestamp"],
+                [6, None],
+                [7, "2023-12-31 23:59:59 UTC"],  # a zone name, before the bound
+                [8, "2024-01-01T01:00:00 Europe/Paris"],  # 00:00 UTC, on the bound
+                [9, " 2024-01-01T00:30:00+05:30 "],  # 19:00 UTC the day before, with spaces around it
+                [10, "2023-12-31T20:00:00 Etc/GMT+5"],  # UTC-5, so 01:00 UTC, after the bound
+                [11, "2023-12-31T18:00:00 America/Port-au-Prince"],  # UTC-5, so 23:00 UTC the day before
+            ],
+            "row_id int, seen string",
+        )
+
+        original_time_zone = spark.conf.get("spark.sql.session.timeZone")
+        try:
+            for time_zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+                spark.conf.set("spark.sql.session.timeZone", time_zone)
+                flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+                assert flagged_by_row == {
+                    1: set(),
+                    2: {"seen_below_minimum"},
+                    3: set(),
+                    4: {"seen_below_minimum"},
+                    5: set(),
+                    6: set(),
+                    7: {"seen_below_minimum"},
+                    8: set(),
+                    9: {"seen_below_minimum"},
+                    10: set(),
+                    11: {"seen_below_minimum"},
+                }, time_zone
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", original_time_zone)
+
+    def test_float_bounds_on_decimal_columns_compare_exactly(self, ws, spark, set_utc_timezone):
+        """A float bound on a DECIMAL column compares exactly, not as a double that rounds the column."""
+        contract = self._range_contract(
+            "test:decimal-bounds",
+            [
+                {
+                    "name": "ratio",
+                    "physicalType": "DECIMAL(20,18)",
+                    "logicalType": "number",
+                    "logicalTypeOptions": {"maximum": 0.1},
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.sql(
+            "SELECT * FROM VALUES (1, CAST('0.100000000000000000' AS DECIMAL(20,18))), "
+            "(2, CAST('0.100000000000000001' AS DECIMAL(20,18))), (3, CAST(NULL AS DECIMAL(20,18))) AS t(row_id, ratio)"
+        )
+
+        flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+        assert flagged_by_row == {1: set(), 2: {"ratio_above_maximum"}, 3: set()}
+
+    def test_exclusive_bounds_on_timestamp_ntz_compare_as_wall_clock(self, ws, spark, set_utc_timezone):
+        """Exclusive bounds on a TIMESTAMP_NTZ column are wall-clock literals, so every session flags the same rows."""
+        contract = self._range_contract(
+            "test:exclusive-ntz-bounds",
+            [
+                {
+                    "name": "seen",
+                    "physicalType": "TIMESTAMP_NTZ",
+                    "logicalType": "timestamp",
+                    # 18:00 at +02:00 is 16:00 in UTC, the default time zone
+                    "logicalTypeOptions": {
+                        "exclusiveMinimum": "2024-01-01T12:00:00",
+                        "exclusiveMaximum": "2024-01-01T18:00:00+02:00",
+                    },
+                }
+            ],
+        )
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, contract, process_text_rules=False, generate_schema_validation=False
+        )
+        test_df = spark.sql(
+            "SELECT * FROM VALUES "
+            "(1, TIMESTAMP_NTZ'2024-01-01 12:00:00'), (2, TIMESTAMP_NTZ'2024-01-01 12:00:01'), "
+            "(3, TIMESTAMP_NTZ'2024-01-01 15:59:59'), (4, TIMESTAMP_NTZ'2024-01-01 16:00:00'), "
+            "(5, CAST(NULL AS TIMESTAMP_NTZ)) AS t(row_id, seen)"
+        )
+
+        original_time_zone = spark.conf.get("spark.sql.session.timeZone")
+        try:
+            for time_zone in ("UTC", "America/New_York", "Asia/Tokyo"):
+                spark.conf.set("spark.sql.session.timeZone", time_zone)
+                flagged_by_row = _flagged_names_by_row_under_ansi(ws, spark, test_df, rules)
+                assert flagged_by_row == {
+                    1: {"seen_at_or_below_exclusive_minimum"},
+                    2: set(),
+                    3: set(),
+                    4: {"seen_at_or_above_exclusive_maximum"},
+                    5: set(),
+                }, time_zone
+        finally:
+            spark.conf.set("spark.sql.session.timeZone", original_time_zone)
 
 
 class TestDataContractIntegrationErrors:
@@ -1199,3 +1823,149 @@ class TestLibraryMetricsApplyMatrix:
         # Rows 3, 4 and 5 are invalid (3 rows, 30%): both strict thresholds are violated on every row.
         for row in checked.collect():
             assert {rule["name"] for rule in rules} <= _flagged_names(row)
+
+
+_SLA_CONTRACT = {
+    "kind": "DataContract",
+    "apiVersion": "v3.1.0",
+    "id": "test:sla-latency",
+    "name": "SLA latency",
+    "version": "1.0.0",
+    "status": "active",
+    "schema": [
+        {
+            "name": "events",
+            "physicalType": "table",
+            "properties": [
+                {"name": "ts", "physicalType": "TIMESTAMP", "logicalType": "timestamp"},
+                {"name": "ntz", "physicalType": "TIMESTAMP_NTZ", "logicalType": "timestamp"},
+                {"name": "dt", "physicalType": "DATE", "logicalType": "date"},
+            ],
+        },
+    ],
+    "slaProperties": [{"property": "latency", "value": 4, "unit": "d", "element": "events.ts, events.ntz, events.dt"}],
+}
+
+
+_SLA_TIME_ZONES = ("UTC", "America/Los_Angeles", "Asia/Kolkata")
+
+
+@contextlib.contextmanager
+def _session_time_zone(spark: SparkSession, time_zone: str):
+    original = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", time_zone)
+    try:
+        yield
+    finally:
+        if original is None:
+            spark.conf.unset("spark.sql.session.timeZone")
+        else:
+            spark.conf.set("spark.sql.session.timeZone", original)
+
+
+def _sla_errors_by_row(ws, spark, test_df, rules) -> dict[int, set[tuple[str, str]]]:
+    """Return each row's failed rules as (name, message) pairs."""
+    rows = DQEngine(ws, spark).apply_checks_by_metadata(test_df, rules).select("row_id", "_errors").collect()
+    return {row["row_id"]: {(e["name"], e["message"]) for e in row["_errors"] or []} for row in rows}
+
+
+class TestDataContractSlaRulesIntegration:
+    """Rules generated from ODCS slaProperties, applied on Spark.
+
+    The contract has one latency SLA of 4 days on three columns: ts (TIMESTAMP), ntz (TIMESTAMP_NTZ) and dt (DATE).
+    Every test runs in three session time zones. Ages are at least a day away from the 4-day limit, so a midnight
+    during the run can't change the result, except for a date exactly 4 days old, which must pass because dates are
+    measured from today's midnight.
+    """
+
+    def test_incremental_flags_each_row_older_than_4_days(self, ws, spark):
+        rules = _generate_rules_from_temp_contract(
+            ws, spark, _SLA_CONTRACT, process_text_rules=False, generate_schema_validation=False
+        )
+        assert [(rule["name"], rule["check"]["function"]) for rule in rules] == [
+            ("ts_latency", "is_data_fresh"),
+            ("ntz_latency", "is_data_fresh"),
+            ("dt_latency", "is_data_fresh"),
+        ]
+
+        test_df = spark.sql(
+            """
+            SELECT * FROM VALUES
+              -- row_id, ts,                                    ntz,                                 dt
+              (1, current_timestamp() - INTERVAL 2 DAYS,  localtimestamp() - INTERVAL 2 DAYS,  current_date() - 2),
+              (2, current_timestamp() - INTERVAL 10 DAYS, localtimestamp() - INTERVAL 10 DAYS, current_date() - 10),
+              (3, current_timestamp() - INTERVAL 2 DAYS,  localtimestamp() - INTERVAL 2 DAYS,  current_date() - 4),
+              (4, NULL,                                   NULL,                                NULL)
+            AS t(row_id, ts, ntz, dt)
+            """
+        )
+        expected = {
+            1: set(),  # 2 days old
+            2: {"ts_latency", "ntz_latency", "dt_latency"},  # 10 days old
+            3: set(),  # dt exactly 4 days old
+            4: set(),  # NULLs aren't flagged
+        }
+        for time_zone in _SLA_TIME_ZONES:
+            with _session_time_zone(spark, time_zone):
+                assert _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) == expected, time_zone
+
+    def test_full_table_passes_while_the_newest_value_is_within_4_days(self, ws, spark):
+        rules = _generate_rules_from_temp_contract(
+            ws,
+            spark,
+            _SLA_CONTRACT,
+            process_text_rules=False,
+            generate_schema_validation=False,
+            sla_checks_mode="full_table",
+        )
+        assert [(rule["name"], rule["check"]["function"]) for rule in rules] == [
+            ("ts_latency", "is_aggr_not_less_than"),
+            ("ntz_latency", "is_aggr_not_less_than"),
+            ("dt_latency", "is_aggr_not_less_than"),
+        ]
+
+        # The newest values are 2 days old (dt exactly 4 days); the 30-day-old row doesn't matter.
+        test_df = spark.sql(
+            """
+            SELECT * FROM VALUES
+              -- row_id, ts,                                    ntz,                                 dt
+              (1, current_timestamp() - INTERVAL 2 DAYS,  localtimestamp() - INTERVAL 2 DAYS,  current_date() - 4),
+              (2, current_timestamp() - INTERVAL 30 DAYS, localtimestamp() - INTERVAL 30 DAYS, current_date() - 30)
+            AS t(row_id, ts, ntz, dt)
+            """
+        )
+        # With no values there is no newest value, so nothing is flagged either.
+        all_null_df = spark.sql(
+            "SELECT 1 AS row_id, CAST(NULL AS TIMESTAMP) AS ts, CAST(NULL AS TIMESTAMP_NTZ) AS ntz, "
+            "CAST(NULL AS DATE) AS dt"
+        )
+        for time_zone in _SLA_TIME_ZONES:
+            with _session_time_zone(spark, time_zone):
+                assert _flagged_names_by_row_under_ansi(ws, spark, test_df, rules) == {1: set(), 2: set()}, time_zone
+                assert _flagged_names_by_row_under_ansi(ws, spark, all_null_df, rules) == {1: set()}, time_zone
+
+    def test_full_table_flags_every_row_when_the_newest_value_is_older_than_4_days(self, ws, spark):
+        rules = _generate_rules_from_temp_contract(
+            ws,
+            spark,
+            _SLA_CONTRACT,
+            process_text_rules=False,
+            generate_schema_validation=False,
+            sla_checks_mode="full_table",
+        )
+
+        # The newest ts is 10 days old: stale. The newest ntz is 2 days old and the newest dt exactly 4: both fresh.
+        test_df = spark.sql(
+            """
+            SELECT * FROM VALUES
+              -- row_id, ts,                                    ntz,                                 dt
+              (1, current_timestamp() - INTERVAL 10 DAYS, localtimestamp() - INTERVAL 2 DAYS,  current_date() - 4),
+              (2, current_timestamp() - INTERVAL 11 DAYS, localtimestamp() - INTERVAL 30 DAYS, current_date() - 30)
+            AS t(row_id, ts, ntz, dt)
+            """
+        )
+        # Only ts fails, and its failure is reported on every row, with the SLA's message.
+        expected = {("ts_latency", "No data in ts within the last 4 d (ODCS latency SLA)")}
+        for time_zone in _SLA_TIME_ZONES:
+            with _session_time_zone(spark, time_zone):
+                assert _sla_errors_by_row(ws, spark, test_df, rules) == {1: expected, 2: expected}, time_zone

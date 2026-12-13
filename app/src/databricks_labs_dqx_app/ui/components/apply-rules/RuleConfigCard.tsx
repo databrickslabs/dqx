@@ -29,7 +29,6 @@ import { paramValueToRaw } from "@/lib/registry-rule-conversion";
 import { PredicatePolaritySwitch } from "@/components/rules/PredicatePolaritySwitch";
 import { LowcodeBuilder } from "@/components/rules/lowcode/LowcodeBuilder";
 import { JoinsBuilder } from "@/components/rules/lowcode/JoinsBuilder";
-import { FilterBuilder } from "@/components/rules/lowcode/FilterBuilder";
 import { GroupByField } from "@/components/rules/lowcode/GroupByField";
 import { isV2Ast } from "@/lib/lowcodeAst";
 import { slotFamilyToLowcode, type LowcodeColumnRef } from "@/lib/lowcodeCompile";
@@ -181,7 +180,6 @@ function LowcodeLogicBody({ registryRule }: { registryRule: RegistryRuleOut }) {
   const body = (registryRule.definition.body ?? {}) as Record<string, unknown>;
   const ast = body.lowcode_ast;
   const groupBy = typeof body.group_by === "string" ? body.group_by : "";
-  const filterAst = isV2Ast(body.filter_ast) ? body.filter_ast : null;
   const declaredColumns: LowcodeColumnRef[] = (registryRule.definition.slots ?? []).map((s) => ({
     name: s.name,
     family: slotFamilyToLowcode(s.family),
@@ -215,15 +213,8 @@ function LowcodeLogicBody({ registryRule }: { registryRule: RegistryRuleOut }) {
             onChange={() => {}}
             declaredColumns={declaredColumns.filter((c) => !c.name.includes("."))}
             disabled
+            showLabel={false}
           />
-        </div>
-      )}
-      {filterAst && (
-        <div className="space-y-1">
-          <div className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
-            {t("rulesRegistry.lowcodeFilterLabel")}
-          </div>
-          <FilterBuilder ast={filterAst} onChange={() => {}} declaredColumns={declaredColumns} readOnly />
         </div>
       )}
     </div>
@@ -374,7 +365,8 @@ export function RuleLogicDisclosure({
                     registryRule?.definition?.filter?.trim() || t("monitoredTables.applyRowFilterPlaceholder")
                   }
                   disabled={filter.disabled}
-                  className="font-mono text-xs"
+                  // Base Input sets md:text-sm, which would override text-xs on desktop.
+                  className="font-mono text-xs md:text-xs"
                   onChange={(e) => filter.onChange(e.target.value)}
                 />
               </div>

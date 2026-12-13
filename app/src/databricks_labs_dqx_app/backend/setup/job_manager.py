@@ -170,7 +170,19 @@ class TaskRunnerJobManager:
         kept = _without_legacy_discovery_tags(tags)
         if kept == tags:
             return
-        self.workspace.jobs.update(job_id=job_id, new_settings=JobSettings(tags=kept))
+        self._replace_tags(job_id, kept)
+
+    def _replace_tags(self, job_id: int, tags: dict[str, str]) -> None:
+        """Set the tags of task-runner job *job_id* to exactly *tags*.
+
+        Jobs update merges the tags map into the existing one, so a plain update never removes a key
+        that is left out. Clearing the map with *fields_to_remove* first makes the update replace it.
+        """
+        self.workspace.jobs.update(
+            job_id=job_id,
+            fields_to_remove=["tags"],
+            new_settings=JobSettings(tags=tags) if tags else None,
+        )
 
     def exists(self, job_id: int) -> bool:
         """Return whether task-runner job *job_id* still exists; other lookup errors propagate."""
@@ -273,13 +285,16 @@ class TaskRunnerJobManager:
         )
 
     def configure(self, job_id: int, wheel_paths: list[str]) -> None:
-        """Update only Studio-managed task, parameter, tag, and environment settings."""
-        job = self.workspace.jobs.get(job_id)
-        existing_tags = getattr(getattr(job, "settings", None), "tags", None) or {}
+        """Update only Studio-managed task, parameter, tag, and environment settings.
+
+        Legacy discovery tags are removed first. The tag update is additive, so only Studio's own
+        label is sent and every other tag on the job is left as it is.
+        """
+        self.remove_legacy_discovery_tags(job_id)
         self.workspace.jobs.update(
             job_id=job_id,
             new_settings=JobSettings(
-                tags={**_without_legacy_discovery_tags(existing_tags), **_MANAGED_TAGS},
+                tags=dict(_MANAGED_TAGS),
                 timeout_seconds=_TASK_RUNNER_TIMEOUT_SECONDS,
                 tasks=[_task_runner_task()],
                 parameters=_task_runner_parameters(),
