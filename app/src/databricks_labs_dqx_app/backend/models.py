@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from .. import __version__
 from .common.branding import MAX_LOGO_BASE64_LENGTH
 from .config import AI_SAMPLE_ROW_LIMIT
+from .sql_utils import validate_row_scope
 from .registry_models import AuthorKind as RegistryAuthorKind
 from .registry_models import Polarity as RegistryPolarity
 from .registry_models import RegistryRule as RegistryRuleDomain
@@ -19,6 +20,7 @@ from .registry_models import registry_display_status
 from .registry_models import AppliedRule as AppliedRuleDomain
 from .registry_models import ColumnMappingGroup
 from .registry_models import get_applied_column_pass_thresholds
+from .apply_time_params import get_applied_parameter_values
 from .registry_models import MonitoredTable as MonitoredTableDomain
 from .registry_models import MonitoredTableStatus as MonitoredTableStatusDomain
 from .registry_models import ScheduleKind as RegistryScheduleKind
@@ -627,6 +629,40 @@ class BatchImportRegistryRulesIn(BaseModel):
             "no column-specific description. See ``slot_renames`` on each result."
         ),
     )
+    reuse_rule_ids: dict[int, str] = Field(
+        default_factory=dict,
+        description=(
+            "Existing active rules the importer chose to reuse (see ``previewBatchImportRegistryRules``), "
+            "keyed by input index so two imported checks that share a similar_key can still pick "
+            "different candidates (e.g. ``case: lower`` vs ``case: upper``)."
+        ),
+    )
+
+
+class PreviewBatchImportRegistryRulesIn(BaseModel):
+    """Imported rules to look up against the registry before a batch import."""
+
+    rules: list[CreateRegistryRuleIn] = Field(min_length=1, max_length=BATCH_IMPORT_MAX_RULES)
+    generalize_slots: bool = Field(default=False, description="Same meaning as on the batch import.")
+
+
+class BatchImportRuleMatch(BaseModel):
+    """Existing rules an imported rule would duplicate or nearly duplicate."""
+
+    index: int = Field(description="Index of the input rule")
+    exact: RegistryRuleOut | None = Field(
+        default=None, description="Identical active rule the batch import reuses automatically"
+    )
+    similar: list[RegistryRuleOut] = Field(
+        default_factory=list,
+        description="Active rules running the same check with different parameters, best candidate first",
+    )
+
+
+class PreviewBatchImportRegistryRulesOut(BaseModel):
+    matches: list[BatchImportRuleMatch] = Field(
+        default_factory=list, description="Only inputs that have an identical or similar rule"
+    )
 
 
 class BatchImportRegistryRulesFailure(BaseModel):
@@ -642,7 +678,10 @@ class BatchImportRegistryRulesOut(BaseModel):
     created: list[CreateRegistryRuleOut] = Field(default_factory=list)
     reused: list[CreateRegistryRuleOut] = Field(
         default_factory=list,
-        description="Rules matched to an existing active rule by fingerprint (skip_duplicates) — not created.",
+        description=(
+            "Rules matched to an existing active rule by fingerprint (skip_duplicates) or chosen via "
+            "``reuse_rule_ids`` — not created."
+        ),
     )
     saved: int = 0
     submitted: int = 0
@@ -677,6 +716,13 @@ class RecordPendingApplicationIn(BaseModel):
         ge=0,
         le=100,
         description="Per-rule minimum % of rows that must pass, carried to the application on approval.",
+    )
+    tags: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Custom tags from the import, carried to the applied rule on approval. "
+            "Registry rules keep only reserved metadata keys; these belong on the application."
+        ),
     )
 
 
@@ -844,6 +890,10 @@ class AppliedRuleOut(BaseModel):
         default_factory=dict,
         description="Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata.",
     )
+    parameter_values: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.",
+    )
     column_mapping: list[dict[str, str]] = Field(default_factory=list)
     user_metadata: dict[str, Any] = Field(default_factory=dict)
     mapping_hash: str | None = None
@@ -867,6 +917,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied_rule.row_filter,
             pass_threshold=applied_rule.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied_rule.user_metadata),
+            parameter_values=get_applied_parameter_values(applied_rule.user_metadata),
             column_mapping=applied_rule.column_mapping,
             user_metadata=applied_rule.user_metadata,
             mapping_hash=applied_rule.mapping_hash,
@@ -894,6 +945,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied.row_filter,
             pass_threshold=applied.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied.user_metadata),
+            parameter_values=get_applied_parameter_values(applied.user_metadata),
             column_mapping=applied.column_mapping,
             user_metadata=applied.user_metadata,
             mapping_hash=applied.mapping_hash,
@@ -919,6 +971,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied.row_filter,
             pass_threshold=applied.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied.user_metadata),
+            parameter_values=get_applied_parameter_values(applied.user_metadata),
             column_mapping=applied.column_mapping,
             user_metadata=applied.user_metadata,
             mapping_hash=applied.mapping_hash,
@@ -996,6 +1049,10 @@ class DesiredAppliedRuleIn(BaseModel):
     column_pass_thresholds: dict[str, int] | None = Field(
         default=None,
         description="Per-column minimum-pass-rate overrides ({column: pct 0-100}); merged into user_metadata.",
+    )
+    parameter_values: dict[str, dict[str, Any]] | None = Field(
+        default=None,
+        description="Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.",
     )
 
 
@@ -1670,6 +1727,57 @@ class BatchProfileRunOut(BaseModel):
 class BatchRunFromCatalogIn(BaseModel):
     table_fqns: list[str] = Field(description="Approved table FQNs whose rules should be executed")
     sample_size: int = Field(default=1000, le=10_000, description="Number of rows to sample per table")
+    sample_interval_minutes: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional lookback window in minutes. When set, each table's sample is restricted to rows "
+            "within the window and ordered by the most recently detected timestamp/date column, most "
+            "recent first (or, with sample_size unset/0, every row within the window — no row limit). "
+            "The window has no upper bound: rows dated in the future (clock skew, placeholder dates such as "
+            "9999-12-31) are always inside it and, with a row limit, are sampled first. "
+            "Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' "
+            "behaves the same as the real scheduled trigger would."
+        ),
+    )
+    sample_interval_timezone: str | None = Field(
+        default=None,
+        description=(
+            "IANA timezone name (e.g. 'America/New_York'). When sample_interval_minutes is also set "
+            "and the detected time column has no timezone info (a naive timestamp or a string column), "
+            "its values are interpreted as wall-clock time in this zone before comparing against the "
+            "current UTC instant. Defaults to UTC (no reinterpretation) when unset."
+        ),
+    )
+    sample_interval_columns: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional candidate time-column names, checked in order, overriding the task runner's "
+            "default priority list. Mirrors the same setting on a schedule's Row Scope config, "
+            "forwarded here so 'Run Now' behaves the same as the real scheduled trigger would."
+        ),
+    )
+    sample_interval_selected_column: str | None = Field(
+        default=None,
+        description=(
+            "Optional explicit column pin. When set and present on a table, this column is used "
+            "directly instead of walking sample_interval_columns. Mirrors the same setting on a "
+            "schedule's Row Scope config."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _valid_row_scope(self) -> "BatchRunFromCatalogIn":
+        # The same rules a schedule's Row Scope is saved with.
+        validate_row_scope(
+            {
+                "sample_interval_minutes": self.sample_interval_minutes,
+                "sample_interval_timezone": self.sample_interval_timezone,
+                "sample_interval_columns": self.sample_interval_columns,
+                "sample_interval_selected_column": self.sample_interval_selected_column,
+            }
+        )
+        return self
 
 
 class BatchRunFromCatalogOut(BaseModel):
@@ -2490,16 +2598,18 @@ class FailedRowOut(BaseModel):
 class FailedRowsOut(BaseModel):
     """Filtered failing-rows sample (dqlake shape plus *suppressed*).
 
-    *total* is the number of matching rows found within the scanned
-    window — it can exceed ``len(rows)`` when capped by *limit*.
+    *total* is the number of matching rows for the resolved run when known
+    (it can exceed ``len(rows)`` when capped by *limit*). ``None`` when the
+    run has no stored metrics. *run_id* is the run the page was read from.
     *suppressed* is True when the source table carries fine-grained
     access controls (Task 7 semantics); an empty non-suppressed response
     is also what a caller without SELECT on the source table receives.
     """
 
     rows: list[FailedRowOut] = Field(default_factory=list)
-    total: int = 0
+    total: int | None = None
     suppressed: bool = False
+    run_id: str | None = None
 
 
 class SeverityOut(BaseModel):
@@ -2725,6 +2835,12 @@ class ScheduleConfigIn(BaseModel):
     )
     config: dict[str, Any] = Field(description="Schedule configuration (frequency, scope, sample_size, etc.)")
 
+    @field_validator("config")
+    @classmethod
+    def _valid_row_scope(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_row_scope(value)
+        return value
+
 
 class ScheduleConfigHistoryOut(BaseModel):
     schedule_name: str
@@ -2782,6 +2898,7 @@ class ScheduleOverviewOut(BaseModel):
     next_run_at: str | None = None
     last_run_id: str | None = None
     run_status: str | None = None
+    awaiting_approval: bool = False
 
 
 class SchedulePauseIn(BaseModel):

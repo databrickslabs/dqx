@@ -368,8 +368,8 @@ class TestRenderCheckMessageExpr:
 
 
 class TestRenderCheckDefinitionFilter:
-    """Task 5: definition.filter is slot-substituted and set as check_dict['filter'].
-    The per-binding applied.row_filter is NO LONGER read."""
+    """definition.filter is the rule default; applied.row_filter overrides it.
+    Empty applied inherits the default. Slot placeholders are substituted."""
 
     def test_definition_filter_slot_substituted(self):
         """{{col_a}} in definition.filter with mapping {col_a: amount} -> 'amount > 0'."""
@@ -430,9 +430,8 @@ class TestRenderCheckDefinitionFilter:
         )
         assert "filter" not in check
 
-    def test_row_filter_param_not_read(self):
-        """render_check no longer reads the row_filter param — passing it
-        must not produce a 'filter' key when definition.filter is None."""
+    def test_row_filter_overrides_when_definition_filter_absent(self):
+        """Applied row_filter is used when the rule has no default filter."""
         definition = _is_not_null_definition()
         version = RuleVersion(rule_id="r1", version=1, definition=definition, user_metadata={})
         check, _ = render_check(
@@ -447,7 +446,43 @@ class TestRenderCheckDefinitionFilter:
             app_settings=_app_settings_stub(),
             row_filter="old_filter_value IS NOT NULL",
         )
-        assert "filter" not in check
+        assert check["filter"] == "old_filter_value IS NOT NULL"
+
+    def test_row_filter_overrides_definition_filter(self):
+        definition = _is_not_null_definition()
+        definition.filter = "region = 'US'"
+        version = RuleVersion(rule_id="r1", version=1, definition=definition, user_metadata={})
+        check, _ = render_check(
+            mode="dqx_native",
+            version=version,
+            group={"column": "customer_id"},
+            effective_severity="Medium",
+            per_application_tags={},
+            registry_rule_id="r1",
+            registry_version=1,
+            applied_rule_id="ar1",
+            app_settings=_app_settings_stub(),
+            row_filter="status = 'active'",
+        )
+        assert check["filter"] == "status = 'active'"
+
+    def test_empty_row_filter_inherits_definition_filter(self):
+        definition = _is_not_null_definition()
+        definition.filter = "region = 'US'"
+        version = RuleVersion(rule_id="r1", version=1, definition=definition, user_metadata={})
+        check, _ = render_check(
+            mode="dqx_native",
+            version=version,
+            group={"column": "customer_id"},
+            effective_severity="Medium",
+            per_application_tags={},
+            registry_rule_id="r1",
+            registry_version=1,
+            applied_rule_id="ar1",
+            app_settings=_app_settings_stub(),
+            row_filter="  ",
+        )
+        assert check["filter"] == "region = 'US'"
 
     def test_definition_filter_plain_string_no_slots(self):
         """A filter with no slot placeholders is passed through unchanged."""
@@ -1622,6 +1657,39 @@ class TestAllGroupsFailRenderIsNonDestructive:
         assert any("'ar1-0'" in c for c in delete_calls)
 
 
+class TestPartialGroupFailureKeepsExistingRows:
+    """A group that fails to render keeps its last good row; only vanished groups are cleaned up."""
+
+    def test_failed_group_row_survives_while_vanished_group_is_deleted(
+        self, materializer, sql, registry, monitored_tables
+    ):
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            # Group 1 does not bind the rule's "column" slot, so it fails to render.
+            column_mapping=[{"column": "customer_id"}, {"other": "x"}],
+            mapping_hash="h",
+        )
+        monitored_tables.get.return_value = _detail(applied)
+        registry.get_rule.return_value = _published_rule()
+        registry.get_version.return_value = _version_snapshot()
+
+        def fake_query(sql_text: str):
+            if "SELECT rule_id FROM" in sql_text and "applied_rule_id = " in sql_text:
+                return [["ar1-0"], ["ar1-1"], ["ar1-2"]]  # ar1-2 is from a previously-wider mapping
+            return []
+
+        sql.query.side_effect = fake_query
+
+        written = materializer.materialize_binding("b1")
+
+        assert written == ["ar1-0", "ar1-1"]
+        delete_calls = [c.args[0] for c in sql.execute.call_args_list if c.args[0].startswith("DELETE")]
+        assert not any("'ar1-1'" in c for c in delete_calls)
+        assert any("'ar1-2'" in c for c in delete_calls)
+
+
 class TestRematerializeForRule:
     """``rematerialize_for_rule`` — the "publish -> propagate to followers" entry
     point (design spec §5). Wired into ``approve_registry_rule`` so publishing a
@@ -2083,6 +2151,65 @@ class TestRenderAppliedChecks:
         registry.get_rules_many.return_value = {}  # registry rule vanished
         registry.get_versions_many.return_value = {}
         assert materializer.render_applied_checks("cat.schema.t", [applied]) == []
+
+    def test_deleted_rule_still_renders_from_its_pinned_snapshot(self, materializer, registry):
+        # Deleting a registry rule removes its dq_rules row but keeps its version
+        # snapshots, so an approved table version still shows the rule it had.
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            pinned_version=1,
+            column_mapping=[{"column": "customer_id"}],
+            mapping_hash="h",
+        )
+        snapshot = _version_snapshot().model_copy(update={"mode": "dqx_native"})
+        registry.get_rules_many.return_value = {}  # the rule was deleted
+        registry.get_versions_many.return_value = {("r1", 1): snapshot}
+
+        checks = materializer.render_applied_checks("cat.schema.customers", [applied])
+
+        expected, _ = render_check(
+            mode="dqx_native",
+            version=snapshot,
+            group={"column": "customer_id"},
+            effective_severity="High",
+            per_application_tags={},
+            registry_rule_id="r1",
+            registry_version=1,
+            applied_rule_id="ar1",
+            app_settings=_app_settings_stub(),
+        )
+        assert checks == [expected]
+
+    def test_deleted_rule_with_a_legacy_snapshot_renders_nothing(self, materializer, registry):
+        # Snapshots written before the mode was frozen need the live rule's mode.
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            pinned_version=1,
+            column_mapping=[{"column": "c"}],
+            mapping_hash="h",
+        )
+        registry.get_rules_many.return_value = {}
+        registry.get_versions_many.return_value = {("r1", 1): _version_snapshot()}  # mode not frozen
+        assert materializer.render_applied_checks("cat.schema.t", [applied]) == []
+
+    def test_live_render_still_skips_a_deleted_rule(self, materializer, registry, monitored_tables):
+        # Only frozen versions render without the live rule; a draft render doesn't.
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            pinned_version=1,
+            column_mapping=[{"column": "c"}],
+            mapping_hash="h",
+        )
+        monitored_tables.get.return_value = _detail(applied)
+        registry.get_rule.return_value = None
+        registry.get_version.return_value = _version_snapshot().model_copy(update={"mode": "dqx_native"})
+        assert materializer.render_binding_checks("b1") == []
 
 
 class TestRenderBindingChecksCountsMany:

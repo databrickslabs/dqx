@@ -7,6 +7,7 @@ thin adapters over ``RegistryService``, whose behaviour is already covered
 by ``test_registry_service.py``.
 """
 
+import logging
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
@@ -18,6 +19,7 @@ from databricks_labs_dqx_app.backend.models import (
     BATCH_IMPORT_MAX_RULES,
     BatchImportRegistryRulesIn,
     CreateRegistryRuleIn,
+    PreviewBatchImportRegistryRulesIn,
     UpdateRegistryRuleIn,
 )
 from databricks_labs_dqx_app.backend.registry_models import RegistryRule, RuleDefinition
@@ -35,6 +37,7 @@ from databricks_labs_dqx_app.backend.routes.v1.registry_rules import (
     list_registry_rule_history,
     list_registry_rule_versions,
     list_registry_rules,
+    preview_batch_import_registry_rules,
     reject_registry_rule,
     submit_registry_rule,
     undeprecate_registry_rule,
@@ -267,6 +270,13 @@ def _label_vocab() -> MagicMock:
     return app_settings
 
 
+def _no_label_definitions() -> MagicMock:
+    """App-settings mock with no tag definitions configured."""
+    app_settings = MagicMock()
+    app_settings.get_label_definitions.return_value = []
+    return app_settings
+
+
 class TestBatchImport:
     def test_batch_import_creates_all_rules(self):
         svc = MagicMock()
@@ -301,12 +311,12 @@ class TestBatchImport:
             body=body,
             svc=svc,
             embeddings=MagicMock(),
-            app_settings=MagicMock(),
+            app_settings=_no_label_definitions(),
             user_email="alice@x",
             role=UserRole.RULE_AUTHOR,
         )
         assert result.submitted == 1
-        svc.submit.assert_called_once_with("r1", "alice@x")
+        svc.submit.assert_called_once_with("r1", "alice@x", label_definitions=[])
 
     def test_batch_import_auto_approve_publishes_outright(self):
         svc = MagicMock()
@@ -322,13 +332,13 @@ class TestBatchImport:
             body=body,
             svc=svc,
             embeddings=embeddings,
-            app_settings=MagicMock(),
+            app_settings=_no_label_definitions(),
             user_email="carol@x",
             role=UserRole.RULE_APPROVER,
         )
         assert result.submitted == 1
         # Publishing is submit THEN approve, both against the created rule.
-        svc.submit.assert_called_once_with("r1", "carol@x")
+        svc.submit.assert_called_once_with("r1", "carol@x", label_definitions=[])
         svc.approve.assert_called_once_with("r1", "carol@x")
         # …and the published rule is embedded so it enters the suggestion corpus.
         embeddings.embed_and_store.assert_called_once_with(approved)
@@ -611,6 +621,261 @@ class TestBatchImport:
         assert [r.rule.rule_id for r in result.created] == ["generic"]
         assert result.reused == []
 
+    def test_reuse_rule_ids_honor_per_input_choice(self):
+        # Two inputs that share similar_key (same check, different case)
+        # must reuse the candidate the importer picked for that index.
+        upper = _rule("upper", status="approved", version=1)
+        upper.definition = RuleDefinition.model_validate(
+            {
+                **_definition().model_dump(),
+                "parameters": [{"name": "case", "type": "string", "value": "upper"}],
+            }
+        )
+        lower = _rule("lower", status="approved", version=1)
+        lower.definition = RuleDefinition.model_validate(
+            {
+                **_definition().model_dump(),
+                "parameters": [{"name": "case", "type": "string", "value": "lower"}],
+            }
+        )
+        svc = MagicMock()
+        svc.get_rule.side_effect = lambda rule_id: {"upper": upper, "lower": lower}.get(rule_id)
+        body = BatchImportRegistryRulesIn(
+            rules=[
+                CreateRegistryRuleIn(mode="dqx_native", definition=lower.definition),
+                CreateRegistryRuleIn(mode="dqx_native", definition=upper.definition),
+            ],
+            reuse_rule_ids={0: "lower", 1: "upper"},
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=MagicMock(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert [r.rule.rule_id for r in result.reused] == ["lower", "upper"]
+        svc.create_rule.assert_not_called()
+
+    def test_reuse_rule_ids_reject_dissimilar_rule(self):
+        # A stale or wrong ID must not silently link the check to an unrelated rule.
+        other = _rule("other", status="approved", version=1)
+        other.definition = RuleDefinition.model_validate(
+            {
+                **_definition().model_dump(),
+                "body": {"function": "is_unique", "arguments": {"columns": ["{{column}}"]}},
+            }
+        )
+        svc = MagicMock()
+        svc.get_rule.return_value = other
+        svc.create_rule.return_value = (_rule("created"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())],
+            reuse_rule_ids={0: "other"},
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=MagicMock(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert result.reused == []
+        assert len(result.failed) == 1
+        assert "same check" in result.failed[0].error
+        svc.create_rule.assert_not_called()
+
+    def test_reuse_rule_ids_do_not_enable_in_batch_dedup(self):
+        # Sending reuse_rule_ids for one row must not collapse later rows with
+        # the same shape when skip_duplicates is off.
+        existing = _rule("existing", status="approved", version=1)
+        created = _rule("created")
+        svc = MagicMock()
+        svc.get_rule.return_value = existing
+        svc.create_rule.return_value = (created, None)
+        body = BatchImportRegistryRulesIn(
+            rules=[
+                CreateRegistryRuleIn(mode="dqx_native", definition=_definition()),
+                CreateRegistryRuleIn(mode="dqx_native", definition=_definition()),
+            ],
+            reuse_rule_ids={0: "existing"},
+            skip_duplicates=False,
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=MagicMock(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert [r.rule.rule_id for r in result.reused] == ["existing"]
+        assert [r.rule.rule_id for r in result.created] == ["created"]
+        assert svc.create_rule.call_count == 1
+
+    def test_batch_import_strips_custom_tags(self):
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[
+                CreateRegistryRuleIn(
+                    mode="dqx_native",
+                    definition=_definition(),
+                    user_metadata={"name": "Amount present", "businessTerm": "GGR", "owner_team": "risk"},
+                )
+            ],
+        )
+        batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=MagicMock(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        md = svc.create_rule.call_args.kwargs["user_metadata"]
+        assert md == {"name": "Amount present"}
+        assert "businessTerm" not in md
+        assert "owner_team" not in md
+
+    def test_batch_import_rejects_missing_severity_when_configured(self):
+        svc = MagicMock()
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition(), user_metadata={"name": "x"})],
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=_label_vocab(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert result.created == []
+        assert len(result.failed) == 1
+        assert "severity" in result.failed[0].error.lower()
+        svc.create_rule.assert_not_called()
+
+    def test_batch_import_rejects_missing_ref_table(self):
+        svc = MagicMock()
+        definition = RuleDefinition.model_validate(
+            {
+                "body": {"function": "foreign_key", "arguments": {"columns": ["{{column}}"]}},
+                "slots": [{"name": "column", "family": "any", "position": 0, "cardinality": "one"}],
+                "parameters": [{"name": "ref_table", "type": "string", "value": None}],
+            }
+        )
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=definition)],
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=MagicMock(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert result.created == []
+        assert len(result.failed) == 1
+        assert "ref_table" in result.failed[0].error
+        svc.create_rule.assert_not_called()
+
+    def test_preview_reports_exact_match(self):
+        exact = _rule("exact", status="approved", version=1)
+        svc = MagicMock()
+        svc.list_rules.return_value = [exact]
+        svc.get_active_rule_by_fingerprint.return_value = None
+        body = PreviewBatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=exact.definition)],
+        )
+        result = preview_batch_import_registry_rules(body=body, svc=svc)
+        assert len(result.matches) == 1
+        assert result.matches[0].exact is not None
+        assert result.matches[0].exact.rule_id == "exact"
+        assert result.matches[0].similar == []
+
+    def test_preview_reports_similar_capped_at_three(self):
+        # Same check, different parameters → similar (not exact). Cap at 3.
+        candidates = []
+        for i in range(5):
+            rule = _rule(f"s{i}", status="approved", version=1)
+            rule.user_metadata = {"name": f"Candidate {i}"}
+            rule.definition = RuleDefinition.model_validate(
+                {
+                    **_definition().model_dump(),
+                    "parameters": [{"name": "limit", "type": "number", "value": i + 1}],
+                }
+            )
+            candidates.append(rule)
+        svc = MagicMock()
+        svc.list_rules.return_value = candidates
+        svc.get_active_rule_by_fingerprint.return_value = None
+        body = PreviewBatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())],
+        )
+        result = preview_batch_import_registry_rules(body=body, svc=svc)
+        assert len(result.matches) == 1
+        assert result.matches[0].exact is None
+        assert len(result.matches[0].similar) == 3
+
+    def test_reuse_rule_ids_skip_unknown_or_inactive(self):
+        svc = MagicMock()
+        svc.get_rule.side_effect = lambda rule_id: (
+            None if rule_id == "missing" else _rule("rejected", status="rejected", version=1)
+        )
+        svc.create_rule.return_value = (_rule("created"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[
+                CreateRegistryRuleIn(mode="dqx_native", definition=_definition()),
+                CreateRegistryRuleIn(mode="dqx_native", definition=_definition()),
+            ],
+            reuse_rule_ids={0: "missing", 1: "rejected"},
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=MagicMock(),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert result.reused == []
+        assert [r.rule.rule_id for r in result.created] == ["created", "created"]
+        assert svc.create_rule.call_count == 2
+
+    def test_imported_builtin_severity_maps_onto_renamed_vocabulary(self):
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        app_settings = MagicMock()
+        app_settings.get_label_definitions.return_value = [
+            {
+                "key": "severity",
+                "values": ["P1", "P2", "P3", "P4"],
+                "value_criticality": {"P1": "error", "P2": "error", "P3": "warn", "P4": "warn"},
+            }
+        ]
+        body = BatchImportRegistryRulesIn(
+            rules=[
+                CreateRegistryRuleIn(
+                    mode="dqx_native",
+                    definition=_definition(),
+                    user_metadata={"severity": "High"},
+                )
+            ],
+        )
+        batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=app_settings,
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert svc.create_rule.call_args.kwargs["user_metadata"]["severity"] == "P1"
+
     def test_approved_rule_is_preferred_over_draft(self):
         svc = MagicMock()
         svc.list_rules.return_value = [_rule("draft"), _rule("approved", status="approved", version=1)]
@@ -663,7 +928,9 @@ class TestBatchImport:
         body = BatchImportRegistryRulesIn(
             rules=[
                 CreateRegistryRuleIn(
-                    mode="dqx_native", definition=_definition(), user_metadata={"dimension": "Punctuality"}
+                    mode="dqx_native",
+                    definition=_definition(),
+                    user_metadata={"dimension": "Punctuality", "severity": "high"},
                 )
             ],
         )
@@ -675,7 +942,10 @@ class TestBatchImport:
             user_email="alice@x",
             role=UserRole.RULE_AUTHOR,
         )
-        assert svc.create_rule.call_args.kwargs["user_metadata"] == {"dimension": "Punctuality"}
+        assert svc.create_rule.call_args.kwargs["user_metadata"] == {
+            "dimension": "Punctuality",
+            "severity": "High",
+        }
 
     def test_unreadable_label_definitions_do_not_fail_the_import(self):
         # Canonicalization is a nicety: a settings read failure imports the
@@ -701,6 +971,145 @@ class TestBatchImport:
         )
         assert result.saved == 1
         assert svc.create_rule.call_args.kwargs["user_metadata"] == {"dimension": "completeness"}
+
+    @pytest.mark.parametrize("mode", ["also_submit", "auto_approve"])
+    def test_unreadable_label_definitions_make_submission_fail_closed(self, mode):
+        # Submission must not see an unreadable vocabulary as "no mandatory tags":
+        # no snapshot is passed, so submit re-reads and raises.
+        from databricks_labs_dqx_app.backend.services.registry_service import LabelDefinitionsUnavailableError
+
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        svc.submit.side_effect = LabelDefinitionsUnavailableError("Could not load tag definitions")
+        app_settings = MagicMock()
+        app_settings.get_label_definitions.side_effect = ValueError("label_definitions setting is not a list")
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())], **{mode: True}
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=app_settings,
+            user_email="alice@x",
+            role=UserRole.ADMIN,
+        )
+        assert result.saved == 1
+        assert result.submitted == 0
+        assert result.submit_failed == 1
+        svc.submit.assert_called_once_with("r1", "alice@x", label_definitions=None)
+        svc.approve.assert_not_called()
+
+
+class TestBatchImportTagDefaults:
+    @staticmethod
+    def _settings(defs: list[dict]) -> MagicMock:
+        app_settings = MagicMock()
+        app_settings.get_label_definitions.return_value = defs
+        return app_settings
+
+    def test_imported_rules_get_default_tags(self):
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        body = BatchImportRegistryRulesIn(rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())])
+        batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=self._settings([{"key": "team", "values": ["a", "b"], "default_value": "b"}]),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert svc.create_rule.call_args.kwargs["user_metadata"] == {"team": "b"}
+
+    def test_imported_custom_tags_are_stripped_before_defaults_apply(self):
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[
+                CreateRegistryRuleIn(
+                    mode="dqx_native",
+                    definition=_definition(),
+                    user_metadata={"team": "a", "business_term": "Revenue"},
+                )
+            ]
+        )
+        batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=self._settings([{"key": "team", "values": ["a", "b"], "default_value": "b"}]),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert svc.create_rule.call_args.kwargs["user_metadata"] == {"team": "b"}
+
+    def test_also_submit_skipped_when_required_tag_has_no_default(self):
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())], also_submit=True
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=self._settings([{"key": "team", "values": ["a"], "required": True}]),
+            user_email="alice@x",
+            role=UserRole.RULE_AUTHOR,
+        )
+        assert result.saved == 1
+        assert result.submit_failed == 1
+        assert svc.create_rule.call_args.kwargs["user_metadata"] == {"team": ""}
+        svc.submit.assert_not_called()
+
+    def test_auto_approve_skipped_when_required_tag_has_no_default(self):
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())], auto_approve=True
+        )
+        result = batch_import_registry_rules(
+            body=body,
+            svc=svc,
+            embeddings=MagicMock(),
+            app_settings=self._settings([{"key": "team", "values": ["a"], "required": True}]),
+            user_email="alice@x",
+            role=UserRole.ADMIN,
+        )
+        assert result.saved == 1
+        assert result.submit_failed == 1
+        svc.submit.assert_not_called()
+        svc.approve.assert_not_called()
+
+    def test_missing_required_tag_log_escapes_newlines(self, caplog):
+        from databricks_labs_dqx_app.backend.logger import logger as app_logger
+
+        svc = MagicMock()
+        svc.create_rule.return_value = (_rule("r1"), None)
+        body = BatchImportRegistryRulesIn(
+            rules=[CreateRegistryRuleIn(mode="dqx_native", definition=_definition())], also_submit=True
+        )
+        app_logger.addHandler(caplog.handler)
+        try:
+            with caplog.at_level(logging.WARNING):
+                batch_import_registry_rules(
+                    body=body,
+                    svc=svc,
+                    embeddings=MagicMock(),
+                    app_settings=self._settings([{"key": "team\r\nforged", "values": ["a"], "required": True}]),
+                    user_email="alice@x",
+                    role=UserRole.RULE_AUTHOR,
+                )
+            messages = [
+                record.getMessage() for record in caplog.records if "Batch import created" in record.getMessage()
+            ]
+            assert len(messages) == 1
+            assert "team\\r\\nforged" in messages[0]
+            assert "\r" not in messages[0]
+            assert "\n" not in messages[0]
+        finally:
+            app_logger.removeHandler(caplog.handler)
 
 
 class TestCreateAndUpdateContinued:
@@ -817,6 +1226,13 @@ class TestCreateAndUpdateContinued:
         assert excinfo.value.status_code == 400
 
 
+def _not_running(*binding_ids: str) -> MagicMock:
+    """A version service whose served approved versions run the rule on *binding_ids*."""
+    version_svc = MagicMock()
+    version_svc.bindings_running_rule.return_value = list(binding_ids)
+    return version_svc
+
+
 class TestDelete:
     def test_delete_success(self):
         svc = MagicMock()
@@ -826,6 +1242,8 @@ class TestDelete:
             "r1",
             svc=svc,
             apply_rules=apply_rules,
+            version_svc=_not_running(),
+            collections=MagicMock(),
             user_email="alice@x",
             role=UserRole.ADMIN,
             principal_ids=frozenset(),
@@ -844,6 +1262,8 @@ class TestDelete:
                 "r1",
                 svc=svc,
                 apply_rules=apply_rules,
+                version_svc=_not_running(),
+                collections=MagicMock(),
                 user_email="alice@x",
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
@@ -860,12 +1280,39 @@ class TestDelete:
                 "r1",
                 svc=svc,
                 apply_rules=apply_rules,
+                version_svc=_not_running(),
+                collections=MagicMock(),
                 user_email="alice@x",
                 role=UserRole.ADMIN,
                 principal_ids=frozenset(),
                 perms=MagicMock(),
             )
         assert excinfo.value.status_code == 409
+        svc.delete.assert_not_called()
+
+    def test_delete_a_rule_an_approved_version_still_runs_raises_409(self):
+        # Removed in an unapproved draft, the rule still runs in the table's approved version.
+        svc = MagicMock()
+        apply_rules = MagicMock()
+        apply_rules.count_applications_for_rule.return_value = 0
+        collections = MagicMock()
+        collections.pinned_member_versions.return_value = {("b9", 2)}
+        version_svc = _not_running("b1", "b2")
+        with pytest.raises(HTTPException) as excinfo:
+            delete_registry_rule(
+                "r1",
+                svc=svc,
+                apply_rules=apply_rules,
+                version_svc=version_svc,
+                collections=collections,
+                user_email="alice@x",
+                role=UserRole.ADMIN,
+                principal_ids=frozenset(),
+                perms=MagicMock(),
+            )
+        assert excinfo.value.status_code == 409
+        assert "approved checks of 2 monitored table(s)" in str(excinfo.value.detail)
+        version_svc.bindings_running_rule.assert_called_once_with("r1", {("b9", 2)})
         svc.delete.assert_not_called()
 
 
@@ -908,6 +1355,29 @@ class TestLifecycleRoutes:
         with pytest.raises(HTTPException) as excinfo:
             submit_registry_rule("r1", svc=svc, user_email="alice@x", **self._submit_deps())
         assert excinfo.value.status_code == 400
+
+    def test_submit_maps_missing_required_tag_error_to_400(self):
+        svc = MagicMock()
+        svc.submit.side_effect = ValueError("Missing required tag(s): owner_group. Add a value before submitting.")
+        with pytest.raises(HTTPException) as excinfo:
+            submit_registry_rule("r1", svc=svc, user_email="alice@x", **self._submit_deps())
+        assert excinfo.value.status_code == 400
+        assert "owner_group" in excinfo.value.detail
+
+    def test_submit_allowed_when_service_accepts_rule(self):
+        svc = MagicMock()
+        svc.submit.return_value = _rule(status="pending_approval")
+        result = submit_registry_rule("r1", svc=svc, user_email="alice@x", **self._submit_deps())
+        assert result.status == "pending_approval"
+
+    def test_submit_maps_unavailable_label_definitions_to_500(self):
+        from databricks_labs_dqx_app.backend.services.registry_service import LabelDefinitionsUnavailableError
+
+        svc = MagicMock()
+        svc.submit.side_effect = LabelDefinitionsUnavailableError("Could not load tag definitions")
+        with pytest.raises(HTTPException) as excinfo:
+            submit_registry_rule("r1", svc=svc, user_email="alice@x", **self._submit_deps())
+        assert excinfo.value.status_code == 500
 
     def test_approve_success(self):
         svc = MagicMock()
