@@ -638,6 +638,28 @@ def test_apply_checks_and_split_rejects_streaming_unsupported_dataset_checks(mak
         engine.apply_checks_and_split(make_streaming_df(["a"]), checks)
 
 
+def test_sql_query_rejects_query_that_reads_streaming_input(make_streaming_df):
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.isStreaming = True
+    _, apply = check_funcs.sql_query("SELECT count(*) > 1 AS condition FROM {{ input_view }}")
+
+    with pytest.raises(InvalidCheckError, match="sql_query reads the streaming input DataFrame"):
+        apply(make_streaming_df(["a"]), spark, {})
+
+
+def test_sql_query_allows_static_query_on_streaming_input(make_streaming_df):
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.isStreaming = False
+    ref_df = create_autospec(engine_module.DataFrame)
+    input_df = make_streaming_df(["a"])
+    _, apply = check_funcs.sql_query("SELECT count(*) > 1 AS condition FROM {{ ref_ids }}")
+
+    apply(input_df, spark, {"ref_ids": ref_df})
+
+    ref_df.createOrReplaceTempView.assert_called_once()
+    input_df.crossJoin.assert_called_once()
+
+
 # --- DBR version validation error path tests ---
 
 

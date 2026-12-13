@@ -2202,7 +2202,6 @@ STREAMING_UNSUPPORTED_DATASET_CHECKS = {
     "is_aggr_not_less_than": True,
     "is_aggr_equal": True,
     "is_aggr_not_equal": True,
-    "sql_query": True,
     "aggr_matches_dataset": True,
     "has_no_outliers": True,
     "has_no_aggr_outliers": True,
@@ -2215,6 +2214,8 @@ STREAMING_UNSUPPORTED_DATASET_CHECKS = {
     "has_valid_schema": False,
     # Raises its own error for streaming inputs (it also checks the reference side).
     "compare_datasets": False,
+    # Raises its own error only when the query reads the streaming input; a static-reference query runs.
+    "sql_query": False,
 }
 
 

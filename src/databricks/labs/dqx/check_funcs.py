@@ -38,6 +38,7 @@ from databricks.labs.dqx.utils import (
     to_lowercase,
 )
 from databricks.labs.dqx.errors import (
+    InvalidCheckError,
     MissingParameterError,
     MissingResourceError,
     InvalidParameterError,
@@ -2855,7 +2856,6 @@ def foreign_key(
 
 
 @row_preserving
-@not_supported_in_streaming
 @register_rule("dataset")
 def sql_query(
     query: str,
@@ -2942,6 +2942,16 @@ def sql_query(
             # but we still want to ensure the query is safe to execute
             raise UnsafeSqlQueryError(
                 "Resolved SQL query is not safe for execution. Please ensure it does not contain any unsafe operations."
+            )
+
+        # A query that reads the streaming input returns a streaming result, which the aggregation and join below
+        # cannot run on in Structured Streaming. A query over static reference data only is a supported stream-static
+        # plan. Building the query plan reads no data, so this fails before the streaming query starts.
+        if df.isStreaming and spark.sql(query_resolved).isStreaming:
+            raise InvalidCheckError(
+                "sql_query reads the streaming input DataFrame, which Structured Streaming cannot aggregate or join "
+                "back to the input. Apply it to a batch DataFrame, or to each micro-batch inside foreachBatch. "
+                "A query that reads only static reference data runs on streaming input."
             )
 
         # When merge_columns is None, the check applies to all rows (dataset-level check)
