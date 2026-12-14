@@ -1250,6 +1250,9 @@ run_config_name = "main.default.input_table"
 # A for_each_column check is stored as one row that expands into one rule per column when applied;
 # expanded_rule_fingerprints holds the fingerprint of each expanded rule (one element for other checks).
 # It is NULL for rows saved before the column existed, so fall back to rule_fingerprint.
+# A table created by an older DQX version does not have this column at all: migrate it first with
+# DQEngine.save_checks (which adds the missing column), or with
+# ALTER TABLE <checks_table> ADD COLUMN expanded_rule_fingerprints ARRAY<STRING>.
 checks_df = spark.table(checks_table).filter(
     F.col("run_config_name") == run_config_name
 ).select(
