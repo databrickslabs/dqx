@@ -88,6 +88,8 @@ def test_quote_table_name_accepts_a_part_quoted_by_quote_column_name():
         # function and column names that are also SQL keywords
         "SELECT replace(name, 'a', 'b') FROM c.s.t",
         "SELECT update, use AS analyze FROM c.s.t",
+        # an optimizer hint is a block comment without a nested one
+        "SELECT /*+ BROADCAST(t) */ * FROM c.s.t",
     ],
 )
 def test_is_read_only_sql_statement_accepts_read_only_statements(query: str):
@@ -113,6 +115,11 @@ def test_is_read_only_sql_statement_accepts_read_only_statements(query: str):
         "SELECT 1; DROP TABLE c.s.t",
         "WITH x AS (SELECT 1 AS a) INSERT INTO c.s.t SELECT a FROM x",
         "WITH x AS (SELECT 1 AS a) MERGE INTO c.s.t USING x ON true WHEN MATCHED THEN DELETE",
+        # Spark nests block comments, so it runs the DROP after the outer comment
+        "/* /* */ SELECT 1 */ DROP TABLE c.s.t",
+        # in a raw string, Spark doesn't treat the backslash as an escape, so the INSERT is not inside a literal
+        "WITH x AS (SELECT r'\\' AS a) INSERT INTO c.s.t SELECT 'z' FROM x",
+        "SELECT R'raw' AS a",
     ],
 )
 def test_is_read_only_sql_statement_rejects_other_statements(query: str):

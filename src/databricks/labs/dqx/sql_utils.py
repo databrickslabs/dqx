@@ -169,6 +169,25 @@ _READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "show", "describe", "desc"}
 _LEADING_KEYWORD_PATTERN = re.compile(r"[\s(]*([A-Za-z_]+)")
 
 
+def _is_lexed_differently_by_spark(query: str) -> bool:
+    """Whether Spark could split *query* into comments and literals differently from
+    *_SQL_COMMENT_OR_LITERAL_PATTERN*, so a statement could hide where the pattern sees a comment or a literal.
+
+    Two cases: a block comment that opens another block comment inside it (Spark nests block comments, while
+    the pattern ends the comment at the first closing marker), and a raw string literal such as *r'...'* (Spark
+    doesn't treat a backslash in it as an escape, while the pattern does).
+    """
+    for match in _SQL_COMMENT_OR_LITERAL_PATTERN.finditer(query):
+        text = match.group()
+        is_comment = match.group("comment") is not None
+        if is_comment and text.startswith("/*") and "/*" in text[2:]:
+            return True
+        is_string = not is_comment and text[0] in "'\""
+        if is_string and match.start() > 0 and query[match.start() - 1] in "rR":
+            return True
+    return False
+
+
 def is_read_only_sql_statement(query: str) -> bool:
     """
     Returns True if *query* is a single read-only statement (*SELECT*, *SHOW*, *DESCRIBE* or a *WITH* query),
@@ -179,7 +198,8 @@ def is_read_only_sql_statement(query: str) -> bool:
     *EXECUTE IMMEDIATE*, *VACUUM*, *RESTORE*, *COPY INTO*, *SET* or *CALL*. A *WITH* query is accepted only if
     *is_sql_query_safe* also passes, because a common table expression can precede *INSERT*, *MERGE*, *UPDATE*
     or *DELETE*. A semicolon outside literals and comments is rejected, so a second statement can't follow
-    the first.
+    the first. A query with a nested block comment or a raw string literal (*r'...'*) is rejected too, as Spark
+    reads those differently from this check and a statement could hide behind them.
 
     Only the statement type is checked: a function called inside a *SELECT* is not.
 
@@ -189,6 +209,8 @@ def is_read_only_sql_statement(query: str) -> bool:
     Returns:
         True if the statement is read-only, False otherwise.
     """
+    if _is_lexed_differently_by_spark(query):
+        return False
     statement = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).strip()
     if ";" in statement.rstrip(";"):
         return False
