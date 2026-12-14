@@ -2,6 +2,7 @@
 
 Provides:
 - *validate_webhook_url* — enforces HTTPS and blocks private/loopback/link-local addresses.
+- *disallowed_host_reasons* — the host checks shared with email delivery.
 - *WebhookAuth* — Basic-auth credentials carrier.
 - *WebhookClient* — POSTs JSON payloads with exponential-backoff retry; never follows redirects.
 
@@ -118,21 +119,9 @@ def validate_webhook_url(url: str, allowed_host_suffixes: list[str] | None = Non
     if not host:
         raise UnsafeWebhookUrlError("Webhook URL contains no host")
 
-    if host.lower() == "localhost":
-        raise UnsafeWebhookUrlError(f"Webhook host '{host}' is not allowed (loopback)")
-
-    # Reject literal IPs in any encoding. ipaddress only parses canonical dotted-decimal / IPv6,
-    # so it misses octal (0177.0.0.1), hex (0x7f000001), and integer (2130706433) IPv4 forms that
-    # the OS resolver still maps to loopback/private ranges — socket.inet_aton catches those.
-    try:
-        _reject_ip(ipaddress.ip_address(host), host)
-    except ValueError:
-        try:
-            packed = socket.inet_aton(host)
-        except OSError:
-            pass  # genuine domain name — proceed to the suffix check
-        else:
-            _reject_ip(ipaddress.IPv4Address(packed), host)
+    reasons = disallowed_host_reasons(host)
+    if reasons:
+        raise UnsafeWebhookUrlError(f"Webhook host '{host}' is not allowed ({', '.join(reasons)})")
 
     if allowed_host_suffixes is not None:
         host_lower = host.lower()
@@ -149,33 +138,73 @@ def _host_matches_suffix(host_lower: str, suffix: str) -> bool:
     return host_lower == suffix_lower or host_lower.endswith("." + suffix_lower)
 
 
-def _reject_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, host: str) -> None:
-    """Raise *UnsafeWebhookUrlError* if *addr* is a disallowed address.
+def disallowed_host_reasons(host: str, *, allow_private: bool = False) -> list[str]:
+    """Return the reasons *host* is not a safe outbound destination, or an empty list if it is.
+
+    Rejects *localhost* and literal IP addresses that are loopback, private, link-local, reserved,
+    unspecified, or the cloud metadata endpoint. A domain name other than *localhost* is not resolved
+    (DNS-rebinding protection is out of scope), so it always passes. Shared by the webhook and email
+    delivery paths so both apply the same rules.
 
     Args:
-        addr: The parsed IP address object.
-        host: The sanitized host string (used for the error message only).
+        host: The host name or IP literal, already sanitized and without a trailing dot.
+        allow_private: When *True*, private addresses (e.g. an internal mail relay on 10.x) are
+            allowed. Loopback, link-local, reserved, unspecified, and the cloud metadata endpoint
+            stay blocked.
 
-    Raises:
-        UnsafeWebhookUrlError: When *addr* is private, loopback, link-local, or reserved.
+    Returns:
+        The list of reasons (e.g. *["loopback"]*); empty when *host* is allowed.
     """
-    safe_host = _sanitize_host(host)
+    if host.lower() == "localhost":
+        return ["loopback"]
+    addr = _parse_ip_literal(host)
+    if addr is None:
+        return []
+    # Also judge an IPv4-mapped IPv6 address (::ffff:127.0.0.1) by its IPv4 form: older Pythons report
+    # it only as private, which allow_private would otherwise let through to loopback.
+    candidates = [addr]
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        candidates.append(addr.ipv4_mapped)
     reasons: list[str] = []
+    for candidate in candidates:
+        for reason in _ip_reasons(candidate, allow_private=allow_private):
+            if reason not in reasons:
+                reasons.append(reason)
+    return reasons
 
+
+def _ip_reasons(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> list[str]:
+    """Return the reasons the IP address *addr* is disallowed (see *disallowed_host_reasons*)."""
+    reasons: list[str] = []
     if isinstance(addr, ipaddress.IPv4Address) and addr == _CLOUD_METADATA_IP:
         reasons.append("cloud metadata endpoint")
-
     if addr.is_loopback:
         reasons.append("loopback")
-    if addr.is_private:
+    if addr.is_private and not allow_private:
         reasons.append("private")
     if addr.is_link_local:
         reasons.append("link-local")
     if addr.is_reserved:
         reasons.append("reserved")
+    if addr.is_unspecified:
+        reasons.append("unspecified")
+    return reasons
 
-    if reasons:
-        raise UnsafeWebhookUrlError(f"Webhook host '{safe_host}' is not allowed ({', '.join(reasons)})")
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse *host* as an IP literal in any encoding, or return *None* for a domain name.
+
+    *ipaddress* only parses canonical dotted-decimal / IPv6, so it misses octal (0177.0.0.1), hex
+    (0x7f000001), and integer (2130706433) IPv4 forms that the OS resolver still maps to
+    loopback/private ranges; *socket.inet_aton* catches those.
+    """
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return None
 
 
 @dataclass(frozen=True)

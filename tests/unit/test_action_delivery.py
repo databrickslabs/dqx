@@ -18,7 +18,13 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from databricks.labs.dqx.actions.delivery import NoRedirectHandler, WebhookAuth, WebhookClient, validate_webhook_url
+from databricks.labs.dqx.actions.delivery import (
+    NoRedirectHandler,
+    WebhookAuth,
+    WebhookClient,
+    disallowed_host_reasons,
+    validate_webhook_url,
+)
 from databricks.labs.dqx.errors import AlertDeliveryError, UnsafeWebhookUrlError
 
 
@@ -577,3 +583,33 @@ class TestNoRedirectHandlerContract:
             handler.redirect_request(mock_req, io.BytesIO(b""), 301, "Moved", HTTPMessage(), "https://other.com/")
             is None
         )
+
+
+# ---------------------------------------------------------------------------
+# disallowed_host_reasons (shared with email delivery)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["hooks.slack.com", "8.8.8.8", "2001:4860:4860::8888"])
+def test_disallowed_host_reasons_allows_public_hosts(host: str) -> None:
+    assert not disallowed_host_reasons(host)
+
+
+@pytest.mark.parametrize(
+    "host, reason",
+    [
+        ("localhost", "loopback"),
+        ("127.0.0.1", "loopback"),
+        ("10.0.0.1", "private"),
+        ("169.254.169.254", "cloud metadata endpoint"),
+        ("0.0.0.0", "unspecified"),
+    ],
+)
+def test_disallowed_host_reasons_blocks_internal_addresses(host: str, reason: str) -> None:
+    assert reason in disallowed_host_reasons(host)
+
+
+def test_disallowed_host_reasons_allow_private_relaxes_only_private() -> None:
+    assert not disallowed_host_reasons("10.0.0.1", allow_private=True)
+    assert "loopback" in disallowed_host_reasons("::ffff:127.0.0.1", allow_private=True)
+    assert "link-local" in disallowed_host_reasons("169.254.1.1", allow_private=True)

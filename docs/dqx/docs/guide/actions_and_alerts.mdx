@@ -22,7 +22,7 @@ After checks are applied and the Spark observation is materialized, each action 
 
 The built-in action types are:
 
-- *DQAlert* — delivers a notification to one or more destinations (Slack, Microsoft Teams, generic HTTPS webhook, log — the Spark driver logger, or an in-process callback).
+- *DQAlert* — delivers a notification to one or more destinations (Slack, Microsoft Teams, generic HTTPS webhook, email, log — the Spark driver logger, or an in-process callback).
 - *FailPipeline* — raises `PipelineFailedError` to abort the current pipeline run.
 - *NoOpAction* — fires when its condition is met but performs no side effect; useful for testing and for dry-run/audit runs that record what *would* have fired.
 
@@ -389,7 +389,7 @@ Every action is wrapped in a `DQAction` that binds it to an optional [condition]
 
 ### DQAlert
 
-`DQAlert` delivers a notification to one or more destinations (Slack, Microsoft Teams, generic HTTPS webhook, log — the Spark driver logs, or an in-process callback). A single alert message is dispatched concurrently to every configured destination, and a delivery failure in one destination is isolated — the others still receive the alert, and per-destination errors are captured in `ActionResult.destination_errors`. The available destinations are listed under [Alert types](#alert-types), and [Controlling when alerts are sent](#controlling-when-alerts-are-sent) covers rate-limiting and status-change-only delivery.
+`DQAlert` delivers a notification to one or more destinations (Slack, Microsoft Teams, generic HTTPS webhook, email, log — the Spark driver logs, or an in-process callback). A single alert message is dispatched concurrently to every configured destination, and a delivery failure in one destination is isolated — the others still receive the alert, and per-destination errors are captured in `ActionResult.destination_errors`. The available destinations are listed under [Alert types](#alert-types), and [Controlling when alerts are sent](#controlling-when-alerts-are-sent) covers rate-limiting and status-change-only delivery.
 
 <Tabs>
   <TabItem value="Python" label="Python (classes)" default>
@@ -940,6 +940,83 @@ alert = DQAlert(
   </TabItem>
 </Tabs>
 
+### Email
+
+<FeatureTags>
+  <FeatureLifecycleStage stage="beta" heading={false} />
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+`DQEmailAlertDestination` sends the alert as an email in plain text through an SMTP server. The subject is the alert title. The body lists the summary, condition, table, run, severity, observed metrics, user metadata and extras.
+
+Any SMTP server works. These are the settings for common email services:
+
+| Service | `smtp_host` | `smtp_port` | `username` and `password` |
+|---|---|---|---|
+| Amazon SES | `email-smtp.<region>.amazonaws.com` | 587 | SES SMTP credentials, which are different from AWS access keys |
+| Azure Communication Services | `smtp.azurecomm.net` | 587 | The SMTP username of the Communication Services resource, and the client secret of its Microsoft Entra app |
+| SendGrid | `smtp.sendgrid.net` | 587 | The literal user name `apikey`, and a SendGrid API key |
+| Google Workspace SMTP relay | `smtp-relay.gmail.com` | 587 | Depends on the relay settings: a Workspace login, or none if the relay allows your IP addresses |
+
+Google Cloud has no email service of its own, so on GCP use another email service or your company's mail relay. The `sender` must be an address the service lets you send from, such as a verified identity in SES or the MailFrom address of a connected domain in Azure.
+
+The destination has these safety rules:
+
+- TLS is always used. With `use_ssl: false` (the default), DQX connects on port 25, 587 or 2525 and upgrades with STARTTLS; it fails if the server doesn't offer STARTTLS. With `use_ssl: true`, DQX uses TLS from the start, which port 465 requires. `smtp_port` must be 25, 465, 587 or 2525.
+- Certificates are always verified. If your relay uses a certificate issued by your company's own certificate authority, set `ca_certificate` to that authority's PEM text (plain or as a secret). DQX then trusts only that authority. Verification can't be turned off.
+- Internal addresses are blocked, as for webhooks: `smtp_host` can't be `localhost`, or a loopback, private, link-local, reserved or cloud metadata IP address. To send through an internal relay at a private IP address, set `allow_private_hosts: true`. Loopback, link-local and the metadata endpoint stay blocked. Host names aren't resolved, so a relay addressed by name doesn't need this option.
+- Credentials are optional, but `username` and `password` must be set together. Store the password as a secret; a plaintext password logs a warning.
+
+<Admonition type="note" title="Allow outbound SMTP from your compute">
+The compute that runs DQX must be able to reach the SMTP server. If your workspace restricts outbound access from serverless compute, add the SMTP host to the [serverless network policy](https://docs.databricks.com/aws/en/security/network/serverless-network-security/manage-network-policies). On classic compute, check that firewalls allow the port. Cloud providers often block outbound port 25, so prefer 587.
+</Admonition>
+
+<Tabs>
+  <TabItem value="Python" label="Python (classes)" default>
+
+```python
+from databricks.labs.dqx.actions import DQAlert, DQEmailAlertDestination
+from databricks.labs.dqx.config import DQSecret
+
+alert = DQAlert(
+    destinations=[
+        DQEmailAlertDestination(
+            name="data-team-email",
+            smtp_host="email-smtp.us-east-1.amazonaws.com",
+            smtp_port=587,
+            sender="dq-alerts@example.com",
+            recipients=["data-team@example.com", "oncall@example.com"],
+            username=DQSecret(scope="dq-secrets", key="ses-smtp-user"),
+            password=DQSecret(scope="dq-secrets", key="ses-smtp-password"),
+        )
+    ]
+)
+```
+
+  </TabItem>
+  <TabItem value="YAML" label="YAML (metadata)">
+
+```yaml
+- action:
+    type: alert
+    destinations:
+      - type: email
+        name: data-team-email
+        smtp_host: email-smtp.us-east-1.amazonaws.com
+        smtp_port: 587
+        sender: dq-alerts@example.com
+        recipients:
+          - data-team@example.com
+          - oncall@example.com
+        username:
+          secret: dq-secrets/ses-smtp-user
+        password:
+          secret: dq-secrets/ses-smtp-password
+```
+
+  </TabItem>
+</Tabs>
+
 ### Log (driver logger)
 
 `DQLogAlertDestination` writes the alert to the standard Python logger on the Spark driver instead of contacting an external system. Because logging performs no network I/O, it never triggers SSRF validation and cannot stall a streaming micro-batch. This makes it an ideal destination for local development, demos, and end-to-end tests. The optional `level` controls the log level (`debug`, `info`, `warning`, `error`, or `critical`; defaults to `warning`).
@@ -1098,7 +1175,7 @@ storage-config type you pass, so the surrounding code is identical either way.
 Actions can be persisted to a Unity Catalog Delta table or a Lakebase PostgreSQL instance using `DQActionManager`. This allows actions to be managed separately from the pipeline code and reused across runs.
 
 <Admonition type="note" title="Callback destinations not serializable">
-`DQCallbackAlertDestination` instances are skipped when saving because Python callables cannot be serialized. Only webhook-based destinations (Slack, Teams, generic webhook) are persisted.
+`DQCallbackAlertDestination` instances are skipped when saving because Python callables cannot be serialized. All other destinations (Slack, Teams, generic webhook, email and log) are persisted.
 </Admonition>
 
 #### Definitions table structure
