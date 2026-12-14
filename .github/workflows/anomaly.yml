@@ -2,8 +2,10 @@ name: anomaly
 
 on:
   # Workspace suites run on pull requests only (and in full nightly, see nightly.yml), like acceptance.yml.
+  # labeled: adding run-anomaly-extended starts AnomalyDetection-Extended without a new push. Any other label
+  # stops at not-a-fork, so triage labels do not re-run the suites.
   pull_request:
-    types: [ opened, synchronize, ready_for_review ]
+    types: [ opened, synchronize, ready_for_review, labeled ]
 
 permissions:
   contents: read
@@ -25,7 +27,8 @@ jobs:
       labels: linux-ubuntu-latest
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-anomaly-extended')
     steps:
       - run: echo "Trusted pull request, proceeding"
 
@@ -34,7 +37,8 @@ jobs:
   core:
     name: AnomalyDetection-Core${{ matrix.serverless && ' (serverless)' || '' }}
     needs: [not-a-fork, changes]
-    if: needs.changes.outputs.anomaly == 'true'
+    # Core already ran for this commit when it was pushed; adding the label only adds Extended.
+    if: needs.changes.outputs.anomaly == 'true' && github.event.action != 'labeled'
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +57,7 @@ jobs:
   # AnomalyDetection-Extended: every other anomaly test, in two shards so that each session stays well
   # inside the acceptance action's one-hour limit. It runs only for changes that can alter anomaly
   # behaviour (see .github/scripts/changed-boundaries.sh), or when the pull request has the
-  # run-anomaly-extended label (add it, then push a commit). The classic shards run one at a time, to keep
+  # run-anomaly-extended label (adding it starts Extended). The classic shards run one at a time, to keep
   # the load on the shared test cluster at today's level.
   extended-classic:
     name: AnomalyDetection-Extended ${{ matrix.shard }}

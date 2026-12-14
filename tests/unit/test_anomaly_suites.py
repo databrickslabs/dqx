@@ -191,3 +191,47 @@ def test_an_invalid_selection_fails_the_session(project: Path) -> None:
     code, passed = run(project, DQX_ANOMALY_SUITE="nightly")
     assert code == pytest.ExitCode.USAGE_ERROR
     assert not passed
+
+
+# Pinned so that moving a test into or out of AnomalyDetection-Core is a reviewed change: update it together with
+# the anomaly_core marker.
+CORE_TEST_COUNT = 37
+
+COLLECTION_PROBE = """
+def pytest_collection_finish(session):
+    for item in session.items:
+        print("NODE", item.nodeid, item.get_closest_marker("anomaly_core") is not None, sep="\\t")
+"""
+
+
+def test_the_real_anomaly_suite_splits_into_core_and_two_extended_shards(tmp_path: Path) -> None:
+    """The actual tests/integration_anomaly collection, split the way CI splits it."""
+    (tmp_path / "collection_probe.py").write_text(COLLECTION_PROBE)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("DQX_ANOMALY_", "PYTEST_", "TEST_", "COV_CORE_"))
+    }
+    env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=f"{REPOSITORY}{os.pathsep}{tmp_path}")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "tests/integration_anomaly", "--collect-only", "-q"]
+        + ["-p", "no:cacheprovider", "-p", "collection_probe"],
+        cwd=REPOSITORY,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    nodes = {
+        fields[1]: fields[2] == "True"
+        for fields in (line.split("\t") for line in result.stdout.splitlines())
+        if fields[0] == "NODE"
+    }
+    assert nodes, result.stdout[-2000:] + result.stderr[-2000:]
+    core = {nodeid for nodeid, is_core in nodes.items() if is_core}
+    assert len(core) == CORE_TEST_COUNT
+    extended = set(nodes) - core
+    shards = [{nodeid for nodeid in extended if SuiteSelection("extended", k, 2).keeps(nodeid, False)} for k in (1, 2)]
+    assert all(shards), "both Extended shards should receive tests"
+    assert not shards[0] & shards[1]
+    assert shards[0] | shards[1] == extended
