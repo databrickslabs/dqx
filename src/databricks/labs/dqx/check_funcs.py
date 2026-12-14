@@ -2921,7 +2921,11 @@ def sql_query(
     ) -> DataFrame:
         # The query runs on the untouched input unless it refers to columns added by the previous checks
         # (e.g. the error results of a warning check's query); results are always joined onto df.
-        source_df = df if input_df is None or _refers_to_added_columns(query, df, input_df) else input_df
+        # Reading df.columns is no extra schema analysis on Spark Connect while the engine reuses the input's schema
+        # facts, as it has already read df's schema; it is skipped when df is the input (e.g. for the first check).
+        source_df = df
+        if input_df is not None and input_df is not df and not _refers_to_added_columns(query, df, input_df):
+            source_df = input_df
         filtered_df = source_df
         if row_filter:
             filtered_df = source_df.filter(safe_filter_expr(row_filter))
@@ -6323,7 +6327,11 @@ def _refers_to_added_columns(query: str, df: DataFrame, input_df: DataFrame) -> 
     """
     Check whether a SQL query refers to a column that exists on *df* but not on *input_df*.
 
-    Column names are matched as whole identifiers, case-insensitively.
+    Column names are matched as whole identifiers, case-insensitively. This is a text match: a name in a string
+    literal or a comment also counts, which only costs performance. A query that does refer to an added column reads
+    the full result of the previous checks, so many such queries (e.g. warning checks on *_errors*) still grow the
+    Spark plan with each check. *input_df* is the result of the last check that may have changed the rows, so a run
+    with such checks grows the plan with each of them as well.
 
     Args:
         query: The SQL query to inspect.

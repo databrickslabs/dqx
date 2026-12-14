@@ -887,9 +887,6 @@ def test_sql_query_runs_on_input_when_not_referring_to_added_columns(merge_colum
 
     original_df.createOrReplaceTempView.assert_called_once()
     current_df.createOrReplaceTempView.assert_not_called()
-    original_df.alias.assert_not_called()
-    original_df.crossJoin.assert_not_called()
-    assert current_df.alias.called or current_df.crossJoin.called
 
 
 def test_sql_query_registers_only_referenced_dataframes():

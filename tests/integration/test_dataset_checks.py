@@ -5661,6 +5661,60 @@ def test_independent_sql_queries_grow_plan_linearly(ws, spark: SparkSession, cap
     assert checked.filter(F.col("_errors").isNull()).count() == 10
 
 
+def test_sql_queries_with_filters_on_input_and_on_previous_results(ws, spark: SparkSession):
+    df = spark.createDataFrame([(i,) for i in range(10)], "id int")
+    checks = [
+        # The first check adds a column, so the next checks read the untouched input rather than df.
+        DQDatasetRule(
+            name="id_is_9",
+            criticality="error",
+            check_func=check_funcs.sql_query,
+            check_func_kwargs={
+                "query": "SELECT id, id = 9 AS condition FROM {{ input_view }}",
+                "merge_columns": ["id"],
+            },
+        ),
+        DQDatasetRule(
+            name="even_id_below_5",
+            criticality="error",
+            filter="id % 2 = 0",
+            check_func=check_funcs.sql_query,
+            check_func_kwargs={
+                "query": "SELECT id, id < 5 AS condition FROM {{ input_view }}",
+                "merge_columns": ["id"],
+            },
+        ),
+        DQDatasetRule(
+            name="even_rows",
+            criticality="error",
+            filter="id % 2 = 0",
+            check_func=check_funcs.sql_query,
+            check_func_kwargs={"query": "SELECT count(*) = 5 AS condition FROM {{ input_view }}"},
+        ),
+        # Refers to _errors, so it reads the result of the error checks.
+        DQDatasetRule(
+            name="error_above_5",
+            criticality="warn",
+            filter="id > 5",
+            check_func=check_funcs.sql_query,
+            check_func_kwargs={
+                "query": "SELECT id, _errors IS NOT NULL AS condition FROM {{ input_view }}",
+                "merge_columns": ["id"],
+            },
+        ),
+    ]
+
+    issues = _issue_names(DQEngine(ws).apply_checks(df, checks))
+
+    expected: dict[int, tuple[list[str], list[str]]] = {i: ([], []) for i in range(10)}
+    for i in (0, 2, 4):
+        expected[i] = (["even_id_below_5", "even_rows"], [])
+    for i in (6, 8):
+        expected[i] = (["even_rows"], ["error_above_5"])
+    expected[9] = (["id_is_9"], ["error_above_5"])
+    assert issues == expected
+
+
 @pytest.mark.parametrize("limit, expected_count_errors", [(3, []), (2, ["row_count_at_most_limit"])])
 def test_sql_query_with_non_unique_merge_columns_preserves_rows_for_later_aggregate(
     ws, spark: SparkSession, limit: int, expected_count_errors: list[str]

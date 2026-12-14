@@ -2180,10 +2180,10 @@ as temporary views.
 </Admonition>
 
 <Admonition type="note" title="SQL query input view">
-The `{{ input_placeholder }}` view holds the untouched input DataFrame, so the Spark plan grows linearly with the number
-of `sql_query` checks. If the query refers to a column added by the previous checks (for example `_errors` in a
-warning check), the view holds the result of the previous checks instead. Column names are matched as whole words,
-ignoring case.
+The `{{ input_placeholder }}` view holds the untouched input DataFrame, so for queries that don't refer to columns
+added by the previous checks, the Spark plan grows linearly with the number of `sql_query` checks. If the query refers
+to such a column (for example `_errors` in a warning check), the view holds the result of the previous checks instead,
+and the plan still grows with each such check, as before. Column names are matched as whole words, ignoring case.
 </Admonition>
 
 **Compare datasets check**
