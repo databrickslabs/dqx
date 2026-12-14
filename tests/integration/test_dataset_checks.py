@@ -4511,10 +4511,11 @@ def test_has_no_gaps_per_time_window_trailing_gap_group_by(spark: SparkSession, 
     assertDataFrameEqual(actual, expected, checkRowOrder=False)
 
 
-def test_has_valid_schema_invalid_schema_exceptions():
+def test_has_valid_schema_invalid_schema_exceptions(spark):
     expected_schema = "INVALID_SCHEMA"
+    _, apply_method = has_valid_schema(expected_schema=expected_schema)
     with pytest.raises(InvalidParameterError, match=f"Invalid schema string '{expected_schema}'.*"):
-        has_valid_schema(expected_schema=expected_schema)
+        apply_method(spark.createDataFrame([[1]], "a int"), spark, {})
 
 
 def test_has_valid_schema_permissive_mode_extra_column(spark):
