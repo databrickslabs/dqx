@@ -148,9 +148,18 @@ def project(tmp_path: Path) -> Path:
 
 
 def run(root: Path, *args: str, **environment: str) -> tuple[int, list[str]]:
-    """Run pytest in *root* and return its exit code and the node ids that passed."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("DQX_ANOMALY_", "PYTEST_", "TEST_"))}
-    env.update(environment, PYTHONPATH=f"{REPOSITORY}{os.pathsep}{root}")
+    """Run pytest in *root* and return its exit code and the node ids that passed.
+
+    The child loads only the plugins a test asks for and does not inherit the parent's coverage: autoloading
+    every installed plugin, and pytest-cov's subprocess hook, are most of what such a run costs.
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("DQX_ANOMALY_", "PYTEST_", "TEST_", "COV_CORE_"))
+    }
+    env.update(environment)
+    env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONPATH=f"{REPOSITORY}{os.pathsep}{root}")
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "suite", "-p", "no:cacheprovider", "-q", "-rA", *args],
         cwd=root,
@@ -164,11 +173,12 @@ def run(root: Path, *args: str, **environment: str) -> tuple[int, list[str]]:
 
 
 def test_workers_select_the_same_tests_as_a_single_process(project: Path) -> None:
-    for environment in ({"DQX_ANOMALY_SUITE": "core"}, {"DQX_ANOMALY_SUITE": "extended", "DQX_ANOMALY_SHARD": "1/2"}):
-        code, single = run(project, "-p", "no:xdist", **environment)
-        workers_code, workers = run(project, "-n", "2", **environment)
-        assert code == workers_code == 0
-        assert single and single == workers
+    # One suite and one shard together exercise both filters.
+    selection = {"DQX_ANOMALY_SUITE": "extended", "DQX_ANOMALY_SHARD": "1/2"}
+    code, single = run(project, **selection)
+    workers_code, workers = run(project, "-p", "xdist", "-n", "2", **selection)
+    assert code == workers_code == 0
+    assert single and single == workers
 
 
 def test_the_actions_rerun_still_finds_a_test_in_the_suite(project: Path) -> None:
