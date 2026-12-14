@@ -1270,4 +1270,7 @@ __all__ = [
     "ColumnLineageSeed",
     "walk_table_lineage",
     "walk_column_lineage",
+    # Moved to sql_utils; re-exported so imports from databricks.labs.dqx.utils keep working, type checkers included.
+    "is_sql_query_safe",
+    "quote_column_name",
 ]
