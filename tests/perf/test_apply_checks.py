@@ -1160,6 +1160,27 @@ def test_benchmark_sql_query(benchmark, ws, generated_df):
     assert actual_count == EXPECTED_ROWS
 
 
+def test_benchmark_many_independent_sql_queries(benchmark, ws, generated_df):
+    # Independent queries read the untouched input, so the plan grows linearly rather than doubling with each check.
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQDatasetRule(
+            name=f"sql_query_{index}",
+            criticality="error",
+            check_func=check_funcs.sql_query,
+            check_func_kwargs={
+                "query": f"SELECT col2, SUM(col1) > {index} AS condition FROM {{{{input_view}}}} GROUP BY col2",
+                "merge_columns": ["col2"],
+                "condition_column": "condition",
+                "negate": True,
+            },
+        )
+        for index in range(10)
+    ]
+    actual_count = benchmark(lambda: dq_engine.apply_checks(generated_df, checks).count())
+    assert actual_count == EXPECTED_ROWS
+
+
 @pytest.mark.parametrize(
     "generated_integer_df",
     [{"n_rows": DEFAULT_ROWS, "n_columns": 5}],
