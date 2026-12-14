@@ -6329,7 +6329,7 @@ def _refers_to_added_columns(query: str, df: DataFrame, input_df: DataFrame) -> 
 
     Column names are matched as whole identifiers, case-insensitively. This is a text match: a name in a string
     literal or a comment also counts, which only costs performance. A query that does refer to an added column reads
-    the full result of the previous checks, so many such queries (e.g. warning checks on *_errors*) still grow the
+    the full result of the previous checks, so many such queries (e.g. warning checks on *_errors*) still double the
     Spark plan with each check. *input_df* is the result of the last check that may have changed the rows, so a run
     with such checks grows the plan with each of them as well.
 
