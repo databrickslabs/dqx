@@ -152,3 +152,13 @@ def test_is_sql_query_safe_treats_raw_string_literals_as_data(query: str):
 )
 def test_is_sql_query_safe_scans_sql_after_a_raw_string_literal(query: str):
     assert not is_sql_query_safe(query)
+
+
+def test_is_sql_query_safe_rejects_a_nested_block_comment():
+    # Spark reads the quote as comment text and runs the DROP; a non-nesting scan would take it for a literal.
+    assert not is_sql_query_safe("/* /* */ ' */ DROP TABLE c.s.t --'")
+
+
+@pytest.mark.parametrize("query", ["id > 0 /* filter note */", "SELECT /*+ BROADCAST(t) */ * FROM c.s.t"])
+def test_is_sql_query_safe_accepts_block_comments_that_are_not_nested(query: str):
+    assert is_sql_query_safe(query)

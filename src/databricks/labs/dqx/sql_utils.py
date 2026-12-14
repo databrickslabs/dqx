@@ -133,6 +133,19 @@ def quote_unity_catalog_name(name: str) -> str:
     return ".".join(quote_column_name(part) for part in name.split("."))
 
 
+def _has_nested_block_comment(query: str) -> bool:
+    """Whether *query* has a block comment that opens another block comment inside it.
+
+    Spark nests block comments, while *_SQL_COMMENT_OR_LITERAL_PATTERN* ends a block comment at the first closing
+    marker, so the two would disagree about where the comment ends and a statement could hide after it.
+    """
+    for match in _SQL_COMMENT_OR_LITERAL_PATTERN.finditer(query):
+        text = match.group()
+        if match.group("comment") is not None and text.startswith("/*") and "/*" in text[2:]:
+            return True
+    return False
+
+
 def is_sql_query_safe(query: str) -> bool:
     """
     Returns True if the query contains no destructive SQL statement keyword, otherwise False.
@@ -141,8 +154,9 @@ def is_sql_query_safe(query: str) -> bool:
     forbidden keyword appearing as data (e.g. *status = 'drop'*) or as a backtick-quoted column name
     is not mistaken for a statement. Comments are checked two ways so both a keyword *inside* a
     comment (e.g. a block comment around *delete*) and a keyword *split* by an empty block comment
-    between its letters are caught. *SELECT* is allowed: filters may legitimately use subqueries
-    and are authored by trusted operators.
+    between its letters are caught. A query with a nested block comment is rejected, as Spark nests block
+    comments and could read what follows one differently from this scan. *SELECT* is allowed: filters may
+    legitimately use subqueries and are authored by trusted operators.
 
     Args:
         query: The SQL query or filter predicate to validate.
@@ -150,6 +164,10 @@ def is_sql_query_safe(query: str) -> bool:
     Returns:
         True if the query is free of destructive statement keywords, False otherwise.
     """
+    # Spark nests block comments but the pattern doesn't, so the two could disagree about what is a comment or a
+    # literal after a nested one (e.g. a quote Spark reads as comment text), and the scan could miss a statement.
+    if "/*" in query and _has_nested_block_comment(query):
+        return False
     # Strip quoted literals/identifiers so keywords appearing as data are not flagged, keeping comment
     # text so a keyword hidden inside a comment (e.g. /* delete */) is still caught. Lowercase for a
     # case-insensitive match.
@@ -172,19 +190,6 @@ def is_sql_query_safe(query: str) -> bool:
 _READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "show", "describe", "desc"})
 # The leading keyword, after any whitespace and opening parentheses (e.g. "(SELECT ...) UNION (SELECT ...)").
 _LEADING_KEYWORD_PATTERN = re.compile(r"[\s(]*([A-Za-z_]+)")
-
-
-def _has_nested_block_comment(query: str) -> bool:
-    """Whether *query* has a block comment that opens another block comment inside it.
-
-    Spark nests block comments, while *_SQL_COMMENT_OR_LITERAL_PATTERN* ends a block comment at the first closing
-    marker, so the two would disagree about where the comment ends and a statement could hide after it.
-    """
-    for match in _SQL_COMMENT_OR_LITERAL_PATTERN.finditer(query):
-        text = match.group()
-        if match.group("comment") is not None and text.startswith("/*") and "/*" in text[2:]:
-            return True
-    return False
 
 
 def is_read_only_sql_statement(query: str) -> bool:
