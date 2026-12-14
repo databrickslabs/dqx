@@ -5,9 +5,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import dspy  # type: ignore
+import pandas as pd
 
 from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name
 from databricks.labs.dqx.table_manager import TableManager
+from databricks.labs.dqx.utils import sanitize_for_logging
 
 logger = logging.getLogger(__name__)
 
@@ -171,9 +173,12 @@ class DuplicateValidator:
             Tuple of (has_duplicates, duplicate_count).
         """
         pk_cols_str = ", ".join(quote_column_name(col) for col in pk_columns)
-        quoted_table = quote_table_name(table)
-        logger.debug(f"🔍 Checking for duplicates in {table} using columns: {pk_cols_str}")
+        logger.debug(
+            f"🔍 Checking for duplicates in {sanitize_for_logging(table)} "
+            f"using columns: {sanitize_for_logging(pk_cols_str)}"
+        )
 
+        quoted_table = quote_table_name(table)
         # Treats nulls as NOT distinct (NULL and NULL is considered equal)
         duplicate_query = f"""
         SELECT {pk_cols_str}, COUNT(*) as duplicate_count
@@ -184,7 +189,7 @@ class DuplicateValidator:
 
         try:
             duplicate_result = self.table_manager.run_sql(duplicate_query)
-            duplicates_df = duplicate_result.toPandas()
+            duplicates_df: pd.DataFrame = duplicate_result.toPandas()
         except Exception as e:
             logger.error(f"Error checking duplicates: {e}")
             return False, 0
@@ -798,8 +803,12 @@ class LLMPrimaryKeyDetector:
             TableMetadata containing all necessary information.
 
         Raises:
+            InvalidParameterError: If *table* is not a valid table or view name.
             Exception: If metadata retrieval fails.
         """
+        # Validate the name once, up front, whatever repository the table manager uses. The caller turns the
+        # error into a "metadata_error" result, so an invalid name can't reach the validators, which raise on it.
+        quote_table_name(table)
         columns = self.table_manager.get_table_column_names(table)
         table_definition = self.table_manager.get_table_definition(table)
         metadata_info = self.table_manager.get_table_metadata_info(table)

@@ -152,3 +152,24 @@ def test_execute_escapes_single_quotes_in_the_inlined_table_name(monkeypatch) ->
     assert queries
     assert all("'cat.sch.o\\'brien'" in query for query in queries)
     assert not any("o''brien" in query for query in queries)
+
+
+def test_execute_skips_table_comments_for_location_with_trailing_newline(monkeypatch) -> None:
+    """A location that only matches TABLE_PATTERN because `$` accepts a trailing newline must skip the
+    best-effort COMMENT ON step, not raise from quote_table_name after the lineage rows were written."""
+    writes: list = []
+    monkeypatch.setattr(lineage_mod, "save_dataframe_as_table", lambda df, cfg: writes.append((df, cfg)))
+
+    spark = create_autospec(SparkSession, instance=True)
+    spark.createDataFrame.return_value = _mock_empty_dataframe()
+    spark.sql.return_value = _mock_empty_dataframe()
+
+    action = CollectLineageAction(
+        output_config=OutputConfig(location="cat.sch.lineage\n"),
+        config=LineageActionConfig(column_upstream=None, column_downstream=None),
+    )
+    result = action.execute(_make_context(input_location="cat.sch.src"), _make_services(spark=spark))
+
+    assert result.status == ActionStatus.HEALTHY
+    assert len(writes) == 1
+    assert not any("COMMENT ON" in call.args[0] for call in spark.sql.call_args_list)

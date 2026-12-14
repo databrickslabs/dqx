@@ -2,7 +2,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Protocol
 from pandas import DataFrame  # type: ignore
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame as SparkDataFrame, SparkSession
 
 from databricks.labs.dqx.errors import UnsafeSqlQueryError
 from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_table_name
@@ -81,7 +81,7 @@ class TableDataProvider(Protocol):
             List of column names.
         """
 
-    def execute_query(self, query: str) -> DataFrame:
+    def execute_query(self, query: str) -> SparkDataFrame:
         """
         Execute a SQL query and return results.
 
@@ -272,7 +272,7 @@ class SparkTableDataProvider:
         df = self.spark.table(quote_table_name(table))
         return df.columns
 
-    def execute_query(self, query: str) -> DataFrame:
+    def execute_query(self, query: str) -> SparkDataFrame:
         """
         Execute a SQL query and return Spark DataFrame.
 
@@ -622,7 +622,7 @@ class TableManager:
         """
         return self.repository.get_table_column_names(table)
 
-    def run_sql(self, query: str):
+    def run_sql(self, query: str) -> SparkDataFrame:
         """
         Run a read-only SQL query and return the result DataFrame.
 

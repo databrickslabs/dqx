@@ -6,6 +6,7 @@ from pyspark.sql import SparkSession
 from databricks.labs.dqx.config import InputConfig, LLMModelConfig
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.llm.llm_pk_detector import DuplicateValidator, LLMPrimaryKeyDetector, PredictionResult
+from databricks.labs.dqx.llm.llm_pk_engine import DQLLMPrimaryKeyEngine
 from databricks.labs.dqx.table_manager import TableManager
 from databricks.labs.dqx.profiler.profiler import DQProfiler
 
@@ -210,7 +211,7 @@ def test_profiler_detect_pk_with_llm(mock_workspace_client, mock_spark):
 
 def test_profiler_detect_pk_with_llm_drops_quoted_temp_view(mock_workspace_client, mock_spark):
     profiler = DQProfiler(mock_workspace_client, mock_spark, llm_model_config=LLMModelConfig(model_name="test-model"))
-    profiler.llm_engine = Mock()
+    profiler.llm_engine = create_autospec(DQLLMPrimaryKeyEngine, instance=True)
     profiler.llm_engine.detect_primary_keys_with_llm.return_value = {"success": True}
 
     profiler.detect_primary_keys_with_llm(input_config=InputConfig(location="/Volumes/c/s/v/data", format="delta"))
@@ -319,3 +320,19 @@ def test_duplicate_validator_rejects_injected_table_name():
         validator.validate("catalog.schema.orders; DROP TABLE catalog.schema.other", ["order_id"], [], {})
 
     spark.sql.assert_not_called()
+
+
+def test_detect_primary_keys_reports_invalid_table_name_as_metadata_error(mock_spark):
+    """A repository that doesn't validate names must not let an invalid name reach the duplicate validator,
+    which raises on it; detection reports a clean metadata error instead."""
+    detector = LLMPrimaryKeyDetector(
+        table_manager=MockTableManager(mock_spark, "CREATE TABLE orders (order_id BIGINT)", "Table: orders"),
+        predictor=MockPredictor(primary_key_columns=["order_id"], confidence="high", reasoning="unique id"),
+        show_live_reasoning=False,
+    )
+
+    result = detector.detect_primary_keys_with_llm(table="catalog.schema.orders; DROP TABLE catalog.schema.other")
+
+    assert result["success"] is False
+    assert result["final_status"] == "metadata_error"
+    assert "Invalid table or view name" in result["error"]
