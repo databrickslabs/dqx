@@ -49,6 +49,7 @@ import {
   useRunDataProduct,
   getListDataProductsQueryKey,
   getGetDataProductQueryKey,
+  useListMonitoredTables,
   SavedViewPage,
   type DataProductOut,
 } from "@/lib/api";
@@ -66,9 +67,8 @@ import { SearchableSelect } from "@/components/data-table/SearchableSelect";
 import { filterLayoutMenuConfig } from "@/components/data-table/filter-layout";
 import { MAX_VIEW_STRING_LENGTH, stringArrayValue, stringValue } from "@/components/data-table/saved-views";
 import { TagFilter } from "@/components/tags/TagFilter";
-import { useMonitoredTableUcTags } from "@/components/tags/table-tags";
+import { collectionMemberTags, useMonitoredTableUcTags } from "@/components/tags/table-tags";
 import {
-  itemTags,
   selectionFromTokens,
   selectionToTokens,
   tagOptionsOf,
@@ -156,18 +156,20 @@ function DataProductsPage() {
     [products],
   );
 
-  // The Unity Catalog catalog, schema and table tags of each collection's
-  // tables. A collection matches the tag filter when one of its tables does.
+  // The tags of each collection's tables: their Unity Catalog catalog, schema
+  // and table tags plus the tags of their applied rules, as on the Tables
+  // page. A collection matches the tag filter when one of its tables does.
   const ucTags = useMonitoredTableUcTags();
+  const monitoredTables = useListMonitoredTables({});
+  const ruleTagsByBinding = useMemo(
+    () => new Map((monitoredTables.data?.data ?? []).map((r) => [r.table.binding_id, r.custom_tags ?? []])),
+    [monitoredTables.data],
+  );
+  // Null while either source loads, so saved tag picks are kept until their options are known.
+  const memberTagsLoaded = ucTags !== null && (monitoredTables.data !== undefined || monitoredTables.isError);
   const memberTagsByProduct = useMemo(
-    () =>
-      new Map(
-        products.map((p) => [
-          p.product_id,
-          (p.members ?? []).map((m) => itemTags(Object.entries(ucTags?.[m.table_fqn] ?? {}))),
-        ]),
-      ),
-    [products, ucTags],
+    () => new Map(products.map((p) => [p.product_id, collectionMemberTags(p.members ?? [], ucTags, ruleTagsByBinding)])),
+    [products, ucTags, ruleTagsByBinding],
   );
   const tagOptions = useMemo(() => tagOptionsOf([...memberTagsByProduct.values()].flat()), [memberTagsByProduct]);
 
@@ -179,9 +181,9 @@ function DataProductsPage() {
     () =>
       buildCollectionsViewDefs(DATA_PRODUCTS_COLUMN_LAYOUT, {
         owners: loaded ? ownerOptions : null,
-        tags: loaded && ucTags !== null ? tokensOfOptions(tagOptions) : null,
+        tags: loaded && memberTagsLoaded ? tokensOfOptions(tagOptions) : null,
       }),
-    [loaded, ownerOptions, ucTags, tagOptions],
+    [loaded, ownerOptions, memberTagsLoaded, tagOptions],
   );
   const views = useSavedViews(SavedViewPage.collections, viewDefs);
   const { values, setValue } = views;

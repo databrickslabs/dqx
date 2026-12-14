@@ -23,10 +23,18 @@ def _sql(rows_by_catalog: dict[str, list[list[str | None]]]) -> SqlExecutor:
     return sql
 
 
+def _visible(schema: str, table: str) -> list[str | None]:
+    """A row saying the caller can see *schema*.*table* (from information_schema.tables)."""
+    return ["visible_table", schema, table, None, None, None]
+
+
 def test_assigns_each_level_to_the_tables_under_it() -> None:
     sql = _sql(
         {
             "main": [
+                _visible("sales", "orders"),
+                _visible("sales", "items"),
+                _visible("hr", "people"),
                 ["catalog", None, None, None, "env", "prod"],
                 ["schema", "sales", None, None, "pii", None],
                 ["table", "sales", "orders", None, "tier", "gold"],
@@ -46,21 +54,40 @@ def test_assigns_each_level_to_the_tables_under_it() -> None:
         "main.sales.items": CurrentTableTags(object_tags={"catalog:env": "prod", "schema:pii": ""}),
         "main.hr.people": CurrentTableTags(object_tags={"catalog:env": "prod"}),
     }
-    assert "information_schema.column_tags" in sql.query.call_args[0][0]
+    statement = sql.query.call_args[0][0]
+    assert "information_schema.column_tags" in statement
+    assert "information_schema.tables" in statement
+
+
+def test_leaves_out_a_table_the_caller_cannot_see_under_a_visible_catalog() -> None:
+    sql = _sql(
+        {
+            "main": [
+                _visible("sales", "orders"),
+                ["catalog", None, None, None, "env", "prod"],
+                ["schema", "sales", None, None, "pii", None],
+            ]
+        }
+    )
+    tags = read_object_tags(sql, ["main.sales.orders", "main.sales.secret"])
+    assert tags == {"main.sales.orders": CurrentTableTags(object_tags={"catalog:env": "prod", "schema:pii": ""})}
+
+
+def test_leaves_out_every_table_of_a_catalog_the_caller_cannot_read() -> None:
+    sql = _sql({"main": [_visible("sales", "orders")], "empty": []})
+    tags = read_object_tags(sql, ["main.sales.orders", "locked.sales.orders", "empty.sales.orders"])
+    assert tags == {"main.sales.orders": CurrentTableTags()}
 
 
 def test_runs_one_query_per_catalog_and_skips_a_failing_catalog() -> None:
-    sql = _sql({"main": [["table", "sales", "orders", None, "tier", "gold"]]})
+    sql = _sql({"main": [_visible("sales", "orders"), ["table", "sales", "orders", None, "tier", "gold"]]})
     tags = read_object_tags(sql, ["main.sales.orders", "locked.sales.orders"])
-    assert tags == {
-        "main.sales.orders": CurrentTableTags(object_tags={"table:tier": "gold"}),
-        "locked.sales.orders": CurrentTableTags(),
-    }
+    assert tags == {"main.sales.orders": CurrentTableTags(object_tags={"table:tier": "gold"})}
     assert sql.query.call_count == 2
 
 
 def test_skips_invalid_fqns_and_escapes_names() -> None:
-    sql = _sql({"main": []})
+    sql = _sql({"main": [_visible("o'brien", "orders")]})
     tags = read_object_tags(sql, ["not-an-fqn", "main.o'brien.orders"])
     assert tags == {"main.o'brien.orders": CurrentTableTags()}
     statement = sql.query.call_args[0][0]

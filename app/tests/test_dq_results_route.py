@@ -1713,8 +1713,17 @@ class TestFailedRowsShapeAndFilters:
         stmt = _quarantine_stmt(sql_mock)
         assert "arrays_overlap(coalesce(cast(variant_get(f, '$.columns') as array<string>)" in stmt
         assert "array('phone'))" in stmt
-        assert "NOT arrays_overlap(" in stmt
-        assert "array('name', 'phone'))" in stmt
+        assert "NOT coalesce(arrays_overlap(" in stmt
+        assert "array('name', 'phone')), false)" in stmt
+
+    def test_an_untagged_column_pick_keeps_failures_of_checks_without_columns(self, client, sql_mock, uc_tags):
+        # A columnless check has NULL columns, so the overlap is NULL and must count as "no tagged column".
+        uc_tags[FQN] = CurrentTableTags(column_tags={"email": {"column:pii": "email"}})
+        client.get(FAILED_ROWS_URL, params={"tag": ["!column:pii"]})
+        stmt = _quarantine_stmt(sql_mock)
+        assert "NOT coalesce(arrays_overlap(coalesce(cast(variant_get(f, '$.columns') as array<string>)" in stmt
+        assert "array('email')), false)" in stmt
+        assert "NOT arrays_overlap(" not in stmt
 
     def test_tag_key_and_value_are_sql_escaped(self, client, sql_mock):
         client.get(FAILED_ROWS_URL, params={"tag": ["rule:owner's=a'b"]})

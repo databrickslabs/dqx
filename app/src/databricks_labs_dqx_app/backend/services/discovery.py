@@ -94,19 +94,26 @@ def read_column_tags(sql: "SqlExecutor", table_fqn: str) -> dict[str, list[str]]
     return tags
 
 
+_VISIBLE_TABLE = "visible_table"
+"""Row marker in :func:`read_object_tags` for a table listed in ``information_schema.tables``."""
+
+
 def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, CurrentTableTags]:
     """Return ``table_fqn -> CurrentTableTags``: the catalog, schema, table and column tags of each table.
 
     Tag ids are ``catalog:<key>``, ``schema:<key>``, ``table:<key>`` and
     ``column:<key>`` (see :mod:`..tag_ids`); a key-only tag has the value ``""``.
     Reads ``<catalog>.information_schema.{catalog,schema,table,column}_tags``
-    with one query per catalog, so it only sees objects the executor's identity
-    can see.
+    and ``information_schema.tables`` with one query per catalog, so it only
+    sees objects the executor's identity can see. Only tables listed in
+    ``information_schema.tables`` get an entry: a catalog or schema tag is never
+    copied onto a table the identity cannot see, and a table in a catalog it
+    cannot read is left out entirely.
 
     Best-effort per catalog: invalid FQNs are skipped, and a catalog whose query
-    is unsafe or fails contributes no tags, so a tag-read failure never aborts
-    the caller. Never raises. Every table in *table_fqns* with a valid FQN gets
-    an entry, empty when it has no tags.
+    is unsafe or fails contributes no tables, so a tag-read failure never aborts
+    the caller. Never raises. Every visible table gets an entry, empty when it
+    has no tags.
     """
     from databricks.labs.dqx.utils import is_sql_query_safe
 
@@ -122,16 +129,18 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, Cur
         catalog, schema, table = fqn.split(".")
         tables_by_catalog.setdefault(catalog, set()).add((schema, table))
 
-    object_tags: dict[str, dict[str, str]] = {
-        f"{catalog}.{schema}.{table}": {} for catalog, tables in tables_by_catalog.items() for schema, table in tables
-    }
-    column_tags: dict[str, dict[str, dict[str, str]]] = {fqn: {} for fqn in object_tags}
+    object_tags: dict[str, dict[str, str]] = {}
+    column_tags: dict[str, dict[str, dict[str, str]]] = {}
     for catalog, tables in sorted(tables_by_catalog.items()):
         info = f"{quote_ident(catalog)}.information_schema"
         schemas = sql_string_in_list(sorted({schema for schema, _ in tables}))
         names = sql_string_in_list(sorted({table for _, table in tables}))
         query = (
-            "SELECT 'catalog', CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING), tag_name, tag_value "
+            f"SELECT '{_VISIBLE_TABLE}', table_schema, table_name, CAST(NULL AS STRING), "
+            "CAST(NULL AS STRING), CAST(NULL AS STRING) "
+            f"FROM {info}.tables WHERE table_schema IN ({schemas}) AND table_name IN ({names}) "
+            "UNION ALL SELECT 'catalog', CAST(NULL AS STRING), CAST(NULL AS STRING), CAST(NULL AS STRING), "
+            "tag_name, tag_value "
             f"FROM {info}.catalog_tags WHERE catalog_name = '{escape_sql_string(catalog)}' "
             "UNION ALL SELECT 'schema', schema_name, CAST(NULL AS STRING), CAST(NULL AS STRING), tag_name, tag_value "
             f"FROM {info}.schema_tags WHERE schema_name IN ({schemas}) "
@@ -144,22 +153,24 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, Cur
             if not is_sql_query_safe(query):
                 logger.warning("Skipping an unsafe Unity Catalog tag query")
                 continue
-            rows = sql.query(query)
+            rows = [(list(row) + [None] * 6)[:6] for row in sql.query(query)]
         except Exception:
             logger.warning("Failed to read Unity Catalog tags for one catalog", exc_info=True)
             continue
-        for row in rows:
-            level, schema, table, column, key, value = (list(row) + [None] * 6)[:6]
+        visible = {(row[1], row[2]) for row in rows if row[0] == _VISIBLE_TABLE} & tables
+        for schema, table in visible:
+            object_tags[f"{catalog}.{schema}.{table}"] = {}
+            column_tags[f"{catalog}.{schema}.{table}"] = {}
+        for level, schema, table, column, key, value in rows:
             if not isinstance(level, str) or level not in UC_TAG_SOURCES or not isinstance(key, str) or not key:
                 continue
             tag_value = value if isinstance(value, str) else ""
             if level == COLUMN_TAG_SOURCE:
-                fqn = f"{catalog}.{schema}.{table}"
-                if (schema, table) in tables and isinstance(column, str) and column:
-                    column_tags[fqn].setdefault(column, {})[tag_id(level, key)] = tag_value
+                if (schema, table) in visible and isinstance(column, str) and column:
+                    column_tags[f"{catalog}.{schema}.{table}"].setdefault(column, {})[tag_id(level, key)] = tag_value
                 continue
             matching = [
-                (s, t) for s, t in tables if level == "catalog" or (s == schema and (level == "schema" or t == table))
+                (s, t) for s, t in visible if level == "catalog" or (s == schema and (level == "schema" or t == table))
             ]
             for s, t in matching:
                 object_tags[f"{catalog}.{s}.{t}"][tag_id(level, key)] = tag_value

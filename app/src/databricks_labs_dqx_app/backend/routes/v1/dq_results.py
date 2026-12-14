@@ -398,8 +398,11 @@ def _tag_pushdown(col: str, facets: ResultFacets, table_tags: CurrentTableTags) 
             tag = tag_id(source, key)
             tagged = sorted(column for column, tags in table_tags.column_tags.items() if tag in tags)
             if value is None and not any_value:
+                # A check with no columns has NULL columns, and NOT of a NULL overlap is NULL, not true.
                 conditions.append(
-                    f"NOT arrays_overlap({columns}, array({sql_string_in_list(tagged)}))" if tagged else "true"
+                    f"NOT coalesce(arrays_overlap({columns}, array({sql_string_in_list(tagged)})), false)"
+                    if tagged
+                    else "true"
                 )
                 continue
             matching = [column for column in tagged if any_value or table_tags.column_tags[column][tag] == value]

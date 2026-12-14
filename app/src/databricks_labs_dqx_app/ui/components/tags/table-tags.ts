@@ -19,6 +19,23 @@ export function monitoredTableTags(
   ]);
 }
 
+/** A rule tag pair, as the monitored-table list API returns it in custom_tags. */
+type RuleTagPair = { key: string; value: string };
+
+/**
+ * The tags of each member table of a collection, for the tag filter: the same
+ * Unity Catalog plus applied-rule tags the Tables page gives the table
+ * (see {@link monitoredTableTags}). *ruleTagsByBinding* maps a monitored
+ * table's binding id to its custom_tags.
+ */
+export function collectionMemberTags(
+  members: ReadonlyArray<{ binding_id: string; table_fqn: string }>,
+  ucTags: UcTagsByTable | null,
+  ruleTagsByBinding: ReadonlyMap<string, ReadonlyArray<RuleTagPair>>,
+): ItemTags[] {
+  return members.map((m) => monitoredTableTags(ucTags?.[m.table_fqn], ruleTagsByBinding.get(m.binding_id)));
+}
+
 const EMPTY: UcTagsByTable = {};
 
 /**
