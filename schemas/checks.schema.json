@@ -6711,7 +6711,7 @@
                   },
                   "input_placeholder": {
                     "type": "string",
-                    "description": "Name to be used in the sql query as `{{ input_placeholder }}` to refer to the input DataFrame on which the checks are applied."
+                    "description": "Name to be used in the sql query as `{{ input_placeholder }}` to refer to the input DataFrame on which the checks are applied. The view holds the untouched input DataFrame, unless the query refers to a column added by the previous checks (e.g. _errors in a warning check), in which case it holds the result of the previous checks."
                   },
                   "row_filter": {
                     "anyOf": [
