@@ -37,12 +37,17 @@ class PredictionResult:
 
 @dataclass
 class ValidationResult:
-    """Result from primary key validation."""
+    """Result from primary key validation.
+
+    *status*, when set, is the detection's final status if validation stops there; otherwise the status is
+    derived from *error*.
+    """
 
     valid: bool
     should_retry: bool = False
     error: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    status: str = ""
 
 
 @dataclass
@@ -143,7 +148,18 @@ class DuplicateValidator:
         Returns:
             ValidationResult with valid=False if duplicates are found.
         """
-        has_duplicates, duplicate_count = self._check_duplicates(table, pk_columns)
+        duplicate_count = self._check_duplicates(table, pk_columns)
+        if duplicate_count is None:
+            # Uniqueness was never checked, so the key must not be reported as valid. A different key wouldn't make
+            # the query succeed, so asking the LLM again doesn't help.
+            return ValidationResult(
+                valid=False,
+                should_retry=False,
+                error="Couldn't verify that the predicted primary key is unique: the uniqueness query failed",
+                metadata={"duplicate_check_failed": True},
+                status="duplicate_check_failed",
+            )
+        has_duplicates = duplicate_count > 0
 
         # Update result with validation info
         result["has_duplicates"] = has_duplicates
@@ -161,7 +177,7 @@ class DuplicateValidator:
         logger.info(f"✅ No duplicates found for predicted primary key: {', '.join(pk_columns)}")
         return ValidationResult(valid=True, metadata={"has_duplicates": False, "duplicate_count": 0})
 
-    def _check_duplicates(self, table: str, pk_columns: list[str]) -> tuple[bool, int]:
+    def _check_duplicates(self, table: str, pk_columns: list[str]) -> int | None:
         """
         Execute duplicate check query.
 
@@ -170,7 +186,7 @@ class DuplicateValidator:
             pk_columns: Primary key columns to check.
 
         Returns:
-            Tuple of (has_duplicates, duplicate_count).
+            The number of duplicate key combinations, or None if the query failed.
         """
         pk_cols_str = ", ".join(quote_column_name(col) for col in pk_columns)
         logger.debug(
@@ -191,18 +207,17 @@ class DuplicateValidator:
             duplicate_result = self.table_manager.run_sql(duplicate_query)
             duplicates_df: pd.DataFrame = duplicate_result.toPandas()
         except Exception as e:
-            logger.error(f"Error checking duplicates: {e}")
-            return False, 0
+            logger.error(f"Error checking duplicates: {sanitize_for_logging(str(e))}")
+            return None
 
-        has_duplicates = len(duplicates_df) > 0
         duplicate_count = len(duplicates_df)
 
-        if has_duplicates:
+        if duplicate_count > 0:
             total_duplicate_records = duplicates_df["duplicate_count"].sum()
             logger.warning(f"Sample duplicates affecting {total_duplicate_records} total records:")
             logger.warning(duplicates_df.head().to_string(index=False))
 
-        return has_duplicates, duplicate_count
+        return duplicate_count
 
 
 class ValidationChain:
@@ -861,8 +876,10 @@ class LLMPrimaryKeyDetector:
 
             # Check if we should retry
             if not self.retry_strategy.should_retry(attempt, validation):
-                # Determine final status based on validation error
-                if "duplicate" in validation.error.lower():
+                # Determine final status: the validator's own status if it set one, else from the validation error
+                if validation.status:
+                    status = validation.status
+                elif "duplicate" in validation.error.lower():
                     status = "max_retries_reached_with_duplicates"
                 elif "not exist" in validation.error.lower():
                     status = "invalid_columns"

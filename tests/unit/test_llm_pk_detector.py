@@ -336,3 +336,40 @@ def test_detect_primary_keys_reports_invalid_table_name_as_metadata_error(mock_s
     assert result["success"] is False
     assert result["final_status"] == "metadata_error"
     assert "Invalid table or view name" in result["error"]
+
+
+class FailingQueryTableManager(MockTableManager):
+    """Test double whose metadata lookups succeed but whose SQL queries fail."""
+
+    def run_sql(self, query: str):
+        raise RuntimeError("PERMISSION_DENIED")
+
+
+def test_duplicate_validator_reports_a_failed_uniqueness_query():
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = RuntimeError("PERMISSION_DENIED")
+    result: dict = {}
+
+    validation = DuplicateValidator(TableManager(spark=spark)).validate(
+        "catalog.schema.orders", ["order_id"], [], result
+    )
+
+    assert not validation.valid
+    assert not validation.should_retry
+    assert validation.status == "duplicate_check_failed"
+    assert "has_duplicates" not in result
+
+
+def test_detect_primary_keys_does_not_report_an_unverified_key(mock_spark):
+    """A key whose uniqueness query failed is not reported as detected, so no is_unique rule is generated."""
+    detector = LLMPrimaryKeyDetector(
+        table_manager=FailingQueryTableManager(mock_spark, "CREATE TABLE orders (order_id BIGINT)", "Table: orders"),
+        predictor=MockPredictor(primary_key_columns=["order_id"], confidence="high", reasoning="unique id"),
+        show_live_reasoning=False,
+    )
+
+    result = detector.detect_primary_keys_with_llm(table="catalog.schema.orders")
+
+    assert result["success"] is False
+    assert result["final_status"] == "duplicate_check_failed"
+    assert "Couldn't verify" in result["error"]
