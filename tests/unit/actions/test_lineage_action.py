@@ -154,12 +154,10 @@ def test_execute_escapes_single_quotes_in_the_inlined_table_name(monkeypatch) ->
     assert not any("o''brien" in query for query in queries)
 
 
-def test_execute_skips_table_comments_for_location_with_trailing_newline(monkeypatch) -> None:
+def test_execute_rejects_lineage_location_with_trailing_newline(caplog) -> None:
     """A location with a trailing newline isn't a table name (TABLE_PATTERN ends with \\Z, as quote_table_name
-    requires), so the best-effort COMMENT ON step is skipped rather than raising from quote_table_name."""
-    writes: list = []
-    monkeypatch.setattr(lineage_mod, "save_dataframe_as_table", lambda df, cfg: writes.append((df, cfg)))
-
+    requires) nor a storage path, so the write fails with a config error before anything is written, and no
+    COMMENT ON statement runs."""
     spark = create_autospec(SparkSession, instance=True)
     spark.createDataFrame.return_value = _mock_empty_dataframe()
     spark.sql.return_value = _mock_empty_dataframe()
@@ -168,8 +166,9 @@ def test_execute_skips_table_comments_for_location_with_trailing_newline(monkeyp
         output_config=OutputConfig(location="cat.sch.lineage\n"),
         config=LineageActionConfig(column_upstream=None, column_downstream=None),
     )
-    result = action.execute(_make_context(input_location="cat.sch.src"), _make_services(spark=spark))
+    with caplog.at_level("WARNING", logger=lineage_mod.__name__):
+        result = action.execute(_make_context(input_location="cat.sch.src"), _make_services(spark=spark))
 
-    assert result.status == ActionStatus.HEALTHY
-    assert len(writes) == 1
+    assert result.status == ActionStatus.CONFIG_ERROR
+    assert any("Invalid output location" in record.getMessage() for record in caplog.records)
     assert not any("COMMENT ON" in call.args[0] for call in spark.sql.call_args_list)
