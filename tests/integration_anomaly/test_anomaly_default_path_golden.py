@@ -57,6 +57,7 @@ def default_model_fixture(spark, quick_model_factory):
     return model, registry, record, SparkFeatureMetadata.from_json(record.features.feature_metadata)
 
 
+@pytest.mark.anomaly_core
 def test_the_default_engineered_feature_list(default_model):
     _, _, _, metadata = default_model
     named = [
@@ -71,6 +72,7 @@ def test_the_default_engineered_feature_list(default_model):
     assert named == GOLDEN_NAMED_FEATURES
 
 
+@pytest.mark.anomaly_core
 def test_the_default_calibration_knots(default_model):
     _, _, record, _ = default_model
     quantiles = record.training.score_quantiles
@@ -80,6 +82,7 @@ def test_the_default_calibration_knots(default_model):
 
 
 @pytest.mark.parametrize("threshold", [90.0, 95.0, 99.0])
+@pytest.mark.anomaly_core
 def test_default_flags_and_displayed_severity_follow_the_threshold(ws, spark, default_model, threshold):
     model, registry, _, _ = default_model
     source = spark.createDataFrame(

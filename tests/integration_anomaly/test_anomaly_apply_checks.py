@@ -2,6 +2,7 @@
 Integration tests for anomaly detection with DQEngine.
 """
 
+import pytest
 import pyspark.sql.functions as F
 from pyspark.sql import SparkSession
 
@@ -309,6 +310,7 @@ def test_apply_anomaly_check_info_column_structure(ws, spark: SparkSession, shar
     assert published == {"score": "double", "severity_percentile": "double"}, published
 
 
+@pytest.mark.anomaly_core
 def test_apply_anomaly_check_with_contributions(ws, spark: SparkSession, shared_3d_model):
     """Test that _dq_info[0].anomaly includes contributions when requested."""
     # Use shared pre-trained model (no training needed!)
@@ -320,7 +322,14 @@ def test_apply_anomaly_check_with_contributions(ws, spark: SparkSession, shared_
     # the severity threshold (see compute_gated_shap_contributions), so the row must be flagged for
     # contributions to be populated.
     test_df = spark.createDataFrame(
-        [(1, OUTLIER_AMOUNT, OUTLIER_QUANTITY, 0.95)],  # Extreme anomaly (far outside training range)
+        [
+            (1, OUTLIER_AMOUNT, OUTLIER_QUANTITY, 0.95),  # Extreme anomaly (far outside training range)
+            # Rows of the training line itself, most of them ordinary at this threshold.
+            *[
+                (2 + step, 100.0 + 0.5 * i, 10.0 + 0.1 * i, 0.1 + 0.001 * i)
+                for step, i in enumerate(range(50, 400, 50))
+            ],
+        ],
         "transaction_id int, amount double, quantity double, discount double",
     )
 
@@ -336,9 +345,13 @@ def test_apply_anomaly_check_with_contributions(ws, spark: SparkSession, shared_
 
     result_df = dq_engine.apply_checks(test_df, checks)
 
-    # Get the row and extract _dq_info[0].anomaly
-    row = result_df.collect()[0]
-    anomaly = row["_dq_info"][0].anomaly
+    by_id = {row.transaction_id: row["_dq_info"][0].anomaly for row in result_df.collect()}
+    anomaly = by_id[1]
+
+    # The gate attributes only flagged rows: an unflagged row is scored but carries no contributions.
+    unflagged = [info for info in by_id.values() if not info.is_anomaly]
+    assert unflagged, "expected some training-line rows to stay below the threshold"
+    assert all(info.score is not None and info.contributions is None for info in unflagged)
 
     # Contributions are only surfaced for anomalous rows, so the row must be flagged.
     assert anomaly.is_anomaly is True, "expected the extreme outlier to be flagged as anomalous"

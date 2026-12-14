@@ -33,6 +33,7 @@ def test_numpy_severity_matches_spark_at_tied_and_adjacent_knots(spark, points):
 
 
 @pytest.mark.parametrize("threshold", [0.0, 1e-10, 0.9, 90.01, 95.123456789123, 99.01, 99.995])
+@pytest.mark.anomaly_core
 def test_published_severity_matches_flag_at_adjacent_threshold_values(spark, threshold: float) -> None:
     """Execute the actual published Spark expression at boundaries that binary scaling gets wrong."""
     values = [

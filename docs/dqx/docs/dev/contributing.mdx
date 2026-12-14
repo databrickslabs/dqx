@@ -271,6 +271,22 @@ To see which boundaries your branch affects, and to run one boundary's tests loc
 make test-boundary BOUNDARY=studio
 ```
 
+#### Anomaly suites: AnomalyDetection-Core and AnomalyDetection-Extended
+
+The anomaly integration tests in `tests/integration_anomaly/` run as two suites, on classic and serverless compute:
+
+- **AnomalyDetection-Core** is the tests marked `@pytest.mark.anomaly_core`. They cover each main path once: training and scoring, each `profile`, `baseline_by`, `baseline_over_time`, ensembles, `driver_only` and distributed scoring, contributions, an AI explanation, the model registry, the workflow and the CLI, and the default-path golden tests. Core runs for every pull request in the `anomaly` boundary, which includes every `core` change.
+- **AnomalyDetection-Extended** is every other anomaly test: the edge cases. It runs in two shards, and only when a pull request changes the anomaly package or its tests, `config.py`, `errors.py`, `utils.py`, `tests/conftest.py`, the dependencies or the anomaly CI. To run it for any other change, add the `run-anomaly-extended` label, then push a commit.
+
+The nightly run runs both suites in full. A new anomaly test lands in Extended. Mark it `anomaly_core` only if it covers a main path that Core doesn't, and keep Core quick: it should take well under 20 minutes.
+
+```shell
+make anomaly-core
+make anomaly-extended                     # or one shard: DQX_ANOMALY_SHARD=1/2 make anomaly-extended
+```
+
+CI's test action stops each pytest session after an hour, and reports only the tests that finished by then. So each anomaly job also checks that every collected test finished (`tests/session_ledger.py`), and fails if one didn't.
+
 ### Running integration tests and code coverage
 
 Integration tests and code coverage are run automatically when you create a Pull Request in Github (except forks).

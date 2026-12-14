@@ -247,11 +247,12 @@ ignore_missing_imports = true
 
 
 [tool.pytest.ini_options]
-addopts = "--no-header"
+addopts = "--no-header --strict-markers"
 cache_dir = ".venv/pytest-cache"
 filterwarnings = ["ignore::DeprecationWarning"]
 markers = [
     "anomaly: marks tests as anomaly detection tests",
+    "anomaly_core: an anomaly integration test in AnomalyDetection-Core, which runs on every pull request (see tests/anomaly_suites.py)",
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
 ]
 pythonpath = ["src", "mcp-server"]

@@ -76,6 +76,12 @@ perf: ## Run performance benchmarks (long timeout)
 anomaly: ## Run anomaly integration tests (no test retries; override TEST_WORKERS as needed)
 	$(UV_TEST) tests/integration_anomaly/ -v --timeout 1200
 
+anomaly-core: ## Run AnomalyDetection-Core, the anomaly tests every library pull request runs
+	DQX_ANOMALY_SUITE=core $(UV_TEST) tests/integration_anomaly/ -v --timeout 1200
+
+anomaly-extended: ## Run AnomalyDetection-Extended, the anomaly edge cases (set DQX_ANOMALY_SHARD=k/n for a shard)
+	DQX_ANOMALY_SUITE=extended $(UV_TEST) tests/integration_anomaly/ -v --timeout 1200
+
 # The integration test's deploy (ci_deploy.sh -> bundle deploy) builds the runner wheel with
 # `uv build ./runner` from inside mcp-server/, so the global *relative* UV_BUILD_CONSTRAINT
 # (.build-constraints.txt) would resolve against the wrong directory and fail with
@@ -109,6 +115,9 @@ coverage: ## Run all tests (excl. e2e/perf) and open HTML coverage report
 
 combine-coverage: ## Merge existing and process coverage into XML
 	$(UV_RUN) python -m tests.coverage_support
+
+check-session-ledger: ## Fail when a CI test session left collected tests unfinished (LEDGER_FLAGS=--warn-only to report only)
+	$(UV_RUN) python -m tests.session_ledger "$(DQX_TEST_LEDGER_DIR)" $(LEDGER_FLAGS)
 
 ##@ Documentation
 
@@ -545,4 +554,4 @@ fork-sync: ## Mirror a fork PR to a branch in the main repo for full CI (PR=<num
 	./.github/scripts/fork-sync-pr.sh $(PR)
 
 .DEFAULT: all
-.PHONY: help all clean dev lint fmt test integration e2e perf anomaly test-skills test-boundary coverage combine-coverage docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-integration-env app-e2e app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies
+.PHONY: help all clean dev lint fmt test integration e2e perf anomaly anomaly-core anomaly-extended test-skills test-boundary coverage combine-coverage check-session-ledger docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-integration-env app-e2e app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies
