@@ -80,7 +80,7 @@ src/databricks/labs/dqx/
   ├── errors.py            # For example: MissingParameterError, InvalidParameterError, UnsafeSqlQueryError — use instead of built-in exceptions
   ├── telemetry.py         # telemetry_logger, log_telemetry, log_dataframe_telemetry
   ├── utils.py             # shared helpers (column name resolution, column/expression normalization, etc.)
-  ├── sql_utils.py         # SQL safety: is_sql_query_safe, quote_column_name, quote_table_name, quote_unity_catalog_name
+  ├── sql_utils.py         # SQL safety: is_sql_query_safe, is_read_only_sql_statement, quote_column_name, quote_table_name, quote_unity_catalog_name
   ├── executor.py / io.py / table_manager.py / workflows_runner.py
   ├── metrics_listener.py / metrics_observer.py / reporting_columns.py
   ├── profiling_utils.py   # Profiling utilities (stats, column metadata helpers)

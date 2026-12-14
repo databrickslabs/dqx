@@ -155,8 +155,8 @@ def test_execute_escapes_single_quotes_in_the_inlined_table_name(monkeypatch) ->
 
 
 def test_execute_skips_table_comments_for_location_with_trailing_newline(monkeypatch) -> None:
-    """A location that only matches TABLE_PATTERN because `$` accepts a trailing newline must skip the
-    best-effort COMMENT ON step, not raise from quote_table_name after the lineage rows were written."""
+    """A location with a trailing newline isn't a table name (TABLE_PATTERN ends with \\Z, as quote_table_name
+    requires), so the best-effort COMMENT ON step is skipped rather than raising from quote_table_name."""
     writes: list = []
     monkeypatch.setattr(lineage_mod, "save_dataframe_as_table", lambda df, cfg: writes.append((df, cfg)))
 

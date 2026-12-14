@@ -1,7 +1,12 @@
 import pytest
 
 from databricks.labs.dqx.errors import InvalidParameterError
-from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name, quote_unity_catalog_name
+from databricks.labs.dqx.sql_utils import (
+    is_read_only_sql_statement,
+    quote_column_name,
+    quote_table_name,
+    quote_unity_catalog_name,
+)
 
 
 @pytest.mark.parametrize(
@@ -64,3 +69,51 @@ def test_quote_table_name_accepts_names_quoted_by_the_other_helpers(name: str):
 
 def test_quote_table_name_accepts_a_part_quoted_by_quote_column_name():
     assert quote_table_name(f"catalog.schema.{quote_column_name('weird`name')}") == "`catalog`.`schema`.`weird``name`"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * FROM c.s.t",
+        "select 1",
+        "  (SELECT a FROM c.s.t) UNION (SELECT a FROM c.s.u)",
+        "/* leading comment */ SELECT 1",
+        "-- leading comment\nSELECT 1",
+        "SELECT 1;",
+        "SELECT 'a;b' AS x",
+        "SHOW TBLPROPERTIES `c`.`s`.`t`",
+        "DESCRIBE TABLE EXTENDED `c`.`s`.`t`",
+        "DESC c.s.t",
+        "WITH x AS (SELECT 1 AS a) SELECT a FROM x",
+        # function and column names that are also SQL keywords
+        "SELECT replace(name, 'a', 'b') FROM c.s.t",
+        "SELECT update, use AS analyze FROM c.s.t",
+    ],
+)
+def test_is_read_only_sql_statement_accepts_read_only_statements(query: str):
+    assert is_read_only_sql_statement(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        "   ",
+        "-- only a comment",
+        "EXECUTE IMMEDIATE 'DROP TABLE c.s.t'",
+        "VACUUM c.s.t RETAIN 0 HOURS",
+        "RESTORE TABLE c.s.t TO VERSION AS OF 0",
+        "COPY INTO c.s.t FROM '/x'",
+        "SET spark.sql.ansi.enabled = false",
+        "CALL system.fn()",
+        "DROP TABLE c.s.t",
+        "INSERT INTO c.s.t SELECT 1",
+        "FROM c.s.t INSERT INTO c.s.u SELECT *",
+        "/* SELECT */ DROP TABLE c.s.t",
+        "SELECT 1; DROP TABLE c.s.t",
+        "WITH x AS (SELECT 1 AS a) INSERT INTO c.s.t SELECT a FROM x",
+        "WITH x AS (SELECT 1 AS a) MERGE INTO c.s.t USING x ON true WHEN MATCHED THEN DELETE",
+    ],
+)
+def test_is_read_only_sql_statement_rejects_other_statements(query: str):
+    assert not is_read_only_sql_statement(query)

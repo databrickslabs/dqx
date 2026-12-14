@@ -58,6 +58,8 @@ _CUSTOM_CHECK_FUNCTIONS = {"custom_not_null": custom_not_null}
         ("catalog.schema.table.json", False),  # File path with known extension
         ("", False),  # Empty string
         ("invalid_location", False),  # Malformed input
+        ("catalog.schema.table\n", False),  # Trailing newline: quote_table_name would reject it
+        ("catalog.`tick``name`.table", True),  # Escaped backtick inside a backticked part
     ],
 )
 def test_is_table_location(location: str, expected: bool):

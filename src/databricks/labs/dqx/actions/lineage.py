@@ -516,10 +516,7 @@ def _document_table(*, spark: SparkSession, location: str, safe_name: str) -> No
     failures are logged and swallowed independently so the action never breaks on a missing
     catalog privilege or on a single-column error.
     """
-    # fullmatch, not match: TABLE_PATTERN ends with `$`, which re.match also accepts before a trailing newline,
-    # while quote_table_name requires the whole string to be a table name. Matching both keeps this step
-    # best-effort instead of raising after the lineage rows were written.
-    if not TABLE_PATTERN.fullmatch(location):
+    if not TABLE_PATTERN.match(location):
         return
     table_ident = quote_table_name(location)
     try:

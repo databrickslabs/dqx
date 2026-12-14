@@ -5,7 +5,7 @@ from pandas import DataFrame  # type: ignore
 from pyspark.sql import DataFrame as SparkDataFrame, SparkSession
 
 from databricks.labs.dqx.errors import UnsafeSqlQueryError
-from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_table_name
+from databricks.labs.dqx.sql_utils import is_read_only_sql_statement, quote_table_name
 
 logger = logging.getLogger(__name__)
 
@@ -276,9 +276,11 @@ class SparkTableDataProvider:
         """
         Execute a SQL query and return Spark DataFrame.
 
-        This path is read-only by design: the query is validated with *is_sql_query_safe* before it runs, so
-        destructive statements such as DELETE or DROP, and DDL such as CREATE or ALTER, are rejected. Run
-        DQX's own DDL directly with *spark.sql* rather than through this method.
+        This path is read-only by design: the query must pass *is_read_only_sql_statement* before it runs, so
+        only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query is accepted. Every other statement, such as
+        DELETE, DROP, CREATE, ALTER, VACUUM or EXECUTE IMMEDIATE, is rejected. Only the statement type is
+        checked, not the functions a query calls. Run DQX's own DDL directly with *spark.sql* rather than
+        through this method.
 
         Args:
             query: SQL query string.
@@ -287,11 +289,13 @@ class SparkTableDataProvider:
             Spark DataFrame containing query results.
 
         Raises:
-            UnsafeSqlQueryError: If the query contains a destructive statement such as DELETE or DROP.
+            UnsafeSqlQueryError: If the query is not a single read-only statement.
             Exception: If query execution fails.
         """
-        if not is_sql_query_safe(query):
-            raise UnsafeSqlQueryError("Unsafe SQL query: the query contains a destructive statement keyword")
+        if not is_read_only_sql_statement(query):
+            raise UnsafeSqlQueryError(
+                "Unsafe SQL query: only a single SELECT, SHOW, DESCRIBE or WITH query can be run on this path"
+            )
         return self.spark.sql(query)
 
 
@@ -626,8 +630,9 @@ class TableManager:
         """
         Run a read-only SQL query and return the result DataFrame.
 
-        Destructive statements and DDL are rejected by the default repository (see
-        *SparkTableDataProvider.execute_query*), so do not route DQX's own DDL through this method.
+        The default repository runs only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query and rejects every
+        other statement (see *SparkTableDataProvider.execute_query*), so do not route DQX's own DDL through this
+        method.
 
         Args:
             query: SQL query string.
@@ -636,6 +641,6 @@ class TableManager:
             Spark DataFrame containing query results.
 
         Raises:
-            UnsafeSqlQueryError: If the default repository rejects a destructive statement such as DELETE or DROP.
+            UnsafeSqlQueryError: If the default repository rejects a statement that isn't read-only.
         """
         return self.repository.execute_query(query)

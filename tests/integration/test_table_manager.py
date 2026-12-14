@@ -58,6 +58,17 @@ def test_table_manager_rejects_injected_table_name_and_destructive_sql(spark, ma
     assert spark.catalog.tableExists(table_name)
 
 
+def test_table_manager_run_sql_allows_keywords_as_names_and_rejects_other_statements(spark, make_schema, make_random):
+    _, table_name = _create_simple_table(spark, make_schema, make_random)
+
+    manager = TableManager(spark=spark)
+    rows = manager.run_sql(f"SELECT replace(name, 'a', 'b') AS update FROM {table_name} ORDER BY id").collect()
+    assert len(rows) == 2
+
+    with pytest.raises(UnsafeSqlQueryError, match="Unsafe SQL query"):
+        manager.run_sql(f"VACUUM {table_name} RETAIN 168 HOURS")
+
+
 def test_table_manager_metadata_includes_type_distribution(spark, make_schema, make_random):
     table_name = _create_typed_table(spark, make_schema, make_random)
 

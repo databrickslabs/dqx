@@ -163,6 +163,35 @@ def test_table_manager_run_sql_rejects_destructive_query():
     spark.sql.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "EXECUTE IMMEDIATE 'DROP TABLE catalog.schema.table'",
+        "VACUUM catalog.schema.table RETAIN 0 HOURS",
+        "RESTORE TABLE catalog.schema.table TO VERSION AS OF 0",
+        "COPY INTO catalog.schema.table FROM '/x'",
+    ],
+)
+def test_table_manager_run_sql_rejects_statements_that_are_not_read_only(query: str):
+    spark = create_autospec(SparkSession)
+    manager = TableManager(spark=spark)
+
+    with pytest.raises(UnsafeSqlQueryError, match="Unsafe SQL query"):
+        manager.run_sql(query)
+
+    spark.sql.assert_not_called()
+
+
+def test_table_manager_run_sql_accepts_keywords_used_as_names():
+    spark = create_autospec(SparkSession)
+    manager = TableManager(spark=spark)
+    query = "SELECT replace(name, 'a', 'b') AS update FROM catalog.schema.table"
+
+    manager.run_sql(query)
+
+    spark.sql.assert_called_once_with(query)
+
+
 def test_table_manager_run_sql_executes_safe_query():
     spark = create_autospec(SparkSession)
     manager = TableManager(spark=spark)

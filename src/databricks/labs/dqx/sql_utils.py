@@ -1,4 +1,4 @@
-"""SQL safety helpers: destructive-statement detection and identifier quoting.
+"""SQL safety helpers: destructive-statement detection, read-only statement checks and identifier quoting.
 
 This module has no dependencies on other DQX modules apart from *errors*, so any module that builds SQL
 statements (including *table_manager*, which *utils* depends on) can import it without an import cycle.
@@ -159,3 +159,43 @@ def is_sql_query_safe(query: str) -> bool:
         return True
     without_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).lower()
     return not _FORBIDDEN_SQL_KEYWORDS_PATTERN.search(without_comments)
+
+
+# Statement types *is_read_only_sql_statement* accepts. An allowlist rather than a list of forbidden keywords:
+# a statement type missing from the list is rejected, not run, and the check reads only the leading keyword,
+# so column and function names such as *update* or *replace* don't matter.
+_READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "show", "describe", "desc"})
+# The leading keyword, after any whitespace and opening parentheses (e.g. "(SELECT ...) UNION (SELECT ...)").
+_LEADING_KEYWORD_PATTERN = re.compile(r"[\s(]*([A-Za-z_]+)")
+
+
+def is_read_only_sql_statement(query: str) -> bool:
+    """
+    Returns True if *query* is a single read-only statement (*SELECT*, *SHOW*, *DESCRIBE* or a *WITH* query),
+    otherwise False.
+
+    The statement type is taken from the leading keyword, after comments, whitespace and opening parentheses,
+    and anything not on the allowlist is rejected, including statements with side effects such as
+    *EXECUTE IMMEDIATE*, *VACUUM*, *RESTORE*, *COPY INTO*, *SET* or *CALL*. A *WITH* query is accepted only if
+    *is_sql_query_safe* also passes, because a common table expression can precede *INSERT*, *MERGE*, *UPDATE*
+    or *DELETE*. A semicolon outside literals and comments is rejected, so a second statement can't follow
+    the first.
+
+    Only the statement type is checked: a function called inside a *SELECT* is not.
+
+    Args:
+        query: The SQL statement to validate.
+
+    Returns:
+        True if the statement is read-only, False otherwise.
+    """
+    statement = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).strip()
+    if ";" in statement.rstrip(";"):
+        return False
+    leading = _LEADING_KEYWORD_PATTERN.match(statement)
+    if leading is None:
+        return False
+    keyword = leading.group(1).lower()
+    if keyword == "with":
+        return is_sql_query_safe(query)
+    return keyword in _READ_ONLY_STATEMENT_KEYWORDS
