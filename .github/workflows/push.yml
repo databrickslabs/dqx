@@ -191,8 +191,19 @@ jobs:
         working-directory: .
 
       - name: Run app backend tests
-        run: make app-test
+        run: make app-test COV=1
         working-directory: .
+
+      - name: Publish app unit test coverage
+        # Skip on `push: main` for the same reason as the core unit coverage above: main-branch
+        # coverage is published by nightly.yml, which uploads the `app-unit` flag alongside
+        # `app-integration`.
+        if: github.event_name != 'push'
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
+        with:
+          use_oidc: true
+          files: app/coverage-app.xml
+          flags: app-unit
 
   mcp:
     needs: [not-a-fork, changes]
