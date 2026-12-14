@@ -1,0 +1,130 @@
+---
+sidebar_position: 315
+---
+
+import Admonition from '@theme/Admonition';
+import { FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
+
+# Incremental State for Dataset Checks
+
+<FeatureTags>
+  <FeatureLifecycleStage stage="beta" heading={false} />
+</FeatureTags>
+
+A dataset-level check depends on many rows at once, so re-checking only the rows that changed gives wrong results.
+For some checks DQX provides a small **mergeable state** instead: a batch of row changes (including deletes and
+updates) updates the state exactly, and the state gives the same verdict as a full evaluation of the check.
+
+The API lives in the `databricks.labs.dqx.incremental` package: `get_dataset_check_state` and
+`sketch_functions_available` in `operators`, the states in `state` and `sketches`, and the error probabilities in
+`probability`. It is opt-in and only transforms DataFrames; storing the
+state between runs is up to you.
+
+## Supported checks
+
+| Check | State per group |
+|---|---|
+| `is_unique` | Number of rows per key that take part in the check |
+| `is_in_distribution` | Number of non-null values per distribution key, plus the rest |
+| `is_aggr_not_greater_than`, `is_aggr_not_less_than`, `is_aggr_equal`, `is_aggr_not_equal` | Row count, value count and exact sum per `group_by` group (or for the whole dataset) |
+
+Aggregate checks are supported with `aggr_type` `count`, `count_if`, `sum` (integer or decimal column) or `avg`
+(integer column), a literal numeric limit, and no `aggr_params`. Key and `group_by` columns must be top-level columns
+that are not float or double. Filters with a subquery aren't supported. Every other check, and every other argument
+combination, has no state: `get_dataset_check_state` returns `None` and the check must be evaluated on the full
+dataset.
+
+## Sketch-backed checks
+
+On runtimes with the KLL and Theta sketch SQL functions (Databricks Runtime 18 and above, including serverless),
+`get_dataset_check_state(rule, schema, sketches=True)` also returns a **sketch state** for checks the exact states
+don't cover:
+
+| Check | Sketch per group |
+|---|---|
+| `is_aggr_not_greater_than`, `is_aggr_not_less_than` with `median`, `percentile` or `approx_percentile` | KLL quantile sketch (`k` = 200) of a numeric top-level column |
+| `is_aggr_not_greater_than`, `is_aggr_not_less_than` with `count_distinct` or `approx_count_distinct` | Theta sketch (`lgNomEntries` = 12, 4,096 nominal entries) of a numeric, string, boolean, date or timestamp top-level column |
+
+`percentile` and `approx_percentile` must set only `aggr_params={"percentile": p}` with `p` from 0 to 1; the other
+aggregates take no `aggr_params`. Equality checks on these aggregates have no state. Detect the sketch functions once
+per session with `sketch_functions_available(spark)` and pass the result as `sketches`; without it, these checks
+return `None`. Exact states are always preferred.
+
+A sketch's verdict is an **estimate**. Sketch states have `is_approximate = True`, and `evaluate` returns `p_wrong`
+for each group: the probability that the group's verdict differs from a full evaluation. Exact states return
+`p_wrong = 0`. DQX never decides on your behalf: the verdict is `failed` by the estimate, and what to do with an
+uncertain verdict (for example re-run the check on the full dataset) is up to you.
+
+`p_wrong` is computed from the sketch, in two parts:
+
+- **Sketch error.** A distinct count has a relative standard error of 1/sqrt(4096) ≈ 1.6% of the estimate, and a
+  quantile rank has a normalized error of 1.33% at 99% confidence. With `z` the distance between the limit and the
+  estimate in standard errors (in rank for quantiles), `p_wrong = Φ(-z)`.
+- **Delete bound.** A sketch can't remove a value. A deleted or updated row stays in the sketch, and the state counts
+  it as deleted (`D`, the `deleted` item). The true distinct count lies in [estimate − D, estimate], and a quantile
+  rank moves by at most D / (n − D), where n − D is the number of values left. Median and percentile also interpolate
+  between two values, which moves the rank by at most 2 / (n − D). If the limit falls inside this widened band,
+  `p_wrong = 1`; otherwise `z` is measured from the edge of the band.
+
+Small inputs are exact: up to 200 values for quantiles and fewer than 4,096 distinct values for distinct counts give
+`p_wrong = 0` while nothing was deleted. For an exact median or percentile, only a limit that falls between the two
+interpolated values gives `p_wrong = 1`. A group's sketch and deleted count are dropped once the group has no values
+left, and rebuilding a state with `initialize` resets the deleted counts.
+
+```python
+from databricks.labs.dqx.incremental.operators import get_dataset_check_state, sketch_functions_available
+
+rule = DQDatasetRule(
+    check_func=check_funcs.is_aggr_not_greater_than,
+    column="latency_ms",
+    check_func_kwargs={"aggr_type": "median", "group_by": ["region"], "limit": 250},
+)
+sketches = sketch_functions_available(spark)
+state_check = get_dataset_check_state(rule, df.schema, sketches=sketches)
+
+verdicts = state_check.evaluate(state_check.merge(state, state_check.delta(changes)))
+uncertain = verdicts.where("p_wrong > 0.01")  # re-run the check on the full dataset for these
+```
+
+## Usage
+
+```python
+from pyspark.sql import functions as F
+from databricks.labs.dqx import check_funcs
+from databricks.labs.dqx.incremental.operators import get_dataset_check_state
+from databricks.labs.dqx.incremental.state import SIGN_COLUMN
+from databricks.labs.dqx.rule import DQDatasetRule
+
+rule = DQDatasetRule(check_func=check_funcs.is_unique, columns=["order_id"])
+state_check = get_dataset_check_state(rule, df.schema)  # None when the check has no state
+
+state = state_check.initialize(df)
+
+# changes: the changed rows with SIGN_COLUMN = +1 for an added row and -1 for a removed row.
+# An update is the old row with -1 and the new row with +1.
+state = state_check.merge(state, state_check.delta(changes))
+
+verdicts = state_check.evaluate(state)  # group_key, failed, metric, p_wrong
+failing_rows = (
+    new_df.withColumn("group_key", state_check.group_key())
+    .join(verdicts.where("failed"), "group_key", "left_semi")
+)
+```
+
+- `delta(changes)` returns the state of the changed rows. Every group with a changed row appears in it.
+- `merge(state, delta)` adds a delta to a state.
+- `evaluate(state)` returns one row per group: `group_key`, whether the check `failed`, the group's `metric`
+  (the key count, the aggregate, the distance, or the sketch's estimate) and `p_wrong` (see
+  [Sketch-backed checks](#sketch-backed-checks)). A group missing from the result has no rows.
+- `group_key()` is the column expression that puts a row in its group; it is the constant `{}` for checks with
+  one verdict for the whole dataset (`is_global`).
+
+Every state has the same schema (`STATE_SCHEMA`: `group_key`, `item`, `count`, `sum`, `sketch`), so the states of
+different checks can be stored in one table.
+
+<Admonition type="note" title="Rows flagged by a check">
+A row is flagged when its group fails and the row takes part in the check (it matches the check's filter, and for
+`is_unique` with `nulls_distinct=True` its key has no nulls). To get the exact result entries (with messages) of the
+rows of a group, apply the check to all rows of that group: the result of these checks for a row only depends on the
+rows of its group.
+</Admonition>
