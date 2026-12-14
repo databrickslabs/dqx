@@ -747,3 +747,16 @@ def _mock_spark_without_table() -> tuple[MagicMock, MagicMock]:
     ws.tables.get.side_effect = NotFound("table not found")
     spark = create_autospec(SparkSession)
     return ws, spark
+
+
+def test_save_to_table_looks_up_quoted_location_by_its_unquoted_name():
+    """A quoted part with an escaped backtick is looked up in Unity Catalog as the name it stands for."""
+    spark = create_autospec(SparkSession)
+    ws = create_autospec(WorkspaceClient)
+    ws.tables.get.side_effect = NotFound("table not found")
+
+    handler = TableChecksStorageHandler(ws, spark)
+    config = TableChecksStorageConfig(location="catalog.`tick``name`.table", run_config_name="default", mode="append")
+    handler.save(_SIMPLE_CHECK, config)
+
+    assert ws.tables.get.call_args.kwargs["full_name"] == "catalog.tick%60name.table"

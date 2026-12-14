@@ -7,6 +7,7 @@ from databricks.labs.dqx.sql_utils import (
     quote_column_name,
     quote_table_name,
     quote_unity_catalog_name,
+    unquote_table_name,
 )
 
 
@@ -181,3 +182,23 @@ def test_is_sql_query_safe_accepts_block_comments_that_are_not_nested(query: str
 )
 def test_is_sql_query_safe_ends_line_comments_like_spark(query: str):
     assert not is_sql_query_safe(query)
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("catalog.schema.table", "catalog.schema.table"),
+        ("`catalog`.`schema`.`table`", "catalog.schema.table"),
+        ("main.`tick``name`.checks", "main.tick`name.checks"),
+        ("`my-catalog`.sales.orders", "my-catalog.sales.orders"),
+        # unquoted Unity Catalog names that the strict grammar rejects are kept as they are
+        ("my-catalog.sales.orders", "my-catalog.sales.orders"),
+    ],
+)
+def test_unquote_table_name(name: str, expected: str):
+    assert unquote_table_name(name) == expected
+
+
+@pytest.mark.parametrize("name", ["catalog.schema.weird`name", "my-catalog.sales.orders"])
+def test_unquote_table_name_reverses_quote_unity_catalog_name(name: str):
+    assert unquote_table_name(quote_unity_catalog_name(name)) == name

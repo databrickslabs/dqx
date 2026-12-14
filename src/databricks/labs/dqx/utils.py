@@ -29,7 +29,7 @@ from databricks.labs.blueprint.limiter import rate_limited
 from databricks.labs.dqx.errors import InvalidParameterError, UnsafeSqlQueryError
 
 # Re-exported: is_sql_query_safe and quote_column_name live in sql_utils; existing callers import them from here.
-from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name
+from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name, unquote_table_name
 from databricks.labs.dqx.table_manager import SparkTableDataProvider
 from databricks.sdk.errors import NotFound
 
@@ -820,7 +820,7 @@ def extract_column_dicts(table_info: TableInfo) -> list[dict[str, str]]:
 
 def get_table_column_dicts(workspace_client: WorkspaceClient, table: str) -> list[dict[str, str]]:
     """Return the ``[{"name","type"}]`` column list used to seed the LLM schema prompt."""
-    return extract_column_dicts(workspace_client.tables.get(table.replace("`", "")))
+    return extract_column_dicts(workspace_client.tables.get(unquote_table_name(table)))
 
 
 def get_table_column_metadata(workspace_client: WorkspaceClient, table: str) -> str:

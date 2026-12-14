@@ -115,6 +115,28 @@ def quote_table_name(name: str) -> str:
     )
 
 
+# A backtick-quoted identifier part, with an embedded backtick doubled (``).
+_QUOTED_PART_PATTERN = re.compile(r"`((?:[^`]|``)*)`")
+
+
+def unquote_table_name(name: str) -> str:
+    """
+    Removes the backtick quoting from each quoted part of a table name, for lookups by full name in the Unity
+    Catalog API.
+
+    Each backtick-quoted part loses its outer backticks and has its doubled backticks (``) turned back into one,
+    so *`tick``name`* becomes *tick`name*. Unquoted parts are kept as they are, so a Unity Catalog name such as
+    *my-catalog.sales.orders* is returned unchanged.
+
+    Args:
+        name: Table name, e.g. "catalog.`my-schema`.table". Any part may be backtick-quoted.
+
+    Returns:
+        The table name with every quoted part unquoted.
+    """
+    return _QUOTED_PART_PATTERN.sub(lambda match: match.group(1).replace("``", "`"), name)
+
+
 def quote_unity_catalog_name(name: str) -> str:
     """
     Backtick-quotes each part of a dot-separated table name read from Unity Catalog (for example from the
