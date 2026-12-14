@@ -166,7 +166,9 @@ class DuplicateValidator:
         result["duplicate_count"] = duplicate_count
 
         if has_duplicates:
-            logger.warning(f"Found {duplicate_count} duplicate key combinations for: {', '.join(pk_columns)}")
+            logger.warning(
+                f"Found {duplicate_count} duplicate key combinations for: {sanitize_for_logging(', '.join(pk_columns))}"
+            )
             return ValidationResult(
                 valid=False,
                 should_retry=True,
@@ -174,7 +176,7 @@ class DuplicateValidator:
                 metadata={"duplicate_count": duplicate_count, "has_duplicates": True},
             )
 
-        logger.info(f"✅ No duplicates found for predicted primary key: {', '.join(pk_columns)}")
+        logger.info(f"✅ No duplicates found for predicted primary key: {sanitize_for_logging(', '.join(pk_columns))}")
         return ValidationResult(valid=True, metadata={"has_duplicates": False, "duplicate_count": 0})
 
     def _check_duplicates(self, table: str, pk_columns: list[str]) -> int | None:
@@ -215,7 +217,7 @@ class DuplicateValidator:
         if duplicate_count > 0:
             total_duplicate_records = duplicates_df["duplicate_count"].sum()
             logger.warning(f"Sample duplicates affecting {total_duplicate_records} total records:")
-            logger.warning(duplicates_df.head().to_string(index=False))
+            logger.warning(sanitize_for_logging(duplicates_df.head().to_string(index=False)))
 
         return duplicate_count
 

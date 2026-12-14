@@ -373,3 +373,16 @@ def test_detect_primary_keys_does_not_report_an_unverified_key(mock_spark):
     assert result["success"] is False
     assert result["final_status"] == "duplicate_check_failed"
     assert "Couldn't verify" in result["error"]
+
+
+def test_duplicate_validator_sanitizes_predicted_column_names_in_logs(caplog):
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.toPandas.return_value = pd.DataFrame()
+
+    with caplog.at_level("DEBUG", logger="databricks.labs.dqx.llm.llm_pk_detector"):
+        DuplicateValidator(TableManager(spark=spark)).validate("catalog.schema.orders", ["id\nFORGED"], [], {})
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages
+    assert not any("\n" in message for message in messages)
+    assert any("id\\nFORGED" in message for message in messages)
