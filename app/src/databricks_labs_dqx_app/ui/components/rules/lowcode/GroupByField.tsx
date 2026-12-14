@@ -21,6 +21,8 @@ type Props = {
    *  needs different wording, not a different widget. */
   label?: string;
   placeholder?: string;
+  /** Hide the field's own label when the surrounding UI already titles it. */
+  showLabel?: boolean;
 };
 
 // Structured Group-By column picker, ported from dqlake's GroupByField.
@@ -56,7 +58,15 @@ function parseRefs(value: string, declared: LowcodeColumnRef[]): string[] {
   return out;
 }
 
-export function GroupByField({ value, onChange, declaredColumns, disabled, label, placeholder }: Props) {
+export function GroupByField({
+  value,
+  onChange,
+  declaredColumns,
+  disabled,
+  label,
+  placeholder,
+  showLabel = true,
+}: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
 
@@ -81,7 +91,7 @@ export function GroupByField({ value, onChange, declaredColumns, disabled, label
 
   return (
     <div className="flex flex-col gap-2">
-      <Label className="text-xs">{label ?? t("rulesRegistry.lowcodeGroupByLabel")}</Label>
+      {showLabel && <Label className="text-xs">{label ?? t("rulesRegistry.lowcodeGroupByLabel")}</Label>}
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button

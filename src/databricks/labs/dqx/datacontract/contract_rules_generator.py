@@ -7,22 +7,27 @@ data type (e.g. STRING, INT, ARRAY<STRING>, DECIMAL(10,2)). No ODCS→Unity mapp
 See: https://learn.microsoft.com/en-gb/azure/databricks/sql/language-manual/sql-ref-datatypes
 """
 
+import datetime
+import decimal
+import functools
 import json
 import logging
+import math
 import re
+import zoneinfo
 from collections import Counter
 from collections.abc import Callable, Iterator
 from enum import Enum
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import yaml
 
 # Import datacontract dependencies (validated in __init__.py)
 from datacontract.data_contract import DataContract  # type: ignore
 from datacontract.model.exceptions import DataContractException  # type: ignore
-from open_data_contract_standard.model import (  # type: ignore
+from open_data_contract_standard.model import (
     DataQuality,
     OpenDataContractStandard,
     SchemaObject,
@@ -33,13 +38,20 @@ from pydantic import ValidationError  # type: ignore
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.labs.dqx.base import DQEngineBase
-from databricks.labs.dqx.datacontract.library_metrics import LibraryMetricRulesBuilder, is_library_entry
+from databricks.labs.dqx.datacontract.library_metrics import (
+    LibraryMetricRulesBuilder,
+    is_library_entry,
+    sql_literal,
+    with_unique_names,
+)
+from databricks.labs.dqx.datacontract.sla_rules import SLA_CHECK_MODES, SlaRulesBuilder
 from databricks.labs.dqx.datacontract.skip_reason import SkipReason
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
 from databricks.labs.dqx.telemetry import telemetry_logger
 from databricks.labs.dqx.package_utils import missing_required_packages
 from databricks.labs.dqx.utils import (
+    ANSI_RESERVED_KEYWORDS,
     VALID_UNQUOTED_IDENTIFIER_PATTERN,
     quote_column_name,
     sanitize_for_logging,
@@ -54,20 +66,600 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
+_TEXT_PHYSICAL_TYPE = re.compile(r"^\s*(STRING|VARCHAR|CHAR)\b", re.IGNORECASE)
+# Numeric types, with their Databricks aliases (LONG, INTEGER, SHORT, BYTE, REAL, DEC, NUMERIC), and DECFLOAT.
+_NUMERIC_PHYSICAL_TYPE = re.compile(
+    r"^\s*(TINYINT|BYTE|SMALLINT|SHORT|INT|INTEGER|BIGINT|LONG|FLOAT|REAL|DOUBLE|DECIMAL|DEC|NUMERIC|DECFLOAT)\b",
+    re.IGNORECASE,
+)
+# Base-10 types, which Spark compares with a float limit as doubles: DECIMAL and DECFLOAT (Beta, DBR 19+).
+_DECIMAL_PHYSICAL_TYPE = re.compile(r"^\s*(DECIMAL|DEC|NUMERIC|DECFLOAT)\b", re.IGNORECASE)
+_DECFLOAT_PHYSICAL_TYPE = re.compile(r"^\s*DECFLOAT\b", re.IGNORECASE)
+_TEMPORAL_PHYSICAL_TYPE = re.compile(r"^\s*(DATE|TIMESTAMP|TIMESTAMP_NTZ|TIMESTAMP_LTZ)\b", re.IGNORECASE)
+_TIMESTAMP_PHYSICAL_TYPE = re.compile(r"^\s*(TIMESTAMP|TIMESTAMP_NTZ|TIMESTAMP_LTZ)\b", re.IGNORECASE)
+# A text timestamp ending in an offset or zone after its time, as TIMESTAMP_LTZ reads them: 'Z', '+05:30', '+0530',
+# ' UTC', ' GMT+05:00', ' Europe/Paris' or ' Etc/GMT+5', with surrounding spaces (not a date like '2024-01-05', whose '-05' isn't
+# an offset). Character classes rather than backslashes, as it goes into SQL text.
+_TEXT_TIMESTAMP_WITH_OFFSET = "[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?[ ]*(Z|z|[+-][0-9]{2}(:?[0-9]{2})?|[A-Za-z]+(/[A-Za-z0-9_+-]+)*([+-][0-9]{1,2}(:?[0-9]{2})?)?)[ ]*$"
+# Datetime pattern letters for an offset or zone, and quoted literal text, which can hold any letter.
+_OFFSET_PATTERN_LETTER = re.compile(r"[XxZOVz]")
+_QUOTED_PATTERN_TEXT = re.compile(r"'[^']*'")
+# Decimal literals Spark takes: up to 38 digits.
+_MAX_DECIMAL_DIGITS = 38
+_TIME_PHYSICAL_TYPE = re.compile(r"^\s*TIME\b", re.IGNORECASE)  # time of day; not TIMESTAMP
+_NTZ_PHYSICAL_TYPE = re.compile(r"^\s*TIMESTAMP_NTZ\b", re.IGNORECASE)
+_INTEGER_PHYSICAL_TYPE = re.compile(r"^\s*(TINYINT|BYTE|SMALLINT|SHORT|INT|INTEGER|BIGINT|LONG)\b", re.IGNORECASE)
+_DATE_PHYSICAL_TYPE = re.compile(r"^\s*DATE\b", re.IGNORECASE)
+# Physical types Spark can't compare with a number, date or timestamp. Only these are skipped: physicalType can name
+# another platform's type (e.g. INTEGER or NUMBER(10,2)) when schema validation is off, and its bounds still work.
+_NON_ORDERABLE_PHYSICAL_TYPE = re.compile(
+    r"^\s*(BOOLEAN|BINARY|VARIANT|OBJECT|ARRAY|MAP|STRUCT|FILE|GEOMETRY|GEOGRAPHY|INTERVAL|VOID)\b", re.IGNORECASE
+)
+# A date or timestamp string a range check reads as one on every supported Python version. get_limit_expr reads a
+# string without ':' as a date and a digit-only string as SQL, so a timestamp needs hours and minutes.
+_ISO_DATE_OR_TIMESTAMP = re.compile(
+    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?"
+)
+_FRACTIONAL_SECONDS = re.compile(r"\.\d{1,6}")
+# Range checks pass integer bounds to Spark as 64-bit literals.
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+# Time zone database names Spark's time zone ids don't include.
+_NON_SPARK_ZONE_NAMES = frozenset({"Factory", "localtime"})  # zoneinfo already leaves out posix/ and right/
+_NUMBER_BOUND = "number"
+_TEMPORAL_BOUND = "date or timestamp"
+# Kind of range bound DQX takes, by logical type (datetime is accepted as timestamp, as for format). A field without
+# a logical type takes the kind its physical type implies, or either kind. ODCS gives string, boolean, object and
+# array no range; time bounds are allowed from ODCS v3.1.0 but not supported yet.
+_BOUND_KIND_BY_LOGICAL_TYPE = {
+    "integer": _NUMBER_BOUND,
+    "number": _NUMBER_BOUND,
+    "date": _TEMPORAL_BOUND,
+    "timestamp": _TEMPORAL_BOUND,
+    "datetime": _TEMPORAL_BOUND,
+}
+# Type a range check casts a column stored as text to, by ODCS logical type. TIMESTAMP_LTZ rather than TIMESTAMP,
+# which spark.sql.timestampType can turn into TIMESTAMP_NTZ, and that drops the offsets. Text whose timestamps have no
+# time zone (logicalTypeOptions.timezone: false) is cast to TIMESTAMP_NTZ instead, see _text_cast_type.
+_TEXT_CAST_TYPE_BY_LOGICAL_TYPE = {
+    "date": "DATE",
+    "timestamp": "TIMESTAMP_LTZ",
+    "datetime": "TIMESTAMP_LTZ",
+    # Exact for integers of up to 32 digits (bounds have at most 19), unlike DOUBLE beyond 2^53, and keeps a fraction,
+    # so '12.4' is above a maximum of 12 rather than rounded to it.
+    "integer": "DECIMAL(38, 6)",
+    "number": "DOUBLE",
+}
 
-class _FormatCheck(NamedTuple):
-    """Check generated for a logicalTypeOptions format."""
+_BoundValue = int | float | datetime.date | str
+
+
+class _RangeBound(NamedTuple):
+    """A validated range bound from logicalTypeOptions."""
+
+    value: _BoundValue  # value passed to the range check
+    kind: str  # _NUMBER_BOUND or _TEMPORAL_BOUND
+    lower: bool  # a lower bound rather than an upper one
+    strict: bool = False  # an exclusive bound
+
+
+def _parse_range_bound(value: object) -> tuple[str, _BoundValue] | None:
+    """Return the kind of a range bound and the value to pass to the check, or None when it can't be a bound.
+
+    A range check reads any string limit other than an ISO date or timestamp as a column name or SQL expression,
+    which a contract value must not become. So a bound is a finite number (a 64-bit one if an integer), a date YAML
+    loaded from an unquoted value (passed as ISO text, so the checks stay plain JSON), or an ISO date or timestamp
+    string with at most 6 fractional second digits. A 'Z'
+    offset is passed as '+00:00' and fractional seconds are padded to 6 digits, which every supported Python version
+    parses.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):  # checked before math.isfinite, which can't convert a very large int to a float
+        return (_NUMBER_BOUND, value) if _INT64_MIN <= value <= _INT64_MAX else None
+    if isinstance(value, float):
+        return (_NUMBER_BOUND, value) if math.isfinite(value) else None
+    if isinstance(value, datetime.date):  # also covers datetime.datetime
+        return _TEMPORAL_BOUND, value.isoformat()
+    if not isinstance(value, str) or not _ISO_DATE_OR_TIMESTAMP.fullmatch(value):
+        return None
+    text = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    text = _FRACTIONAL_SECONDS.sub(lambda fraction: fraction.group().ljust(7, "0"), text)
+    try:
+        datetime.datetime.fromisoformat(text)  # rejects impossible dates such as 2024-02-30
+    except ValueError:
+        return None
+    return _TEMPORAL_BOUND, text
+
+
+def _skip_range(column_path: str, reason: str) -> None:
+    """Log that a field's range bounds are skipped, and why."""
+    logger.warning(f"Skipping range bounds on '{sanitize_for_logging(column_path)}': {sanitize_for_logging(reason)}.")
+
+
+def _shortened(text: str, limit: int = 60) -> str:
+    """Return *text*, cut to *limit* characters for a warning."""
+    return text if len(text) <= limit else f"{text[: limit - 3]}..."
+
+
+def _range_bound(
+    column_path: str, option: str, value: object, expected_kind: str | None, *, lower: bool, strict: bool = False
+) -> _RangeBound | None:
+    """Return the validated bound, or None (with a warning when it is not of the kind the field takes)."""
+    if value is None:
+        return None
+    parsed = _parse_range_bound(value)
+    if parsed is not None and expected_kind in (None, parsed[0]):
+        kind, check_value = parsed
+        return _RangeBound(check_value, kind, lower, strict)
+    shown = str(value)
+    if isinstance(value, int) and not isinstance(value, bool) and parsed is None:
+        shown = shown if len(shown) <= 24 else f"{shown[:20]}... ({len(shown)} digits)"
+        reason = "is outside the 64-bit integer range"
+    else:
+        reason = f"is not a {expected_kind or 'number, date or timestamp'}"
+        shown = _shortened(shown)
+    logger.warning(
+        f"Skipping {option} on '{sanitize_for_logging(column_path)}': '{sanitize_for_logging(shown)}' {reason}."
+    )
+    return None
+
+
+def _physical_bound_kind(physical_type: str | None) -> str | None:
+    """Return the kind of bound a physical type holds, or None if it doesn't say (text, or another platform's type)."""
+    if physical_type and _NUMERIC_PHYSICAL_TYPE.match(physical_type):
+        return _NUMBER_BOUND
+    if physical_type and _TEMPORAL_PHYSICAL_TYPE.match(physical_type):
+        return _TEMPORAL_BOUND
+    return None
+
+
+def _side_bounds(
+    column_path: str,
+    inclusive_option: str,
+    exclusive_option: str,
+    opts: dict,
+    expected_kind: str | None,
+    *,
+    lower: bool,
+) -> list[_RangeBound]:
+    """Return the validated bounds on one side of the range: minimum/exclusiveMinimum or maximum/exclusiveMaximum.
+
+    ODCS v3.0.x makes the exclusive option a flag that turns the inclusive bound exclusive; from v3.1.0 it is a
+    bound of its own. The form is taken from the value's type, not from apiVersion, because contracts often keep
+    an older one.
+    """
+    inclusive = _range_bound(column_path, inclusive_option, opts.get(inclusive_option), expected_kind, lower=lower)
+    exclusive = opts.get(exclusive_option)
+    if exclusive is None:
+        return [inclusive] if inclusive is not None else []
+    if not isinstance(exclusive, bool):  # checked first: bool is a subclass of int
+        strict = _range_bound(column_path, exclusive_option, exclusive, expected_kind, lower=lower, strict=True)
+        return [bound for bound in (inclusive, strict) if bound is not None]
+    if exclusive and opts.get(inclusive_option) is None:
+        logger.warning(
+            f"Skipping {exclusive_option} on '{sanitize_for_logging(column_path)}': it is true, but there is no "
+            f"{inclusive_option} to make exclusive."
+        )
+    if inclusive is None:
+        return []
+    return [inclusive._replace(strict=exclusive)]
+
+
+def _expected_bound_kind(logical_type: str | None, physical_type: str | None) -> str | None:
+    """Return the kind of bound a field takes: by logical type, else by physical type, else None (either kind)."""
+    if logical_type:
+        return _BOUND_KIND_BY_LOGICAL_TYPE.get(logical_type)
+    return _physical_bound_kind(physical_type)
+
+
+def _has_time(value: _BoundValue) -> bool:
+    """Return whether a date or timestamp bound has a time of day."""
+    return isinstance(value, datetime.datetime) or (isinstance(value, str) and ":" in value)
+
+
+def _as_datetime(value: _BoundValue) -> datetime.datetime:
+    """Return a date or timestamp bound as a datetime, so two bounds can be ordered."""
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, datetime.date):
+        return datetime.datetime.combine(value, datetime.time.min)
+    return datetime.datetime.fromisoformat(str(value))
+
+
+def _with_offset(value: _BoundValue, zone: datetime.tzinfo) -> _BoundValue:
+    """Return a timestamp bound with an explicit UTC offset, reading one without an offset in *zone*.
+
+    A date becomes midnight in *zone*. The offset is the one *zone* has at that instant, so it follows daylight
+    saving time.
+    """
+    timestamp = _as_datetime(value)
+    if timestamp.tzinfo is not None:
+        return value
+    local = timestamp.replace(tzinfo=zone)
+    with_offset = local.astimezone(datetime.timezone(local.utcoffset() or datetime.timedelta(0)))
+    return with_offset.isoformat()
+
+
+def _is_timestamp_field(logical_type: str | None, physical_type: str | None, bounds: list[_RangeBound]) -> bool:
+    """Return whether a field's date or timestamp bounds compare as timestamps rather than dates."""
+    if logical_type in {"timestamp", "datetime"}:
+        return True
+    if physical_type and _TIMESTAMP_PHYSICAL_TYPE.match(physical_type):  # e.g. a date field stored as a timestamp
+        return True
+    return any(_has_time(bound.value) for bound in bounds)
+
+
+def _default_zone(column_path: str, opts: dict) -> datetime.tzinfo | None:
+    """Return the time zone ODCS reads a field's timestamps without an offset in, or None (with a warning) if unknown.
+
+    The default, UTC, needs no time zone database, which a host without tzdata lacks. Another zone must be an exact
+    IANA name that Spark knows too: a file system that ignores case would otherwise accept 'utc', which Spark rejects.
+    """
+    if not opts.get("defaultTimezone"):
+        return datetime.timezone.utc
+    zone_name = str(opts["defaultTimezone"])
+    if zone_name in _spark_zone_names():
+        try:
+            return zoneinfo.ZoneInfo(zone_name)
+        except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError):
+            pass
+    _skip_range(column_path, f"unknown defaultTimezone '{_shortened(zone_name)}'")
+    return None
+
+
+@functools.cache
+def _spark_zone_names() -> frozenset[str]:
+    """Return the exact IANA zone names Spark accepts too, read once from the time zone database."""
+    return frozenset(zoneinfo.available_timezones()) - _NON_SPARK_ZONE_NAMES
+
+
+def _timestamp_bounds_with_offsets(
+    column_path: str, logical_type: str | None, physical_type: str | None, bounds: list[_RangeBound], opts: dict
+) -> list[_RangeBound] | None:
+    """Return the bounds with explicit offsets when they are timestamps, or None (with a warning) for an unknown zone.
+
+    ODCS reads a timestamp without an offset in the field's defaultTimezone, which defaults to UTC. Making the offset
+    explicit compares every bound as the same instant whatever the Spark session or client time zone is, and lets a
+    date and a timestamp bound be ordered. Bounds of a date field that are all dates stay dates.
+    """
+    if not any(bound.kind == _TEMPORAL_BOUND for bound in bounds):
+        return bounds
+    if not _is_timestamp_field(logical_type, physical_type, bounds):
+        return bounds
+    zone = _default_zone(column_path, opts)
+    if zone is None:
+        return None
+    return [bound._replace(value=_with_offset(bound.value, zone)) for bound in bounds]
+
+
+def _compares_wall_clock(
+    logical_type: str | None, physical_type: str | None, cast_type: str | None, bounds: list[_RangeBound]
+) -> bool:
+    """Return whether a field's column holds wall-clock time: TIMESTAMP_NTZ, or text cast to it.
+
+    Spark compares such a column with a timestamp limit after reading the column in the session time zone, which can
+    differ from defaultTimezone, but compares it with a TIMESTAMP_NTZ limit as wall-clock time.
+    """
+    wall_clock_column = cast_type == "TIMESTAMP_NTZ" or bool(physical_type and _NTZ_PHYSICAL_TYPE.match(physical_type))
+    return wall_clock_column and _is_timestamp_field(logical_type, physical_type, bounds)
+
+
+def _as_wall_clock(value: _BoundValue, zone: datetime.tzinfo) -> datetime.datetime:
+    """Return a timestamp bound as its wall-clock time in *zone*.
+
+    A bound without an offset is already a wall-clock time in defaultTimezone, so it is kept as written, even one that
+    falls in a daylight saving gap; a bound with an offset is the wall-clock time of that instant in *zone*.
+    """
+    timestamp = _as_datetime(value)
+    if timestamp.tzinfo is None:
+        return timestamp
+    return timestamp.astimezone(zone).replace(tzinfo=None)
+
+
+def _as_ntz_literal(wall_clock: datetime.datetime) -> str:
+    """Return a wall-clock time as a TIMESTAMP_NTZ SQL literal.
+
+    The literal is rendered from the parsed bound, never from contract text, so no contract value becomes SQL.
+    """
+    return f"TIMESTAMP_NTZ '{wall_clock.isoformat(sep=' ')}'"
+
+
+def _comparable_bounds(
+    column_path: str,
+    logical_type: str | None,
+    physical_type: str | None,
+    bounds: list[_RangeBound],
+    opts: dict,
+    *,
+    wall_clock: bool,
+) -> list[_RangeBound] | None:
+    """Return the bounds as the column compares them, or None (with a warning) when they can't be compared.
+
+    A wall-clock column compares wall-clock times, which a daylight saving change can reorder, so its bounds are
+    ordered as wall-clock times before they become TIMESTAMP_NTZ literals. Other timestamp bounds get explicit offsets.
+    A bound whose UTC time falls outside the years 1 to 9999 that Python's datetime holds (such as 0001-01-01 in
+    Asia/Tokyo, or 9999-12-31T23:00 in America/New_York) can't be converted, so the range is skipped.
+    """
+    try:
+        if not wall_clock:
+            return _timestamp_bounds_with_offsets(column_path, logical_type, physical_type, bounds, opts)
+        zone = _default_zone(column_path, opts)
+        if zone is None:
+            return None
+        return [bound._replace(value=_as_wall_clock(bound.value, zone)) for bound in bounds]
+    except OverflowError:
+        _skip_range(column_path, "a bound's UTC time is outside the years 1 to 9999")
+        return None
+
+
+def _unsupported_range_reason(
+    logical_type: str | None, physical_type: str | None, expected_kind: str | None
+) -> str | None:
+    """Return why a field takes no range bounds, or None if it does."""
+    if logical_type and expected_kind is None:
+        if logical_type == "time":
+            return "range bounds on time fields aren't supported yet"
+        return f"ODCS defines no range bounds for logical type '{logical_type}'"
+    if physical_type and _TIME_PHYSICAL_TYPE.match(physical_type):
+        return "range bounds on time fields aren't supported yet"
+    if physical_type and _NON_ORDERABLE_PHYSICAL_TYPE.match(physical_type):
+        return f"physical type '{physical_type}' can't be compared with a range"
+    physical_kind = _physical_bound_kind(physical_type)
+    if expected_kind and physical_kind and physical_kind != expected_kind:
+        held = "numbers" if physical_kind == _NUMBER_BOUND else "dates or timestamps"
+        return (
+            f"logical type '{logical_type}' takes {expected_kind} bounds, "
+            f"but physical type '{physical_type}' holds {held}"
+        )
+    return None
+
+
+def _incompatible_bounds_reason(
+    logical_type: str | None, physical_type: str | None, cast_type: str | None, bounds: list[_RangeBound]
+) -> str | None:
+    """Return why a field's bounds can't be compared with each other or with the column, or None if they can."""
+    if len({bound.kind for bound in bounds}) > 1:
+        return "the bounds mix numbers with dates or timestamps"
+    compares_dates = cast_type == "DATE" or bool(physical_type and _DATE_PHYSICAL_TYPE.match(physical_type))
+    if compares_dates and _is_timestamp_field(logical_type, physical_type, bounds):
+        # A timestamp field, or a bound with a time of day: Spark would compare the dates as midnight in the session
+        # time zone, so the result would depend on it. This includes a date-only bound on a timestamp field, which
+        # becomes a timestamp with an offset.
+        return "the column holds dates, but the bounds compare as timestamps"
+    return None
+
+
+def _describe_bound(bound: _RangeBound) -> str:
+    """Describe what a bound requires of a value, e.g. 'at least 0' or 'less than 100'."""
+    if bound.lower:
+        comparison = "greater than" if bound.strict else "at least"
+    else:
+        comparison = "less than" if bound.strict else "at most"
+    return f"{comparison} {bound.value}"
+
+
+def _whole_value_kind(logical_type: str | None, physical_type: str | None) -> str | None:
+    """Return 'integer' or 'date' when a field holds only whole numbers or whole days, else None.
+
+    By logical type, else by physical type: an integer type (or an alias such as LONG), a DECIMAL whose precision is
+    written with scale 0 (DECIMAL(10) or DECIMAL(10,0)), or DATE. Integer text counts too, as the contract says it holds whole numbers.
+    """
+    if logical_type:
+        return logical_type if logical_type in {"integer", "date"} else None
+    if physical_type and _INTEGER_PHYSICAL_TYPE.match(physical_type):
+        return "integer"
+    if (
+        physical_type
+        and _DECIMAL_PHYSICAL_TYPE.match(physical_type)
+        and not _DECFLOAT_PHYSICAL_TYPE.match(physical_type)
+    ):
+        # Only with a precision written: a bare NUMERIC can be another platform's type that holds any scale.
+        if _DECIMAL_TYPE_PARAMETERS.search(physical_type) and _decimal_column_digits(physical_type)[1] == 0:
+            return "integer"
+    if physical_type and _DATE_PHYSICAL_TYPE.match(physical_type):
+        return "date"
+    return None
+
+
+def _no_whole_value_between(low: _RangeBound, high: _RangeBound, whole_value_kind: str | None) -> bool:
+    """Return whether no integer or date lies between two bounds that some real value or timestamp lies between.
+
+    Strict bounds can leave a gap no whole value fits in, e.g. no integer is greater than 5 and less than 6, and no
+    date is after 2024-01-01 and before 2024-01-02. Bounds with a time of day are left to the timestamp comparison.
+    """
+    if whole_value_kind == "integer" and low.kind == _NUMBER_BOUND:
+        low_number, high_number = cast(int | float, low.value), cast(int | float, high.value)
+        smallest = math.floor(low_number) + 1 if low.strict else math.ceil(low_number)
+        largest = math.ceil(high_number) - 1 if high.strict else math.floor(high_number)
+        return smallest > largest
+    if whole_value_kind == "date" and low.kind == _TEMPORAL_BOUND:
+        if _has_time(low.value) or _has_time(high.value):
+            return False
+        days_between = (_as_datetime(high.value).date() - _as_datetime(low.value).date()).days
+        return days_between < int(low.strict) + int(high.strict)
+    return False
+
+
+def _empty_range_reason(bounds: list[_RangeBound], whole_value_kind: str | None = None) -> str | None:
+    """Return why no value can satisfy every bound, or None if some value can.
+
+    *whole_value_kind* is 'integer' or 'date' for a field that holds only whole numbers or whole days (see
+    *_whole_value_kind*), so strict bounds with no such value between them count as empty too.
+    """
+    for low in (bound for bound in bounds if bound.lower):
+        for high in (bound for bound in bounds if not bound.lower):
+            strict = low.strict or high.strict
+            if low.kind == _NUMBER_BOUND:
+                low_number, high_number = cast(int | float, low.value), cast(int | float, high.value)
+                empty = low_number > high_number or (strict and low_number == high_number)
+            else:
+                low_time, high_time = _as_datetime(low.value), _as_datetime(high.value)
+                empty = low_time > high_time or (strict and low_time == high_time)
+            if empty:
+                return f"no value is {_describe_bound(low)} and {_describe_bound(high)}"
+            if _no_whole_value_between(low, high, whole_value_kind):
+                return f"no {whole_value_kind} is {_describe_bound(low)} and {_describe_bound(high)}"
+    return None
+
+
+def _text_cast_type(
+    logical_type: str | None, physical_type: str | None, bounds: list[_RangeBound], opts: dict
+) -> str | None:
+    """Return the type to *try_cast* a column stored as text to before a range check, or None.
+
+    Under ANSI mode, comparing a text column with a number or date casts every value, so one malformed value would
+    fail the whole run. *try_cast* turns it into NULL instead, which passes the range check (a format or pattern
+    rule is the one that flags it). Without a logical type, the type follows the bounds. Timestamps are read as
+    TIMESTAMP_LTZ (see _text_column_expr for values without an offset), unless the contract says they have no time
+    zone (timezone: false): then they are wall-clock times in defaultTimezone, read as TIMESTAMP_NTZ.
+    """
+    if not physical_type or not _TEXT_PHYSICAL_TYPE.match(physical_type):
+        return None
+    if logical_type:
+        cast_type = _TEXT_CAST_TYPE_BY_LOGICAL_TYPE.get(logical_type)
+    elif bounds[0].kind == _NUMBER_BOUND:  # exact for integers, as for the integer logical type
+        cast_type = "DECIMAL(38, 6)" if all(isinstance(bound.value, int) for bound in bounds) else "DOUBLE"
+    else:
+        cast_type = "TIMESTAMP_LTZ" if any(_has_time(bound.value) for bound in bounds) else "DATE"
+    if cast_type == "TIMESTAMP_LTZ" and opts.get("timezone") is False:
+        return "TIMESTAMP_NTZ"
+    return cast_type
+
+
+_RANGE_OPTIONS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+
+
+class _RangeCheck(NamedTuple):
+    """Row-level check generated for one range bound."""
+
+    function: str
+    rule_name_suffix: str
+
+
+_RANGE_CHECK_BY_BOUND_SIDE = {  # by (lower, strict)
+    (True, False): _RangeCheck("is_not_less_than", "below_minimum"),
+    (False, False): _RangeCheck("is_not_greater_than", "above_maximum"),
+    (True, True): _RangeCheck("is_greater_than", "at_or_below_exclusive_minimum"),
+    (False, True): _RangeCheck("is_less_than", "at_or_above_exclusive_maximum"),
+}
+
+
+def _range_checks(column: str, bounds: list[_RangeBound]) -> list[tuple[dict, str]]:
+    """Return the row-level checks and rule name suffixes for validated range bounds, inclusive ones first.
+
+    An inclusive minimum and maximum make one *is_in_range* check; every other bound has a check of its own.
+    """
+    inclusive = [bound for bound in bounds if not bound.strict]
+    checks = []
+    if len(inclusive) == 2:
+        arguments = {"column": column, "min_limit": inclusive[0].value, "max_limit": inclusive[1].value}
+        checks.append(({"function": "is_in_range", "arguments": arguments}, "out_of_range"))
+        bounds = [bound for bound in bounds if bound.strict]
+    for bound in sorted(bounds, key=lambda bound: (bound.strict, not bound.lower)):  # inclusive first, then lower
+        function, name_suffix = _RANGE_CHECK_BY_BOUND_SIDE[(bound.lower, bound.strict)]
+        checks.append(({"function": function, "arguments": {"column": column, "limit": bound.value}}, name_suffix))
+    return checks
+
+
+def _datetime_format(logical_type: str | None, opts: dict) -> str | None:
+    """Return the Spark datetime pattern a date or timestamp field's text is written in, or None to read ISO text."""
+    pattern = opts.get("format")
+    if logical_type not in {"date", "timestamp", "datetime"} or not isinstance(pattern, str) or not pattern:
+        return None
+    return None if "%" in pattern else pattern  # a strftime pattern gets no format rule either
+
+
+def _pattern_has_offset(pattern: str) -> bool:
+    """Return whether a datetime pattern parses an offset or zone, outside its quoted literal text."""
+    return bool(_OFFSET_PATTERN_LETTER.search(_QUOTED_PATTERN_TEXT.sub("", pattern)))
+
+
+def _text_column_expr(column: str, cast_type: str, logical_type: str | None, opts: dict) -> str:
+    """Return the SQL expression that reads a text column as *cast_type* for a range check.
+
+    Malformed text becomes NULL, which passes the range check (a format or pattern rule is the one that flags it). Text
+    in the field's format is parsed with it. Timestamps follow ODCS: a value with an offset keeps it, and one without
+    is a wall-clock time in defaultTimezone (UTC by default). So unless the contract says every value has an offset
+    (timezone: true), each value is read one way or the other. With timezone: false, values are wall-clock times,
+    compared as such. The format and zone are rendered as SQL literals, so no contract value becomes SQL.
+    """
+    pattern = _datetime_format(logical_type, opts)
+    parsed = f"try_to_timestamp({column}, {sql_literal(pattern)})" if pattern else None
+    if cast_type in {"DATE", "TIMESTAMP_NTZ"}:
+        return f"CAST({parsed} AS {cast_type})" if parsed else f"try_cast({column} AS {cast_type})"
+    if cast_type != "TIMESTAMP_LTZ":
+        return f"try_cast({column} AS {cast_type})"
+    if opts.get("timezone") is True:  # every value has an offset
+        return parsed or f"try_cast({column} AS TIMESTAMP_LTZ)"
+    zone = sql_literal(str(opts.get("defaultTimezone") or "UTC"))
+    if parsed:
+        if pattern and _pattern_has_offset(pattern):
+            return parsed
+        return f"convert_timezone({zone}, current_timezone(), CAST({parsed} AS TIMESTAMP_NTZ))"
+    return (
+        f"CASE WHEN {column} RLIKE {sql_literal(_TEXT_TIMESTAMP_WITH_OFFSET)} THEN try_cast({column} AS TIMESTAMP_LTZ) "
+        f"ELSE convert_timezone({zone}, current_timezone(), try_cast({column} AS TIMESTAMP_NTZ)) END"
+    )
+
+
+_DECIMAL_TYPE_PARAMETERS = re.compile(r"\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)")
+
+
+def _decimal_column_digits(physical_type: str) -> tuple[int, int]:
+    """Return the precision and scale of a DECIMAL physical type (DECIMAL(10, 0) when it gives none)."""
+    match = _DECIMAL_TYPE_PARAMETERS.search(physical_type)
+    if not match:
+        return 10, 0
+    return int(match.group(1)), int(match.group(2) or 0)
+
+
+def _as_decimal_literal(value: _BoundValue, physical_type: str) -> _BoundValue:
+    """Return a float bound for a DECIMAL column as decimal text, which the range check reads as an exact literal.
+
+    Spark compares a DECIMAL column with a float limit as two doubles, so 0.100000000000000001 would equal 0.1. The
+    text is rendered from the parsed number, never from contract text, so no contract value becomes SQL.
+    """
+    if not isinstance(value, float):
+        return value
+    text = format(decimal.Decimal(repr(value)), "f")
+    integer_part, _, fraction = text.lstrip("-").partition(".")
+    if _DECFLOAT_PHYSICAL_TYPE.match(physical_type):
+        # A float has at most 17 significant digits, which a DECFLOAT holds at any scale. Beyond the 38 digits of a
+        # decimal literal, the bound is a DECFLOAT literal instead, still rendered from the parsed number.
+        if len(integer_part) + len(fraction) <= _MAX_DECIMAL_DIGITS:
+            return text
+        return f"CAST('{value!r}' AS DECFLOAT)"
+    precision, scale = _decimal_column_digits(physical_type)
+    # Spark compares the column and the literal in a decimal type that holds both; beyond 38 digits it rounds, so the
+    # bound stays a float there (compared as a double, as before).
+    if max(scale, len(fraction)) + max(precision - scale, len(integer_part)) > _MAX_DECIMAL_DIGITS:
+        return value
+    return text
+
+
+class _DatetimeFormatCheck(NamedTuple):
+    """Check generated for a logicalTypeOptions format on a date, time or timestamp field."""
 
     function: str
     format_argument: str
     rule_name_suffix: str
 
 
-_FORMAT_CHECKS_BY_LOGICAL_TYPE: dict[str, _FormatCheck] = {
-    "date": _FormatCheck("is_valid_date", "date_format", "valid_date_format"),
-    "timestamp": _FormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
-    "datetime": _FormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
-    "time": _FormatCheck("is_valid_timestamp", "timestamp_format", "valid_time_format"),
+_DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE: dict[str, _DatetimeFormatCheck] = {
+    "date": _DatetimeFormatCheck("is_valid_date", "date_format", "valid_date_format"),
+    "timestamp": _DatetimeFormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
+    "datetime": _DatetimeFormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
+    "time": _DatetimeFormatCheck("is_valid_timestamp", "timestamp_format", "valid_time_format"),
+}
+
+# For a string property the format value selects the check; it is not passed to the check as an argument.
+_CHECK_FUNCTIONS_BY_STRING_FORMAT: dict[str, str] = {
+    "email": "is_valid_email",
+    "uuid": "is_valid_uuid",
+    "uri": "is_valid_url",
+    "ipv4": "is_valid_ipv4_address",
+    "ipv6": "is_valid_ipv6_address",
 }
 
 _MAX_LOGGED_DESCRIPTION_LENGTH = 120
@@ -185,6 +777,7 @@ class DataContractRulesGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
+        sla_checks_mode: str | None = "incremental",
     ) -> list[dict]:
         """
         Generate DQX quality rules from an ODCS v3.x data contract.
@@ -216,6 +809,7 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation: Passed as the strict argument to has_valid_schema (default True = exact columns, order, types; False = permissive).
             default_criticality: Default criticality level for generated rules (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
+            sla_checks_mode: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -226,7 +820,7 @@ class DataContractRulesGenerator(DQEngineBase):
         Note:
             Exactly one of 'contract' or 'contract_file' must be provided.
         """
-        self._validate_inputs(contract, contract_file, contract_format)
+        self._validate_inputs(contract, contract_file, contract_format, sla_checks_mode)
         odcs = self._load_contract_spec(contract, contract_file)
         self._validate_contract_spec(odcs)
 
@@ -239,13 +833,26 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation,
             default_criticality,
         )
+        if sla_checks_mode is not None:
+            dq_rules.extend(self._process_sla_rules(odcs, default_criticality, dq_rules, sla_checks_mode))
         self._apply_contract_owners(dq_rules, odcs)
         valid_rules = self._validate_generated_rules(dq_rules)
 
         return valid_rules
 
-    def _validate_inputs(self, contract: DataContract | None, contract_file: str | None, contract_format: str) -> None:
+    def _validate_inputs(
+        self,
+        contract: DataContract | None,
+        contract_file: str | None,
+        contract_format: str,
+        sla_checks_mode: str | None,
+    ) -> None:
         """Validate input parameters."""
+        if sla_checks_mode is not None and sla_checks_mode not in SLA_CHECK_MODES:
+            raise ParameterError(
+                f"sla_checks_mode must be one of {', '.join(SLA_CHECK_MODES)} or None, got '{sla_checks_mode}'"
+            )
+
         if contract is None and contract_file is None:
             raise ParameterError("Either 'contract' or 'contract_file' must be provided")
 
@@ -705,11 +1312,7 @@ class DataContractRulesGenerator(DQEngineBase):
             return []
 
         property_path = (*parent_path, prop.name)
-        # Keep literal dots in property names distinct from struct path separators.
-        column = ".".join(
-            name if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) else quote_column_name(name)
-            for name in property_path
-        )
+        column = self._column_for_path(property_path)
         field_metadata = {**contract_metadata, "field": ".".join(property_path)}
 
         rules = []
@@ -742,6 +1345,18 @@ class DataContractRulesGenerator(DQEngineBase):
 
         return rules
 
+    @staticmethod
+    def _column_for_path(property_path: tuple[str, ...]) -> str:
+        """Render a property path as a column expression, quoting names so literal dots stay distinct from struct paths."""
+        return ".".join(
+            (
+                name
+                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
+                else quote_column_name(name)
+            )
+            for name in property_path
+        )
+
     def _generate_rules_from_logical_type_options(
         self, prop: SchemaProperty, column: str, field_metadata: dict, default_criticality: str, opts: dict
     ) -> list[dict]:
@@ -752,14 +1367,12 @@ class DataContractRulesGenerator(DQEngineBase):
         if opts.get('pattern'):
             rules.extend(self._generate_pattern_rules_from_options(column, field_metadata, default_criticality, opts))
 
-        # Handle range constraints from minimum and maximum
-        if opts.get('minimum') is not None or opts.get('maximum') is not None:
-            if prop.logicalType == 'time':
-                logger.warning(
-                    f"Time bounds aren't supported yet for field '{sanitize_for_logging(column)}'; skipping them."
-                )
-            else:
-                rules.extend(self._generate_range_rules_from_options(column, field_metadata, default_criticality, opts))
+        # Handle range constraints from minimum, maximum and their exclusive variants (no rules if none is set)
+        rules.extend(
+            self._generate_range_rules_from_options(
+                column, prop.logicalType, prop.physicalType, field_metadata, default_criticality, opts
+            )
+        )
 
         # Handle string length constraints
         if opts.get('minLength') is not None or opts.get('maxLength') is not None:
@@ -767,12 +1380,24 @@ class DataContractRulesGenerator(DQEngineBase):
                 self._generate_string_length_rules_from_options(column, field_metadata, default_criticality, opts)
             )
 
-        # Handle date and timestamp format constraints
-        if prop.logicalType in _FORMAT_CHECKS_BY_LOGICAL_TYPE and opts.get('format'):
+        # Handle array size constraints (no rule if neither minItems nor maxItems is set)
+        if prop.logicalType == 'array':
             rules.extend(
-                self._generate_format_rules_from_options(
+                self._generate_array_size_rules_from_options(column, field_metadata, default_criticality, opts)
+            )
+
+        # Handle date and timestamp format constraints
+        if prop.logicalType in _DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE and opts.get('format'):
+            rules.extend(
+                self._generate_datetime_format_rules_from_options(
                     column, prop.logicalType, field_metadata, default_criticality, opts
                 )
+            )
+
+        # Handle string format constraints such as email or uuid
+        if prop.logicalType == 'string' and opts.get('format'):
+            rules.extend(
+                self._generate_string_format_rules_from_options(column, field_metadata, default_criticality, opts)
             )
 
         return rules
@@ -829,142 +1454,82 @@ class DataContractRulesGenerator(DQEngineBase):
         ]
 
     def _generate_range_rules_from_options(
-        self, column: str, field_metadata: dict, criticality: str, opts: dict
+        self,
+        column: str,
+        logical_type: str | None,
+        physical_type: str | None,
+        field_metadata: dict,
+        criticality: str,
+        opts: dict,
     ) -> list[dict]:
-        """Generate range rules from logicalTypeOptions minimum/maximum."""
-        minimum = opts.get('minimum')
-        maximum = opts.get('maximum')
+        """
+        Generate range rules from logicalTypeOptions minimum/maximum and exclusiveMinimum/exclusiveMaximum.
 
-        if minimum is None and maximum is None:
+        ODCS defines every bound per value, so each becomes a row-level check that flags only the rows out of range.
+        An exclusive bound comes in either ODCS form: a flag that makes minimum/maximum exclusive (v3.0.x), or a bound
+        of its own (v3.1.0+). Bounds are taken for integer, number, date and timestamp fields (or fields without a
+        logical type, by their physical type), and must be of the kind ODCS gives them: numbers, or dates and
+        timestamps. Timestamp bounds without an offset are read in the field's defaultTimezone (UTC by default).
+        Anything else is skipped with a warning, as are bounds that no value could satisfy. A column stored as text is
+        compared through *try_cast*.
+        """
+        if all(opts.get(option) is None for option in _RANGE_OPTIONS):
+            return []
+        column_path = field_metadata["field"]  # the plain path, for rule names and warnings
+        expected_kind = _expected_bound_kind(logical_type, physical_type)
+        unsupported_reason = _unsupported_range_reason(logical_type, physical_type, expected_kind)
+        if unsupported_reason:
+            _skip_range(column_path, unsupported_reason)
             return []
 
-        # Check if limits are floats - use sql_expression for float constraints
-        has_float_limits = (minimum is not None and isinstance(minimum, float)) or (
-            maximum is not None and isinstance(maximum, float)
+        bounds = []
+        for inclusive_option, exclusive_option, lower in (
+            ("minimum", "exclusiveMinimum", True),
+            ("maximum", "exclusiveMaximum", False),
+        ):
+            bounds.extend(
+                _side_bounds(column_path, inclusive_option, exclusive_option, opts, expected_kind, lower=lower)
+            )
+        if not bounds:
+            return []
+        cast_type = _text_cast_type(logical_type, physical_type, bounds, opts)
+        incompatible_reason = _incompatible_bounds_reason(logical_type, physical_type, cast_type, bounds)
+        if incompatible_reason:
+            _skip_range(column_path, incompatible_reason)
+            return []
+        wall_clock = _compares_wall_clock(logical_type, physical_type, cast_type, bounds)
+        comparable_bounds = _comparable_bounds(
+            column_path, logical_type, physical_type, bounds, opts, wall_clock=wall_clock
         )
-
-        if minimum is not None and maximum is not None:
-            if has_float_limits:
-                return [
-                    {
-                        "check": {
-                            "function": "sql_expression",
-                            "arguments": {
-                                "expression": f"{column} >= {minimum} AND {column} <= {maximum}",
-                                "columns": [column],
-                            },
-                        },
-                        "name": f"{field_metadata['field']}_out_of_range",
-                        "criticality": criticality,
-                        "user_metadata": {
-                            **field_metadata,
-                            "dimension": "validity",
-                            "rule_type": "predefined",
-                        },
-                    }
-                ]
-            # Use is_in_range for non-float constraints
-            return [
-                {
-                    "check": {
-                        "function": "is_in_range",
-                        "arguments": {
-                            "column": column,
-                            "min_limit": minimum,
-                            "max_limit": maximum,
-                        },
-                    },
-                    "name": f"{field_metadata['field']}_out_of_range",
-                    "criticality": criticality,
-                    "user_metadata": {
-                        **field_metadata,
-                        "dimension": "validity",
-                        "rule_type": "predefined",
-                    },
-                }
+        if comparable_bounds is None:
+            return []
+        empty_reason = _empty_range_reason(comparable_bounds, _whole_value_kind(logical_type, physical_type))
+        if empty_reason:
+            _skip_range(column_path, empty_reason)
+            return []
+        if wall_clock:
+            comparable_bounds = [
+                bound._replace(value=_as_ntz_literal(_as_datetime(bound.value))) for bound in comparable_bounds
             ]
 
-        if minimum is not None:
-            if has_float_limits:
-                return [
-                    {
-                        "check": {
-                            "function": "sql_expression",
-                            "arguments": {
-                                "expression": f"{column} >= {minimum}",
-                                "columns": [column],
-                            },
-                        },
-                        "name": f"{field_metadata['field']}_below_minimum",
-                        "criticality": criticality,
-                        "user_metadata": {
-                            **field_metadata,
-                            "dimension": "validity",
-                            "rule_type": "predefined",
-                        },
-                    }
-                ]
-            return [
-                {
-                    "check": {
-                        "function": "is_aggr_not_less_than",
-                        "arguments": {
-                            "column": column,
-                            "limit": minimum,
-                            "aggr_type": "min",
-                        },
-                    },
-                    "name": f"{field_metadata['field']}_below_minimum",
-                    "criticality": criticality,
-                    "user_metadata": {
-                        **field_metadata,
-                        "dimension": "validity",
-                        "rule_type": "predefined",
-                    },
-                }
+        if physical_type and _DECIMAL_PHYSICAL_TYPE.match(physical_type):
+            comparable_bounds = [
+                bound._replace(value=_as_decimal_literal(bound.value, physical_type)) for bound in comparable_bounds
             ]
-
-        if maximum is not None:
-            if has_float_limits:
-                return [
-                    {
-                        "check": {
-                            "function": "sql_expression",
-                            "arguments": {
-                                "expression": f"{column} <= {maximum}",
-                                "columns": [column],
-                            },
-                        },
-                        "name": f"{field_metadata['field']}_above_maximum",
-                        "criticality": criticality,
-                        "user_metadata": {
-                            **field_metadata,
-                            "dimension": "validity",
-                            "rule_type": "predefined",
-                        },
-                    }
-                ]
-            return [
-                {
-                    "check": {
-                        "function": "is_aggr_not_greater_than",
-                        "arguments": {
-                            "column": column,
-                            "limit": maximum,
-                            "aggr_type": "max",
-                        },
-                    },
-                    "name": f"{field_metadata['field']}_above_maximum",
-                    "criticality": criticality,
-                    "user_metadata": {
-                        **field_metadata,
-                        "dimension": "validity",
-                        "rule_type": "predefined",
-                    },
-                }
-            ]
-
-        return []
+        check_column = _text_column_expr(column, cast_type, logical_type, opts) if cast_type else column
+        return [
+            {
+                "check": check,
+                "name": f"{column_path}_{name_suffix}",
+                "criticality": criticality,
+                "user_metadata": {
+                    **field_metadata,
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+            for check, name_suffix in _range_checks(check_column, comparable_bounds)
+        ]
 
     def _generate_string_length_rules_from_options(
         self, column: str, field_metadata: dict, criticality: str, opts: dict
@@ -1058,7 +1623,64 @@ class DataContractRulesGenerator(DQEngineBase):
 
         return []
 
-    def _generate_format_rules_from_options(
+    def _generate_array_size_rules_from_options(
+        self, column: str, field_metadata: dict, criticality: str, opts: dict
+    ) -> list[dict]:
+        """Generate array size rules from logicalTypeOptions minItems/maxItems."""
+        min_items = opts.get("minItems")
+        max_items = opts.get("maxItems")
+
+        if min_items is None and max_items is None:
+            return []
+
+        # ODCS defines both as integers of 0 or more; checking that keeps contract values out of the SQL.
+        for option, value in (("minItems", min_items), ("maxItems", max_items)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                logger.warning(
+                    f"Skipping array size on '{sanitize_for_logging(column)}': {option} must be an integer of 0 "
+                    f"or more, got '{sanitize_for_logging(str(value))}'."
+                )
+                return []
+        if min_items is not None and max_items is not None and min_items > max_items:
+            logger.warning(
+                f"Skipping array size on '{sanitize_for_logging(column)}': minItems {min_items} is greater than "
+                f"maxItems {max_items}."
+            )
+            return []
+
+        if min_items is not None and max_items is not None:
+            if min_items == max_items:
+                expression = f"{column} IS NULL OR size({column}) = {min_items}"
+            else:
+                expression = f"{column} IS NULL OR (size({column}) >= {min_items} AND size({column}) <= {max_items})"
+            suffix = "invalid_size"
+        elif min_items is not None:
+            expression = f"{column} IS NULL OR size({column}) >= {min_items}"
+            suffix = "too_few_items"
+        else:
+            expression = f"{column} IS NULL OR size({column}) <= {max_items}"
+            suffix = "too_many_items"
+
+        return [
+            {
+                "check": {
+                    "function": "sql_expression",
+                    "arguments": {
+                        "expression": expression,
+                        "columns": [column],
+                    },
+                },
+                "name": f"{field_metadata['field']}_{suffix}",
+                "criticality": criticality,
+                "user_metadata": {
+                    **field_metadata,
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
+
+    def _generate_datetime_format_rules_from_options(
         self, column: str, logical_type: str, field_metadata: dict, criticality: str, opts: dict
     ) -> list[dict]:
         """
@@ -1076,7 +1698,7 @@ class DataContractRulesGenerator(DQEngineBase):
             )
             return []
 
-        format_check = _FORMAT_CHECKS_BY_LOGICAL_TYPE[logical_type]
+        format_check = _DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE[logical_type]
         return [
             {
                 "check": {
@@ -1087,6 +1709,38 @@ class DataContractRulesGenerator(DQEngineBase):
                     },
                 },
                 "name": f"{field_metadata['field']}_{format_check.rule_name_suffix}",
+                "criticality": criticality,
+                "user_metadata": {
+                    **field_metadata,
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
+
+    def _generate_string_format_rules_from_options(
+        self, column: str, field_metadata: dict, criticality: str, opts: dict
+    ) -> list[dict]:
+        """
+        Generate a validity rule from logicalTypeOptions format on a string field.
+
+        The format value selects the check, e.g. *email* generates *is_valid_email*. A format without a
+        matching check is skipped with a warning.
+        """
+        format_value = opts['format']
+        function = _CHECK_FUNCTIONS_BY_STRING_FORMAT.get(format_value) if isinstance(format_value, str) else None
+        if function is None:
+            logger.warning(
+                f"Format '{sanitize_for_logging(str(format_value))}' isn't supported for string field "
+                f"'{sanitize_for_logging(column)}'; skipping it. "
+                f"Supported formats: {', '.join(_CHECK_FUNCTIONS_BY_STRING_FORMAT)}."
+            )
+            return []
+
+        return [
+            {
+                "check": {"function": function, "arguments": {"column": column}},
+                "name": f"{field_metadata['field']}_valid_{format_value}_format",
                 "criticality": criticality,
                 "user_metadata": {
                     **field_metadata,
@@ -1556,11 +2210,13 @@ class DataContractRulesGenerator(DQEngineBase):
         odcs: OpenDataContractStandard,
         quality_rule: DataQuality | None = None,
         extra_metadata: dict[str, str] | None = None,
+        message_expr: str | None = None,
     ) -> dict:
         """Build the final rule dictionary with metadata.
 
         *extra_metadata* (e.g. the metric keys of a library rule, including its *rule_type*) is applied
-        last, so it overrides the defaults and any same-named custom property.
+        last, so it overrides the defaults and any same-named custom property. *message_expr*, when set, replaces
+        the check's default failure message.
         """
         user_metadata: dict = {
             "contract_id": odcs.id or "unknown",
@@ -1582,6 +2238,8 @@ class DataContractRulesGenerator(DQEngineBase):
         }
         if filter_rule:
             rule["filter"] = filter_rule
+        if message_expr:
+            rule["message_expr"] = message_expr
         owner = self._resolve_owner(odcs, quality_rule)
         if owner:
             rule["owner"] = owner
@@ -1621,3 +2279,31 @@ class DataContractRulesGenerator(DQEngineBase):
         return LibraryMetricRulesBuilder(
             build_rule, lambda entry: self._is_handled_by(entry, _QualityHandler.LIBRARY)
         ).build_for_schema(schema_obj, schema_name, taken_names)
+
+    def _process_sla_rules(
+        self, odcs: OpenDataContractStandard, default_criticality: str, existing_rules: list[dict], mode: str
+    ) -> list[dict]:
+        """Generate rules from the contract's slaProperties, named so they don't repeat a name in *existing_rules*."""
+
+        def build_rule(
+            check: dict,
+            name: str,
+            schema_name: str,
+            field: str,
+            sla_metadata: dict[str, str],
+            message_expr: str | None,
+        ) -> dict:
+            return self._build_rule_dict(
+                check,
+                name,
+                default_criticality,
+                None,
+                schema_name,
+                field,
+                odcs,
+                extra_metadata=sla_metadata,
+                message_expr=message_expr,
+            )
+
+        rules = SlaRulesBuilder(build_rule, self._column_for_path).build(odcs, mode)
+        return with_unique_names(rules, {rule["name"] for rule in existing_rules if rule.get("name")})
