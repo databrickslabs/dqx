@@ -34,9 +34,14 @@ _FORBIDDEN_SQL_KEYWORDS_PATTERN = re.compile(rf"\b(?:{'|'.join(_FORBIDDEN_SQL_KE
 # identifiers. Scanned left-to-right so a comment marker inside a string literal (e.g. '-- not a comment')
 # is correctly treated as data, and a quote inside a comment is treated as part of the comment.
 # String literals recognise both doubled-quote ('') and backslash (\') escapes, matching Spark's default
-# parser, so a closing quote is not detected prematurely (e.g. 'can\'t drop' is one literal, not two).
+# parser, so a closing quote is not detected prematurely (e.g. 'can\'t drop' is one literal, not two). Raw
+# string literals (r'...') have no escapes, so r'C:\' ends at its second quote, as it does in Spark.
 _SQL_COMMENT_OR_LITERAL_PATTERN = re.compile(
     r"(?P<comment>--[^\n]*|/\*.*?\*/)"  # line or block comment
+    # Raw string literals (r'...' / R"..."), in which Spark doesn't treat a backslash as an escape. The prefix must
+    # start a token, as in Spark's lexer, where xr'...' is the identifier xr followed by an ordinary literal.
+    r"|(?<![A-Za-z0-9_])[rR]'[^']*'"
+    r"|(?<![A-Za-z0-9_])[rR]\"[^\"]*\""
     r"|'(?:[^'\\]|''|\\.)*'"  # single-quoted string literal ('' and \\ escapes)
     r"|\"(?:[^\"\\]|\"\"|\\.)*\""  # double-quoted string literal ('' and \\ escapes)
     r"|`(?:[^`]|``)*`",  # backtick-quoted identifier (with `` escapes)
@@ -169,21 +174,15 @@ _READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "show", "describe", "desc"}
 _LEADING_KEYWORD_PATTERN = re.compile(r"[\s(]*([A-Za-z_]+)")
 
 
-def _is_lexed_differently_by_spark(query: str) -> bool:
-    """Whether Spark could split *query* into comments and literals differently from
-    *_SQL_COMMENT_OR_LITERAL_PATTERN*, so a statement could hide where the pattern sees a comment or a literal.
+def _has_nested_block_comment(query: str) -> bool:
+    """Whether *query* has a block comment that opens another block comment inside it.
 
-    Two cases: a block comment that opens another block comment inside it (Spark nests block comments, while
-    the pattern ends the comment at the first closing marker), and a raw string literal such as *r'...'* (Spark
-    doesn't treat a backslash in it as an escape, while the pattern does).
+    Spark nests block comments, while *_SQL_COMMENT_OR_LITERAL_PATTERN* ends a block comment at the first closing
+    marker, so the two would disagree about where the comment ends and a statement could hide after it.
     """
     for match in _SQL_COMMENT_OR_LITERAL_PATTERN.finditer(query):
         text = match.group()
-        is_comment = match.group("comment") is not None
-        if is_comment and text.startswith("/*") and "/*" in text[2:]:
-            return True
-        is_string = not is_comment and text[0] in "'\""
-        if is_string and match.start() > 0 and query[match.start() - 1] in "rR":
+        if match.group("comment") is not None and text.startswith("/*") and "/*" in text[2:]:
             return True
     return False
 
@@ -198,8 +197,8 @@ def is_read_only_sql_statement(query: str) -> bool:
     *EXECUTE IMMEDIATE*, *VACUUM*, *RESTORE*, *COPY INTO*, *SET* or *CALL*. A *WITH* query is accepted only if
     *is_sql_query_safe* also passes, because a common table expression can precede *INSERT*, *MERGE*, *UPDATE*
     or *DELETE*. A semicolon outside literals and comments is rejected, so a second statement can't follow
-    the first. A query with a nested block comment or a raw string literal (*r'...'*) is rejected too, as Spark
-    reads those differently from this check and a statement could hide behind them.
+    the first. A query with a nested block comment is rejected too, as Spark nests block comments and a statement
+    could hide after one.
 
     Only the statement type is checked: a function called inside a *SELECT* is not.
 
@@ -209,7 +208,7 @@ def is_read_only_sql_statement(query: str) -> bool:
     Returns:
         True if the statement is read-only, False otherwise.
     """
-    if _is_lexed_differently_by_spark(query):
+    if _has_nested_block_comment(query):
         return False
     statement = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).strip()
     if ";" in statement.rstrip(";"):

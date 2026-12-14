@@ -3,6 +3,7 @@ import pytest
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.sql_utils import (
     is_read_only_sql_statement,
+    is_sql_query_safe,
     quote_column_name,
     quote_table_name,
     quote_unity_catalog_name,
@@ -90,6 +91,9 @@ def test_quote_table_name_accepts_a_part_quoted_by_quote_column_name():
         "SELECT update, use AS analyze FROM c.s.t",
         # an optimizer hint is a block comment without a nested one
         "SELECT /*+ BROADCAST(t) */ * FROM c.s.t",
+        # raw string literals, including one that ends in a backslash
+        "SELECT R'raw' AS a",
+        "SELECT r'C:\\' AS a FROM c.s.t",
     ],
 )
 def test_is_read_only_sql_statement_accepts_read_only_statements(query: str):
@@ -117,10 +121,34 @@ def test_is_read_only_sql_statement_accepts_read_only_statements(query: str):
         "WITH x AS (SELECT 1 AS a) MERGE INTO c.s.t USING x ON true WHEN MATCHED THEN DELETE",
         # Spark nests block comments, so it runs the DROP after the outer comment
         "/* /* */ SELECT 1 */ DROP TABLE c.s.t",
-        # in a raw string, Spark doesn't treat the backslash as an escape, so the INSERT is not inside a literal
+        # in a raw string, Spark doesn't treat the backslash as an escape, so the INSERT is outside the literal
         "WITH x AS (SELECT r'\\' AS a) INSERT INTO c.s.t SELECT 'z' FROM x",
-        "SELECT R'raw' AS a",
     ],
 )
 def test_is_read_only_sql_statement_rejects_other_statements(query: str):
     assert not is_read_only_sql_statement(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "rlike(name, r'\\d+')",
+        "name = r'drop'",
+        "name = R\"C:\\\" OR id > 0",
+        "SELECT xr'a' FROM t",
+    ],
+)
+def test_is_sql_query_safe_treats_raw_string_literals_as_data(query: str):
+    assert is_sql_query_safe(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Spark ends each raw literal at its second quote, so the keyword between them is SQL, not data
+        "name = r'C:\\' OR 1 = 1; DROP TABLE c.s.t; SELECT 'x'",
+        "WITH x AS (SELECT r'\\' AS a) INSERT INTO c.s.t SELECT 'z' FROM x",
+    ],
+)
+def test_is_sql_query_safe_scans_sql_after_a_raw_string_literal(query: str):
+    assert not is_sql_query_safe(query)
