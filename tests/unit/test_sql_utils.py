@@ -78,10 +78,10 @@ def test_quote_table_name_accepts_a_part_quoted_by_quote_column_name():
         "SELECT * FROM c.s.t",
         "select 1",
         "  (SELECT a FROM c.s.t) UNION (SELECT a FROM c.s.u)",
-        "/* leading comment */ SELECT 1",
-        "-- leading comment\nSELECT 1",
         "SELECT 1;",
         "SELECT 'a;b' AS x",
+        # comment markers inside a literal are data, not comments
+        "SELECT '-- not a comment', '/* nor this */' AS x",
         "SHOW TBLPROPERTIES `c`.`s`.`t`",
         "DESCRIBE TABLE EXTENDED `c`.`s`.`t`",
         "DESC c.s.t",
@@ -89,8 +89,6 @@ def test_quote_table_name_accepts_a_part_quoted_by_quote_column_name():
         # function and column names that are also SQL keywords
         "SELECT replace(name, 'a', 'b') FROM c.s.t",
         "SELECT update, use AS analyze FROM c.s.t",
-        # an optimizer hint is a block comment without a nested one
-        "SELECT /*+ BROADCAST(t) */ * FROM c.s.t",
         # raw string literals, including one that ends in a backslash
         "SELECT R'raw' AS a",
         "SELECT r'C:\\' AS a FROM c.s.t",
@@ -119,6 +117,14 @@ def test_is_read_only_sql_statement_accepts_read_only_statements(query: str):
         "SELECT 1; DROP TABLE c.s.t",
         "WITH x AS (SELECT 1 AS a) INSERT INTO c.s.t SELECT a FROM x",
         "WITH x AS (SELECT 1 AS a) MERGE INTO c.s.t USING x ON true WHEN MATCHED THEN DELETE",
+        # comments are rejected, hints included
+        "/* leading comment */ SELECT 1",
+        "-- leading comment\nSELECT 1",
+        "SELECT /*+ BROADCAST(t) */ * FROM c.s.t",
+        # Spark ends a line comment at a lone carriage return, so it runs the DROP
+        "-- x\rDROP TABLE c.s.t /*\nSELECT 1 */",
+        # a backslash before a newline continues a line comment in Spark, so the SELECT is comment text
+        "-- x \\\nSELECT 1\nDROP TABLE c.s.t",
         # Spark nests block comments, so it runs the DROP after the outer comment
         "/* /* */ SELECT 1 */ DROP TABLE c.s.t",
         # in a raw string, Spark doesn't treat the backslash as an escape, so the INSERT is outside the literal
@@ -162,3 +168,16 @@ def test_is_sql_query_safe_rejects_a_nested_block_comment():
 @pytest.mark.parametrize("query", ["id > 0 /* filter note */", "SELECT /*+ BROADCAST(t) */ * FROM c.s.t"])
 def test_is_sql_query_safe_accepts_block_comments_that_are_not_nested(query: str):
     assert is_sql_query_safe(query)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        # Spark ends the line comment at the carriage return, so DROP is SQL
+        "-- x\rDROP TABLE c.s.t",
+        # the backslash continues the line comment, so the quote is comment text and DROP is SQL, not a literal
+        "-- x \\\n' \nDROP TABLE c.s.t --'",
+    ],
+)
+def test_is_sql_query_safe_ends_line_comments_like_spark(query: str):
+    assert not is_sql_query_safe(query)

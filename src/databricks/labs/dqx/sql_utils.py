@@ -37,7 +37,8 @@ _FORBIDDEN_SQL_KEYWORDS_PATTERN = re.compile(rf"\b(?:{'|'.join(_FORBIDDEN_SQL_KE
 # parser, so a closing quote is not detected prematurely (e.g. 'can\'t drop' is one literal, not two). Raw
 # string literals (r'...') have no escapes, so r'C:\' ends at its second quote, as it does in Spark.
 _SQL_COMMENT_OR_LITERAL_PATTERN = re.compile(
-    r"(?P<comment>--[^\n]*|/\*.*?\*/)"  # line or block comment
+    # A line comment ends at \r or \n, and a backslash before a newline continues it, as in Spark's lexer.
+    r"(?P<comment>--(?:\\\n|[^\r\n])*|/\*.*?\*/)"  # line or block comment
     # Raw string literals (r'...' / R"..."), in which Spark doesn't treat a backslash as an escape. The prefix must
     # start a token, as in Spark's lexer, where xr'...' is the identifier xr followed by an ordinary literal.
     r"|(?<![A-Za-z0-9_])[rR]'[^']*'"
@@ -192,18 +193,27 @@ _READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "show", "describe", "desc"}
 _LEADING_KEYWORD_PATTERN = re.compile(r"[\s(]*([A-Za-z_]+)")
 
 
+def _has_comment(query: str) -> bool:
+    """Whether *query* has a line or block comment outside string literals and quoted identifiers."""
+    return any(match.group("comment") is not None for match in _SQL_COMMENT_OR_LITERAL_PATTERN.finditer(query))
+
+
 def is_read_only_sql_statement(query: str) -> bool:
     """
     Returns True if *query* is a single read-only statement (*SELECT*, *SHOW*, *DESCRIBE* or a *WITH* query),
     otherwise False.
 
-    The statement type is taken from the leading keyword, after comments, whitespace and opening parentheses,
-    and anything not on the allowlist is rejected, including statements with side effects such as
-    *EXECUTE IMMEDIATE*, *VACUUM*, *RESTORE*, *COPY INTO*, *SET* or *CALL*. A *WITH* query is accepted only if
-    *is_sql_query_safe* also passes, because a common table expression can precede *INSERT*, *MERGE*, *UPDATE*
-    or *DELETE*. A semicolon outside literals and comments is rejected, so a second statement can't follow
-    the first. A query with a nested block comment is rejected too, as Spark nests block comments and a statement
-    could hide after one.
+    The statement type is taken from the leading keyword, after whitespace and opening parentheses, and anything
+    not on the allowlist is rejected, including statements with side effects such as *EXECUTE IMMEDIATE*,
+    *VACUUM*, *RESTORE*, *COPY INTO*, *SET* or *CALL*. A semicolon outside literals is rejected, so a second
+    statement can't follow the first. A query with a comment, including an optimizer hint, is rejected too:
+    Spark's rules for where a comment ends (nested block comments, line comments ended by a carriage return or
+    continued by a backslash) are easy to get wrong, and a statement could hide behind one.
+
+    A *WITH* query is accepted only if *is_sql_query_safe* also passes, because a common table expression can
+    precede *INSERT*, *MERGE*, *UPDATE* or *DELETE*. That check scans the whole query, so a *WITH* query that uses
+    a function or column name that is also a SQL keyword, such as *replace* or *update*, is rejected; write it
+    without the common table expression.
 
     Only the statement type is checked: a function called inside a *SELECT* is not.
 
@@ -213,7 +223,7 @@ def is_read_only_sql_statement(query: str) -> bool:
     Returns:
         True if the statement is read-only, False otherwise.
     """
-    if _has_nested_block_comment(query):
+    if _has_comment(query):
         return False
     statement = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).strip()
     if ";" in statement.rstrip(";"):

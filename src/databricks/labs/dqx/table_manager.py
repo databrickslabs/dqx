@@ -277,10 +277,10 @@ class SparkTableDataProvider:
         Execute a SQL query and return Spark DataFrame.
 
         This path is read-only by design: the query must pass *is_read_only_sql_statement* before it runs, so
-        only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query is accepted. Every other statement, such as
-        DELETE, DROP, CREATE, ALTER, VACUUM or EXECUTE IMMEDIATE, is rejected. Only the statement type is
-        checked, not the functions a query calls. Run DQX's own DDL directly with *spark.sql* rather than
-        through this method.
+        only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query without comments is accepted. Every other
+        statement, such as DELETE, DROP, CREATE, ALTER, VACUUM or EXECUTE IMMEDIATE, is rejected. Only the
+        statement type is checked, not the functions a query calls. Run DQX's own DDL directly with *spark.sql*
+        rather than through this method.
 
         Args:
             query: SQL query string.
@@ -630,9 +630,11 @@ class TableManager:
         """
         Run a read-only SQL query and return the result DataFrame.
 
-        The default repository runs only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query and rejects every
-        other statement (see *SparkTableDataProvider.execute_query*), so do not route DQX's own DDL through this
-        method.
+        The default repository runs only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query without comments
+        and rejects every other statement (see *SparkTableDataProvider.execute_query*), so do not route DQX's own
+        DDL through this method. A *WITH* query is also scanned for SQL keywords, so one that uses a function or
+        column name that is also a keyword (e.g. *replace* or *update*) is rejected; write it without the common
+        table expression.
 
         Args:
             query: SQL query string.
