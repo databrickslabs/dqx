@@ -691,7 +691,9 @@ FAILING_VALUES = [
         "col5": datetime(2025, 2, 24).date(),
         "col6": datetime(2025, 2, 24, 1),
     },
-    {"col1": "ABC", "col2": None, "col3": 7, "col5": datetime(2026, 12, 31).date(), "col6": datetime(2030, 1, 1)},
+    # Far in the future, so the checks relative to the current date keep failing (is_older_than_n_days,
+    # is_not_in_future), and a year apart, so is_data_fresh fails.
+    {"col1": "ABC", "col2": None, "col3": 7, "col5": datetime(2099, 1, 1).date(), "col6": datetime(2100, 1, 1)},
 ]
 
 # Checks that no value of their column's type can fail: e.g. is_valid_date on a date column, or a decimal-places
@@ -751,5 +753,7 @@ def test_apply_checks_all_row_checks_through_array_path_gives_same_results_as_pl
     assert skipped.isEmpty()
     plain_results = failing_rule_names(plain_checked)
     assert failing_rule_names(array_path_checked) == plain_results
-    failing = {name.split("_", 1)[1] for errors, _ in plain_results for name in errors}
-    assert {check["check"]["function"] for check in plain_checks} - failing == NEVER_FAILING_CHECKS
+    # Every check fails on at least one row, except those that cannot fail on this data.
+    failing = {name for errors, _ in plain_results for name in errors}
+    never_failing = {check["name"] for check in plain_checks if check["check"]["function"] in NEVER_FAILING_CHECKS}
+    assert {check["name"] for check in plain_checks} - failing == never_failing

@@ -150,11 +150,11 @@ def row_preserving(func: Callable) -> Callable:
 
 
 def not_for_array_paths(func: Callable) -> Callable:
-    """Marks a row-level check function that cannot be applied to array elements with a *[*]* path.
+    """Marks a row-level check function that cannot be applied to array elements with a [*] path.
 
     Array path checks run inside Spark's higher-order functions (*transform*, *filter*), which some runtimes do
     not allow for Python or pandas UDFs (*UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF*). Checks that use
-    them, or that look the column up by name, must be marked so that a rule using them with a *[*]* path fails when
+    them, or that look the column up by name, must be marked so that a rule using them with a [*] path fails when
     it is built or validated, rather than on some runtimes only. Check functions are supported by default.
 
     Example usage:
