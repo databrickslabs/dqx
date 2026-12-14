@@ -815,7 +815,13 @@ class TestUpdateSchedule:
         assert result.schedule_cron == "0 6 * * *"
         assert result.schedule_tz == "UTC"
         svc.update_schedule.assert_called_once_with(
-            "b1", "0 6 * * *", "UTC", "alice@x", schedule_kind="dq_only", schedule_sample_size=None
+            "b1",
+            "0 6 * * *",
+            "UTC",
+            "alice@x",
+            schedule_kind="dq_only",
+            schedule_sample_size=None,
+            schedule_scan_mode="full",
         )
 
     def test_forwards_schedule_sample_size(self):
@@ -838,7 +844,13 @@ class TestUpdateSchedule:
         )
         assert result.schedule_sample_size == 5000
         svc.update_schedule.assert_called_once_with(
-            "b1", "0 6 * * *", "UTC", "alice@x", schedule_kind="dq_only", schedule_sample_size=5000
+            "b1",
+            "0 6 * * *",
+            "UTC",
+            "alice@x",
+            schedule_kind="dq_only",
+            schedule_sample_size=5000,
+            schedule_scan_mode="full",
         )
 
     def test_clears_schedule(self):
@@ -857,7 +869,13 @@ class TestUpdateSchedule:
         )
         assert result.schedule_cron is None
         svc.update_schedule.assert_called_once_with(
-            "b1", None, None, "alice@x", schedule_kind="dq_only", schedule_sample_size=None
+            "b1",
+            None,
+            None,
+            "alice@x",
+            schedule_kind="dq_only",
+            schedule_sample_size=None,
+            schedule_scan_mode="full",
         )
 
     def test_setting_schedule_notifies_scheduler(self):
@@ -2109,6 +2127,7 @@ class TestRunMonitoredTable:
             trigger="manual",
             rule_ids=None,
             sample_size=None,
+            scan_mode="full",
         )
 
     def test_started_run_wakes_the_scheduler(self):
@@ -2754,3 +2773,59 @@ class TestChangesWithSteps:
         with pytest.raises(HTTPException) as exc:
             self._call(history, MagicMock(), base=4, target_step=99)
         assert exc.value.status_code == 404
+
+
+class TestRunIncremental:
+    def _run(self, svc, body):
+        return run_monitored_table(
+            "b1",
+            body=body,
+            obo_ws=_mock_obo_ws(),
+            run_svc=svc,
+            role=UserRole.ADMIN,
+            principal_ids=frozenset(),
+            perms=MagicMock(),
+            wake=create_autospec(SchedulerWakeMarker, instance=True),
+        )
+
+    def test_forwards_scan_mode_and_reports_the_plan(self):
+        svc = MagicMock()
+        svc.run_binding.return_value = BindingRunResult(
+            run_set_id="rs-1",
+            run_id="run-1",
+            job_run_id=42,
+            view_fqn="v",
+            scan_mode="full",
+            fallback_reason="no_row_key",
+        )
+        result = self._run(svc, RunMonitoredTableIn(source="approved", scan_mode="incremental"))
+        assert svc.run_binding.call_args.kwargs["scan_mode"] == "incremental"
+        assert result.scan_mode == "full"
+        assert result.fallback_reason == "no_row_key"
+
+    def test_no_new_versions_is_a_conflict(self):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import NoNewVersionsError
+
+        svc = MagicMock()
+        svc.run_binding.side_effect = NoNewVersionsError("no new versions")
+        with pytest.raises(HTTPException) as excinfo:
+            self._run(svc, RunMonitoredTableIn(source="approved", scan_mode="incremental"))
+        assert excinfo.value.status_code == 409
+
+    def test_incremental_while_another_run_is_running_is_locked(self):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import ConcurrentScanError
+
+        svc = MagicMock()
+        svc.run_binding.side_effect = ConcurrentScanError("run in progress")
+        with pytest.raises(HTTPException) as excinfo:
+            self._run(svc, RunMonitoredTableIn(source="approved", scan_mode="incremental"))
+        assert excinfo.value.status_code == 423
+
+    def test_sampled_incremental_is_a_bad_request(self):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import IncrementalNotAllowedError
+
+        svc = MagicMock()
+        svc.run_binding.side_effect = IncrementalNotAllowedError("can't be sampled")
+        with pytest.raises(HTTPException) as excinfo:
+            self._run(svc, RunMonitoredTableIn(source="approved", sample_size=10, scan_mode="incremental"))
+        assert excinfo.value.status_code == 400

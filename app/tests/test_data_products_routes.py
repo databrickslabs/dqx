@@ -596,7 +596,7 @@ class TestRun:
         )
         assert result.run_set_id == "rs-1"
         svc.run.assert_called_once_with(
-            "p1", source="approved", user_email="alice@x", trigger="manual", sample_size=None
+            "p1", source="approved", user_email="alice@x", trigger="manual", sample_size=None, scan_mode="full"
         )
 
     def test_started_run_wakes_the_scheduler(self):

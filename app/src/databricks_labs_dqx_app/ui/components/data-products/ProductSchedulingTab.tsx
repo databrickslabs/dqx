@@ -38,6 +38,8 @@ export function ProductSchedulingTab({ editState, canEdit, awaitingApproval = fa
     setScheduleKind,
     scheduleSampleSize,
     setScheduleSampleSize,
+    scheduleScanMode,
+    setScheduleScanMode,
     setScheduleCronInvalid,
     members,
   } = editState;
@@ -67,6 +69,7 @@ export function ProductSchedulingTab({ editState, canEdit, awaitingApproval = fa
 
   return (
     <ScheduleEditor
+      key={scheduleCron === null ? "unscheduled" : "scheduled"}
       cron={scheduleCron}
       timezone={scheduleTz}
       canEdit={canEdit}
@@ -75,6 +78,8 @@ export function ProductSchedulingTab({ editState, canEdit, awaitingApproval = fa
       onChange={(cron, tz) => setSchedule(cron, tz)}
       onKindChange={setScheduleKind}
       onSampleSizeChange={setScheduleSampleSize}
+      scanMode={scheduleScanMode}
+      onScanModeChange={setScheduleScanMode}
       onRemove={() => setSchedule(null)}
       onValidityChange={setCronValid}
       // Gated on blockForSchedule, not cannotManage: see MonitoredTableSchedulingTab.

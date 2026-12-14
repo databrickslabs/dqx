@@ -49,19 +49,26 @@ from uuid import uuid4
 from databricks.sdk import WorkspaceClient
 
 from databricks_labs_dqx_app.backend.registry_models import (
+    SCAN_MODE_DEFAULT,
     SCHEDULE_KIND_DEFAULT,
     DataProduct,
     DataProductMember,
     MonitoredTable,
     RunSetSource,
     RunSetTrigger,
+    ScanMode,
     ScheduleKind,
     normalize_schedule_sample_size,
+    parse_scan_mode,
     parse_schedule_sample_size,
 )
 from databricks_labs_dqx_app.backend.common.permissions import ObjectType
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
-from databricks_labs_dqx_app.backend.services.binding_run_service import BindingRunService
+from databricks_labs_dqx_app.backend.services.binding_run_service import (
+    BindingRunService,
+    NoNewVersionsError,
+    check_incremental_allowed,
+)
 from databricks_labs_dqx_app.backend.services.materializer import MaterializationError, Materializer
 from databricks_labs_dqx_app.backend.services.monitored_table_service import (
     MonitoredTableService,
@@ -93,7 +100,9 @@ _UPDATABLE_FIELDS = (
 
 # Operational fields: an update touching only these leaves the review status
 # alone, mirroring ``MonitoredTableService.update_schedule``.
-_SCHEDULE_FIELDS = frozenset({"schedule_cron", "schedule_tz", "schedule_kind", "schedule_sample_size"})
+_SCHEDULE_FIELDS = frozenset(
+    {"schedule_cron", "schedule_tz", "schedule_kind", "schedule_sample_size", "schedule_scan_mode"}
+)
 
 
 class DuplicateDataProductNameError(ValueError):
@@ -285,9 +294,10 @@ class DataProductRunSubmission:
 class DataProductRunResult:
     """Outcome of :meth:`DataProductService.run`."""
 
-    run_set_id: str
+    run_set_id: str | None
     submitted: list[DataProductRunSubmission] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -556,6 +566,18 @@ class DataProductService:
         )
         if apply_sample:
             update_cols["schedule_sample_size"] = sample_size
+        apply_scan_mode = "schedule_scan_mode" in updates or updates.get("schedule_cron", "") is None
+        scan_mode = (
+            parse_scan_mode(updates.get("schedule_scan_mode"))
+            if updates.get("schedule_cron", "") is not None
+            else SCAN_MODE_DEFAULT
+        )
+        if apply_scan_mode:
+            update_cols["schedule_scan_mode"] = scan_mode
+        effective_sample = sample_size if apply_sample else product.schedule_sample_size
+        effective_scan_mode = scan_mode if apply_scan_mode else product.schedule_scan_mode
+        if effective_scan_mode == "incremental" and effective_sample:
+            raise ValueError("An incremental schedule reads every changed row; it can't be sampled.")
         self._sql.update(self._products_table, updates=update_cols, where={"product_id": product_id})
 
         applied = {k: v for k, v in updates.items() if k in _UPDATABLE_FIELDS}
@@ -563,6 +585,8 @@ class DataProductService:
             applied["schedule_kind"] = updates["schedule_kind"]
         if apply_sample:
             applied["schedule_sample_size"] = sample_size
+        if apply_scan_mode:
+            applied["schedule_scan_mode"] = scan_mode
         return product.model_copy(
             update={**applied, "status": status, "updated_by": updated_by, "updated_at": datetime.now(timezone.utc)}
         )
@@ -1054,8 +1078,12 @@ class DataProductService:
         user_email: str,
         trigger: RunSetTrigger = "manual",
         sample_size: int | None = None,
+        scan_mode: ScanMode = SCAN_MODE_DEFAULT,
     ) -> DataProductRunResult:
         """Resolve every member's checks and submit through a shared run set.
+
+        *scan_mode* applies to every member. A member with no changes since its
+        last scan is not run and is listed in ``unchanged``.
 
         Resolution per member (design spec §4.2):
         - ``source == "draft"``: every member is submitted (draft render),
@@ -1077,7 +1105,10 @@ class DataProductService:
             LookupError: *product_id* does not exist.
             NoRunnableMembersError: zero members resolve to a runnable
                 check set (maps to 409 at the route).
+            IncrementalNotAllowedError: incremental was requested for a
+                draft or sampled run.
         """
+        check_incremental_allowed(scan_mode, source, sample_size)
         product = self._fetch_product(product_id)
         if product is None:
             raise LookupError(f"Data product not found: {product_id}")
@@ -1114,6 +1145,7 @@ class DataProductService:
         )
 
         submitted: list[DataProductRunSubmission] = []
+        unchanged: list[str] = []
         for row, resolved_source, resolved_version in to_run:
             table = table_map[row.binding_id].table
             try:
@@ -1125,7 +1157,11 @@ class DataProductService:
                     trigger=trigger,
                     run_set_id=run_set_id,
                     sample_size=sample_size,
+                    scan_mode=scan_mode,
                 )
+            except NoNewVersionsError:
+                unchanged.append(table.table_fqn)
+                continue
             except Exception as exc:  # collect-and-continue: one member's failure must not abort the fan-out
                 logger.error(
                     "Failed to submit product %s member %s (%s): %s", product_id, row.binding_id, table.table_fqn, exc
@@ -1154,7 +1190,9 @@ class DataProductService:
                     "Failed to roll back empty run set %s for product %s: %s", run_set_id, product_id, cleanup_err
                 )
 
-        return DataProductRunResult(run_set_id=run_set_id, submitted=submitted, skipped=skipped)
+        return DataProductRunResult(
+            run_set_id=run_set_id if submitted else None, submitted=submitted, skipped=skipped, unchanged=unchanged
+        )
 
     def member_table_fqns(self, product_id: str) -> list[str]:
         """Return the distinct real source table FQNs of a product's members.
@@ -1512,10 +1550,10 @@ class DataProductService:
             f"{prefix}owner_display_name, "
             # lifecycle rationale (row[14..15]).
             f"{prefix}pending_rationale, {prefix}last_decision_rationale, "
-            # schedule_sample_size appended last (row[16]).
+            # schedule_sample_size (row[16]) and schedule_scan_mode (row[17]).
             # NOTE: score-join cols are appended AFTER these in
-            # ``_score_joined_select``, so the score tuple offset is row[17..20].
-            f"{prefix}schedule_sample_size"
+            # ``_score_joined_select``, so the score tuple offset is row[18..21].
+            f"{prefix}schedule_sample_size, {prefix}schedule_scan_mode"
         )
 
     def _require_approved_binding(self, binding_id: str) -> MonitoredTable:
@@ -1575,14 +1613,14 @@ class DataProductService:
         if not rows:
             return None
         row = rows[0]
-        # Base cols end at schedule_sample_size (row[16]); score cols at row[17..20].
-        return self._row_to_product(row), parse_cached_score(row[17], row[18], row[19], row[20])
+        # Base cols end at schedule_scan_mode (row[17]); score cols at row[18..21].
+        return self._row_to_product(row), parse_cached_score(row[18], row[19], row[20], row[21])
 
     def _fetch_products_with_scores(self) -> list[tuple[DataProduct, CachedScore]]:
         sql = f"{self._score_joined_select()} ORDER BY p.updated_at DESC"  # noqa: S608
         rows = self._sql.query(sql)
-        # Base cols end at schedule_sample_size (row[16]); score cols at row[17..20].
-        return [(self._row_to_product(row), parse_cached_score(row[17], row[18], row[19], row[20])) for row in rows]
+        # Base cols end at schedule_scan_mode (row[17]); score cols at row[18..21].
+        return [(self._row_to_product(row), parse_cached_score(row[18], row[19], row[20], row[21])) for row in rows]
 
     def _row_to_product(self, row: list[str]) -> DataProduct:
         return DataProduct(
@@ -1607,6 +1645,7 @@ class DataProductService:
             pending_rationale=row[14] if len(row) > 14 else None,
             last_decision_rationale=row[15] if len(row) > 15 else None,
             schedule_sample_size=parse_schedule_sample_size(row[16] if len(row) > 16 else None),
+            schedule_scan_mode=parse_scan_mode(row[17] if len(row) > 17 else None),
         )
 
     @staticmethod

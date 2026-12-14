@@ -82,6 +82,7 @@ def _product_row(
     pending_rationale: str | None = None,
     last_decision_rationale: str | None = None,
     schedule_sample_size: str | None = None,
+    schedule_scan_mode: str | None = "full",
     score: str | None = None,
     failed_tests: str | None = None,
     total_tests: str | None = None,
@@ -90,7 +91,7 @@ def _product_row(
     # ``schedule_kind`` (B2-52) at index 12;
     # ``owner_display_name`` at index 13;
     # pending_rationale / last_decision_rationale at 14..15;
-    # ``schedule_sample_size`` at index 16;
+    # ``schedule_sample_size`` at index 16, ``schedule_scan_mode`` at 17;
     # the trailing 4 cells are the dq_score_cache LEFT-JOIN
     # columns the list/get read paths select (P3.4) — all None when the
     # product has never been scored. The non-score read paths select only
@@ -113,10 +114,11 @@ def _product_row(
         pending_rationale,  # 14
         last_decision_rationale,  # 15
         schedule_sample_size,  # 16
-        score,  # 17
-        failed_tests,  # 18
-        total_tests,  # 19
-        score_computed_at,  # 20
+        schedule_scan_mode,  # 17
+        score,  # 18
+        failed_tests,  # 19
+        total_tests,  # 20
+        score_computed_at,  # 21
     ]
 
 
@@ -790,6 +792,17 @@ class TestUpdate:
         service.update("p1", {"schedule_kind": None}, "bob@x")
         assert "schedule_kind =" not in sql.execute.call_args[0][0]
 
+    def test_update_persists_schedule_scan_mode(self, service, sql):
+        sql.query.side_effect = [[_product_row(product_id="p1")]]
+        updated = service.update("p1", {"schedule_scan_mode": "incremental"}, "bob@x")
+        assert updated.schedule_scan_mode == "incremental"
+        assert "`schedule_scan_mode` = 'incremental'" in sql.execute.call_args[0][0]
+
+    def test_update_rejects_a_sampled_incremental_schedule(self, service, sql):
+        sql.query.side_effect = [[_product_row(product_id="p1", schedule_sample_size="500")]]
+        with pytest.raises(ValueError, match="sampled"):
+            service.update("p1", {"schedule_scan_mode": "incremental"}, "bob@x")
+
     def test_update_persists_schedule_sample_size_unquoted(self, service, sql):
         sql.query.side_effect = [[_product_row(product_id="p1")]]
         updated = service.update("p1", {"schedule_sample_size": 5000}, "bob@x")
@@ -1222,6 +1235,32 @@ class TestRevert:
             service.revert("missing", "bob@x")
 
 
+class TestRunScanMode:
+    def test_incremental_draft_runs_are_rejected(self, service, binding_run_service):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import IncrementalNotAllowedError
+
+        with pytest.raises(IncrementalNotAllowedError):
+            service.run("p1", "draft", "bob@x", scan_mode="incremental")
+        binding_run_service.run_binding.assert_not_called()
+
+    def test_unchanged_members_are_reported_not_skipped(
+        self, service, sql, monitored_tables, run_set_service, binding_run_service
+    ):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import NoNewVersionsError
+
+        sql.query.side_effect = [[_product_row(product_id="p1")], [_member_row("m1", "b1")]]
+        monitored_tables.list_monitored_tables.return_value = [
+            _table_summary(binding_id="b1", status="approved", version=2)
+        ]
+        binding_run_service.run_binding.side_effect = NoNewVersionsError("nothing new")
+        result = service.run("p1", "approved", "bob@x", scan_mode="incremental")
+        assert result.unchanged == ["cat.schema.tbl"]
+        assert result.skipped == []
+        assert result.run_set_id is None
+        run_set_service.delete_empty.assert_called_once()
+        assert binding_run_service.run_binding.call_args.kwargs["scan_mode"] == "incremental"
+
+
 class TestRun:
     def test_draft_source_runs_never_approved_members_instead_of_skipping(
         self, service, sql, monitored_tables, run_set_service, binding_run_service
@@ -1253,6 +1292,7 @@ class TestRun:
             trigger="manual",
             run_set_id="rs-new",
             sample_size=None,
+            scan_mode="full",
         )
 
     def test_approved_source_skips_never_approved_unpinned_member(
@@ -1282,6 +1322,7 @@ class TestRun:
             trigger="manual",
             run_set_id="rs-new",
             sample_size=None,
+            scan_mode="full",
         )
 
     def test_pinned_member_attempted_even_when_never_approved(
@@ -1307,6 +1348,7 @@ class TestRun:
             trigger="manual",
             run_set_id="rs-new",
             sample_size=None,
+            scan_mode="full",
         )
 
     def test_zero_runnable_raises(self, service, sql, monitored_tables):
