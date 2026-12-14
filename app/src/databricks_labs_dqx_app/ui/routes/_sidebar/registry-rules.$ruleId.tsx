@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import { Suspense, useCallback, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
 import { ErrorBoundary } from "react-error-boundary";
@@ -37,6 +37,7 @@ import {
   Trash2,
   Undo2,
   XCircle,
+  GitCompare,
 } from "lucide-react";
 import {
   useGetRegistryRuleSuspense,
@@ -71,6 +72,8 @@ import {
   invalidateAfterRegistryRuleEdit,
 } from "@/lib/registry-rule-invalidation";
 import { cn } from "@/lib/utils";
+import { lifecycleActionClass } from "@/lib/lifecycle-action-styles";
+import { RuleChangesDialog, type RuleChangesTarget } from "@/components/changes/RuleChangesDialog";
 import { resolvePageTab } from "@/lib/registry-rule-page-tab";
 
 function extractApiError(err: unknown, fallback: string): string {
@@ -146,6 +149,7 @@ function RegistryRuleDetailPage() {
   // Reject discards the submitter's pending rule, so it keeps a plain yes/no
   // confirm (no rationale textarea). Approve fires directly from its button.
   const [rejectConfirmOpen, setRejectConfirmOpen] = useState(false);
+  const [diffTarget, setDiffTarget] = useState<RuleChangesTarget | null>(null);
   const [applyModalOpen, setApplyModalOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   // Read-only view / "save as new draft" clone dialog (rule isn't editable
@@ -315,40 +319,29 @@ function RegistryRuleDetailPage() {
     }
   }, [canEdit]);
 
-  // Approve/Reject + the "…" actions menu. Passed DOWN into
-  // RegistryRuleFormDialog's page-variant header so they render inline,
-  // immediately after the Save/Submit buttons, in ONE top-right action row —
-  // matching the MT/TS headers where the buttons and the ⋮ menu sit together
-  // (B2-7). Save/Submit stay owned by the form (their enabled/disabled state
-  // is deep in its edit state); these route-owned controls just join them.
-  const headerActions = (
-    <>
-      {canApproveReject && (
-        <>
-          <Button
-            variant="outline"
-            size="sm"
-            className="gap-2 h-8 text-red-600 border-red-400 hover:bg-red-50 dark:hover:bg-red-950"
-            onClick={() => setRejectConfirmOpen(true)}
-            disabled={lifecycleBusy}
-          >
-            {rejectMutation.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <XCircle className="h-3.5 w-3.5" />
-            )}
-            {t("rulesRegistry.actionReject")}
-          </Button>
-        </>
-      )}
+  // The review actions in the pending-approval banner, ordered as on the
+  // Monitored Table page: View changes, Revoke, Approve (rendered by the form,
+  // which saves pending edits first), Reject.
+  const reviewActions = (approveAction: ReactNode) => (
+    <div className="flex items-center gap-2 ml-auto shrink-0">
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={lifecycleBusy}
+        onClick={() => setDiffTarget({ ruleId, name, version: rule.version, proposed: rule })}
+        className={lifecycleActionClass("view")}
+      >
+        <GitCompare className="h-3.5 w-3.5" />
+        {t("rulesDrafts.diff.viewChanges")}
+      </Button>
       {/* Revoke is available to the submitter (and to approvers/admins) even
           when Approve/Reject are also shown — pulling a pending submission
-          back is distinct from rejecting it. Matching the MT detail banner. */}
+          back is distinct from rejecting it. */}
       {canRevokeSubmission && (
         <Button
           variant="outline"
           size="sm"
-          className="gap-2 h-8 text-amber-600 border-amber-400 hover:bg-amber-50 dark:hover:bg-amber-950"
+          className={lifecycleActionClass("revert")}
           onClick={handleRevoke}
           disabled={lifecycleBusy}
         >
@@ -360,6 +353,28 @@ function RegistryRuleDetailPage() {
           {t("rulesRegistry.actionRevoke")}
         </Button>
       )}
+      {approveAction}
+      {canApproveReject && (
+        <Button
+          variant="outline"
+          size="sm"
+          className={lifecycleActionClass("reject")}
+          onClick={() => setRejectConfirmOpen(true)}
+          disabled={lifecycleBusy}
+        >
+          {rejectMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <XCircle className="h-3.5 w-3.5" />}
+          {t("rulesRegistry.actionReject")}
+        </Button>
+      )}
+    </div>
+  );
+
+  // The "…" actions menu. Passed DOWN into RegistryRuleFormDialog's
+  // page-variant header so it renders inline after the Save/Submit buttons,
+  // in ONE top-right action row (B2-7). Review actions for a pending rule are
+  // in the pending-approval banner below the header instead.
+  const headerActions = (
+    <>
       {showActionsMenu && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -418,6 +433,31 @@ function RegistryRuleDetailPage() {
   // LEFT of the same row as the Save/Submit + Approve/Reject + ⋮ actions
   // (B2-78) — the title and actions share one line, tabs sit directly below,
   // with no dropped action row or extra vertical gap.
+  const pendingBanner =
+    rule.status === "pending_approval"
+      ? (approveAction: ReactNode) => (
+          <div className="flex items-start gap-3 p-3 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-700">
+            <Clock className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+            {/* Text and actions wrap like the Monitored Table banner: actions centred beside the text. */}
+            <div className="flex flex-1 flex-wrap items-center gap-x-4 gap-y-2">
+              <div className="flex-1 min-w-[16rem] space-y-1">
+                <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
+                  {t("rulesRegistry.statusPendingApproval")}
+                </p>
+                <p className="text-sm text-amber-800/90 dark:text-amber-300/90">{t("rulesRegistry.pendingBannerBody")}</p>
+                {rule.pending_rationale ? (
+                  <p className="text-sm text-amber-800/90 dark:text-amber-300/90">
+                    <span className="font-medium">{t("lifecycle.pendingRationaleLabel")}: </span>
+                    <span className="whitespace-pre-wrap">{rule.pending_rationale}</span>
+                  </p>
+                ) : null}
+              </div>
+              {reviewActions(approveAction)}
+            </div>
+          </div>
+        )
+      : undefined;
+
   const headerTitle = (
     <div className="flex flex-wrap items-center gap-2 min-w-0">
       <h1 className="text-2xl font-semibold tracking-tight leading-none truncate">{name}</h1>
@@ -434,23 +474,6 @@ function RegistryRuleDetailPage() {
     <FadeIn>
       <div className="space-y-6">
         <PageBreadcrumb items={[{ label: t("rulesRegistry.title"), to: "/registry-rules" }]} page={name} />
-
-        {rule.status === "pending_approval" && (
-          <div className="flex items-start gap-3 p-3 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-700">
-            <Clock className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-            <div className="flex-1 min-w-0 space-y-1">
-              <p className="text-sm font-medium text-amber-800 dark:text-amber-300">
-                {t("rulesRegistry.statusPendingApproval")}
-              </p>
-              {rule.pending_rationale ? (
-                <p className="text-sm text-amber-800/90 dark:text-amber-300/90">
-                  <span className="font-medium">{t("lifecycle.pendingRationaleLabel")}: </span>
-                  <span className="whitespace-pre-wrap">{rule.pending_rationale}</span>
-                </p>
-              ) : null}
-            </div>
-          </div>
-        )}
 
         {rule.status !== "pending_approval" && (
           <LifecycleDecisionNote rationale={rule.last_decision_rationale} />
@@ -480,6 +503,7 @@ function RegistryRuleDetailPage() {
           headerActions={headerActions}
           onApprove={canApproveReject ? () => handleApprove(null) : undefined}
           headerTitle={headerTitle}
+          pendingBanner={pendingBanner}
         />
       </div>
 
@@ -573,6 +597,7 @@ function RegistryRuleDetailPage() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      <RuleChangesDialog target={diffTarget} onClose={() => setDiffTarget(null)} />
     </FadeIn>
   );
 }

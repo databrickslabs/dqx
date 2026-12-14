@@ -134,3 +134,27 @@ export function selectionFor(
   const produced = [...points].reverse().find((p) => p.ref.kind === "version" && p.at > at);
   return produced ? fromNothing(produced.ref) : null;
 }
+
+/**
+ * Where a History tab should open, or null to leave the comparison alone. It
+ * opens on the newest saved state against nothing, once the whole timeline has
+ * loaded (the versions and the steps arrive separately; opening on the steps
+ * alone would pick an older draft). Until the user picks something else it
+ * keeps following the newest state, so a timeline refetched after an approval
+ * moves to the new version. *autoOpened* is the key of the state it last opened on.
+ */
+export function historyOpenTarget(
+  points: HistoryPoint[],
+  timelineLoading: boolean,
+  sides: { isDefault: boolean; picked: string | null; base: SideRef; target: SideRef },
+  autoOpened: string | null,
+): SideRef | null {
+  if (timelineLoading) return null;
+  const newest = pickerPoints(points)[0]?.ref;
+  if (!newest) return null;
+  const followsNewest =
+    sides.isDefault ||
+    (sides.picked === null && sameRef(sides.base, NOTHING) && refKey(sides.target) === autoOpened);
+  if (!followsNewest) return null;
+  return sides.isDefault || !sameRef(sides.target, newest) ? newest : null;
+}

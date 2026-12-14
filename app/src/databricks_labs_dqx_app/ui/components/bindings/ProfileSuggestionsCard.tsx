@@ -27,8 +27,8 @@ import {
   AI_TEXT_GRADIENT,
 } from "@/lib/ai-style";
 import { cn } from "@/lib/utils";
+import { invalidateAfterProfilingSuggestionsApplied } from "@/lib/registry-rule-invalidation";
 import {
-  getListProfilingSuggestionsQueryKey,
   useApplyProfilingSuggestions,
   useListProfilingSuggestions,
   type AppliedRuleOut,
@@ -160,7 +160,7 @@ export function ProfileSuggestionsCard({ bindingId, canApply, onStageRules, stag
           }
           setSelected(new Set());
           onStageRules(applied);
-          await queryClient.invalidateQueries({ queryKey: getListProfilingSuggestionsQueryKey(bindingId) });
+          await invalidateAfterProfilingSuggestionsApplied(queryClient, bindingId);
         },
         onError: () => {
           toast.error(t("monitoredTables.toastApplyFailed"));
