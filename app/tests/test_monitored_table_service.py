@@ -71,6 +71,8 @@ def _table_row(
     pending_rationale: str | None = None,
     last_decision_rationale: str | None = None,
     schedule_sample_size: str | None = None,
+    schedule_scan_mode: str | None = "full",
+    row_key_columns: str | None = "[]",
     score: str | None = None,
     failed_tests: str | None = None,
     total_tests: str | None = None,
@@ -81,10 +83,11 @@ def _table_row(
     # ``owner_display_name`` at index 14;
     # pending_rationale / last_decision_rationale at 15..16;
     # ``schedule_sample_size`` at index 17;
+    # ``schedule_scan_mode`` / ``row_key_columns`` at 18..19;
     # the trailing 4 cells are the dq_score_cache LEFT-JOIN columns
-    # (P3.4, indices 18..21) — all None when the table has never been scored.
-    # Index 22 is the version_state_json from the dq_monitored_table_versions
-    # LEFT JOIN. The single-row read paths select only the first 18 columns;
+    # (indices 20..23) — all None when the table has never been scored.
+    # Index 24 is the version_state_json from the dq_monitored_table_versions
+    # LEFT JOIN. The single-row read paths select only the first 20 columns;
     # the extra cells are simply ignored by _row_to_table.
     return [
         binding_id,  # 0
@@ -105,11 +108,13 @@ def _table_row(
         pending_rationale,  # 15
         last_decision_rationale,  # 16
         schedule_sample_size,  # 17
-        score,  # 18
-        failed_tests,  # 19
-        total_tests,  # 20
-        score_computed_at,  # 21
-        version_state_json,  # 22
+        schedule_scan_mode,  # 18
+        row_key_columns,  # 19
+        score,  # 20
+        failed_tests,  # 21
+        total_tests,  # 22
+        score_computed_at,  # 23
+        version_state_json,  # 24
     ]
 
 
@@ -961,6 +966,40 @@ class TestUpdateSchedule:
         assert table.schedule_sample_size is None
         assert "schedule_sample_size = NULL" in sql.execute.call_args[0][0]
 
+    def test_persists_incremental_scan_mode(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1", status="approved")]
+        table = svc.update_schedule("b1", "0 6 * * *", "UTC", "alice@x", schedule_scan_mode="incremental")
+        assert table.schedule_scan_mode == "incremental"
+        assert "schedule_scan_mode = 'incremental'" in sql.execute.call_args[0][0]
+
+    def test_incremental_schedule_cannot_be_sampled(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1", status="approved")]
+        with pytest.raises(ValueError, match="sampled"):
+            svc.update_schedule(
+                "b1", "0 6 * * *", "UTC", "alice@x", schedule_sample_size=500, schedule_scan_mode="incremental"
+            )
+        sql.execute.assert_not_called()
+
+    def test_reads_scan_mode_and_row_key(self, svc, sql):
+        sql.query.return_value = [
+            _table_row(binding_id="b1", schedule_scan_mode="incremental", row_key_columns='["order_id","line_no"]')
+        ]
+        table = svc.update_owner("b1", "bob@x", "alice@x")
+        assert table.schedule_scan_mode == "incremental"
+        assert table.row_key_columns == ["order_id", "line_no"]
+
+    def test_saves_row_key_columns(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1")]
+        table = svc.update_row_key_columns("b1", [" order_id ", "line_no"], "alice@x")
+        assert table.row_key_columns == ["order_id", "line_no"]
+        assert '["order_id", "line_no"]' in sql.execute.call_args[0][0]
+
+    def test_rejects_blank_or_repeated_row_key_columns(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1")]
+        for columns in (["id", " "], ["id", "id"]):
+            with pytest.raises(ValueError):
+                svc.update_row_key_columns("b1", columns, "alice@x")
+
     def test_clearing_cron_also_nulls_sample_size(self, svc, sql):
         sql.query.return_value = [_table_row(binding_id="b1", status="approved", schedule_cron="0 6 * * *")]
         table = svc.update_schedule("b1", None, "UTC", "alice@x", schedule_sample_size=5000)
@@ -1112,10 +1151,32 @@ class TestDelete:
         assert "DELETE FROM dqx_test.dqx_app_test.dq_applied_rules" in applied_delete_sql
         assert "DELETE FROM dqx_test.dqx_app_test.dq_monitored_tables" in table_delete_sql
 
-    def test_raises_when_missing(self, svc, sql):
+    def test_raises_when_missing(self, svc, sql, profiling_sql):
         sql.query.return_value = []
         with pytest.raises(RuntimeError):
             svc.delete("missing", "alice@x")
+        sql.execute.assert_not_called()
+        profiling_sql.delete.assert_not_called()
+
+    def test_deletes_the_tables_incremental_scan_state_first(self, svc, sql, profiling_sql):
+        sql.query.return_value = [_table_row(binding_id="b1", table_fqn="cat.sch.orders")]
+        order: list[str] = []
+        profiling_sql.delete.side_effect = lambda table, where: order.append(table)
+        sql.execute.side_effect = lambda stmt, *a, **k: order.append(stmt.split()[2])
+        svc.delete("b1", "alice@x")
+        assert [c.kwargs["where"] for c in profiling_sql.delete.call_args_list] == [{"table_fqn": "cat.sch.orders"}] * 2
+        assert order == [
+            "dqx_test.dqx_app_test.dq_row_results",
+            "dqx_test.dqx_app_test.dq_dataset_check_state",
+            "dqx_test.dqx_app_test.dq_applied_rules",
+            "dqx_test.dqx_app_test.dq_monitored_tables",
+        ]
+
+    def test_failed_state_delete_keeps_the_binding(self, svc, sql, profiling_sql):
+        sql.query.return_value = [_table_row(binding_id="b1")]
+        profiling_sql.delete.side_effect = RuntimeError("warehouse down")
+        with pytest.raises(RuntimeError, match="warehouse down"):
+            svc.delete("b1", "alice@x")
         sql.execute.assert_not_called()
 
 

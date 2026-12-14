@@ -265,7 +265,7 @@ class JobService:
         "CAST(updated_at AS STRING) AS updated_at, "
         "CAST(created_at AS STRING) AS created_at, "
         "COALESCE(run_type, 'dryrun') AS run_type, "
-        "checks_json"
+        "checks_json, scan_mode, start_version, end_version, changed_rows, fallback_reason, dataset_check_modes"
     )
 
     def _list_deduplicated_rows(

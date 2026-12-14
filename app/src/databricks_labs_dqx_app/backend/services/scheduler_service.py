@@ -34,9 +34,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from databricks.sdk import WorkspaceClient
 
 from databricks_labs_dqx_app.backend.logger import get_logger
-from databricks_labs_dqx_app.backend.registry_models import parse_schedule_sample_size
+from databricks_labs_dqx_app.backend.registry_models import parse_scan_mode, parse_schedule_sample_size
 from databricks_labs_dqx_app.backend.services.binding_run_service import (
     BindingRunError,
+    NoNewVersionsError,
     BindingRunService,
 )
 from databricks_labs_dqx_app.backend.services.data_product_service import (
@@ -1023,7 +1024,8 @@ class SchedulerService:
         """
         try:
             sql = (
-                f"SELECT product_id, schedule_cron, schedule_tz, schedule_kind, schedule_sample_size "
+                f"SELECT product_id, schedule_cron, schedule_tz, schedule_kind, schedule_sample_size, "
+                f"schedule_scan_mode "
                 f"FROM {self._products_table} "
                 f"WHERE schedule_cron IS NOT NULL AND version > 0"
             )
@@ -1038,6 +1040,7 @@ class SchedulerService:
                 "schedule_tz": row[2],
                 "schedule_kind": _normalize_schedule_kind(row[3] if len(row) > 3 else None),
                 "schedule_sample_size": parse_schedule_sample_size(row[4] if len(row) > 4 else None),
+                "schedule_scan_mode": parse_scan_mode(row[5] if len(row) > 5 else None),
             }
             for row in rows
             if row and row[0] and row[1]
@@ -1165,6 +1168,7 @@ class SchedulerService:
                     # Applies to every member; None (no scope set on the
                     # schedule) leaves each member scanning its whole table.
                     sample_size=product.get("schedule_sample_size"),
+                    scan_mode=parse_scan_mode(product.get("schedule_scan_mode")),
                 )
                 logger.info(
                     "Product schedule '%s': submitted run set %s (%d member(s), %d skipped)",
@@ -1286,7 +1290,8 @@ class SchedulerService:
         """
         try:
             sql = (
-                f"SELECT binding_id, schedule_cron, schedule_tz, table_fqn, schedule_kind, schedule_sample_size "
+                f"SELECT binding_id, schedule_cron, schedule_tz, table_fqn, schedule_kind, schedule_sample_size, "
+                f"schedule_scan_mode "
                 f"FROM {self._monitored_tables_table} "
                 f"WHERE schedule_cron IS NOT NULL AND version > 0"
             )
@@ -1302,6 +1307,7 @@ class SchedulerService:
                 "table_fqn": row[3] if len(row) > 3 else None,
                 "schedule_kind": _normalize_schedule_kind(row[4] if len(row) > 4 else None),
                 "schedule_sample_size": parse_schedule_sample_size(row[5] if len(row) > 5 else None),
+                "schedule_scan_mode": parse_scan_mode(row[6] if len(row) > 6 else None),
             }
             for row in rows
             if row and row[0] and row[1]
@@ -1415,6 +1421,7 @@ class SchedulerService:
                     # None (every schedule that never set a scope) means the
                     # whole table, which is what run_binding falls back to.
                     sample_size=table.get("schedule_sample_size"),
+                    scan_mode=parse_scan_mode(table.get("schedule_scan_mode")),
                 )
                 logger.info(
                     "Table schedule '%s': submitted DQ run %s (run_set %s)",
@@ -1424,6 +1431,9 @@ class SchedulerService:
                 )
                 self._track_run_for_score_refresh(result.run_id)
                 submitted_ids.append(result.run_id)
+                any_succeeded = True
+            except NoNewVersionsError:
+                logger.info("Table schedule '%s': no changes since the last scan; DQ run skipped", schedule_name)
                 any_succeeded = True
             except BindingRunError as e:
                 # An expected, deterministic domain failure (never approved,

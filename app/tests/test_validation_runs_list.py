@@ -210,3 +210,36 @@ class TestListValidationRunsSummaryMode:
         )
 
         assert results[0].error_message is None
+
+
+class TestListValidationRunsDatasetCheckModes:
+    """Incremental runs report which dataset checks were incremental and which re-ran on the full table."""
+
+    async def _list(self, app_config: AppConfig, modes: str | None) -> ValidationRunSummaryOut:
+        row = _run_row()
+        row["scan_mode"] = "incremental"
+        row["dataset_check_modes"] = modes
+        job_svc, review_svc, sql, response = _make_deps(app_config, [row])
+
+        from databricks_labs_dqx_app.backend.routes.v1.dryrun import list_validation_runs
+
+        results = await list_validation_runs(
+            response=response,
+            job_svc=job_svc,
+            review_svc=review_svc,
+            app_conf=app_config,
+            user_catalogs=frozenset({"cat"}),
+            sql=sql,
+            review_status=None,
+        )
+        return results[0]
+
+    async def test_modes_are_parsed(self, app_config: AppConfig) -> None:
+        run = await self._list(app_config, '{"incremental":["id_is_unique"],"full_table":["fk"]}')
+        assert run.dataset_check_modes is not None
+        assert run.dataset_check_modes.incremental == ["id_is_unique"]
+        assert run.dataset_check_modes.full_table == ["fk"]
+
+    async def test_missing_or_unreadable_modes_are_none(self, app_config: AppConfig) -> None:
+        assert (await self._list(app_config, None)).dataset_check_modes is None
+        assert (await self._list(app_config, "not json")).dataset_check_modes is None

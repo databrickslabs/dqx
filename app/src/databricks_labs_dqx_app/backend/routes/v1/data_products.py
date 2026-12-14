@@ -33,6 +33,7 @@ from databricks_labs_dqx_app.backend.dependencies import (
     require_role,
 )
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+from databricks_labs_dqx_app.backend.services.binding_run_service import IncrementalNotAllowedError
 from databricks_labs_dqx_app.backend.services.draft_run_gate_service import (
     DraftRunGateService,
     DraftRunRequiredError,
@@ -938,11 +939,14 @@ def run_data_product(
             user_email=user_email,
             trigger="manual",
             sample_size=body.sample_size,
+            scan_mode=body.scan_mode,
         )
         wake.signal()
         return RunDataProductOut.from_domain(result)
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except IncrementalNotAllowedError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except NoRunnableMembersError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:

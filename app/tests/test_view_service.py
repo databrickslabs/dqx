@@ -145,3 +145,78 @@ def test_drop_falls_back_to_app_executor(sql_executor_mock: MagicMock) -> None:
 
     quoted = ".".join(f"`{part}`" for part in view.split("."))
     sp_sql.execute.assert_has_calls([call(f"DROP VIEW IF EXISTS {quoted}")])
+
+
+def test_changes_select_reads_a_literal_version_range() -> None:
+    from databricks_labs_dqx_app.backend.services.view_service import build_changes_select
+
+    expected = "SELECT * FROM table_changes('`cat`.`sch`.`orders`', 12, 15)"
+    assert build_changes_select("cat.sch.orders", 12, 15) == expected
+
+
+def test_changes_select_escapes_quotes_in_table_names() -> None:
+    from databricks_labs_dqx_app.backend.services.view_service import build_changes_select
+
+    sql = build_changes_select("cat.sch.it's", 1, 2)
+    assert sql == "SELECT * FROM table_changes('`cat`.`sch`.`it''s`', 1, 2)"
+
+
+def test_changes_select_rejects_malformed_table_names() -> None:
+    from databricks_labs_dqx_app.backend.services.view_service import build_changes_select
+
+    with pytest.raises(ValueError):
+        build_changes_select("cat.sch", 1, 2)
+
+
+def test_pinned_view_reads_the_table_as_of_the_end_version(sql_executor_mock: MagicMock) -> None:
+    service = ViewService(sql_executor_mock, cleanup_principal=CLEANUP)
+
+    view = service.create_view("cat.sch.orders", version=15)
+
+    quoted = ".".join(f"`{part}`" for part in view.split("."))
+    create = sql_executor_mock.execute.call_args_list[0].args[0]
+    assert create == f"CREATE OR REPLACE VIEW {quoted} AS SELECT * FROM `cat`.`sch`.`orders` VERSION AS OF 15"
+
+
+def test_changes_view_is_created_with_the_callers_credentials(sql_executor_mock: MagicMock) -> None:
+    sp_sql = MagicMock()
+    service = ViewService(sql_executor_mock, sp_sql=sp_sql, cleanup_principal=CLEANUP)
+
+    view = service.create_changes_view("cat.sch.orders", 12, 15)
+
+    quoted = ".".join(f"`{part}`" for part in view.split("."))
+    statements = [entry.args[0] for entry in sql_executor_mock.execute.call_args_list]
+    assert statements == [
+        f"CREATE OR REPLACE VIEW {quoted} AS SELECT * FROM table_changes('`cat`.`sch`.`orders`', 12, 15)",
+        f"GRANT MANAGE ON VIEW {quoted} TO `{CLEANUP}`",
+        f"DESCRIBE TABLE {quoted}",
+    ]
+    sp_sql.execute.assert_not_called()
+
+
+def test_history_parses_versions_and_operation_parameters(sql_executor_mock: MagicMock) -> None:
+    from databricks_labs_dqx_app.backend.services.incremental_planner import HistoryEntry
+
+    sql_executor_mock.query_dicts.return_value = [
+        {"version": "15", "operation": "WRITE", "operationParameters": '{"mode":"Overwrite"}'},
+        {"version": "14", "operation": "MERGE", "operationParameters": None},
+    ]
+    service = ViewService(sql_executor_mock, cleanup_principal=CLEANUP)
+
+    assert service.history("cat.sch.orders", 2) == [
+        HistoryEntry(15, "WRITE", {"mode": "Overwrite"}),
+        HistoryEntry(14, "MERGE", {}),
+    ]
+    assert sql_executor_mock.query_dicts.call_args.args[0] == "DESCRIBE HISTORY `cat`.`sch`.`orders` LIMIT 2"
+
+
+def test_latest_version_is_none_without_history(sql_executor_mock: MagicMock) -> None:
+    sql_executor_mock.query_dicts.side_effect = RuntimeError("[DELTA_ONLY_OPERATION] not a Delta table")
+    assert ViewService(sql_executor_mock, cleanup_principal=CLEANUP).latest_version("cat.sch.v") is None
+
+
+def test_schema_hash_changes_with_column_types() -> None:
+    from databricks_labs_dqx_app.backend.services.view_service import schema_hash
+
+    assert schema_hash([("id", "bigint")]) == schema_hash([("id", "bigint")])
+    assert schema_hash([("id", "bigint")]) != schema_hash([("id", "string")])

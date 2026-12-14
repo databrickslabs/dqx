@@ -17,6 +17,8 @@ import { Link } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { CalendarClock, Loader2, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -32,9 +34,12 @@ import { ScheduleGrantWarning } from "@/components/common/ScheduleGrantWarning";
 import { useScheduleGrantPreflight } from "@/components/schedules/useScheduleGrantPreflight";
 import {
   useListDataProducts,
+  useUpdateMonitoredTableRowKey,
   useUpdateMonitoredTableSchedule,
   type MonitoredTableOut,
 } from "@/lib/api";
+import { NEW_SCHEDULE_SCAN_MODE, scheduleInitialScan } from "@/components/schedules/schedule-target";
+import { DEFAULT_SCAN_MODE, parseRowKeyColumns, sampleSizeForScanMode, type ScanMode } from "@/lib/scan-mode";
 import { invalidateAfterMonitoredTableChange } from "@/lib/monitored-table-invalidation";
 import { cronHint } from "@/lib/cron";
 
@@ -60,8 +65,12 @@ export function MonitoredTableSchedulingTab({
   const [cron, setCron] = useState<string | null>(table.schedule_cron ?? null);
   const [tz, setTz] = useState<string>(table.schedule_tz ?? DEFAULT_TZ);
   const [scheduleKind, setScheduleKind] = useState<ScheduleKind>(table.schedule_kind ?? DEFAULT_SCHEDULE_KIND);
+  const initial = scheduleInitialScan(table);
   // 0 = scan the whole table, which is what a schedule with no stored scope did.
-  const [sampleSize, setSampleSize] = useState<number>(table.schedule_sample_size ?? 0);
+  const [sampleSize, setSampleSize] = useState<number>(initial.sampleSize);
+  const [scanMode, setScanMode] = useState<ScanMode>(initial.scanMode);
+  const serverRowKey = (table.row_key_columns ?? []).join(", ");
+  const [rowKeyText, setRowKeyText] = useState(serverRowKey);
   const [cronInvalid, setCronInvalid] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
 
@@ -69,9 +78,14 @@ export function MonitoredTableSchedulingTab({
   const serverTz = table.schedule_tz ?? DEFAULT_TZ;
   const serverKind: ScheduleKind = table.schedule_kind ?? DEFAULT_SCHEDULE_KIND;
   const serverSampleSize = table.schedule_sample_size ?? 0;
+  const serverScanMode: ScanMode = table.schedule_scan_mode ?? DEFAULT_SCAN_MODE;
   const dirty =
     cron !== serverCron ||
-    (cron !== null && (tz !== serverTz || scheduleKind !== serverKind || sampleSize !== serverSampleSize));
+    (cron !== null &&
+      (tz !== serverTz ||
+        scheduleKind !== serverKind ||
+        sampleSize !== serverSampleSize ||
+        scanMode !== serverScanMode));
 
   // Preflight: scheduled runs read this table as a service account, so setting
   // up a schedule requires the caller to be able to grant those SPs SELECT.
@@ -90,6 +104,23 @@ export function MonitoredTableSchedulingTab({
   const canSave = dirty && !cronInvalid && !blockForSchedule && !preflightPending;
 
   const updateMut = useUpdateMonitoredTableSchedule({ mutation: { onError: () => {} } });
+  const rowKeyMut = useUpdateMonitoredTableRowKey({ mutation: { onError: () => {} } });
+  const rowKeyDirty = parseRowKeyColumns(rowKeyText).join(", ") !== serverRowKey;
+
+  const handleSaveRowKey = () => {
+    rowKeyMut.mutate(
+      { bindingId, data: { row_key_columns: parseRowKeyColumns(rowKeyText) } },
+      {
+        onSuccess: () => {
+          toast.success(t("scan.rowKeySaved"));
+          invalidateAfterMonitoredTableChange(queryClient, bindingId);
+        },
+        onError: (err) => {
+          toast.error(extractApiError(err, t("scan.rowKeySaveFailed")), { duration: 6000 });
+        },
+      },
+    );
+  };
 
   // Cross-schedule visibility (item 21): a parent Table Space that includes
   // this table can carry its own schedule, which the in-app scheduler runs
@@ -118,7 +149,8 @@ export function MonitoredTableSchedulingTab({
           schedule_cron: cron,
           schedule_tz: cron !== null ? tz : null,
           schedule_kind: scheduleKind,
-          schedule_sample_size: cron !== null ? sampleSize : null,
+          schedule_sample_size: cron !== null ? sampleSizeForScanMode(scanMode, sampleSize) : null,
+          schedule_scan_mode: scanMode,
         },
       },
       {
@@ -133,10 +165,18 @@ export function MonitoredTableSchedulingTab({
     );
   };
 
+  const clearSchedule = () => {
+    setCron(null);
+    setTz(DEFAULT_TZ);
+    setScanMode(NEW_SCHEDULE_SCAN_MODE);
+    setSampleSize(0);
+    setCronInvalid(false);
+  };
+
   const handleRemove = () => {
     // Nothing is saved yet, so there is nothing to remove on the server.
     if (serverCron === null) {
-      setCron(null);
+      clearSchedule();
       return true;
     }
     // Deferred until confirmed: the cron on screen keeps its validity, so
@@ -159,9 +199,7 @@ export function MonitoredTableSchedulingTab({
       },
       {
         onSuccess: () => {
-          setCron(null);
-          setTz(DEFAULT_TZ);
-          setCronInvalid(false);
+          clearSchedule();
           toast.success(t("schedules.removed"));
           invalidateAfterMonitoredTableChange(queryClient, bindingId);
         },
@@ -175,6 +213,7 @@ export function MonitoredTableSchedulingTab({
   return (
     <div className="pt-4 space-y-8">
       <ScheduleEditor
+        key={cron === null ? "unscheduled" : "scheduled"}
         cron={cron}
         timezone={tz}
         canEdit={canEdit}
@@ -186,6 +225,8 @@ export function MonitoredTableSchedulingTab({
         }}
         onKindChange={setScheduleKind}
         onSampleSizeChange={setSampleSize}
+        scanMode={scanMode}
+        onScanModeChange={setScanMode}
         onRemove={handleRemove}
         onValidityChange={(valid) => setCronInvalid(!valid)}
         banner={
@@ -207,6 +248,35 @@ export function MonitoredTableSchedulingTab({
           ) : undefined
         }
       />
+
+      <section className="space-y-3 border-t pt-6 max-w-xl">
+        <h3 className="text-sm font-medium">{t("scan.rowKeyTitle")}</h3>
+        <p className="text-xs text-muted-foreground">{t("scan.rowKeyDescription")}</p>
+        <div className="space-y-2">
+          <Label htmlFor="row-key-columns">{t("scan.rowKeyLabel")}</Label>
+          <div className="flex gap-2">
+            <Input
+              id="row-key-columns"
+              value={rowKeyText}
+              onChange={(e) => setRowKeyText(e.target.value)}
+              placeholder={t("scan.rowKeyPlaceholder")}
+              disabled={!canEdit}
+            />
+            {canEdit && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={handleSaveRowKey}
+                disabled={!rowKeyDirty || rowKeyMut.isPending}
+                className="gap-2 shrink-0"
+              >
+                {rowKeyMut.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                {t("scan.rowKeySaveButton")}
+              </Button>
+            )}
+          </div>
+        </div>
+      </section>
 
       {schedulingSpaces.length > 0 && (
         <section className="space-y-3 border-t pt-6 max-w-xl">

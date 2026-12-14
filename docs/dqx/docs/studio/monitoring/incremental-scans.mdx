@@ -1,0 +1,201 @@
+---
+sidebar_position: 5.5
+title: Incremental scans
+---
+
+import Admonition from '@theme/Admonition';
+import { FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
+
+# Incremental scans
+
+<FeatureTags>
+  <FeatureLifecycleStage stage="beta" heading={false} />
+</FeatureTags>
+
+An **incremental scan** checks only the rows that changed since the table's last scan, instead of every
+row. Studio reads the changes from the table's Delta Change Data Feed, checks them, and folds the results
+into the table's previous totals. Scores, trends, and the Results pages work the same as after a full scan.
+
+Use incremental scans for large tables that change a little at a time, for example tables that receive
+appends and small updates between scheduled runs.
+
+## Run an incremental scan
+
+- **On demand:** on a monitored table or a collection, **Run** starts an incremental scan of the latest
+  approved rules. To check every row instead, open the menu next to **Run** (on a collection, the **⋮**
+  menu) and choose **Run full**. The row and bulk **Run** actions on the **Monitored tables** and
+  **Collections** lists work the same way, with **Run full** in the arrow menu next to them. If nothing
+  changed since the last scan, Studio tells you so and no run starts.
+- **On a schedule:** on a monitored table's or collection's **Schedule** tab, or on the **New schedule** page,
+  set **How each run reads the table** to **Incremental (changed rows only)**, then save. A new schedule starts
+  as incremental; a table or collection that already has a schedule keeps its current setting, and a schedule
+  saved before incremental scans existed reads as full. Incremental schedules always read every changed row, so
+  the sample-size setting is hidden.
+
+Incremental scans run the **latest approved** rules on the **whole set of changed rows**. Draft runs and
+sampled runs can't be incremental: running a draft is always a full scan, and the API rejects incremental
+draft or sampled requests. If nothing changed since the last scan, no run starts. The run API keeps
+`scan_mode: full` as its default, so API callers get an incremental scan only when they ask for one. While another run of the same table is still in progress, Studio refuses an incremental
+request; try again when that run finishes. A full run started while another run of the table is in
+progress still checks the table, but doesn't rebuild the stored row results, so it isn't a starting
+point for a later incremental scan.
+
+## Requirements
+
+- **A Delta table.** Studio reads the table's Delta history and Change Data Feed. Tables without a Delta
+  history are scanned in full.
+- **A row key.** Studio tracks each row's result by a key. It uses the table's primary key constraint. If
+  the table has none, set **Row key for incremental scans** on the monitored table's **Schedule** tab to
+  the columns that uniquely identify a row (for example `order_id, line_no`). Without a key, every
+  incremental request runs as a full scan.
+- **Change Data Feed access.** The table must record change data (`delta.enableChangeDataFeed`, or row
+  tracking on runtimes that serve the feed from it). Studio doesn't check the property up front: it tries
+  to read the changes and falls back to a full scan if it can't.
+
+## How it works
+
+1. When the run starts, Studio reads the table's latest version and pins the run to it, so every part of
+   the run sees the same data.
+2. Every approved, unsampled full run of a table with a row key stores each row's row-level check
+   results, keyed by the row key. This is the baseline an incremental scan folds into, so the first
+   incremental request after a full run is already incremental. With no baseline yet, the request
+   runs as a full scan and creates one.
+3. An incremental scan reads the changes between the last scan and the pinned version. For each changed
+   row it checks the row's final version once and replaces the stored result. For deleted rows it
+   subtracts the stored result. It never re-checks old versions of a row.
+4. Time-based checks (`is_older_than_n_days`, `is_not_in_future`, `is_not_in_near_future`,
+   `is_data_fresh`) use one reference time per scan, unless the rule sets its own. A row keeps the
+   result it got when it was checked until it changes again.
+5. Before writing anything, Studio compares the table's total row count with the folded count. If they
+   differ, it redoes the run as a full scan.
+6. The stored results must be exactly the ones the last successful run left. Studio checks this before
+   folding, then writes in three steps: it first claims the stored results for the run (only if they
+   are still the last successful run's), then applies the changed rows in a write that itself checks
+   the claim is still the run's, then marks the results as the run's own. If another run claimed or
+   rebuilt them first, the run leaves the rows untouched and is redone as a full scan. A full rebuild
+   also claims the stored results before replacing them, so two runs can't both rebuild and become the
+   starting point. A claimed but unfinished write is never used as a starting point: if a run stops between
+   the claim and the last step, the next run rebuilds the stored results with a full scan. A run whose
+   results still aren't its own is recorded but isn't used as the starting point of a later
+   incremental scan. Each write replaces what an earlier attempt of the same run wrote, so a retried
+   run never duplicates quarantine records or metrics. Dataset check states are stored the same way, with their own claim, and a run is a
+   starting point only when both its row results and its dataset check states are its own.
+
+Quarantine records and the run's sample of failing rows come from the changed rows, including changed rows
+flagged by dataset-level checks, and from unchanged rows that start failing a dataset check because of the
+changes (for example the other row of a key that is now duplicated). Custom metrics
+are computed over the changed rows and saved as `batch_<name>`; the run also saves `batch_*` copies of
+the row counts and per-check counts for the changed rows.
+
+## Dataset-level checks
+
+Some dataset-level checks are evaluated incrementally too. Studio keeps a small state for each of them (for
+example the number of rows per key for `is_unique`) in the `dq_dataset_check_state` table, updates it from every
+change in the range, deletes and updates included, and gets exactly the result a full scan would:
+
+| Check | Incremental when |
+|---|---|
+| `is_unique` | The key columns are table columns that aren't float or double. |
+| `is_in_distribution` | The column is a table column. |
+| `is_aggr_not_greater_than`, `is_aggr_not_less_than`, `is_aggr_equal`, `is_aggr_not_equal` | The aggregate is `count`, `count_if`, `sum` of an integer or decimal column, or `avg` of an integer column; the limit is a number; there are no aggregate parameters; `group_by` columns are table columns that aren't float or double. |
+
+When a key or group changes verdict (for example a key goes from one row to two, or a group's sum crosses the
+limit), Studio reads that key's or group's rows from the table at the pinned version and updates the results of
+every one of them, not only the changed rows. Studio also re-reads failing groups that have changed rows, so the
+changed rows get the check's message. When a check without `group_by` changes verdict, every row's result changes,
+so the run is redone as a full scan. While such a check keeps failing, each incremental scan re-checks it on the
+whole table.
+
+### Checks estimated from sketches
+
+On Databricks Runtime 18 and above (including serverless), Studio also evaluates quantile and distinct-count checks
+incrementally, from a mergeable sketch per group instead of exact counts:
+
+| Check | Incremental when |
+|---|---|
+| `is_aggr_not_greater_than`, `is_aggr_not_less_than` with `median`, `percentile` or `approx_percentile` | The column is a numeric table column; `percentile` and `approx_percentile` set only `aggr_params: {percentile: <0 to 1>}`; the limit is a number; `group_by` columns are table columns that aren't float or double. |
+| `is_aggr_not_greater_than`, `is_aggr_not_less_than` with `count_distinct` or `approx_count_distinct` | The column is a table column of a numeric, string, boolean, date or timestamp type; there are no aggregate parameters; the limit is a number; `group_by` as above. |
+
+Quantiles use a KLL sketch and distinct counts a Theta sketch. A sketch's result is an **estimate**, so Studio also
+works out the probability that each group's pass or fail verdict is wrong. Small groups are exact: up to 200 values
+for quantiles and up to 4,095 distinct values for distinct counts. A sketch can't remove a value, so deleted and
+updated rows stay in it and widen the margin of error until the next full scan or rebuild.
+
+When that probability is above the **uncertainty threshold** for any group, the check is **uncertain**: Studio
+re-runs it on the whole table at the pinned version for that run, so its results are exact, and rebuilds its
+sketches from the table. Otherwise the sketch's verdict stands, and the run's metrics mark the check as
+approximate (`"approximate": true` in its `check_metrics` entry, and in `dataset_check_modes.approximate` of the
+run). Uncertain checks are listed in `dataset_check_modes.uncertain`.
+
+Administrators set the threshold under **Settings** > **Compute** > **Incremental scans**: enter a percent from 0
+to 50 (default 1). 0 re-runs every estimated verdict that isn't exact; higher values accept more risk of a wrong
+verdict for less work. The same value is available through `GET` and
+`PUT /api/v1/config/incremental-uncertainty-threshold`.
+
+On runtimes without the sketch functions, these checks are re-run on the whole table like the checks below.
+
+### Other dataset-level checks
+
+Every other dataset-level check (for example `foreign_key`, `min`/`max` aggregates, equality checks on quantiles
+or distinct counts, outlier and time-window checks, and checks whose filter uses a subquery) is re-run on the
+**whole table** at the pinned version. `has_valid_schema` only reads the table schema and is evaluated again each
+scan.
+
+## Run history
+
+The **Scan Type** column of **Runs History**, next to **Status**, shows each validation run's scan type: **Incremental**
+or **Full**. Hover over **Full** to see why the run scanned the whole table: the fallback reason when a run requested
+as incremental ran in full, or **Full scan triggered by user.** for runs started with **Run full** and schedules set
+to full. Runs from before incremental scans have no badge.
+
+## When Studio scans in full
+
+An incremental request runs as a full scan, and Runs History shows **Full** with one of these reasons on hover, when:
+
+| Reason | What happened |
+|---|---|
+| First incremental scans always run over the full dataset. | There is no earlier scan to fold into yet. |
+| Table has no row key for matching changed rows. | The table has no primary key and no row key is set. |
+| 1 or more rules changed since the last incremental scan. | The approved rules differ from the ones the last scan ran. |
+| Rule fingerprint could not be computed for incremental scanning. | Studio couldn't fingerprint the rules without Spark. The known cause is `has_valid_json_schema` with a DDL schema string. |
+| Table schema changed since the last incremental scan. | Columns were added, removed, or changed since the last scan. |
+| A periodic refresh of the table's baseline quality was required by policy. See the admin console to set the required frequency for refreshing the baseline. | The last full scan is older than the re-baseline interval (default 7 days). |
+| Table was replaced, restored, truncated, or overwritten. | The change feed of these operations isn't a row-by-row diff. |
+| Table history was not available. | Some versions in the range are missing from the table history. |
+| Change data feed was not available. / Change data feed's range was out of date. | The change data for the range can't be read. |
+| A schema change was detected in the change data feed. | The change feed can't be read across a schema change. |
+| A row count check failed. | The folded total doesn't match the table's row count. |
+| Another run finished first. | A newer run replaced the stored results this run would fold into. |
+| Stored row results didn't match the last run. | The stored results weren't written by the last successful run, for example because runs finished out of order. |
+| A concurrent run wrote row results at the same time. | A concurrent run changed the stored results while this run was writing them. |
+| The run was retried after an interrupted write. | An earlier attempt of this run already updated the stored results. |
+| Row key is not unique. | Two rows share a row key, so results can't be tracked per row. |
+| A rule filter uses a subquery. | Evaluated rows of such filters can't be tracked per row. |
+| A dataset check's verdict for the whole table changed. | A dataset check without `group_by` passed before the changes and fails after them, or the other way round, so every row's result changes. |
+| 1 or more dataset checks did not have stored state. | The last scan didn't store the state of the rules' dataset checks, for example because it ran before Studio tracked them. |
+
+Administrators set the re-baseline interval under **Settings** > **Compute** > **Incremental scans**:
+enter a whole number of days from 1 to 365. The change is saved when you leave the field. The same value
+is available through `GET` and `PUT /api/v1/config/incremental-rebaseline-days`.
+
+## Limitations
+
+- **Dataset-level checks** that Studio can't evaluate incrementally (see [Dataset-level checks](#dataset-level-checks))
+  are re-run on the **whole table** at the pinned version in every incremental scan, so their cost doesn't
+  shrink.
+- Incremental dataset checks need a DQX version that includes the `databricks.labs.dqx.incremental` package with
+  sketch support. With an older pinned DQX, Studio re-runs every dataset check on the whole table.
+- Checks estimated from sketches need the KLL and Theta sketch SQL functions (Databricks Runtime 18 and above).
+  Studio checks for them once per run.
+- A check estimated from a sketch can pass or fail wrongly with a probability up to the uncertainty threshold.
+  Set the threshold to 0 if every verdict must match a full scan; checks then re-run whenever a sketch isn't
+  exact.
+- **Cross-table SQL checks** always scan in full.
+- Per-row results are stored in the `dq_row_results` table and dataset check states in the
+  `dq_dataset_check_state` table of Studio's schema. A full scan replaces a table's stored results, and removing a
+  monitored table deletes them.
+
+<Admonition type="note" title="Collections">
+A collection's incremental run plans each member table on its own: some members can run incrementally
+while others fall back to a full scan or, if nothing changed, don't run.
+</Admonition>

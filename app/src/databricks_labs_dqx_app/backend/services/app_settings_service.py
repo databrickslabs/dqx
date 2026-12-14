@@ -24,6 +24,11 @@ from databricks_labs_dqx_app.backend.common.branding import (
     validate_preset,
 )
 from databricks_labs_dqx_app.backend.sanitization import replace_control_characters
+from databricks_labs_dqx_app.backend.services.incremental_planner import (
+    INCREMENTAL_REBASELINE_DAYS_DEFAULT,
+    INCREMENTAL_UNCERTAINTY_THRESHOLD_DEFAULT,
+    INCREMENTAL_UNCERTAINTY_THRESHOLD_MAX,
+)
 from databricks_labs_dqx_app.backend.services.model_services import model_service_name
 from databricks_labs_dqx_app.backend.setup.configuration import SETUP_SETTING_KEY_PREFIX
 from databricks_labs_dqx_app.backend.sql_executor import OltpExecutorProtocol, RawSql
@@ -391,6 +396,38 @@ class AppSettingsService:
         """Persist the draft-run sample limit (0 = unlimited). Returns the saved value."""
         self.save_setting(self._DRAFT_RUN_SAMPLE_LIMIT_KEY, str(int(limit)), user_email=user_email)
         return int(limit)
+
+    _INCREMENTAL_REBASELINE_DAYS_KEY = "incremental_rebaseline_days"
+    _INCREMENTAL_UNCERTAINTY_THRESHOLD_KEY = "incremental_uncertainty_threshold"
+
+    def get_incremental_rebaseline_days(self) -> int:
+        """Return the re-baseline interval in days (default 7; unset or non-positive values use the default)."""
+        value = self._get_int_setting(self._INCREMENTAL_REBASELINE_DAYS_KEY)
+        return value if value is not None and value > 0 else INCREMENTAL_REBASELINE_DAYS_DEFAULT
+
+    def save_incremental_rebaseline_days(self, days: int, *, user_email: str | None = None) -> int:
+        """Persist the re-baseline interval in days. Returns the saved value."""
+        self.save_setting(self._INCREMENTAL_REBASELINE_DAYS_KEY, str(int(days)), user_email=user_email)
+        return int(days)
+
+    def get_incremental_uncertainty_threshold(self) -> float:
+        """Return the percent probability of a wrong sketch verdict above which a check re-runs on the full table.
+
+        Unset, unparseable or out-of-range values use the default of 1.
+        """
+        raw = self.get_setting(self._INCREMENTAL_UNCERTAINTY_THRESHOLD_KEY)
+        try:
+            value = float(raw) if raw else None
+        except ValueError:
+            value = None
+        if value is None or not 0 <= value <= INCREMENTAL_UNCERTAINTY_THRESHOLD_MAX:
+            return INCREMENTAL_UNCERTAINTY_THRESHOLD_DEFAULT
+        return value
+
+    def save_incremental_uncertainty_threshold(self, percent: float, *, user_email: str | None = None) -> float:
+        """Persist the uncertainty threshold in percent. Returns the saved value."""
+        self.save_setting(self._INCREMENTAL_UNCERTAINTY_THRESHOLD_KEY, str(float(percent)), user_email=user_email)
+        return float(percent)
 
     # ------------------------------------------------------------------
     # Profiler sampling — how much of a source table the profiler reads.
