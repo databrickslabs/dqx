@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from .. import __version__
 from .common.branding import MAX_LOGO_BASE64_LENGTH
 from .config import AI_SAMPLE_ROW_LIMIT
+from .sql_utils import validate_row_scope
 from .registry_models import AuthorKind as RegistryAuthorKind
 from .registry_models import Polarity as RegistryPolarity
 from .registry_models import RegistryRule as RegistryRuleDomain
@@ -19,6 +20,7 @@ from .registry_models import registry_display_status
 from .registry_models import AppliedRule as AppliedRuleDomain
 from .registry_models import ColumnMappingGroup
 from .registry_models import get_applied_column_pass_thresholds
+from .apply_time_params import get_applied_parameter_values
 from .registry_models import MonitoredTable as MonitoredTableDomain
 from .registry_models import MonitoredTableStatus as MonitoredTableStatusDomain
 from .registry_models import ScheduleKind as RegistryScheduleKind
@@ -326,33 +328,6 @@ class RuleCatalogEntryOut(BaseModel):
     updated_at: str | None = None
 
 
-class RuleHistoryEntryOut(BaseModel):
-    """One recorded change from the ``dq_resolved_rules_history`` audit log.
-
-    Backs ``getRuleHistory`` — the per-rule change trail that lets Drafts &
-    Review show a previous-vs-proposed diff for a per-table rule draft. Each
-    row carries the post-state ``check`` payload plus the status transition,
-    so the UI can reconstruct what changed without walking the whole log.
-    """
-
-    rule_id: str | None = None
-    table_fqn: str
-    check: dict[str, Any] | None = Field(
-        default=None, description="Post-state DQX check payload recorded at this change (None if not captured)"
-    )
-    version: int | None = None
-    source: str | None = None
-    action: str
-    prev_status: str | None = None
-    new_status: str | None = None
-    changed_by: str | None = None
-    changed_at: str | None = None
-    rationale: str | None = Field(
-        default=None,
-        description="Optional change rationale recorded with this history entry (when captured).",
-    )
-
-
 class SaveRulesIn(BaseModel):
     table_fqn: str = Field(description="Fully qualified table name (catalog.schema.table)")
     checks: list[dict[str, Any]] = Field(description="List of check metadata dictionaries")
@@ -654,6 +629,40 @@ class BatchImportRegistryRulesIn(BaseModel):
             "no column-specific description. See ``slot_renames`` on each result."
         ),
     )
+    reuse_rule_ids: dict[int, str] = Field(
+        default_factory=dict,
+        description=(
+            "Existing active rules the importer chose to reuse (see ``previewBatchImportRegistryRules``), "
+            "keyed by input index so two imported checks that share a similar_key can still pick "
+            "different candidates (e.g. ``case: lower`` vs ``case: upper``)."
+        ),
+    )
+
+
+class PreviewBatchImportRegistryRulesIn(BaseModel):
+    """Imported rules to look up against the registry before a batch import."""
+
+    rules: list[CreateRegistryRuleIn] = Field(min_length=1, max_length=BATCH_IMPORT_MAX_RULES)
+    generalize_slots: bool = Field(default=False, description="Same meaning as on the batch import.")
+
+
+class BatchImportRuleMatch(BaseModel):
+    """Existing rules an imported rule would duplicate or nearly duplicate."""
+
+    index: int = Field(description="Index of the input rule")
+    exact: RegistryRuleOut | None = Field(
+        default=None, description="Identical active rule the batch import reuses automatically"
+    )
+    similar: list[RegistryRuleOut] = Field(
+        default_factory=list,
+        description="Active rules running the same check with different parameters, best candidate first",
+    )
+
+
+class PreviewBatchImportRegistryRulesOut(BaseModel):
+    matches: list[BatchImportRuleMatch] = Field(
+        default_factory=list, description="Only inputs that have an identical or similar rule"
+    )
 
 
 class BatchImportRegistryRulesFailure(BaseModel):
@@ -669,7 +678,10 @@ class BatchImportRegistryRulesOut(BaseModel):
     created: list[CreateRegistryRuleOut] = Field(default_factory=list)
     reused: list[CreateRegistryRuleOut] = Field(
         default_factory=list,
-        description="Rules matched to an existing active rule by fingerprint (skip_duplicates) — not created.",
+        description=(
+            "Rules matched to an existing active rule by fingerprint (skip_duplicates) or chosen via "
+            "``reuse_rule_ids`` — not created."
+        ),
     )
     saved: int = 0
     submitted: int = 0
@@ -704,6 +716,13 @@ class RecordPendingApplicationIn(BaseModel):
         ge=0,
         le=100,
         description="Per-rule minimum % of rows that must pass, carried to the application on approval.",
+    )
+    tags: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Custom tags from the import, carried to the applied rule on approval. "
+            "Registry rules keep only reserved metadata keys; these belong on the application."
+        ),
     )
 
 
@@ -801,6 +820,25 @@ class UpdateMonitoredTableOwnerIn(BaseModel):
     owner: str = Field(min_length=1, description="Owner's email/username")
 
 
+class HistoryEventOut(BaseModel):
+    """One step of a table's, collection's or rule's history — backs the History tab."""
+
+    action: str = Field(description="created | edited | submitted | approved | rejected | withdrawn | returned")
+    actor: str | None = Field(default=None, description="Who did it; an automatic approval carries an (auto) marker")
+    created_at: str | None = None
+    rationale: str | None = Field(default=None, description="The note left with it")
+    version: int | None = Field(default=None, description="The version an approval created")
+    history_id: int | None = Field(default=None, description="The step's id, to compare the state it left")
+    has_snapshot: bool = Field(default=False, description="The step recorded the object's state after it")
+
+
+class RegistryRuleSnapshotOut(BaseModel):
+    """A registry rule as one history step left it (mode, polarity, definition, labels); None = not recorded."""
+
+    history_id: int
+    snapshot: dict[str, Any] | None = None
+
+
 class LifecycleRationaleIn(BaseModel):
     """Optional body for submit / approve / reject lifecycle endpoints."""
 
@@ -852,6 +890,10 @@ class AppliedRuleOut(BaseModel):
         default_factory=dict,
         description="Per-column minimum-pass-rate overrides ({column: pct 0-100}); read from user_metadata.",
     )
+    parameter_values: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.",
+    )
     column_mapping: list[dict[str, str]] = Field(default_factory=list)
     user_metadata: dict[str, Any] = Field(default_factory=dict)
     mapping_hash: str | None = None
@@ -875,6 +917,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied_rule.row_filter,
             pass_threshold=applied_rule.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied_rule.user_metadata),
+            parameter_values=get_applied_parameter_values(applied_rule.user_metadata),
             column_mapping=applied_rule.column_mapping,
             user_metadata=applied_rule.user_metadata,
             mapping_hash=applied_rule.mapping_hash,
@@ -902,6 +945,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied.row_filter,
             pass_threshold=applied.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied.user_metadata),
+            parameter_values=get_applied_parameter_values(applied.user_metadata),
             column_mapping=applied.column_mapping,
             user_metadata=applied.user_metadata,
             mapping_hash=applied.mapping_hash,
@@ -927,6 +971,7 @@ class AppliedRuleOut(BaseModel):
             row_filter=applied.row_filter,
             pass_threshold=applied.pass_threshold,
             column_pass_thresholds=get_applied_column_pass_thresholds(applied.user_metadata),
+            parameter_values=get_applied_parameter_values(applied.user_metadata),
             column_mapping=applied.column_mapping,
             user_metadata=applied.user_metadata,
             mapping_hash=applied.mapping_hash,
@@ -1004,6 +1049,10 @@ class DesiredAppliedRuleIn(BaseModel):
     column_pass_thresholds: dict[str, int] | None = Field(
         default=None,
         description="Per-column minimum-pass-rate overrides ({column: pct 0-100}); merged into user_metadata.",
+    )
+    parameter_values: dict[str, dict[str, Any]] | None = Field(
+        default=None,
+        description="Per-mapping-group apply-time parameter values, keyed by mappingGroupKey JSON.",
     )
 
 
@@ -1137,18 +1186,35 @@ class MonitoredTableVersionOut(BaseModel):
         )
 
 
-class MonitoredTableVersionChecksOut(BaseModel):
-    """Frozen ``checks_json`` for one monitored-table version snapshot.
+class RuleChangeOut(BaseModel):
+    """One applied rule compared between two sides of a monitored table's changes."""
 
-    Backs ``getMonitoredTableVersionChecks`` — the heavy per-version payload
-    that ``listMonitoredTableVersions`` deliberately omits. Lets Drafts &
-    Review diff a binding's previously frozen checks (vN-1) against the
-    proposed (current / vN) rule set.
+    key: str = Field(description="Applied-rule id the checks on both sides are matched by")
+    rule_name: str
+    status: str = Field(description="added | removed | modified | unchanged")
+    before: list[dict[str, Any]] = Field(default_factory=list, description="The rule's checks on the base side")
+    after: list[dict[str, Any]] = Field(default_factory=list, description="The rule's checks on the target side")
+
+
+class MonitoredTableChangesOut(BaseModel):
+    """A monitored table's changes between two sides, per rule — backs the View changes dialog.
+
+    The base is a frozen version (0 = nothing approved yet); the target is a
+    frozen version, or the proposed rules (``target_version`` None): the
+    table's current applied rules, rendered as a run would render them.
     """
 
     binding_id: str
-    version: int
-    checks: list[dict[str, Any]] = Field(default_factory=list)
+    approved_version: int = Field(description="The version scheduled runs and Run now use (0 = none)")
+    has_pending_changes: bool = Field(description="The proposed rules differ from the approved version")
+    base_version: int
+    target_version: int | None = Field(default=None, description="None = the proposed rules")
+    base_step: int | None = Field(default=None, description="The history step on the base side (instead of a version)")
+    target_step: int | None = Field(
+        default=None, description="The history step on the target side (instead of a version)"
+    )
+    counts: dict[str, int] = Field(default_factory=dict, description="Rules per status")
+    changes: list[RuleChangeOut] = Field(default_factory=list)
 
 
 class TagPairOut(BaseModel):
@@ -1211,12 +1277,23 @@ class MonitoredTableDetailOut(BaseModel):
 
     table: MonitoredTableOut
     applied_rules: list[AppliedRuleOut] = Field(default_factory=list)
+    unapproved_rule_changes: bool = Field(
+        default=False,
+        description=(
+            "The table's applied rules differ from its approved version (a rule added or removed, or a mapping, "
+            "severity override, pass threshold, tag or version pin changed). Runs keep using the approved "
+            "version until the table is submitted and approved."
+        ),
+    )
 
     @classmethod
-    def from_domain(cls, detail: MonitoredTableDetail) -> "MonitoredTableDetailOut":
+    def from_domain(
+        cls, detail: MonitoredTableDetail, *, unapproved_rule_changes: bool = False
+    ) -> "MonitoredTableDetailOut":
         return cls(
             table=MonitoredTableOut.from_domain(detail.table),
             applied_rules=[AppliedRuleOut.from_summary(s) for s in detail.applied_rules],
+            unapproved_rule_changes=unapproved_rule_changes,
         )
 
 
@@ -1650,6 +1727,57 @@ class BatchProfileRunOut(BaseModel):
 class BatchRunFromCatalogIn(BaseModel):
     table_fqns: list[str] = Field(description="Approved table FQNs whose rules should be executed")
     sample_size: int = Field(default=1000, le=10_000, description="Number of rows to sample per table")
+    sample_interval_minutes: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional lookback window in minutes. When set, each table's sample is restricted to rows "
+            "within the window and ordered by the most recently detected timestamp/date column, most "
+            "recent first (or, with sample_size unset/0, every row within the window — no row limit). "
+            "The window has no upper bound: rows dated in the future (clock skew, placeholder dates such as "
+            "9999-12-31) are always inside it and, with a row limit, are sampled first. "
+            "Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' "
+            "behaves the same as the real scheduled trigger would."
+        ),
+    )
+    sample_interval_timezone: str | None = Field(
+        default=None,
+        description=(
+            "IANA timezone name (e.g. 'America/New_York'). When sample_interval_minutes is also set "
+            "and the detected time column has no timezone info (a naive timestamp or a string column), "
+            "its values are interpreted as wall-clock time in this zone before comparing against the "
+            "current UTC instant. Defaults to UTC (no reinterpretation) when unset."
+        ),
+    )
+    sample_interval_columns: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional candidate time-column names, checked in order, overriding the task runner's "
+            "default priority list. Mirrors the same setting on a schedule's Row Scope config, "
+            "forwarded here so 'Run Now' behaves the same as the real scheduled trigger would."
+        ),
+    )
+    sample_interval_selected_column: str | None = Field(
+        default=None,
+        description=(
+            "Optional explicit column pin. When set and present on a table, this column is used "
+            "directly instead of walking sample_interval_columns. Mirrors the same setting on a "
+            "schedule's Row Scope config."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _valid_row_scope(self) -> "BatchRunFromCatalogIn":
+        # The same rules a schedule's Row Scope is saved with.
+        validate_row_scope(
+            {
+                "sample_interval_minutes": self.sample_interval_minutes,
+                "sample_interval_timezone": self.sample_interval_timezone,
+                "sample_interval_columns": self.sample_interval_columns,
+                "sample_interval_selected_column": self.sample_interval_selected_column,
+            }
+        )
+        return self
 
 
 class BatchRunFromCatalogOut(BaseModel):
@@ -1891,6 +2019,18 @@ class AddDataProductMemberIn(BaseModel):
     pinned_version: int | None = Field(default=None, description="None = follow latest approved")
 
 
+class SaveDataProductIn(BaseModel):
+    """Body of ``POST /data-products/{id}/save`` (``saveDataProduct``): one save of the collection's page.
+
+    *updates* are its changed settings (as ``updateDataProduct`` takes them);
+    *members* is the full list of its tables and their pins after the save
+    (None leaves the members as they are). One request, so one history step.
+    """
+
+    updates: UpdateDataProductIn | None = None
+    members: list[AddDataProductMemberIn] | None = None
+
+
 class RunDataProductIn(BaseModel):
     """Body of ``POST /data-products/{id}/run`` (``runDataProduct``)."""
 
@@ -2029,36 +2169,48 @@ class DataProductOut(BaseModel):
         )
 
 
-class DataProductReviewMemberOut(BaseModel):
-    """One member of a Table Space under review, with its governed checks.
+class CollectionChangeOut(BaseModel):
+    """The collection's settings, or one member, compared between two sides of its changes."""
 
-    Table Spaces have no per-version snapshot store, so the only prior state
-    recoverable for a review diff is each member binding's currently frozen
-    (pinned, else latest-approved) rule set. Backs ``getDataProductReviewChanges``.
-    """
-
-    binding_id: str
-    table_fqn: str
-    pinned_version: int | None = None
-    binding_version: int = 0
-    checks: list[dict[str, Any]] = Field(default_factory=list)
+    key: str = Field(description="'settings' for the collection's settings, else the member's binding id")
+    name: str = Field(description="The member's table; empty for the settings")
+    status: str = Field(description="added | removed | modified | unchanged")
+    before: list[dict[str, Any]] = Field(default_factory=list, description="The base side (empty when added)")
+    after: list[dict[str, Any]] = Field(default_factory=list, description="The target side (empty when removed)")
 
 
-class DataProductReviewChangesOut(BaseModel):
-    """Recoverable prior/proposed state for a Table Space pending approval.
+class DataProductVersionOut(BaseModel):
+    """One recorded, approved version of a collection."""
 
-    NOTE (documented limitation): the app does not persist a per-version
-    snapshot of a Table Space's membership/definition, so there is no true
-    "previous product version" to diff against. What is recoverable is the
-    CURRENT proposed definition — the members being approved and each
-    member's governed (frozen) checks. The UI presents this with a note that
-    no prior product snapshot exists, rather than fabricating a diff.
+    version: int
+    created_by: str | None = None
+    created_at: str | None = None
+
+
+class DataProductChangesOut(BaseModel):
+    """A collection's changes between two sides — backs the View changes dialog.
+
+    The base is an approved version (0 = nothing approved yet); the target is
+    an approved version, or the current members (``target_version`` None).
+    Settings are the name, description and owner; each member is its table
+    and version pin.
     """
 
     product_id: str
-    name: str
-    version: int
-    members: list[DataProductReviewMemberOut] = Field(default_factory=list)
+    approved_version: int = Field(description="The version scheduled runs use (0 = none)")
+    has_pending_changes: bool = Field(description="The collection has changes not yet approved")
+    base_version: int
+    target_version: int | None = Field(default=None, description="None = the current members")
+    base_step: int | None = Field(default=None, description="The history step on the base side (instead of a version)")
+    target_step: int | None = Field(
+        default=None, description="The history step on the target side (instead of a version)"
+    )
+    base_recorded: bool = Field(
+        description="False when a compared version was approved before collections recorded their versions"
+    )
+    counts: dict[str, int] = Field(default_factory=dict, description="Items per status")
+    versions: list[DataProductVersionOut] = Field(default_factory=list, description="Recorded versions, newest first")
+    changes: list[CollectionChangeOut] = Field(default_factory=list)
 
 
 class DataProductRunSubmissionOut(BaseModel):
@@ -2186,11 +2338,18 @@ class FailingRecordOut(BaseModel):
 
 
 class CheckMetricBreakdown(BaseModel):
-    """Per-check error/warning breakdown produced by ``DQMetricsObserver``."""
+    """Per-check error/warning breakdown produced by ``DQMetricsObserver``.
+
+    *evaluated_count* is the number of rows a filtered row-level check
+    evaluated (the rows its filter selected), from the run's
+    *check_evaluated_rows* metric. None for unfiltered and dataset checks
+    and for runs that predate the metric: those use the table's input rows.
+    """
 
     check_name: str
     error_count: int = 0
     warning_count: int = 0
+    evaluated_count: int | None = None
 
 
 class MetricSnapshotOut(BaseModel):
@@ -2240,8 +2399,10 @@ class TableScoreOut(BaseModel):
     source_table_fqn: str
     score: float | None = None
     latest_run_id: str | None = None
-    total_tests: int = 0
-    failed_tests: int = 0
+    total_tests: int = Field(default=0, description="Row-level tests (evaluated rows x row checks)")
+    failed_tests: int = Field(default=0, description="Failed row-level tests")
+    table_total_tests: int | None = Field(default=None, description="Table-level checks, one test each")
+    table_failed_tests: int | None = Field(default=None, description="Failed table-level checks")
 
 
 class RuleScoreOut(BaseModel):
@@ -2296,10 +2457,12 @@ class GroupRowOut(BaseModel):
     binding_id: str | None = None
     rule_id: str | None = None
     pass_rate: float | None = None
-    failed_tests: int | None = None
+    failed_tests: int | None = Field(default=None, description="Failed row-level tests")
     rule_count: int | None = None
     check_count: int | None = None
-    total_tests: int | None = None
+    total_tests: int | None = Field(default=None, description="Row-level tests (evaluated rows x row checks)")
+    table_failed_tests: int | None = Field(default=None, description="Failed table-level checks")
+    table_total_tests: int | None = Field(default=None, description="Table-level checks, one test each")
     breached: bool = False
     breach_criticality: str | None = None
     pass_threshold: int | None = None
@@ -2327,7 +2490,9 @@ class TrendPointOut(BaseModel):
     series: str | None = None
     pass_rate: float | None = None
     rule_count: int | None = None
-    total_tests: int | None = None
+    total_tests: int | None = Field(default=None, description="Row-level tests (evaluated rows x row checks)")
+    table_total_tests: int | None = Field(default=None, description="Table-level checks, one test each")
+    table_failed_tests: int | None = Field(default=None, description="Failed table-level checks")
     version: int | None = None
     is_draft: bool = False
     breached: bool = False
@@ -2336,8 +2501,8 @@ class TrendPointOut(BaseModel):
 
 class TrendCountPointOut(BaseModel):
     """Per-run count axes: distinct rules, checks (rows), and tests
-    (record-level evaluations). Feeds the "Number of Rules, Checks & Tests"
-    chart."""
+    (record-level evaluations of row checks plus one per dataset check).
+    Feeds the "Number of Rules, Checks & Tests" chart."""
 
     run_date: str | None = None
     rule_count: int | None = None
@@ -2393,8 +2558,10 @@ class RunRowOut(BaseModel):
     run_id: str | None = None
     run_ts: str | None = None
     pass_rate: float | None = None
-    failed_tests: int | None = None
-    total_tests: int | None = None
+    failed_tests: int | None = Field(default=None, description="Failed row-level tests")
+    total_tests: int | None = Field(default=None, description="Row-level tests (evaluated rows x row checks)")
+    table_failed_tests: int | None = Field(default=None, description="Failed table-level checks")
+    table_total_tests: int | None = Field(default=None, description="Table-level checks, one test each")
     run_mode: str | None = None
     breached: bool = False
     breach_criticality: str | None = None
@@ -2431,16 +2598,18 @@ class FailedRowOut(BaseModel):
 class FailedRowsOut(BaseModel):
     """Filtered failing-rows sample (dqlake shape plus *suppressed*).
 
-    *total* is the number of matching rows found within the scanned
-    window — it can exceed ``len(rows)`` when capped by *limit*.
+    *total* is the number of matching rows for the resolved run when known
+    (it can exceed ``len(rows)`` when capped by *limit*). ``None`` when the
+    run has no stored metrics. *run_id* is the run the page was read from.
     *suppressed* is True when the source table carries fine-grained
     access controls (Task 7 semantics); an empty non-suppressed response
     is also what a caller without SELECT on the source table receives.
     """
 
     rows: list[FailedRowOut] = Field(default_factory=list)
-    total: int = 0
+    total: int | None = None
     suppressed: bool = False
+    run_id: str | None = None
 
 
 class SeverityOut(BaseModel):
@@ -2666,6 +2835,12 @@ class ScheduleConfigIn(BaseModel):
     )
     config: dict[str, Any] = Field(description="Schedule configuration (frequency, scope, sample_size, etc.)")
 
+    @field_validator("config")
+    @classmethod
+    def _valid_row_scope(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_row_scope(value)
+        return value
+
 
 class ScheduleConfigHistoryOut(BaseModel):
     schedule_name: str
@@ -2723,6 +2898,7 @@ class ScheduleOverviewOut(BaseModel):
     next_run_at: str | None = None
     last_run_id: str | None = None
     run_status: str | None = None
+    awaiting_approval: bool = False
 
 
 class SchedulePauseIn(BaseModel):
@@ -2768,6 +2944,26 @@ class SchedulePreflightOut(BaseModel):
     tables: list[SchedulePreflightTableOut] = Field(default_factory=list)
 
 
+# Most joined tables one reference-table access check or grant takes; each one costs several
+# permission lookups.
+MAX_REFERENCE_TABLES = 100
+
+
+class ReferenceGrantPreflightIn(BaseModel):
+    """Body of ``POST /schedule-grants/reference-preflight``: the tables a rule reads besides its source.
+
+    *table_fqns* are the join targets the low-code builder picked. *sql_query* is a raw SQL
+    rule's text; its FROM / JOIN tables are extracted server-side. *source_table_fqn* is the
+    rule's own table and is never checked.
+    """
+
+    table_fqns: list[str] = Field(
+        default_factory=list, max_length=MAX_REFERENCE_TABLES, description="Joined table names"
+    )
+    sql_query: str | None = Field(default=None, max_length=65536, description="Raw SQL rule text to scan")
+    source_table_fqn: str | None = Field(default=None, description="The rule's own table, excluded from the check")
+
+
 class ScheduleGrantApplyIn(BaseModel):
     """Body of ``POST /schedule-grants/apply``: only table names, never SQL.
 
@@ -2789,6 +2985,16 @@ class ScheduleGrantApplyIn(BaseModel):
             if len(fqn.split(".")) != 3:
                 raise ValueError("Each entry must be a catalog.schema.table name.")
         return list(dict.fromkeys(table_fqns))
+
+
+class ReferenceGrantApplyIn(ScheduleGrantApplyIn):
+    """Body of ``POST /schedule-grants/reference-apply``: capped like the reference-table preflight."""
+
+    table_fqns: list[str] = Field(
+        min_length=1,
+        max_length=MAX_REFERENCE_TABLES,
+        description="Fully qualified names of the joined tables whose missing task-runner grants to run",
+    )
 
 
 class ScheduleGrantFailureOut(BaseModel):

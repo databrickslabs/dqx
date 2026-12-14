@@ -55,7 +55,7 @@ variables:
   # deploys alike. Not synced by make fmt: bump it in a Studio release, together with
   # marketplace_templates/uv.lock (see DEPLOYMENT.md).
   dqx_version:
-    default: "0.17.0"
+    default: "0.17.2"
   dqx_service_principal_application_id:
     description: "Application ID of the service principal that runs the task-runner job"
     default: "00000000-0000-0000-0000-000000000000"
@@ -74,8 +74,8 @@ variables:
     description: >
       Lakebase project branch the app uses. The project auto-creates this branch
       (with a 'primary' read/write endpoint) on first deploy. Injected into
-      ``default_branch``, ``lakebase_endpoint``, and the app SP's Postgres role
-      ``parent`` so the whole wiring tracks one name.
+      ``default_branch``, ``lakebase_endpoint``, and the ``dqx-lakebase`` app
+      resource's ``branch`` so the whole wiring tracks one name.
     default: "dqx"
   lakebase_endpoint:
     description: >
@@ -86,8 +86,18 @@ variables:
       transactional state.
     default: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}/endpoints/primary"
   lakebase_database_name:
-    description: "Postgres database the app connects to inside the Lakebase project."
+    description: >
+      Postgres database the app connects to inside the Lakebase project. Override it
+      together with ``lakebase_database_id``: the app refuses to start
+      (``lakebase_database_mismatch``) when the bound database is a different one.
     default: "databricks_postgres"
+  lakebase_database_id:
+    description: >
+      Resource ID of that database on the Lakebase branch (the last segment of
+      ``projects/<project>/branches/<branch>/databases/<id>``), used to bind it to
+      the app. The always-present admin database ``databricks_postgres`` has the ID
+      ``databricks-postgres``. Must name the same database as ``lakebase_database_name``.
+    default: "databricks-postgres"
   lakebase_schema_name:
     description: >
       Postgres schema inside the Lakebase admin DB where the app stores OLTP
@@ -154,9 +164,6 @@ variables:
           value: "${var.lakebase_database_name}"
         - name: "DQX_LAKEBASE_SCHEMA"
           value: "${var.lakebase_schema_name}"
-        # Starter Insights dashboard; admins can override at runtime via Configuration.
-        - name: "DQX_DEFAULT_DASHBOARD_ID"
-          value: "${resources.dashboards.dqx_quality_overview.id}"
         - name: "DQX_APP_NAME"
           value: "${var.app_name}"
         - name: "DQX_GENIE_SCHEMA"
@@ -224,8 +231,27 @@ resources:
             securable_full_name: ${var.catalog_name}.${var.schema_name}.wheels
             securable_type: VOLUME
             permission: WRITE_VOLUME
-        # No ``database:`` binding — the app connects via DQX_LAKEBASE_ENDPOINT and
-        # gets connect/create rights from postgres_roles.app_sp (below).
+        # Binding Lakebase to the app (as the Marketplace manifest does) makes Databricks
+        # Apps create and keep the app SP's Postgres role, with CONNECT + CREATE on the
+        # database so the app can create its ``dqx_studio`` schema. Don't declare the
+        # role as a ``postgres_roles`` resource instead: its immutable ``role_id`` would
+        # be keyed on the app SP's client ID, which the CLI can't resolve while it plans
+        # an app update, so every deploy that ships new app source would drop and
+        # recreate the role and lose its ownership of the Studio tables.
+        # UPGRADING FROM STUDIO 0.1.2 OR EARLIER WITH THE DATABRICKS CLI DIRECTLY: unbind
+        # the old ``postgres_roles.app_sp`` role from bundle state before the first deploy
+        # of this version (DEPLOYMENT.md, "Deploy with the Databricks CLI directly").
+        # Otherwise that deploy deletes the role without a prompt and Studio loses its
+        # Lakebase tables (lakebase_migration_failed, 42501). ``make app-deploy`` and
+        # ``make.ps1`` do the unbind for you; fresh installs need nothing.
+        # ``branch`` and ``database`` reference the project resource so the bundle creates
+        # the Lakebase project before it binds it to the app.
+        - name: "dqx-lakebase"
+          description: "Lakebase Postgres database for Studio's transactional state"
+          postgres:
+            branch: ${resources.postgres_projects.dqx_studio.default_branch}
+            database: "${resources.postgres_projects.dqx_studio.default_branch}/databases/${var.lakebase_database_id}"
+            permission: "CAN_CONNECT_AND_CREATE"
 
       # Share only with the explicitly configured Studio audience.
       permissions:
@@ -297,13 +323,6 @@ resources:
             - USE_SCHEMA
             - SELECT
             - MODIFY
-        # The starter Insights dashboard embeds the deployer's credentials, so the
-        # deployer needs SELECT on the DQX tables (created by the app SP, not the
-        # deployer). Schema-level SELECT covers current + future tables.
-        - principal: ${workspace.current_user.userName}
-          privileges:
-            - USE_SCHEMA
-            - SELECT
       lifecycle:
         prevent_destroy: true
     tmp_schema:
@@ -433,48 +452,6 @@ resources:
         suspend_timeout_duration: ${var.lakebase_suspend_timeout}
       lifecycle:
         prevent_destroy: true
-
-  # Postgres role for the app's service principal, created natively by DABs
-  # (CLI >= 1.4.0). ``postgres_role`` is the app SP's client id (UUID) — the app
-  # authenticates as that identity (PGUSER = the SP client id resolved at runtime),
-  # so the OAuth login matches this role. ``role_id`` (the resource-name component)
-  # must start with a letter, so the UUID is prefixed ``sp-``. DATABRICKS_SUPERUSER
-  # membership lets the app create its ``dqx_studio`` schema + tables on first
-  # connect — the only way to grant object privileges inside Postgres from a
-  # bundle. The SP id is interpolated from the app resource, which makes DABs
-  # create the app first.
-  postgres_roles:
-    app_sp:
-      parent: "projects/${var.lakebase_project_id}/branches/${var.lakebase_branch}"
-      role_id: "sp-${resources.apps.dqx-studio.service_principal_client_id}"
-      postgres_role: ${resources.apps.dqx-studio.service_principal_client_id}
-      identity_type: SERVICE_PRINCIPAL
-      auth_method: LAKEBASE_OAUTH_V1
-      attributes:
-        createdb: true
-        createrole: true
-        bypassrls: true
-      membership_roles:
-        - DATABRICKS_SUPERUSER
-
-  dashboards:
-    dqx_quality_overview:
-      display_name: "[${bundle.target}] DQX Quality Overview"
-      file_path: ./dashboards/dqx_quality_overview.lvdash.json
-      warehouse_id: ${resources.sql_warehouses.dqx_sql_warehouse.id}
-      dataset_catalog: ${var.catalog_name}
-      dataset_schema: ${var.schema_name}
-      embed_credentials: true
-      # Share the aggregate dashboard only with the configured audience. The app SP
-      # keeps CAN_MANAGE: the bundle replaces the ACL on deploy and setup's access
-      # step must read (and additively share) the dashboard to reach READY.
-      permissions:
-        - level: CAN_MANAGE
-          service_principal_name: ${resources.apps.dqx-studio.service_principal_client_id}
-        - level: CAN_READ
-          group_name: ${var.studio_user_group}
-        - level: CAN_READ
-          group_name: ${var.admin_group}
 
   jobs:
     dqx_task_runner:

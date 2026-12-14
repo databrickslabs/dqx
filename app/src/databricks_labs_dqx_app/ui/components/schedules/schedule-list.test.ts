@@ -7,7 +7,6 @@ import {
   getScheduleSortValue,
   hasActiveScheduleFilters,
   matchesScheduleFilters,
-  resetScheduleFilter,
   scheduleHealth,
   scheduleOwners,
   scheduleRowKey,
@@ -52,6 +51,10 @@ describe("scheduleHealth", () => {
     expect(scheduleHealth(row({ run_status: "skipped" }))).toBe("skipped");
   });
 
+  it("is awaiting approval when the table or collection has no approved version", () => {
+    expect(scheduleHealth(row({ awaiting_approval: true }))).toBe("awaiting");
+  });
+
   it("is active otherwise", () => {
     expect(scheduleHealth(row({ run_status: "success" }))).toBe("active");
     expect(scheduleHealth(row())).toBe("active");
@@ -79,6 +82,12 @@ describe("matchesScheduleFilters", () => {
   it("excludes paused rows from the active status", () => {
     expect(matchesScheduleFilters(row({ paused: true }), { ...EMPTY_SCHEDULE_FILTERS, status: "active" })).toBe(false);
     expect(matchesScheduleFilters(row({ paused: true }), { ...EMPTY_SCHEDULE_FILTERS, status: "paused" })).toBe(true);
+  });
+
+  it("counts awaiting-approval schedules as active", () => {
+    expect(
+      matchesScheduleFilters(row({ awaiting_approval: true }), { ...EMPTY_SCHEDULE_FILTERS, status: "active" }),
+    ).toBe(true);
   });
 
   it("searches name, target and owner case-insensitively", () => {
@@ -145,13 +154,5 @@ describe("tablesScheduledByCollections", () => {
       { schedule_cron: null, members: [{ table_fqn: "x.y.z" }] },
     ]);
     expect([...set]).toEqual(["a.b.c"]);
-  });
-});
-
-describe("resetScheduleFilter", () => {
-  it("clears only the given filter", () => {
-    const filters = { search: "x", type: "table" as const, status: "paused" as const, owner: "ana" };
-    expect(resetScheduleFilter(filters, "status")).toEqual({ ...filters, status: "all" });
-    expect(resetScheduleFilter(filters, "search")).toEqual({ ...filters, search: "" });
   });
 });

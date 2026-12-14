@@ -13,7 +13,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Check, ChevronDown, ChevronUp, Loader2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useColumnLayout, type ColumnLayoutDef } from "@/components/data-table/column-layout";
+import type { ColumnLayoutDef } from "@/components/data-table/column-layout";
+import type { SavedViewsColumnLayout, SavedViewsMenuConfig } from "@/components/data-table/useSavedViews";
 import { EditColumnsDropdown, type SortableToggleListConfig } from "@/components/data-table/EditColumnsDropdown";
 import { FilterToolbar } from "@/components/data-table/FilterToolbar";
 import { RelativeTimeCell } from "@/components/data-table/RelativeTimeCell";
@@ -22,6 +23,11 @@ import {
   STICKY_ACTIONS_HEAD_CLASS,
   STICKY_ACTIONS_CELL_CLASS,
   ACTIONS_COL_WIDTH,
+  ACTIONS_COLUMN_KEY,
+  ACTIONS_COLUMN_LAYOUT,
+  splitActionsColumn,
+  type ActionsColumnKey,
+  ACTIONS_ROW_CELL_HEIGHT_CLASS,
 } from "@/components/data-table/sticky-actions";
 import type { SortColumnConfig, SortDirection, SortValue } from "@/components/data-table/sort";
 import type { DataProductOut } from "@/lib/api";
@@ -351,9 +357,17 @@ const DEFAULT_ORDER: DataProductsSortKey[] = [
   "schedule",
 ];
 
-// v3: column order aligned with MonitoredTablesTable (item 51) — bumping
-// the key resets the stored layout so users see the updated defaults.
-const LS_KEY_LAYOUT = "dqx.products.layout.v3";
+/** Saved-view column layout keys: the data columns plus the Actions column. */
+export type DataProductsLayoutKey = DataProductsSortKey | ActionsColumnKey;
+
+/** Column defaults of the Collections overview, for its saved-view definitions. */
+export const DATA_PRODUCTS_COLUMN_LAYOUT: {
+  defaultOrder: readonly DataProductsLayoutKey[];
+  columns: Record<DataProductsLayoutKey, ColumnLayoutDef>;
+} = {
+  defaultOrder: [...DEFAULT_ORDER, ACTIONS_COLUMN_KEY],
+  columns: { ...COLUMNS, [ACTIONS_COLUMN_KEY]: ACTIONS_COLUMN_LAYOUT },
+};
 
 /** Selection state for bulk operations — mirrors `RulesTableSelection` from
  *  `RulesTable.tsx`. The id field is `product_id`. */
@@ -378,13 +392,17 @@ export interface DataProductsTableProps<F extends string = string> {
   emptyState?: ReactNode;
   /** When set, renders a leading checkbox column for bulk actions. */
   selection?: DataProductsTableSelection;
-  /** Filters view of the Edit Columns menu (see `useFilterLayout`). */
+  /** Column order/visibility/widths — the saved view's column layout (see `useSavedViews`). */
+  columnLayout: SavedViewsColumnLayout<DataProductsLayoutKey>;
+  /** Filters view of the Edit View menu. */
   filterLayout?: SortableToggleListConfig<F>;
+  /** Saved Views page of the Edit View menu. */
+  savedViews?: SavedViewsMenuConfig;
 }
 
 /**
  * The Data Products list table: selectable + drag-reorderable columns
- * (persisted to localStorage), stable widths across sort clicks. Ported
+ * (the caller's saved view), stable widths across sort clicks. Ported
  * from dqlake's `DataProductsTable` and adapted to DQX's `DataProductOut`
  * shape — #Rules/#Checks are summed client-side from `members` (DQX's
  * list endpoint doesn't surface aggregate rule/check counts on the
@@ -403,7 +421,9 @@ export function DataProductsTable<F extends string = string>({
   toolbarExtra,
   emptyState,
   selection,
+  columnLayout,
   filterLayout,
+  savedViews,
 }: DataProductsTableProps<F>) {
   const { t } = useTranslation();
   const showSelection = !!selection;
@@ -413,21 +433,16 @@ export function DataProductsTable<F extends string = string>({
   const someSelected = showSelection && selection!.selectedIds.size > 0 && !allSelected;
   const anySelected = showSelection && selection!.selectedIds.size > 0;
 
+  const { colWidths, toggleColumn, handleDragEnd, sensors, onResizeStart } = columnLayout;
+  // Actions is rendered separately from the data columns (always last), so it
+  // is split out of the layout here and listed as a pinned trailing menu entry.
   const {
-    colOrder,
-    colWidths,
+    order: colOrder,
     visibleKeys,
-    toggleColumn,
-    handleDragEnd,
-    sensors,
-    onResizeStart,
-  } = useColumnLayout<DataProductsSortKey>({
-    storageKey: LS_KEY_LAYOUT,
-    defaultOrder: DEFAULT_ORDER,
-    columns: COLUMNS as Record<DataProductsSortKey, ColumnLayoutDef>,
-  });
+    actionsVisible,
+  } = splitActionsColumn(columnLayout.colOrder, columnLayout.visibleKeys);
 
-  const hasActions = !!renderActions;
+  const hasActions = !!renderActions && actionsVisible;
 
   function handleHeaderClick(key: DataProductsSortKey) {
     if (!COLUMNS[key].sortable) return;
@@ -447,12 +462,22 @@ export function DataProductsTable<F extends string = string>({
           <EditColumnsDropdown
             order={colOrder}
             labelOf={(key) => t(COLUMNS[key].labelKey)}
+            pinnedLast={
+              renderActions
+                ? {
+                    label: t("dataProducts.colActions"),
+                    checked: actionsVisible,
+                    onToggle: () => toggleColumn(ACTIONS_COLUMN_KEY),
+                  }
+                : undefined
+            }
             toggleableOf={(key) => COLUMNS[key].toggleable}
             isChecked={(key) => visibleKeys.includes(key)}
             onToggle={toggleColumn}
             onDragEnd={handleDragEnd}
             sensors={sensors}
             filters={filterLayout}
+            savedViews={savedViews}
           />
         }
       />
@@ -558,7 +583,7 @@ export function DataProductsTable<F extends string = string>({
                       <TableCell
                         key={k}
                         style={{ width, minWidth: width, maxWidth: width }}
-                        className="overflow-hidden p-2 align-middle"
+                        className={cn("overflow-hidden p-2 align-middle", ACTIONS_ROW_CELL_HEIGHT_CLASS)}
                       >
                         {COLUMNS[k].renderCell(p)}
                       </TableCell>

@@ -6,6 +6,7 @@
 import { Badge } from "@/components/ui/badge";
 import type { AppliedRuleOut, AppliedRuleOutColumnMappingItem, DesiredAppliedRuleIn, RegistryRuleOut, RuleSlot } from "@/lib/api";
 import type { LabelDefinition } from "@/lib/api-custom";
+import { mappingGroupKey } from "@/lib/apply-time-params";
 import type { ColumnFamily } from "./ColumnPicker";
 
 export { extractApiError } from "@/lib/api-error";
@@ -78,6 +79,7 @@ export function mergeRuleRowGroup(group: RuleRowGroup): AppliedRuleOut {
   return {
     ...first,
     column_mapping: group.rows.flatMap((row) => row.column_mapping ?? []),
+    parameter_values: mergeParameterValues(group.rows),
   };
 }
 
@@ -98,6 +100,59 @@ export function getUsedColumnsForRule(rule: AppliedRuleOut): string[] {
     }
   }
   return [...used];
+}
+
+/** Columns already placed in one mapping group under every slot other than
+ *  *slotName*. A column can't fill two slots of the same set, so these stay
+ *  hidden from that slot's picker. Multi-value (comma-joined) values are
+ *  split into their individual columns. */
+export function siblingColumnsForSlot(
+  group: AppliedRuleOutColumnMappingItem,
+  slotName: string,
+  slotNames: string[],
+): string[] {
+  return slotNames
+    .filter((s) => s !== slotName)
+    .flatMap((s) => (group[s] ?? "").split(","))
+    .filter((col) => col !== "");
+}
+
+/** True when choosing *candidateValue* for *slotName* would make a mapping set
+ *  identical to one already in *existingGroups* — i.e. a duplicate application
+ *  of the rule to the same columns. Only exact duplicates count: a column that
+ *  is merely used by another set is still a valid choice.
+ *
+ *  Identity follows `compute_mapping_hash` in `backend/registry_models.py`: two
+ *  sets match when every slot holds the same value, regardless of slot or group
+ *  order. Values are compared as whole strings, because the hash treats a
+ *  multi-value slot's comma-joined string as one opaque value (so `"a,b"` and
+ *  `"b,a"` are distinct sets to the backend).
+ *
+ *  A set can only be a duplicate once all of its other slots are filled, so this
+ *  returns false while any sibling slot in *partial* is still empty.
+ *
+ *  @param partial The set being built, as slot name → value: the in-progress
+ *    selection, or the existing group being edited. Its value for *slotName* is
+ *    ignored.
+ *  @param currentValue The value *slotName* already holds, if any. Keeping the
+ *    current value is never a new duplicate, so it is always allowed. */
+export function completesExistingSet(params: {
+  slotNames: string[];
+  slotName: string;
+  candidateValue: string;
+  partial: AppliedRuleOutColumnMappingItem;
+  existingGroups: AppliedRuleOutColumnMappingItem[];
+  currentValue?: string;
+}): boolean {
+  const { slotNames, slotName, candidateValue, partial, existingGroups, currentValue } = params;
+  if (candidateValue === currentValue) return false;
+  const siblingsFilled = slotNames.every((s) => s === slotName || Boolean(partial[s]));
+  if (!siblingsFilled) return false;
+  return existingGroups.some((group) =>
+    slotNames.every(
+      (s) => (group[s] ?? "") === (s === slotName ? candidateValue : (partial[s] ?? "")),
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -148,11 +203,16 @@ export function normalizeStagedRows(rows: AppliedRuleOut[]): AppliedRuleOut[] {
   return rows.flatMap((row) => {
     const groups = row.column_mapping ?? [];
     if (groups.length <= 1) return [row];
-    return groups.map((group, idx) => ({
-      ...row,
-      id: idx === 0 ? row.id : nextLocalRowId(),
-      column_mapping: [group],
-    }));
+    const keyed = row.parameter_values ?? {};
+    return groups.map((group, idx) => {
+      const key = mappingGroupKey(group);
+      return {
+        ...row,
+        id: idx === 0 ? row.id : nextLocalRowId(),
+        column_mapping: [group],
+        parameter_values: key in keyed ? { [key]: keyed[key] ?? {} } : {},
+      };
+    });
   });
 }
 
@@ -195,6 +255,8 @@ export function newStagedRow(
     rule_pass_threshold: getRulePassThreshold(rule),
     // Fresh staged rows start with no per-column threshold overrides.
     column_pass_thresholds: {},
+    row_filter: null,
+    pass_threshold: null,
   };
 }
 
@@ -239,13 +301,30 @@ export function buildDesiredApplications(stagedRows: AppliedRuleOut[]): DesiredA
       // Per-rule overrides live on the rule (all of a rule_id's rows share one
       // value), so read them off the first row like pin/severity above.
       pass_threshold: first?.pass_threshold ?? null,
+      row_filter: (first?.row_filter ?? "").trim() || null,
       // Per-column threshold overrides — merge across all rows for this
       // rule_id; returns undefined when there are no overrides so the field
       // is absent in the payload rather than an empty object.
       column_pass_thresholds: mergeColumnThresholds(rows) ?? null,
+      parameter_values: mergeParameterValues(rows) ?? null,
       tags: (first?.user_metadata ?? {}) as Record<string, unknown>,
     };
   });
+}
+
+/** Merge per-mapping-group apply-time parameter values across split staged rows. */
+export function mergeParameterValues(
+  rows: AppliedRuleOut[],
+): Record<string, Record<string, unknown>> | undefined {
+  const merged: Record<string, Record<string, unknown>> = {};
+  let hasAny = false;
+  for (const row of rows) {
+    for (const [key, values] of Object.entries(row.parameter_values ?? {})) {
+      merged[key] = { ...(merged[key] ?? {}), ...(values ?? {}) };
+      if (Object.keys(merged[key] ?? {}).length > 0) hasAny = true;
+    }
+  }
+  return hasAny ? merged : undefined;
 }
 
 /** Stable, order-independent serialization of a `saveAppliedRules` payload —
@@ -305,7 +384,13 @@ export function desiredApplicationsKey(stagedRows: AppliedRuleOut[], adminDefaul
         pinned_version: application.pinned_version ?? null,
         severity_override: application.severity_override ?? null,
         pass_threshold: normPass,
+        row_filter: application.row_filter ?? null,
         column_pass_thresholds: colThresholdsStr,
+        parameter_values: application.parameter_values
+          ? JSON.stringify(
+              Object.fromEntries(Object.entries(application.parameter_values).sort(([a], [b]) => a.localeCompare(b))),
+            )
+          : null,
         tags: JSON.stringify(Object.fromEntries(Object.entries(application.tags ?? {}).sort())),
       };
     })

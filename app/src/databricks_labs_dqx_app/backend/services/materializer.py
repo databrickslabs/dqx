@@ -63,6 +63,19 @@ from databricks.labs.dqx.errors import UnsafeSqlQueryError
 from databricks.labs.dqx.rule import compute_rule_fingerprint
 from databricks.labs.dqx.utils import is_sql_query_safe
 
+from databricks_labs_dqx_app.backend.apply_time_params import (
+    UnboundParameterError,
+    assert_no_placeholders,
+    binds_every_parameter,
+    drop_parameter_keys,
+    is_unbound_parameter_value,
+    leftover_placeholders,
+    must_bind_parameter,
+    overlay_parameters,
+    parameter_values_for_group,
+    substitute_param_placeholders,
+    substitute_sql_parameters,
+)
 from databricks_labs_dqx_app.backend.registry_models import (
     RESERVED_DIMENSION_KEY,
     RESERVED_MAPPED_COLUMNS_KEY,
@@ -75,6 +88,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
     RuleSlot,
     RuleVersion,
     get_applied_column_pass_thresholds,
+    get_overridable_parameters,
     get_rule_dimension,
     get_rule_name,
     get_rule_pass_threshold,
@@ -85,6 +99,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService
 from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
+from databricks_labs_dqx_app.backend.sql_check_function import sql_check_function
 from databricks_labs_dqx_app.backend.sql_executor import OltpExecutorProtocol
 from databricks_labs_dqx_app.backend.sql_utils import escape_sql_string, strip_sql_line_comments
 
@@ -176,9 +191,16 @@ def _substitute_arguments(
     for slot in slots:
         if slot.name not in group:
             raise ValueError(f"Mapping group is missing slot '{slot.name}'")
-    for param in parameters:
-        if param.value is not None:
-            arguments[param.name] = param.value
+    bound_values = {param.name: param.value for param in parameters if param.value is not None}
+    # A ``{{param}}`` token inside an argument value (e.g. ``regex: "{{pattern}}"``) is replaced in
+    # place — the same substitution the Test rule panel applies — so the check receives the value
+    # under the argument key the author wrote. Only a parameter that no argument references is
+    # passed through by name (legacy: the parameter name IS the DQX argument name).
+    referenced = set(leftover_placeholders(arguments))
+    arguments = {key: substitute_param_placeholders(value, bound_values) for key, value in arguments.items()}
+    for name, value in bound_values.items():
+        if name not in referenced:
+            arguments[name] = value
 
     # Strip filter-only columns from list-typed argument values (§B3).
     filter_only = _filter_only_slot_names(slots, definition_filter)
@@ -287,6 +309,7 @@ def render_check(
     app_settings: AppSettingsService,
     row_filter: str | None = None,
     pass_threshold: int | None = None,
+    apply_parameter_values: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Render one materialized ``dq_resolved_rules.check`` dict for one mapping group.
 
@@ -310,6 +333,22 @@ def render_check(
     definition = version.definition
     body = definition.body
     is_tableless = False
+    parameters = overlay_parameters(
+        definition.parameters,
+        apply_parameter_values,
+        set(get_overridable_parameters(version.user_metadata, definition.parameters)),
+    )
+    unbound = [
+        param.name
+        for param in parameters
+        if is_unbound_parameter_value(param.value) and must_bind_parameter(param, bind_all=binds_every_parameter(mode))
+    ]
+    if unbound:
+        raise UnboundParameterError(
+            "Unresolved parameter placeholder(s): "
+            + ", ".join(f"{{{{{name}}}}}" for name in unbound)
+            + ". Enter a value for each parameter before publishing."
+        )
 
     if mode == "dqx_native":
         function = str(body.get("function", ""))
@@ -317,7 +356,7 @@ def render_check(
             dict(body.get("arguments", {})),
             group,
             definition.slots,
-            definition.parameters,
+            parameters,
             definition_filter=definition.filter,
         )
         # A native check that accepts a ``negate`` argument surfaces it in the
@@ -332,8 +371,9 @@ def render_check(
         check_inner: dict[str, Any] = {"function": function, "arguments": arguments}
     elif mode in ("sql", "lowcode"):
         negate = version.polarity == "fail"
-        if "sql_query" in body:
+        if sql_check_function(body) == "sql_query":
             query = _substitute_text(str(body.get("sql_query", "")), group, definition.slots)
+            query = substitute_sql_parameters(query, parameters)
             # Comments (e.g. a leading `-- explanation` block, item 6) are inert
             # at runtime; strip them before the keyword scan so their prose can't
             # trip it. The stored `query` keeps its comments for round-trip.
@@ -352,13 +392,11 @@ def render_check(
                 arguments["merge_columns"] = [
                     _substitute_text(str(col), group, definition.slots) for col in merge_columns
                 ]
-            for param in definition.parameters:
-                if param.value is not None:
-                    arguments[param.name] = param.value
             check_inner = {"function": "sql_query", "arguments": arguments}
             is_tableless = not definition.slots
         else:
             expression = _substitute_text(str(body.get("predicate", "")), group, definition.slots)
+            expression = substitute_sql_parameters(expression, parameters)
             # Comments (e.g. a leading `-- explanation` block, item 6) are inert
             # at runtime — Spark's F.expr lexer skips `--` lines — so strip them
             # before the keyword scan. The stored `expression` keeps its comments
@@ -374,9 +412,6 @@ def render_check(
             mapped_columns = _mapped_columns(group, definition.slots)
             if mapped_columns:
                 arguments["columns"] = mapped_columns
-            for param in definition.parameters:
-                if param.value is not None:
-                    arguments[param.name] = param.value
             check_inner = {"function": "sql_expression", "arguments": arguments}
     else:
         raise ValueError(f"Unsupported rule mode: {mode}")
@@ -420,28 +455,23 @@ def render_check(
     error_message = definition.error_message
     if error_message:
         check_dict["message_expr"] = error_message
-    # Rule-level filter (definition.filter) scopes which rows THIS check validates —
-    # rendered straight into DQX's native per-check ``filter`` (a SQL WHERE
-    # predicate). Slot placeholders ({{slot}}) are substituted via _substitute_text
-    # so the filter can reference the rule's mapped columns. Blank/None = validate
-    # every row. Safety was validated at rule create/update time (RegistryService).
-    # NOTE: per-applied-rule ``row_filter`` (applied.row_filter) is intentionally
-    # NOT read here — rule filter only (user decision, Task 5).
-    definition_filter = definition.filter
-    if definition_filter and definition_filter.strip():
-        substituted_filter = _substitute_text(definition_filter, group, definition.slots)
-        # SECURITY: the stored filter was validated as safe at rule
-        # create/update time, but {{slot}} placeholders are substituted here
-        # with column_mapping VALUES that are free-form and never sanitized —
-        # a malicious APPLY-holder could inject a prohibited statement through
-        # them. Re-validate the SUBSTITUTED filter (mirrors the predicate /
-        # sql_query paths above), scanning it as the WHERE clause it becomes at
-        # runtime so a bare boolean predicate is judged like real SQL. Comments
+    # Applied ``row_filter`` *replaces* the rule's default ``definition.filter``
+    # (it does not AND with it). Empty/None on the application inherits the rule
+    # default. Slot placeholders ({{slot}}) are substituted so the filter can
+    # reference mapped columns.
+    effective_filter = (row_filter or "").strip() or (definition.filter or "").strip() or None
+    if effective_filter:
+        substituted_filter = _substitute_text(effective_filter, group, definition.slots)
+        # SECURITY: the stored filter was validated as safe at persist time, but
+        # {{slot}} placeholders are substituted here with column_mapping VALUES
+        # that are free-form and never sanitized — a malicious APPLY-holder
+        # could inject a prohibited statement through them. Re-validate the
+        # SUBSTITUTED filter as the WHERE clause it becomes at runtime. Comments
         # are inert (Spark's F.expr lexer skips `--` lines) so strip them first.
         wrapped_filter = f"SELECT * FROM _t WHERE ({strip_sql_line_comments(substituted_filter)})"
         if not is_sql_query_safe(wrapped_filter):
             raise UnsafeSqlQueryError(
-                "The registry rule's filter contains prohibited statements and cannot be materialized."
+                "The rule's population filter contains prohibited statements and cannot be materialized."
             )
         check_dict["filter"] = substituted_filter
     # Stamp the mapped columns into user_metadata as a JSON array so the results
@@ -452,6 +482,7 @@ def render_check(
     mapped_columns = _mapped_columns(group, version.definition.slots)
     if mapped_columns:
         check_dict["user_metadata"][RESERVED_MAPPED_COLUMNS_KEY] = json.dumps(mapped_columns)
+    assert_no_placeholders(check_inner)
     return check_dict, is_tableless
 
 
@@ -545,7 +576,8 @@ class Materializer:
         *,
         rules: Mapping[str, RegistryRule] | None = None,
         versions: Mapping[tuple[str, int], RuleVersion] | None = None,
-    ) -> tuple[RegistryRule, int, RuleVersion] | None:
+        allow_deleted_rule: bool = False,
+    ) -> tuple[RegistryRule | None, int, RuleVersion] | None:
         """Resolve an applied rule to its ``(registry_rule, version_number, snapshot)``.
 
         This is the ONLY place the ``get_rule`` + ``get_version`` OLTP lookups
@@ -559,13 +591,20 @@ class Materializer:
 
         Returns ``None`` (with the same warning logs as before) when the applied
         rule can't be resolved at all.
+
+        With *allow_deleted_rule*, a reference that pins a version still resolves
+        after its registry rule was deleted (``registry_rule`` is then None):
+        deleting a rule removes only its ``dq_rules`` row, and the pinned
+        ``dq_rule_versions`` snapshot is all a render needs. Frozen table
+        versions pass it, so a later delete doesn't rewrite approved history.
+        Live renders don't: a rule can't be deleted while it's applied.
         """
         registry_rule = rules.get(applied.rule_id) if rules is not None else self._registry.get_rule(applied.rule_id)
-        if registry_rule is None or not applied.id:
+        if not applied.id or (registry_rule is None and not (allow_deleted_rule and applied.pinned_version)):
             logger.warning("Skipping applied rule %s: registry rule %s not found", applied.id, applied.rule_id)
             return None
 
-        version_number = applied.pinned_version or registry_rule.version
+        version_number = applied.pinned_version or (registry_rule.version if registry_rule else 0)
         if version_number <= 0:
             logger.warning("Skipping applied rule %s: rule %s has no published version", applied.id, applied.rule_id)
             return None
@@ -588,6 +627,7 @@ class Materializer:
         *,
         rules: Mapping[str, RegistryRule] | None = None,
         versions: Mapping[tuple[str, int], RuleVersion] | None = None,
+        allow_deleted_rule: bool = False,
     ) -> list[tuple[str, str, dict[str, Any]]] | None:
         """Resolve + render an applied rule's mapping groups WITHOUT writing anything.
 
@@ -613,7 +653,9 @@ class Materializer:
         registry rows in two grouped queries and share them here without any
         per-application round-trip (see :meth:`render_binding_checks_many`).
         """
-        resolved = self._resolve_registry(applied, rules=rules, versions=versions)
+        resolved = self._resolve_registry(
+            applied, rules=rules, versions=versions, allow_deleted_rule=allow_deleted_rule
+        )
         if resolved is None:
             return None
         registry_rule, version_number, version_snapshot = resolved
@@ -630,7 +672,11 @@ class Materializer:
         # the snapshot's body would be interpreted under the wrong mode. Legacy
         # snapshots written before mode was frozen carry ``None`` — fall back to
         # the live rule's mode for those.
-        rendered_mode = version_snapshot.mode or registry_rule.mode
+        rendered_mode = version_snapshot.mode or (registry_rule.mode if registry_rule else None)
+        if rendered_mode is None:
+            # A legacy snapshot of a deleted rule: without the live rule its mode is unknown.
+            logger.warning("Skipping applied rule %s: rule %s was deleted", applied.id, applied.rule_id)
+            return None
         # When ONE applied rule maps to MULTIPLE columns (several mapping
         # groups), each group renders a separate check — but they all inherit
         # the rule's single pinned name. Everything downstream keys on
@@ -646,8 +692,10 @@ class Materializer:
         # Genie groupings (COALESCE(registry_rule_id, check_name)) are unaffected.
         multi_column = len(applied.column_mapping) > 1
         rendered: list[tuple[str, str, dict[str, Any]]] = []
-        for idx, group in enumerate(applied.column_mapping):
+        definition = version_snapshot.definition
+        for idx, raw_group in enumerate(applied.column_mapping):
             row_id = f"{applied_id}-{idx}"
+            group = drop_parameter_keys(raw_group, definition.parameters, definition.slots)
             try:
                 check, is_tableless = render_check(
                     mode=rendered_mode,
@@ -661,13 +709,14 @@ class Materializer:
                     app_settings=self._app_settings,
                     row_filter=applied.row_filter,
                     pass_threshold=applied.pass_threshold,
+                    apply_parameter_values=parameter_values_for_group(applied.user_metadata, group),
                 )
-            except (ValueError, UnsafeSqlQueryError):
+            except (ValueError, UnsafeSqlQueryError):  # UnboundParameterError is a ValueError
                 logger.warning("Failed to render applied rule %s group %d", applied.id, idx, exc_info=True)
                 continue
             if multi_column:
                 _suffix_check_name_with_columns(check, group, version_snapshot.definition.slots)
-            row_table_fqn = self._resolve_table_fqn(table_fqn, is_tableless, registry_rule, version_snapshot)
+            row_table_fqn = self._resolve_table_fqn(table_fqn, is_tableless, applied.rule_id, version_snapshot)
             rendered.append((row_id, row_table_fqn, check))
         return rendered
 
@@ -719,15 +768,25 @@ class Materializer:
             )
             expected_ids.add(row_id)
 
-        self._delete_stale_groups(applied.id, expected_ids)
-        return expected_ids
+        # A group that failed to render (e.g. a parameter value is now required but was never
+        # stored) must not take its previously materialized row down with it: keep serving the
+        # last good check until the value is supplied. Only groups that no longer exist in the
+        # mapping are stale.
+        failed_ids = {f"{applied.id}-{idx}" for idx in range(len(applied.column_mapping))} - expected_ids
+        kept_ids = failed_ids & self._existing_group_ids(applied.id) if failed_ids else set()
+        if kept_ids:
+            logger.warning(
+                "Keeping %d previously materialized row(s) for applied rule %s whose group failed to render",
+                len(kept_ids),
+                applied.id,
+            )
+        self._delete_stale_groups(applied.id, expected_ids | kept_ids)
+        return expected_ids | kept_ids
 
-    def _resolve_table_fqn(
-        self, table_fqn: str, is_tableless: bool, registry_rule: RegistryRule, version: RuleVersion
-    ) -> str:
+    def _resolve_table_fqn(self, table_fqn: str, is_tableless: bool, rule_id: str, version: RuleVersion) -> str:
         if not is_tableless:
             return table_fqn
-        name = get_rule_name(version.user_metadata) or registry_rule.rule_id
+        name = get_rule_name(version.user_metadata) or rule_id
         return f"{_SYNTHETIC_TABLE_PREFIX}/{_slugify(name)}"
 
     def _upsert_materialized_row(
@@ -981,7 +1040,9 @@ class Materializer:
 
         checks: list[dict[str, Any]] = []
         for applied in resolvable:
-            rendered = self._iter_rendered_checks(table_fqn, applied, rules=rules, versions=versions)
+            rendered = self._iter_rendered_checks(
+                table_fqn, applied, rules=rules, versions=versions, allow_deleted_rule=True
+            )
             if rendered is None:
                 continue
             checks.extend(check for _row_id, _row_fqn, check in rendered)
