@@ -4,9 +4,12 @@ Uses the **OBO-authenticated** SqlExecutor so that view creation
 inherits the user's table permissions.
 """
 
+import hashlib
+import json
 import logging
 import math
 import secrets
+from collections.abc import Callable
 from uuid import uuid4
 
 from databricks_labs_dqx_app.backend.services.app_settings_service import (
@@ -14,8 +17,9 @@ from databricks_labs_dqx_app.backend.services.app_settings_service import (
     PROFILER_SAMPLE_KIND_RECORDS,
     ProfilerSample,
 )
+from databricks_labs_dqx_app.backend.services.incremental_planner import HistoryEntry
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
-from databricks_labs_dqx_app.backend.sql_utils import quote_ident
+from databricks_labs_dqx_app.backend.sql_utils import escape_sql_string, quote_fqn, quote_ident, validate_fqn
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,18 @@ ROW_SAMPLE_MARGIN = 1.5
 
 # Upper bound for a generated TABLESAMPLE seed; well inside Spark's INT range.
 _MAX_SAMPLE_SEED = 2_000_000_000
+
+
+def _parse_operation_parameters(raw: object) -> dict[str, str]:
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        return {str(k): str(v) for k, v in parsed.items()} if isinstance(parsed, dict) else {}
+    return {}
 
 
 def quote_view_principal(principal: str) -> str:
@@ -141,6 +157,26 @@ def build_sample_select(quoted_source: str, sample: ProfilerSample | None, total
     return f"SELECT * FROM {quoted_source} TABLESAMPLE ({percent} PERCENT) REPEATABLE ({int(seed)}) LIMIT {rows}"
 
 
+def build_changes_select(source_table_fqn: str, start_version: int, end_version: int) -> str:
+    """Build the SELECT body reading *source_table_fqn*'s Change Data Feed in [start, end].
+
+    Pure. The versions are integer literals so the view always reads the same range. The result keeps
+    the feed's *_change_type*, *_commit_version* and *_commit_timestamp* columns.
+    """
+    table = escape_sql_string(quote_fqn(validate_fqn(source_table_fqn)))
+    return f"SELECT * FROM table_changes('{table}', {int(start_version)}, {int(end_version)})"
+
+
+def pinned_source(quoted_source: str, version: int | None) -> str:
+    """Return *quoted_source*, pinned with *VERSION AS OF* when *version* is given."""
+    return quoted_source if version is None else f"{quoted_source} VERSION AS OF {int(version)}"
+
+
+def schema_hash(columns: list[tuple[str, str]]) -> str:
+    """Hash a table schema given as (column name, full data type) pairs in column order."""
+    return hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()
+
+
 class ViewService:
     """Create and drop temporary views via the SQL Statement Execution API."""
 
@@ -232,7 +268,9 @@ class ViewService:
             logger.warning("Row count for %s was not an integer: %r", quoted_source, rows[0][0])
             return None
 
-    def create_view(self, source_table_fqn: str, sample: ProfilerSample | None = None) -> str:
+    def create_view(
+        self, source_table_fqn: str, sample: ProfilerSample | None = None, version: int | None = None
+    ) -> str:
         """Create a temporary view over *source_table_fqn*.
 
         Returns the fully qualified view name.  The view is created using
@@ -245,32 +283,93 @@ class ViewService:
                 ``full`` kind both select the whole table; ``percent`` and
                 ``records`` narrow it to a *random* subset. See
                 :func:`build_sample_select` for the SQL shape.
+            version: Optional Delta version to pin the view to (``VERSION AS OF``).
         """
-        from databricks_labs_dqx_app.backend.sql_utils import quote_fqn, validate_fqn
-
         validate_fqn(source_table_fqn)
-        cleanup = quote_view_principal(self._cleanup_principal)
-        self._ensure_schema()
-
-        view_id = uuid4().hex[:12]
-        view_name = f"{self._sql.catalog}.{self._sql.schema}.tmp_view_{view_id}"
-        quoted_source = quote_fqn(source_table_fqn)
-        quoted_view = quote_fqn(view_name)
+        quoted_source = pinned_source(quote_fqn(source_table_fqn), version)
         # One seed per view: baked into the view SQL so every scan of it draws
         # the same rows, while a later run gets a new view and a new seed.
         seed = secrets.randbelow(_MAX_SAMPLE_SEED)
-        sql = f"CREATE OR REPLACE VIEW {quoted_view} AS {self._sample_select(quoted_source, sample, seed)}"
+        logger.info("Creating view from %s", source_table_fqn)
+        return self._create_view_as(lambda: self._sample_select(quoted_source, sample, seed))
 
-        logger.info("Creating view %s from %s", view_name, source_table_fqn)
-        self._sql.execute(sql)
+    def create_changes_view(self, source_table_fqn: str, start_version: int, end_version: int) -> str:
+        """Create a temporary view over the Change Data Feed of *source_table_fqn* in [start, end].
 
+        Created with the caller's credentials like :meth:`create_view`.
+        """
+        select = build_changes_select(source_table_fqn, start_version, end_version)
+        logger.info("Creating change data feed view from %s", source_table_fqn)
+        return self._create_view_as(lambda: select)
+
+    def _create_view_as(self, select: Callable[[], str]) -> str:
+        cleanup = quote_view_principal(self._cleanup_principal)
+        self._ensure_schema()
+        view_name = f"{self._sql.catalog}.{self._sql.schema}.tmp_view_{uuid4().hex[:12]}"
+        self._sql.execute(f"CREATE OR REPLACE VIEW {quote_fqn(view_name)} AS {select()}")
         self._grant_permissions(view_name, cleanup)
-
         if not self._view_exists(view_name):
             raise RuntimeError(f"View creation succeeded but view not found: {view_name}")
-
         logger.info("View created and verified: %s", view_name)
         return view_name
+
+    def latest_version(self, source_table_fqn: str) -> int | None:
+        """Return the table's latest Delta version, or None when it has no history (not a Delta table)."""
+        rows = self.history(source_table_fqn, 1)
+        return rows[0].version if rows else None
+
+    def history(self, source_table_fqn: str, limit: int) -> list[HistoryEntry]:
+        """Return the newest *limit* history entries, or an empty list when the history can't be read."""
+        sql = f"DESCRIBE HISTORY {quote_fqn(validate_fqn(source_table_fqn))} LIMIT {max(1, int(limit))}"
+        try:
+            rows = self._sql.query_dicts(sql)
+        except Exception as e:
+            logger.warning("History read failed for %s: %s", source_table_fqn, e)
+            return []
+        return [
+            HistoryEntry(
+                version=int(str(row["version"])),
+                operation=str(row.get("operation") or ""),
+                operation_parameters=_parse_operation_parameters(row.get("operationParameters")),
+            )
+            for row in rows
+            if row.get("version") not in (None, "")
+        ]
+
+    def primary_key_columns(self, source_table_fqn: str) -> list[str]:
+        """Return the table's primary key columns in key order, or an empty list."""
+        catalog, schema, table = validate_fqn(source_table_fqn).split(".")
+        sql = (
+            "SELECT k.column_name "
+            f"FROM {quote_ident(catalog)}.information_schema.table_constraints c "
+            f"JOIN {quote_ident(catalog)}.information_schema.key_column_usage k "
+            "ON k.constraint_catalog = c.constraint_catalog AND k.constraint_schema = c.constraint_schema "
+            "AND k.constraint_name = c.constraint_name "
+            f"WHERE c.constraint_type = 'PRIMARY KEY' AND c.table_schema = '{escape_sql_string(schema.strip('`'))}' "
+            f"AND c.table_name = '{escape_sql_string(table.strip('`'))}' "
+            "ORDER BY k.ordinal_position"
+        )
+        try:
+            return [str(row[0]) for row in self._sql.query(sql) if row and row[0]]
+        except Exception as e:
+            logger.warning("Primary key lookup failed for %s: %s", source_table_fqn, e)
+            return []
+
+    def column_types(self, source_table_fqn: str) -> list[tuple[str, str]]:
+        """Return (column name, full data type) for each column of the table in order, or an empty list."""
+        catalog, schema, table = validate_fqn(source_table_fqn).split(".")
+        sql = (
+            "SELECT column_name, full_data_type "
+            f"FROM {quote_ident(catalog)}.information_schema.columns "
+            f"WHERE table_schema = '{escape_sql_string(schema.strip('`'))}' "
+            f"AND table_name = '{escape_sql_string(table.strip('`'))}' "
+            "ORDER BY ordinal_position"
+        )
+        try:
+            return [(str(row[0]), str(row[1])) for row in self._sql.query(sql) if row and row[0]]
+        except Exception as e:
+            logger.warning("Column lookup failed for %s: %s", source_table_fqn, e)
+            return []
 
     def _view_exists(self, view_fqn: str) -> bool:
         """Check if a view exists in Unity Catalog."""
@@ -298,26 +397,8 @@ class ViewService:
                 "The SQL query contains prohibited statements and cannot be used to create a view."
             )
 
-        from databricks_labs_dqx_app.backend.sql_utils import quote_fqn
-
-        cleanup = quote_view_principal(self._cleanup_principal)
-        self._ensure_schema()
-
-        view_id = uuid4().hex[:12]
-        view_name = f"{self._sql.catalog}.{self._sql.schema}.tmp_view_{view_id}"
-        quoted_view = quote_fqn(view_name)
-        sql = f"CREATE OR REPLACE VIEW {quoted_view} AS {sql_query}"
-
-        logger.info("Creating SQL-check view %s", view_name)
-        self._sql.execute(sql)
-
-        self._grant_permissions(view_name, cleanup)
-
-        if not self._view_exists(view_name):
-            raise RuntimeError(f"View creation succeeded but view not found: {view_name}")
-
-        logger.info("SQL-check view created and verified: %s", view_name)
-        return view_name
+        logger.info("Creating SQL-check view")
+        return self._create_view_as(lambda: sql_query)
 
     def drop_view(self, view_fqn: str) -> None:
         """Drop a temporary view.  Best-effort -- logs warnings on failure.

@@ -4,6 +4,8 @@ import { useTranslation } from "react-i18next";
 import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
 import { ErrorBoundary } from "react-error-boundary";
 import { toast } from "sonner";
+import { RunSplitButton } from "@/components/common/RunSplitButton";
+import { collectionRunOutcome, DEFAULT_RUN_SCAN_MODE, NO_CHANGES, type ScanMode } from "@/lib/scan-mode";
 import { PageBreadcrumb } from "@/components/layout/PageBreadcrumb";
 import { FadeIn } from "@/components/anim/FadeIn";
 import { Pagination } from "@/components/Pagination";
@@ -39,7 +41,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { AlertCircle, CheckCircle2, FileDown, GitCompare, LayoutGrid, Loader2, Play, Plus, RotateCcw, Search, Trash2, Undo2, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, FileDown, GitCompare, LayoutGrid, Loader2, Plus, RotateCcw, Search, Trash2, Undo2, XCircle } from "lucide-react";
 import {
   useListDataProducts,
   useApproveDataProduct,
@@ -251,6 +253,7 @@ function DataProductsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkRunOpen, setBulkRunOpen] = useState(false);
+  const [bulkRunMode, setBulkRunMode] = useState<ScanMode>(DEFAULT_RUN_SCAN_MODE);
   const [bulkApproveOpen, setBulkApproveOpen] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
@@ -317,10 +320,14 @@ function DataProductsPage() {
       setBulkBusy(true);
       let ok = 0;
       let fail = 0;
+      let unchanged = 0;
       let lastDetail = "";
       for (const p of productsToAct) {
         try {
-          await mutate(p.product_id);
+          if ((await mutate(p.product_id)) === NO_CHANGES) {
+            unchanged++;
+            continue;
+          }
           ok++;
           invalidateAfterChange(p.product_id);
         } catch (err: unknown) {
@@ -331,6 +338,8 @@ function DataProductsPage() {
       }
       setBulkBusy(false);
       setSelectedIds(new Set());
+      if (unchanged > 0) toast.info(t("scan.toastNoChangesCount", { count: unchanged }));
+      if (ok + fail === 0) return;
       if (fail === 0) {
         toast.success(t("dataProducts.bulkSucceeded", { count: ok, msg: successMsg }));
       } else {
@@ -351,7 +360,15 @@ function DataProductsPage() {
     const eligible = selectedRows.filter((p) => (p.runnable_count ?? 0) > 0 && perms.canRunRules);
     bulkAction(
       eligible,
-      (productId) => runMutation.mutateAsync({ productId, data: { source: "approved" } }),
+      async (productId) => {
+        const resp = await runMutation.mutateAsync({
+          productId,
+          data: { source: "approved", scan_mode: bulkRunMode },
+        });
+        const outcome = collectionRunOutcome(resp.data);
+        if (outcome === "none_started") throw new Error(t("dataProducts.toastRunNoneStarted"));
+        return outcome;
+      },
       t("dataProducts.bulkRunStarted"),
     );
   };
@@ -399,10 +416,13 @@ function DataProductsPage() {
       clearLabel={t("dataProducts.clearSelection")}
     >
       {perms.canRunRules && selectedRows.some((p) => (p.runnable_count ?? 0) > 0) && (
-        <Button size="sm" variant="outline" className="gap-1 h-7 text-xs" onClick={() => setBulkRunOpen(true)}>
-          <Play className="h-3 w-3" />
-          {t("dataProducts.bulkRun")}
-        </Button>
+        <RunSplitButton
+          label={t("dataProducts.bulkRun")}
+          onRun={(scanMode) => {
+            setBulkRunMode(scanMode);
+            setBulkRunOpen(true);
+          }}
+        />
       )}
       {perms.canApproveRules && selectedRows.some((p) => p.status === "pending_approval") && (
         <Button size="sm" variant="outline" className="gap-1 h-7 text-xs text-emerald-600" onClick={() => setBulkApproveOpen(true)}>
@@ -482,13 +502,18 @@ function DataProductsPage() {
   // `pendingId` swaps the row's action cell to a spinner while in flight; a
   // cross-session "already running" gate would need the per-row run-activity
   // feed the far-left running cog needs, deferred with it (see report).
-  const handleRun = (product: DataProductOut) => {
+  const handleRun = (product: DataProductOut, scanMode: ScanMode) => {
     if (pendingId) return;
     setPendingId(product.product_id);
     runMutation
-      .mutateAsync({ productId: product.product_id, data: { source: "approved" } })
+      .mutateAsync({ productId: product.product_id, data: { source: "approved", scan_mode: scanMode } })
       .then((resp) => {
-        if ((resp.data.submitted?.length ?? 0) === 0) {
+        const outcome = collectionRunOutcome(resp.data);
+        if (outcome === NO_CHANGES) {
+          toast.info(t("scan.toastNoChanges"));
+          return;
+        }
+        if (outcome === "none_started") {
           toast.error(t("dataProducts.toastRunNoneStarted"), { duration: 6000 });
           return;
         }
@@ -618,20 +643,11 @@ function DataProductsPage() {
             (product) => (
                   <div className="flex items-center justify-end gap-1">
                     {perms.canRunRules && (product.runnable_count ?? 0) > 0 && (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 w-7 p-0"
-                            aria-label={t("dataProducts.runAction")}
-                            onClick={() => handleRun(product)}
-                          >
-                            <Play className="h-3.5 w-3.5" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>{t("dataProducts.runAction")}</TooltipContent>
-                      </Tooltip>
+                      <RunSplitButton
+                        compact
+                        label={t("dataProducts.runAction")}
+                        onRun={(scanMode) => handleRun(product, scanMode)}
+                      />
                     )}
                     {product.status === "pending_approval" && perms.canApproveRules && (
                       <>
