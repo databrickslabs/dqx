@@ -2197,7 +2197,7 @@ DQRowRule(
 
 **Nulls and empty arrays**
 
-* A null or empty array anywhere along the path produces no values to check, so the row passes, even for checks like `is_not_null`. To require arrays to be present and non-empty, add a separate `is_not_null_and_not_empty_array` rule, which also accepts paths (for example `users[*].events`).
+* A null or empty array that a `[*]` steps into produces no values to check, so the row passes, even for checks like `is_not_null`. A null array at the end of the path is the value being checked: with `users = [{name: 'a', events: null}]`, `is_not_null` on `users[*].events` fails. To require arrays to be present and non-empty, add a separate `is_not_null_and_not_empty_array` rule, which also accepts paths (for example `users[*].events`).
 * Null values, including the value of a null struct element inside an array, are passed to the check as usual. For example, `is_valid_date` lets them pass, while `is_not_null` fails them.
 * A null struct element followed by another `[*]` produces no values, in the same way as a null or empty array: a null user has no events to check. For example, with `users = [null]`, `is_not_null` fails on `users[*].name` but passes on `users[*].events[*].date`.
 
@@ -2217,7 +2217,17 @@ If no name is given, it is generated from the path and the check in the usual wa
 The check is evaluated inside Spark higher-order functions (`transform` and `filter`), which only support built-in Spark column functions.
 The geospatial checks, `does_not_contain_pii`, `is_valid_ipv6_address`, `is_ipv6_address_in_cidr`, `is_valid_json`, `has_json_keys` and `has_valid_json_schema` raise `InvalidCheckError` when used with a `[*]` path.
 Custom checks built from Spark column functions are supported. A check used with `[*]` receives each element as a `Column`, not a column name, so custom checks must accept a `Column`, for example by using `get_normalized_column_and_expr` as in the [custom check example](#using-python-function); otherwise `InvalidCheckError` is raised when the rule is built.
-Custom checks that use Python or pandas UDFs may fail on some runtimes with `UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF`; use Spark column functions for checks applied to array elements.
+Custom checks that use Python or pandas UDFs may fail on some runtimes with `UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF`; use Spark column functions for checks applied to array elements. To make such a check raise `InvalidCheckError` for `[*]` paths on every runtime, mark it with the `not_for_array_paths` decorator from `databricks.labs.dqx.rule`, as the built-in checks above are:
+
+```python
+from databricks.labs.dqx.rule import not_for_array_paths, register_rule
+
+@not_for_array_paths
+@register_rule("row")
+def my_udf_check(column: str | Column) -> Column:
+    ...
+```
+
 Array paths are only supported for row-level checks that take a single `column`; dataset-level checks, checks that take `columns`, and `sql_expression` are not affected.
 </Admonition>
 

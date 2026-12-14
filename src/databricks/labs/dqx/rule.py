@@ -14,6 +14,7 @@ from pyspark.errors import PySparkValueError
 from pyspark.sql import Column
 import pyspark.sql.functions as F
 from databricks.labs.dqx.array_path import (
+    CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE,
     ArrayPath,
     has_array_wildcard,
     is_array_path_supported,
@@ -47,6 +48,8 @@ __all__ = [
     "requires_dbr_version",
     "row_preserving",
     "CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE",
+    "not_for_array_paths",
+    "CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE",
 ]
 
 CHECK_FUNC_REGISTRY: dict[str, str] = {}
@@ -143,6 +146,33 @@ def row_preserving(func: Callable) -> Callable:
         The same function, marked with the *dqx_row_preserving* attribute.
     """
     setattr(func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, True)
+    return func
+
+
+def not_for_array_paths(func: Callable) -> Callable:
+    """Marks a row-level check function that cannot be applied to array elements with a *[*]* path.
+
+    Array path checks run inside Spark's higher-order functions (*transform*, *filter*), which some runtimes do
+    not allow for Python or pandas UDFs (*UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF*). Checks that use
+    them, or that look the column up by name, must be marked so that a rule using them with a *[*]* path fails when
+    it is built or validated, rather than on some runtimes only. Check functions are supported by default.
+
+    Example usage:
+
+    ```python
+    @not_for_array_paths
+    @register_rule("row")
+    def my_udf_check(column: str | Column) -> Column:
+        ...
+    ```
+
+    Args:
+        func: The check function to mark.
+
+    Returns:
+        The same function, marked as not supporting array paths.
+    """
+    setattr(func, CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE, True)
     return func
 
 

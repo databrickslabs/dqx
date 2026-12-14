@@ -196,7 +196,7 @@ class DQEngineCore(DQEngineCoreBase):
 
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
         reference_cache: dict[tuple[str, str], DataFrame] = {}
-        case_sensitive = self._read_case_sensitivity_for_array_paths(checks)
+        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, checks)
         # One schema analysis validates the SQL expressions of every check that sees the input's rows and columns.
         known_input = build_known_input_schema(df, _checks_validated_before_row_changes(error_checks + warning_checks))
         checks_before_row_changes = itertools.takewhile(_keeps_input_rows, error_checks + warning_checks)
@@ -617,22 +617,6 @@ class DQEngineCore(DQEngineCoreBase):
             F.lit(None).cast(dq_result_schema).alias(self._result_column_names[ColumnArguments.WARNINGS]),
         )
 
-    def _read_case_sensitivity_for_array_paths(self, checks: list[DQRule]) -> bool | None:
-        """Reads the case sensitivity of name resolution once per run, if any check uses an array path.
-
-        Array paths are matched against the schema with it. Reading it once rather than once per rule avoids a
-        round trip per rule on compute that does not expose the setting.
-
-        Args:
-            checks: The checks to apply.
-
-        Returns:
-            True or False if a check uses an array path, otherwise None (not read).
-        """
-        if any(isinstance(check, DQRowRule) and check.array_path is not None for check in checks):
-            return is_case_sensitive_resolution(self.spark)
-        return None
-
     def _create_results_array(
         self,
         df: DataFrame,
@@ -832,6 +816,24 @@ def _checks_validated_before_row_changes(checks: list[DQRule]) -> list[DQRule]:
         if not _keeps_input_rows(check):
             break
     return validated
+
+
+def _read_case_sensitivity_for_array_paths(spark: SparkSession, checks: list[DQRule]) -> bool | None:
+    """Reads the case sensitivity of name resolution once per run, if any check uses an array path.
+
+    Array paths are matched against the schema with it. Reading it once rather than once per rule avoids a
+    round trip per rule on compute that does not expose the setting.
+
+    Args:
+        spark: The Spark session.
+        checks: The checks to apply.
+
+    Returns:
+        True or False if a check uses an array path, otherwise None (not read).
+    """
+    if any(isinstance(check, DQRowRule) and check.array_path is not None for check in checks):
+        return is_case_sensitive_resolution(spark)
+    return None
 
 
 def _keeps_input_rows(check: DQRule) -> bool:
@@ -2150,6 +2152,7 @@ class DQEngine(DQEngineBase):
 
         rules = deserialize_checks(checks, custom_check_functions) if checks else []
         rule_set_fingerprint = compute_rule_set_fingerprint(rules) if rules else None
+        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, rules)
         skipped_checks = {
             rule.rule_fingerprint
             for rule in rules
@@ -2160,6 +2163,7 @@ class DQEngine(DQEngineBase):
                 engine_user_metadata=self._engine.engine_user_metadata,
                 run_time_overwrite=self._engine.run_time_overwrite,
                 run_id=self._engine.run_id,
+                case_sensitive=case_sensitive,
             ).is_skipped
         }
 

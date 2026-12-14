@@ -13,14 +13,20 @@ from pyspark.sql.types import (
 )
 
 from databricks.labs.dqx import check_funcs
-from databricks.labs.dqx.array_path import ArrayPath, has_array_wildcard
+from databricks.labs.dqx.array_path import ArrayPath, has_array_wildcard, is_array_path_supported
 from databricks.labs.dqx.check_funcs import make_condition
 from databricks.labs.dqx.checks_serializer import deserialize_checks, serialize_checks
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidCheckError
 from databricks.labs.dqx.geo import check_funcs as geo_check_funcs
 from databricks.labs.dqx.pii import pii_detection_funcs
-from databricks.labs.dqx.rule import DQDatasetRule, DQForEachColRule, DQRowRule
+from databricks.labs.dqx.rule import (
+    CHECK_FUNC_REGISTRY,
+    DQDatasetRule,
+    DQForEachColRule,
+    DQRowRule,
+    not_for_array_paths,
+)
 
 TWO_LEVEL_PATH = "users[*].events[*].payload.event_date"
 
@@ -449,6 +455,37 @@ def test_dq_row_rule_raises_invalid_check_error_when_check_cannot_run_on_array_e
 ) -> None:
     with pytest.raises(InvalidCheckError, match="does not support array paths"):
         DQRowRule(check_func=check_func, column="users[*].value", check_func_kwargs=check_func_kwargs)
+
+
+@not_for_array_paths
+def _is_not_null_marked_not_for_array_paths(column: str | Column) -> Column:
+    """A custom check marked as not supporting array paths, e.g. because it uses a Python UDF."""
+    return check_funcs.is_not_null(column)
+
+
+def test_dq_row_rule_raises_invalid_check_error_when_custom_check_is_marked_not_for_array_paths() -> None:
+    with pytest.raises(InvalidCheckError, match="does not support array paths"):
+        DQRowRule(check_func=_is_not_null_marked_not_for_array_paths, column="tags[*]")
+
+
+def test_dq_row_rule_applies_custom_check_marked_not_for_array_paths_to_plain_column() -> None:
+    rule = DQRowRule(check_func=_is_not_null_marked_not_for_array_paths, column="tags")
+
+    assert rule.array_path is None
+
+
+def test_every_geo_row_check_is_marked_not_for_array_paths() -> None:
+    """Geo checks look the column up by name, so a new geo row check must be marked with not_for_array_paths."""
+    geo_row_checks = [
+        func
+        for name, func in vars(geo_check_funcs).items()
+        if callable(func)
+        and getattr(func, "__module__", None) == geo_check_funcs.__name__
+        and CHECK_FUNC_REGISTRY.get(name) == "row"
+    ]
+
+    assert geo_row_checks
+    assert [func.__name__ for func in geo_row_checks if is_array_path_supported(func)] == []
 
 
 def not_ends_with_by_name(column: str, suffix: str) -> Column:

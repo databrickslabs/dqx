@@ -20,6 +20,7 @@ from databricks.labs.dqx.utils import quote_column_name
 
 __all__ = [
     "ARRAY_WILDCARD",
+    "CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE",
     "MAX_ARRAY_DEPTH",
     "MAX_FAILING_VALUE_LENGTH",
     "MAX_FAILING_VALUES_SHOWN",
@@ -34,19 +35,9 @@ MAX_ARRAY_DEPTH = 20
 MAX_FAILING_VALUES_SHOWN = 10
 MAX_FAILING_VALUE_LENGTH = 100
 
-# Built-in checks that cannot run inside Spark's transform / filter: they use Python or pandas UDFs,
-# build SQL text from the column name, or look the column up by name.
-_UNSUPPORTED_CHECK_FUNCS = frozenset(
-    {
-        ("databricks.labs.dqx.check_funcs", "is_valid_ipv6_address"),
-        ("databricks.labs.dqx.check_funcs", "is_ipv6_address_in_cidr"),
-        ("databricks.labs.dqx.check_funcs", "is_valid_json"),
-        ("databricks.labs.dqx.check_funcs", "has_json_keys"),
-        ("databricks.labs.dqx.check_funcs", "has_valid_json_schema"),
-        ("databricks.labs.dqx.pii.pii_detection_funcs", "does_not_contain_pii"),
-    }
-)
-_UNSUPPORTED_CHECK_MODULES = frozenset({"databricks.labs.dqx.geo.check_funcs"})
+# Set by the *not_for_array_paths* decorator (*databricks.labs.dqx.rule*) on check functions that cannot run inside
+# Spark's transform / filter, e.g. because they use Python or pandas UDFs or look the column up by name.
+CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE = "dqx_not_for_array_paths"
 
 _STRING_QUOTE_CHARS = "'\""
 _BACK_QUOTE = "`"
@@ -55,6 +46,10 @@ _WILDCARD_PREFIX = "[*"
 # Control characters other than these are shown as \uXXXX escapes.
 _NAMED_CONTROL_CHAR_ESCAPES = {"\n": "n", "\r": "r", "\t": "t"}
 _TRUNCATION_MARKER = "\u2026"
+# Characters escaped in a shown value: backslash, single quote, control characters, and the Unicode line and
+# paragraph separators, which some viewers show as a line break. Java regular expression syntax.
+_CHARS_TO_ESCAPE_PATTERN = r"[\\'\x00-\x1f\x7f\u2028\u2029]"
+_ESCAPED_CODE_POINTS = (*range(0x20), 0x7F, 0x2028, 0x2029)
 
 
 def has_array_wildcard(column: str) -> bool:
@@ -87,18 +82,16 @@ def has_array_wildcard(column: str) -> bool:
 def is_array_path_supported(check_func: Callable) -> bool:
     """Returns True if the check function can be applied to array elements.
 
-    Known built-in checks that cannot run inside Spark's higher-order functions (geo, PII, IPv6 and JSON checks)
-    are matched on module and function name, so a custom check that shares a name with one of them is allowed.
+    Check functions are supported unless they are marked with the *not_for_array_paths* decorator, as the geo,
+    PII, IPv6 and JSON checks are.
 
     Args:
         check_func: The check function.
 
     Returns:
-        False for known built-in checks that cannot run on array elements, otherwise True.
+        False if the check function is marked as not supporting array paths, otherwise True.
     """
-    module = getattr(check_func, "__module__", "")
-    name = getattr(check_func, "__name__", "")
-    return module not in _UNSUPPORTED_CHECK_MODULES and (module, name) not in _UNSUPPORTED_CHECK_FUNCS
+    return not getattr(check_func, CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE, False)
 
 
 def unsupported_array_path_message(check_func: Callable, column: str) -> str:
@@ -243,28 +236,30 @@ class ArrayPath:
 def _format_value(value: Column) -> Column:
     """Formats a failing value (already cast to string) for the message.
 
-    Values longer than 100 characters are truncated and marked with an ellipsis. Backslashes, single quotes and
-    control characters are then escaped, and the value is put in single quotes, so the message is unambiguous
-    and one line. A null value is shown as null without quotes.
+    Values longer than 100 characters are truncated and marked with an ellipsis. Backslashes, single quotes,
+    control characters and line and paragraph separators are then escaped, and the value is put in single quotes,
+    so the message is unambiguous and one line. A null value is shown as null without quotes.
     """
     truncated = F.when(
         F.length(value) > MAX_FAILING_VALUE_LENGTH,
         F.concat(F.substring(value, 1, MAX_FAILING_VALUE_LENGTH), F.lit(_TRUNCATION_MARKER)),
     ).otherwise(value)
-    return F.when(value.isNull(), F.lit("null")).otherwise(F.concat(F.lit("'"), _escape(truncated), F.lit("'")))
+    # Most values have nothing to escape, so skip the replacements for them.
+    escaped = F.when(truncated.rlike(_CHARS_TO_ESCAPE_PATTERN), _escape(truncated)).otherwise(truncated)
+    return F.when(value.isNull(), F.lit("null")).otherwise(F.concat(F.lit("'"), escaped, F.lit("'")))
 
 
 def _escape(value: Column) -> Column:
-    """Escapes backslashes, single quotes and control characters with a backslash.
+    """Escapes backslashes, single quotes, control characters and line and paragraph separators with a backslash.
 
     Patterns and replacements are Java regular expression syntax: in a replacement, a backslash must be doubled.
     """
     escaped = F.regexp_replace(value, r"\\", r"\\\\")
     escaped = F.regexp_replace(escaped, "'", r"\\'")
-    for code in (*range(0x20), 0x7F):
+    for code in _ESCAPED_CODE_POINTS:
         char = chr(code)
         replacement = _NAMED_CONTROL_CHAR_ESCAPES.get(char, f"u{code:04x}")
-        escaped = F.regexp_replace(escaped, f"\\x{code:02x}", "\\\\" + replacement)
+        escaped = F.regexp_replace(escaped, f"\\u{code:04x}", "\\\\" + replacement)
     return escaped
 
 

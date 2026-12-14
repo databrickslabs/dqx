@@ -1,4 +1,5 @@
 import re
+from datetime import datetime
 from pathlib import Path
 
 import pyspark.sql.functions as F
@@ -581,6 +582,7 @@ def test_apply_checks_reports_failing_values_when_leaf_type_is_variant(ws, spark
         pytest.param("a\\b", "'a\\\\b'", id="backslash_is_escaped"),
         pytest.param("line1\nline2\r\tend", "'line1\\nline2\\r\\tend'", id="named_control_characters_are_escaped"),
         pytest.param("a\x01b\x7f", "'a\\u0001b\\u007f'", id="other_control_characters_are_escaped"),
+        pytest.param("a\u2028b\u2029c", "'a\\u2028b\\u2029c'", id="line_and_paragraph_separators_are_escaped"),
         pytest.param("x" * 101, "'" + "x" * 100 + "…'", id="long_value_is_truncated"),
         pytest.param("x" * 100, "'" + "x" * 100 + "'", id="value_at_length_limit_is_not_truncated"),
     ],
@@ -625,20 +627,24 @@ def test_apply_checks_applies_documented_custom_check_to_plain_column_and_array_
 PLAIN_COLUMN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def as_array_path_check(check: dict) -> dict | None:
-    """Returns *check* applied to every element of *rows*, or None if it cannot be applied through an array path.
+def has_plain_column(check: dict) -> bool:
+    """Returns True if the *column* of *check* is a plain top-level name (not an expression or an array path)."""
+    column = check["check"].get("arguments", {}).get("column")
+    return isinstance(column, str) and PLAIN_COLUMN_NAME.fullmatch(column) is not None
 
-    Only checks whose *column* is a plain top-level name are rewritten (expressions and existing array paths are
-    left out), and only if the check function supports array paths.
-    """
-    arguments = check["check"].get("arguments", {})
-    column = arguments.get("column")
-    if not isinstance(column, str) or not PLAIN_COLUMN_NAME.fullmatch(column):
-        return None
+
+def supports_array_paths(check: dict) -> bool:
     check_func = resolve_check_function(check["check"]["function"])
-    if check_func is None or not is_array_path_supported(check_func):
-        return None
-    return {**check, "check": {**check["check"], "arguments": {**arguments, "column": f"rows[*].{column}"}}}
+    return check_func is not None and is_array_path_supported(check_func)
+
+
+def as_array_path_check(check: dict) -> dict:
+    """Returns *check* applied to every element of *rows* instead of the top-level column."""
+    arguments = check["check"]["arguments"]
+    return {
+        **check,
+        "check": {**check["check"], "arguments": {**arguments, "column": f"rows[*].{arguments['column']}"}},
+    }
 
 
 def failing_rule_names(checked_df: DataFrame) -> list[tuple[list[str], list[str]]]:
@@ -649,22 +655,90 @@ def failing_rule_names(checked_df: DataFrame) -> list[tuple[list[str], list[str]
     ]
 
 
+# Values that make the checks of all_row_checks.yaml fail; each row starts as a copy of the first passing row.
+FAILING_VALUES = [
+    {
+        "col1": None,
+        "col2": 1000,
+        "col3": 5000,
+        "col4": [],
+        "col5": datetime(2024, 12, 31).date(),
+        "col6": datetime(2024, 12, 31),
+        "col10": 3,
+        "col_ipv4": "999.1.1.1",
+        "col_email": "not-an-email",
+        "col_uuid": "not-a-uuid",
+        "col_url": "not a url",
+        "col_ssn": "000-00-0000",
+        "col_country": "ZZ",
+        "col_currency": "QQQ",
+        "col_subdivision": "US-XX",
+        "col_language": "qq",
+    },
+    {
+        "col1": "",
+        "col2": 15,
+        "col3": 20,
+        "col4": None,
+        "col5": datetime(2025, 2, 25).date(),
+        "col6": datetime(2025, 2, 25, 12, 0, 0),
+        "col_ipv4": "10.0.0.1",
+    },
+    {
+        "col1": "unknown",
+        "col2": -1,
+        "col3": -20,
+        "col5": datetime(2025, 2, 24).date(),
+        "col6": datetime(2025, 2, 24, 1),
+    },
+    {"col1": "ABC", "col2": None, "col3": 7, "col5": datetime(2026, 12, 31).date(), "col6": datetime(2030, 1, 1)},
+]
+
+# Checks that no value of their column's type can fail: e.g. is_valid_date on a date column, or a decimal-places
+# limit on an int column. is_not_in_near_future would need a value relative to the current time.
+NEVER_FAILING_CHECKS = {
+    "has_num_decimal_places",
+    "is_not_in_near_future",
+    "is_valid_date",
+    "is_valid_timestamp",
+    "regex_match",
+}
+
+
 def test_apply_checks_all_row_checks_through_array_path_gives_same_results_as_plain_columns(ws, spark):
     """Applies every row check from all_row_checks.yaml to the elements of an array, in one *apply_checks* call.
 
-    Guards the list of checks that cannot be applied to array elements: a new check that cannot run inside Spark's
-    higher-order functions (for example one using a Python UDF) fails here on runtimes that do not support it.
+    The rows include values that make the checks fail, so the results of the array path checks are compared with
+    the same checks on the plain columns. It also guards the list of checks that cannot be applied to array
+    elements: a new check that cannot run inside Spark's higher-order functions (for example one using a Python UDF)
+    fails here on runtimes that do not support it.
     """
     file_path = Path(__file__).parent.parent / "resources" / "all_row_checks.yaml"
     with open(file_path, "r", encoding="utf-8") as f:
-        plain_checks = [check for check in yaml.safe_load(f) if as_array_path_check(check) is not None]
+        checks_on_plain_columns = [check for check in yaml.safe_load(f) if has_plain_column(check)]
+    dropped = {check["check"]["function"] for check in checks_on_plain_columns if not supports_array_paths(check)}
+    assert dropped == {
+        "has_json_keys",
+        "has_valid_json_schema",
+        "is_ipv6_address_in_cidr",
+        "is_valid_ipv6_address",
+        "is_valid_json",
+    }
+    # Plain and array path checks get the same name, so their results can be compared.
+    plain_checks = [
+        {**check, "name": f"{index}_{check['check']['function']}"}
+        for index, check in enumerate(check for check in checks_on_plain_columns if supports_array_paths(check))
+    ]
     array_path_checks = [as_array_path_check(check) for check in plain_checks]
-    assert array_path_checks
+    assert len(array_path_checks) == 58
 
     dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
     assert not dq_engine.validate_checks(array_path_checks).has_errors
 
-    test_df = spark.createDataFrame(ALL_CHECKS_ROWS, ALL_CHECKS_SCHEMA)
+    columns = spark.createDataFrame(ALL_CHECKS_ROWS, ALL_CHECKS_SCHEMA).columns
+    passing_row = dict(zip(columns, ALL_CHECKS_ROWS[0]))
+    failing_rows = [[{**passing_row, **values}[name] for name in columns] for values in FAILING_VALUES]
+    test_df = spark.createDataFrame([*ALL_CHECKS_ROWS, *failing_rows], ALL_CHECKS_SCHEMA)
     # Each row holds a copy of itself in a one-element array, so top-level columns used in check arguments resolve.
     test_df = test_df.withColumn("rows", F.array(F.struct(*[F.col(name) for name in test_df.columns])))
 
@@ -675,4 +749,7 @@ def test_apply_checks_all_row_checks_through_array_path_gives_same_results_as_pl
         F.exists("_errors", lambda item: item["message"].startswith("Check evaluation skipped"))
     )
     assert skipped.isEmpty()
-    assert failing_rule_names(array_path_checked) == failing_rule_names(plain_checked)
+    plain_results = failing_rule_names(plain_checked)
+    assert failing_rule_names(array_path_checked) == plain_results
+    failing = {name.split("_", 1)[1] for errors, _ in plain_results for name in errors}
+    assert {check["check"]["function"] for check in plain_checks} - failing == NEVER_FAILING_CHECKS

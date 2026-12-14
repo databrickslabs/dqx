@@ -1,7 +1,7 @@
 import logging
 import functools as ft
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, get_origin, get_args
 
 from pydantic import (
@@ -232,7 +232,9 @@ class CheckSpec(BaseModel):
         errors = self._validate_func_args(effective_arguments, func, check, func_parameters)
         return errors + self._array_path_errors(effective_arguments, func, check, func_parameters)
 
-    def _array_path_errors(self, arguments: dict, func: Callable, check: dict, func_parameters: Any) -> list[str]:
+    def _array_path_errors(
+        self, arguments: dict, func: Callable, check: dict, func_parameters: Mapping[str, inspect.Parameter]
+    ) -> list[str]:
         """Validate the array path in the *column* argument, the same way the rule does when it is built.
 
         Only row-level checks taking a *column* parameter apply checks to array elements. The path is parsed, and
