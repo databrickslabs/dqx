@@ -2921,8 +2921,8 @@ def sql_query(
     ) -> DataFrame:
         # The query runs on the untouched input unless it refers to columns added by the previous checks
         # (e.g. the error results of a warning check's query); results are always joined onto df.
-        # Reading df.columns is no extra schema analysis on Spark Connect while the engine reuses the input's schema
-        # facts, as it has already read df's schema; it is skipped when df is the input (e.g. for the first check).
+        # Reading df.columns costs a schema analysis of df (an RPC on Spark Connect), as the engine has usually not
+        # read the schema of the result of the previous check; it is skipped when df is the input (e.g. the first check).
         source_df = df
         if input_df is not None and input_df is not df and not _refers_to_added_columns(query, df, input_df):
             source_df = input_df
