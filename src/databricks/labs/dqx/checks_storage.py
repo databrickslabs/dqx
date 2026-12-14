@@ -413,10 +413,11 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
             Idempotency: If the table already contains a rule set with the same rule_set_fingerprint for this
             run_config_name, the save is skipped and the method returns without writing. This applies regardless
             of config.mode (including "overwrite"). So a call with mode="overwrite" and a checks payload
-            that hashes to an existing fingerprint will not overwrite (e.g. if only non-fingerprinted metadata changed).
-            In particular, editing ONLY *message_expr* on an existing rule set is a no-op, because
-            compute_rule_fingerprint hashes only name/criticality/function/arguments/filter/for_each_column and
-            *user_metadata*. Editing *user_metadata* changes the fingerprint, so it is written as a new version.
+            that hashes to an existing fingerprint will not overwrite. Because compute_rule_fingerprint hashes
+            name/criticality/function/arguments/filter/for_each_column and *user_metadata* but not *message_expr*,
+            editing ONLY *message_expr* on an existing rule set is a no-op, while editing *user_metadata* is written
+            as a new version. DQX 0.17.2 and earlier did not hash *user_metadata*, so metadata-only edits were
+            skipped; see "Calculating fingerprints manually" in the quality checks storage guide.
 
             Mode behavior:
             - **overwrite**: If the fingerprint differs, replaces all rows for this run_config_name with the new
@@ -772,10 +773,12 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
             Idempotency: If the table already contains a rule set with the same rule_set_fingerprint for this
             run_config_name, the save is skipped and the method returns without writing or deleting. This applies
             regardless of config.mode (including "overwrite"). The fingerprint check is performed before any
-            overwrite delete, so an existing matching fingerprint always results in a no-op. In particular,
-            editing ONLY *message_expr* on an existing rule set is a no-op, because compute_rule_fingerprint
-            hashes only name/criticality/function/arguments/filter/for_each_column and *user_metadata*. Editing
-            *user_metadata* changes the fingerprint, so it is written as a new version.
+            overwrite delete, so an existing matching fingerprint always results in a no-op. Because
+            compute_rule_fingerprint hashes name/criticality/function/arguments/filter/for_each_column and
+            *user_metadata* but not *message_expr*, editing ONLY *message_expr* on an existing rule set is a
+            no-op, while editing *user_metadata* is written as a new version. DQX 0.17.2 and earlier did not hash
+            *user_metadata*, so metadata-only edits were skipped; see "Calculating fingerprints manually" in the
+            quality checks storage guide.
 
             Mode behavior:
             - **overwrite**: If the fingerprint differs, deletes all rows for this run_config_name and inserts

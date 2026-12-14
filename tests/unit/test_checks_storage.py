@@ -30,6 +30,7 @@ from databricks.labs.dqx.config import (
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidCheckError, InvalidConfigError, InvalidParameterError, UnsafeSqlQueryError
 from databricks.labs.dqx.rule import DQDatasetRule, register_rule
+from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 
 _SIMPLE_CHECK = [{"criticality": "error", "check": {"function": "is_not_null", "arguments": {"column": "id"}}}]
 _VERSIONING_COLUMNS = ("created_at", "rule_fingerprint", "rule_set_fingerprint")
@@ -293,6 +294,36 @@ def test_save_in_append_mode_proceeds_when_computed_fingerprint_differs_from_exi
     handler.save(_SIMPLE_CHECK, config)
 
     spark.createDataFrame.return_value.write.saveAsTable.assert_called_once()
+
+
+def test_save_in_overwrite_mode_writes_when_only_user_metadata_differs():
+    """A save that changes only user_metadata is written, because user_metadata is part of the fingerprint (#1476)."""
+    stored_checks = [{**_SIMPLE_CHECK[0], "user_metadata": {"threshold_pct": "50"}}]
+    edited_checks = [{**_SIMPLE_CHECK[0], "user_metadata": {"threshold_pct": "10"}}]
+    stored_fingerprint = compute_rule_set_fingerprint_by_metadata(stored_checks)
+
+    spark = create_autospec(SparkSession)
+    ws = create_autospec(WorkspaceClient)
+    existing_df = spark.read.table.return_value
+    existing_df.schema.fields = [_MockField(c) for c in _VERSIONING_COLUMNS]
+
+    def filter_existing_rows(condition: Column) -> DataFrame:
+        # The table holds only the stored version, so a filter on any other fingerprint matches no rows.
+        matched_rows = create_autospec(DataFrame)
+        matched_rows.isEmpty.return_value = stored_fingerprint not in str(condition)
+        return matched_rows
+
+    existing_df.filter.side_effect = filter_existing_rows
+    save_as_table = spark.createDataFrame.return_value.write.option.return_value.saveAsTable
+
+    handler = TableChecksStorageHandler(ws, spark)
+    config = TableChecksStorageConfig(location="catalog.schema.table", run_config_name="default", mode="overwrite")
+
+    handler.save(stored_checks, config)
+    save_as_table.assert_not_called()  # same fingerprint as the stored version: skipped
+
+    handler.save(edited_checks, config)
+    save_as_table.assert_called_once()
 
 
 def _lakebase_config() -> LakebaseChecksStorageConfig:

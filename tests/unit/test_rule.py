@@ -188,10 +188,18 @@ def test_compute_rule_fingerprint_user_metadata_value_change():
 
 
 def test_compute_rule_fingerprint_user_metadata_key_order_independent():
-    """user_metadata key order does not affect the fingerprint."""
+    """user_metadata key order does not affect the fingerprint, including nested keys and non-ASCII text."""
     fp_ab = compute_rule_fingerprint(_id_not_null_check(user_metadata={"a": "1", "b": "2"}))
     fp_ba = compute_rule_fingerprint(_id_not_null_check(user_metadata={"b": "2", "a": "1"}))
     assert fp_ab == fp_ba
+
+    nested = {"owner": {"name": "José Müller", "team": "数据质量"}, "note": "größer als 5 €"}
+    nested_reordered = {"note": "größer als 5 €", "owner": {"team": "数据质量", "name": "José Müller"}}
+    fp_nested = compute_rule_fingerprint(_id_not_null_check(user_metadata=nested))
+    assert fp_nested == compute_rule_fingerprint(_id_not_null_check(user_metadata=nested_reordered))
+    # A change inside the nested non-ASCII value still produces a new fingerprint.
+    changed = {**nested, "owner": {"name": "José Müller", "team": "数据工程"}}
+    assert fp_nested != compute_rule_fingerprint(_id_not_null_check(user_metadata=changed))
 
 
 def test_compute_rule_fingerprint_empty_user_metadata_same_as_none():
