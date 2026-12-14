@@ -253,7 +253,7 @@ app-test: ## Run app backend pytest suite (K=<expr> filter, COV=1 for coverage)
 	cd app && (uv sync --group test --extra all 2>/dev/null || uv sync --group test)
 	cd app && $(UV_RUN) --group test pytest tests/ --ignore=tests/ai_eval --ignore=tests/integration \
 	  $(if $(K),-k "$(K)") \
-	  $(if $(COV),--cov=src/databricks_labs_dqx_app/backend --cov-report=term-missing --cov-report=xml:coverage-app.xml)
+	  $(if $(COV),--cov=src/databricks_labs_dqx_app --cov-report=term-missing --cov-report=xml:coverage-app.xml)
 
 # Measures the QUALITY of the Studio's AI output against real serving endpoints:
 # scores the rule suggester's suggestions against a labelled golden set and reports
