@@ -10,9 +10,10 @@ grammar baked into the translation layer — use native ``_one``/``_other``
 keys with ``{{count}}`` instead). See app/AGENTS.md "Internationalization".
 
 Plural keys are compared per group: every English ``_one``/``_other`` pair must
-appear in each locale with that locale's CLDR plural categories (``_PLURAL_FORMS``;
-e.g. Polish also needs ``_few``/``_many``, or i18next falls back to English for
-those counts).
+appear in each locale with the plural forms listed for it in ``_PLURAL_FORMS``
+(Polish also needs ``_few``/``_many``); other locales need ``_one``/``_other``.
+French, Spanish, Italian and Portuguese also have a CLDR ``many`` category (e.g. for
+1,000,000), which is not required yet.
 """
 
 import json
@@ -28,7 +29,8 @@ SOURCE_LOCALE = "en"
 # i18next placeholder forms: {{name}}, {{ name }}, {{- name}} (unescaped),
 # {{name, formatter}}. We only need the variable name.
 _PLACEHOLDER_RE = re.compile(r"\{\{-?\s*(\w+)")
-# CLDR plural categories a locale needs for each English _one/_other group.
+# Plural forms a locale needs for each English _one/_other group. Only the forms listed here are checked, so
+# CLDR categories missing from this table (e.g. many in fr/es/it/pt-BR) are not caught.
 _DEFAULT_PLURAL_FORMS = ("one", "other")
 _PLURAL_FORMS = {"pl": ("one", "few", "many", "other")}
 _PLURAL_SUFFIX_RE = re.compile(r"_(zero|one|two|few|many|other)$")
