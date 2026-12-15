@@ -67,11 +67,13 @@ jobs:
           source = ../../src
           relative_files = true
           parallel = true
+          branch = true
           EOF
 
       # Run tests from `tests/integration` as defined in .codegen.json
       # and generate code coverage for modules defined in .coveragerc
       - name: Run integration tests and generate test coverage report
+        id: integration
         uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # acceptance/v0.4.6
         with:
           vault_uri: ${{ secrets.VAULT_URI }}
@@ -84,9 +86,11 @@ jobs:
           ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage  # make sure the coverage report is preserved
       - name: Merge coverage reports and convert them to XML
+        if: ${{ always() && (steps.integration.outcome == 'success' || steps.integration.outcome == 'failure') }}
         run: make combine-coverage
 
       - name: Publish integration test coverage
+        if: ${{ always() && hashFiles('coverage-combined.xml') != '' }}
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           use_oidc: true
@@ -124,9 +128,11 @@ jobs:
           source = ../../src
           relative_files = true
           parallel = true
+          branch = true
           EOF
 
       - name: Run integration tests on serverless cluster
+        id: integration
         uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # acceptance/v0.4.6
         with:
           vault_uri: ${{ secrets.VAULT_URI }}
@@ -140,9 +146,11 @@ jobs:
           DATABRICKS_SERVERLESS_COMPUTE_ID: ${{ env.DATABRICKS_SERVERLESS_COMPUTE_ID }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage  # make sure the coverage report is preserved
       - name: Merge coverage reports and convert them to XML
+        if: ${{ always() && (steps.integration.outcome == 'success' || steps.integration.outcome == 'failure') }}
         run: make combine-coverage
 
       - name: Publish serverless integration test coverage
+        if: ${{ always() && hashFiles('coverage-combined.xml') != '' }}
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           use_oidc: true
@@ -177,10 +185,12 @@ jobs:
           source = ../../src
           relative_files = true
           parallel = true
+          branch = true
           EOF
 
       - name: Run anomaly integration tests
-        uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # acceptance/v0.4.6
+        id: anomaly
+        uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # pinned wrapper downloads acceptance/v0.4.4
         with:
           vault_uri: ${{ secrets.VAULT_URI }}
           timeout: 3h
@@ -197,9 +207,11 @@ jobs:
           MLFLOW_HTTP_REQUEST_TIMEOUT: "600"
           MLFLOW_HTTP_REQUEST_MAX_RETRIES: "9"
       - name: Merge coverage reports and convert them to XML
+        if: ${{ always() && (steps.anomaly.outcome == 'success' || steps.anomaly.outcome == 'failure') }}
         run: make combine-coverage
 
       - name: Publish anomaly test coverage
+        if: ${{ always() && hashFiles('coverage-combined.xml') != '' }}
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           use_oidc: true
@@ -234,10 +246,12 @@ jobs:
           source = ../../src
           relative_files = true
           parallel = true
+          branch = true
           EOF
 
       - name: Run anomaly integration tests on serverless cluster
-        uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # acceptance/v0.4.6
+        id: anomaly
+        uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # pinned wrapper downloads acceptance/v0.4.4
         with:
           vault_uri: ${{ secrets.VAULT_URI }}
           timeout: 3h
@@ -255,9 +269,11 @@ jobs:
           MLFLOW_HTTP_REQUEST_TIMEOUT: "600"
           MLFLOW_HTTP_REQUEST_MAX_RETRIES: "9"
       - name: Merge coverage reports and convert them to XML
+        if: ${{ always() && (steps.anomaly.outcome == 'success' || steps.anomaly.outcome == 'failure') }}
         run: make combine-coverage
 
       - name: Publish serverless anomaly test coverage
+        if: ${{ always() && hashFiles('coverage-combined.xml') != '' }}
         uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
         with:
           use_oidc: true
@@ -338,6 +354,104 @@ jobs:
           ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
           ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
           DATABRICKS_SERVERLESS_COMPUTE_ID: ${{ env.DATABRICKS_SERVERLESS_COMPUTE_ID }}
+
+  # DQX Studio backend unit tests with coverage. Mirrors the push.yml app job, which skips its
+  # coverage upload on `push: main`, so the `main` baseline has `app-unit` coverage next to
+  # `app-integration`. Without it, app/src was measured by the integration tests alone.
+  # The app is built first because the Marketplace packaging tests in `make app-test` need it.
+  app_unit:
+    runs-on:
+      group: databrickslabs-protected-runner-group
+      labels: linux-ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Setup environment
+        uses: ./.github/actions/setup-env
+
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: app/yarn.lock
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@ecf28ddc73e819eb6fa29df6b34ef8921c743461 # v2.1.3
+        with:
+          bun-version: "1.3.11"
+
+      - name: Install JavaScript dependencies
+        run: make app-install
+
+      - name: Build app
+        run: make app-build
+
+      - name: Run app backend tests and generate test coverage report
+        run: make app-test COV=1
+
+      - name: Publish app unit test coverage
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
+        with:
+          use_oidc: true
+          files: app/coverage-app.xml
+          flags: app-unit
+
+  # DQX Studio backend integration tests. Mirrors the acceptance.yml app_integration PR job.
+  app_integration:
+    environment: tool
+    runs-on:
+      group: larger-runners
+      labels: larger
+    permissions:
+      id-token: write
+      pull-requests: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Setup environment
+        uses: ./.github/actions/setup-env
+
+      # App integration tests are run from within app/tests/integration/backend folder.
+      # Create .coveragerc with correct relative path to the app source code.
+      - name: Prepare code coverage configuration for app integration tests
+        run: |
+          cat > app/tests/integration/backend/.coveragerc << EOF
+          [run]
+          source = ../../../src
+          relative_files = true
+          parallel = true
+          EOF
+
+      - name: Run app integration tests and generate test coverage report
+        uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # acceptance/v0.4.6
+        with:
+          vault_uri: ${{ secrets.VAULT_URI }}
+          timeout: 1h
+          create_issues: false
+          codegen_path: app/tests/integration/backend/.codegen.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage  # make sure the coverage report is preserved
+          PYTEST_ADDOPTS: --studio-integration  # app/tests/conftest.py skips integration tests without it
+      - name: Merge coverage reports and convert them to XML
+        run: make combine-coverage
+
+      - name: Publish app integration test coverage
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
+        with:
+          use_oidc: true
+          files: coverage-combined.xml
+          flags: app-integration
 
   # MCP server integration tests. Mirrors the mcp.yml PR job, but runs on the nightly schedule so
   # the suite is exercised even when no PR touches mcp-server/. Deploys an isolated MCP app from the
@@ -626,7 +740,12 @@ jobs:
           # The run fails if performance degrades by more than 25%.
           # Tests are run sequentially to reduce variability.
           # Do at least 3 rounds to get more stable results.
-          UV_FROZEN=1 uv run --all-extras pytest tests/perf -v -n 1 \
+          # Anomaly benchmarks are deselected here: --benchmark-compare-fail applies to the whole
+          # invocation and cannot be scoped per test, and those benchmarks are dominated by MLflow
+          # and Unity Catalog control-plane latency, so they would trip a 25% mean gate on variance
+          # alone. They still produce a baseline in the step above; only the timing comparison skips
+          # them. Their detection quality is gated by assertions in tests/integration_anomaly/.
+          UV_FROZEN=1 uv run --all-extras pytest tests/perf -v -n 1 -m "not anomaly" \
             --benchmark-storage=$BENCHMARKS_DIR \
             --benchmark-compare=baseline \
             --benchmark-compare-fail=mean:25% \
