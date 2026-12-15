@@ -46,8 +46,9 @@ class DQWebhookAlertDestination(WebhookAlertDestination):
     type: Literal["webhook"] = "webhook"
     allowed_host_suffixes: ClassVar[list[str] | None] = None
 
-    username: SecretOrStr | None = Field(default=None)
-    password: SecretOrStr | None = Field(default=None)
+    # Hidden from repr so plaintext credentials never reach logs, tracebacks or debug output.
+    username: SecretOrStr | None = Field(default=None, repr=False)
+    password: SecretOrStr | None = Field(default=None, repr=False)
 
     @model_validator(mode="after")
     def _validate_auth_pair(self) -> "DQWebhookAlertDestination":
