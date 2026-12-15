@@ -6796,6 +6796,23 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
             column="col3",  # or as expr: F.col("col3")
             check_func_kwargs={"value": "col2"},  # or as expr: F.col("col2")
         ),
+        # is_similar_to check (levenshtein distance to a string literal)
+        DQRowRule(
+            criticality="error",
+            check_func=check_funcs.is_similar_to,
+            column="col1",
+            check_func_kwargs={"value": "'val1'", "fuzzy_matching_options": {"max_distance": 1}},
+        ),
+        # is_similar_to check (normalized levenshtein similarity to another column)
+        DQRowRule(
+            criticality="warn",
+            check_func=check_funcs.is_similar_to,
+            column="col1",
+            check_func_kwargs={
+                "value": "col11",
+                "fuzzy_matching_options": {"min_similarity": 0.75, "case_sensitive": False, "trim_strings": True},
+            },
+        ),
         # is_not_equal_to check (string literal)
         DQRowRule(
             criticality="error",
@@ -7032,6 +7049,40 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
             columns=["col1", "col2"],
             check_func_kwargs={"nulls_distinct": False},
             user_metadata={"tag1": "value4"},
+        ),
+        # is_similar_to_reference check using levenshtein distance
+        DQDatasetRule(
+            criticality="error",
+            check_func=check_funcs.is_similar_to_reference,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df_key",
+                "fuzzy_matching_options": {"max_distance": 1},
+                "broadcast_ref": True,
+            },
+        ),
+        # is_similar_to_reference check using normalized levenshtein similarity
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.is_similar_to_reference,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df_key",
+                "fuzzy_matching_options": {"min_similarity": 0.75, "trim_strings": True},
+            },
+        ),
+        # compare_datasets check with fuzzy row matching
+        DQDatasetRule(
+            criticality="error",
+            check_func=check_funcs.compare_datasets,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df_key",
+                "fuzzy_matching_options": {"max_distance": 1},
+            },
         ),
         # is_aggr_equal check with count aggregation over all rows
         DQDatasetRule(
