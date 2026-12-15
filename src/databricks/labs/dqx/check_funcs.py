@@ -1408,7 +1408,9 @@ def is_similar_to(
     for non-NULL values, such as the cosine similarity of a zero vector, fails the check.
 
     The following matching methods are supported:
-        - *levenshtein*: string edit distance computed with Spark's *levenshtein*. Values are cast to string.
+        - *levenshtein*: string edit distance computed with Spark's *levenshtein*. Atomic values such as numbers
+          and dates are cast to string; array columns such as embeddings raise Spark's *DATATYPE_MISMATCH* error,
+          use a vector method for them.
           Similarity is *1 - distance / max(length)*.
         - *vector_cosine* and *vector_l2*: distance between *array<float>* embeddings computed with the
           Databricks SQL *vector_cosine_similarity* and *vector_l2_distance* functions. Embeddings must be
@@ -1433,12 +1435,12 @@ def is_similar_to(
         Column: A Spark Column condition that fails if the column value is not similar to the given value.
 
     Raises:
-        MissingParameterError: If *value* or *fuzzy_match* is None.
-        InvalidParameterError: If *fuzzy_match* is invalid, or *value* does not suit the method.
+        MissingParameterError: If *value* or *fuzzy_matching_options* is None.
+        InvalidParameterError: If *fuzzy_matching_options* is invalid, or *value* does not suit the method.
     """
     matcher = build_fuzzy_matcher(fuzzy_matching_options, 1)
     if matcher is None:
-        raise MissingParameterError("'fuzzy_match' is required; use 'is_equal_to' for exact matching.")
+        raise MissingParameterError("'fuzzy_matching_options' is required; use 'is_equal_to' for exact matching.")
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
     value_expr = _similarity_value_expr(value, matcher)
     left, right = matcher.normalize(col_expr), matcher.normalize(value_expr)
@@ -2792,7 +2794,6 @@ def is_unique(
     return condition, apply
 
 
-@requires_dbr_version(VECTOR_MATCH_MIN_DBR_VERSION, when=uses_vector_matching)
 @row_preserving
 @register_rule("dataset")
 def foreign_key(
@@ -2804,7 +2805,6 @@ def foreign_key(
     row_filter: str | None = None,
     null_safe: bool = False,
     broadcast_ref: bool = False,
-    fuzzy_matching_options: FuzzyMatchOptions | None = None,
 ) -> tuple[Column, Callable]:
     """
     Build a foreign key check condition and closure for dataset-level validation.
@@ -2828,11 +2828,6 @@ def foreign_key(
             If False, skips NULL values in the foreign key columns. False is a default.
         broadcast_ref: If True, adds a broadcast hint to the deduplicated reference values. Values are copied to every
             executor. Enable this option only for small reference tables. False is a default.
-        fuzzy_matching_options: Optional fuzzy matching options. When None (default), key values must be equal. Otherwise
-            each row is matched to its most similar reference value and fails when none is within the threshold. Keys:
-            *method* (*levenshtein* (default), *vector_cosine* or *vector_l2*), exactly one of *max_distance* or
-            *min_similarity*, and for *levenshtein* the flags *case_sensitive* (default True) and *trim_strings*
-            (default False). See *is_similar_to_reference* for the semantics, cost and runtime requirements.
 
     Returns:
         A tuple of:
@@ -2846,25 +2841,8 @@ def foreign_key(
             - if both *ref_df_name* and *ref_table* are provided.
             - if the number of *columns* and *ref_columns* do not match.
             - if *ref_df_name* is not found in the provided *ref_dfs* dictionary.
-            - if *fuzzy_match* is invalid, or combined with *null_safe*.
     """
     _validate_ref_params(columns, ref_columns, ref_df_name, ref_table)
-
-    matcher = build_fuzzy_matcher(fuzzy_matching_options, len(columns))
-    if matcher is not None:
-        if null_safe:
-            raise InvalidParameterError("'null_safe' is not supported with fuzzy matching; NULL keys never match.")
-        return _similar_reference_check(
-            columns,
-            ref_columns,
-            ref_df_name,
-            ref_table,
-            matcher,
-            negate,
-            row_filter,
-            broadcast_ref,
-            as_foreign_key=True,
-        )
 
     key = _resolve_foreign_key_columns(columns, ref_columns, null_safe)
     unique_str = uuid.uuid4().hex  # make sure any column added to the dataframe is unique
@@ -2962,14 +2940,16 @@ def is_similar_to_reference(
     broadcast_ref: bool = False,
 ) -> tuple[Column, Callable]:
     """
-    Build a fuzzy reference check condition and closure for dataset-level validation.Flags rows whose key values
+    Build a fuzzy reference check condition and closure for dataset-level validation. Flags rows whose key values
     have no sufficiently similar value (or, if *negate=True*, have a similar value) in the reference columns of
     another DataFrame or table. Each row is compared with its single best-matching reference value, and the row
     count is unchanged. NULL keys are skipped.
 
     Supported match methods:
-        - *levenshtein*: string edit distance. Values are cast to string. For composite keys, distances are summed
-          and similarity is *1 - distance / max(length)* over all key columns. Every distinct source key is
+        - *levenshtein*: string edit distance. Atomic values such as numbers and dates are cast to string; array
+          columns such as embeddings raise Spark's *DATATYPE_MISMATCH* error, use a vector method for them. For
+          composite keys, distances are summed and similarity is *1 - distance / max(length)* over all key
+          columns. Every distinct source key is
           compared with every distinct reference key, so the cost is quadratic; keep the reference small and
           consider enabling *broadcast_ref* for better performance.
         - *vector_cosine* and *vector_l2*: nearest-neighbor search with the Databricks SQL *NEAREST BY* join over a
@@ -3001,11 +2981,11 @@ def is_similar_to_reference(
     Raises:
         MissingParameterError:
             - if neither *ref_df_name* nor *ref_table* is provided.
-            - if *fuzzy_match* is None.
+            - if *fuzzy_matching_options* is None.
         InvalidParameterError:
             - if both *ref_df_name* and *ref_table* are provided.
             - if the number of *columns* and *ref_columns* do not match.
-            - if *fuzzy_match* is invalid.
+            - if *fuzzy_matching_options* is invalid.
             - if either DataFrame is streaming.
 
     Note:
@@ -3014,9 +2994,9 @@ def is_similar_to_reference(
     _validate_ref_params(columns, ref_columns, ref_df_name, ref_table)
     matcher = build_fuzzy_matcher(fuzzy_matching_options, len(columns))
     if matcher is None:
-        raise MissingParameterError("'fuzzy_match' is required; use 'foreign_key' for exact matching.")
+        raise MissingParameterError("'fuzzy_matching_options' is required; use 'foreign_key' for exact matching.")
     return _similar_reference_check(
-        columns, ref_columns, ref_df_name, ref_table, matcher, negate, row_filter, broadcast_ref, as_foreign_key=False
+        columns, ref_columns, ref_df_name, ref_table, matcher, negate, row_filter, broadcast_ref
     )
 
 
@@ -3888,7 +3868,8 @@ def compare_datasets(
         skipped during the column value comparison.
       null_safe_row_matching: If True, treats nulls as equal when matching rows.
         If False, rows containing nulls in a matching column cannot match and are excluded
-        from matching-key uniqueness validation.
+        from matching-key uniqueness validation. Ignored with *fuzzy_matching_options*, where rows
+        with a NULL matching key never match and are reported as extra.
       null_safe_column_value_matching: If True, treats nulls as equal when matching column values.
         If enabled, (NULL, NULL) column values are equal and matching.
       row_filter: Optional SQL expression to filter rows in the input DataFrame. Auto-injected from the check filter.
@@ -3924,7 +3905,7 @@ def compare_datasets(
             - if either DataFrame is streaming; dataset comparison requires bounded inputs.
             - if *raise_on_duplicate_keys* is True and the matching columns do not uniquely identify
               rows in either dataset.
-            - if *fuzzy_match* is invalid, or combined with *check_missing_records* or
+            - if *fuzzy_matching_options* is invalid, or combined with *check_missing_records* or
               *raise_on_duplicate_keys*.
     """
     _validate_ref_params(columns, ref_columns, ref_df_name, ref_table)
@@ -4917,11 +4898,9 @@ def _similar_reference_check(
     negate: bool,
     row_filter: str | None,
     broadcast_ref: bool,
-    *,
-    as_foreign_key: bool,
 ) -> tuple[Column, Callable]:
     """
-    Builds the condition and closure shared by fuzzy *foreign_key* and *is_similar_to_reference* checks.
+    Builds the condition and closure of the *is_similar_to_reference* check.
 
     Args:
         columns: Source key columns (names or expressions).
@@ -4932,7 +4911,6 @@ def _similar_reference_check(
         negate: Whether a row fails when a similar reference value exists, rather than when none exists.
         row_filter: Optional SQL expression selecting the rows to check.
         broadcast_ref: Whether to add a broadcast hint to the distinct reference keys.
-        as_foreign_key: Whether to name the result like *foreign_key* rather than *is_similar_to_reference*.
 
     Returns:
         A tuple of the violation condition and the closure that applies the check.
@@ -4959,21 +4937,19 @@ def _similar_reference_check(
         ref_keys = ref_df.select(
             *[_get_column_expr(column).alias(name) for column, name in zip(ref_columns, ref_key_names)]
         ).distinct()
+        filter_expr = safe_filter_expr(row_filter)
         matched = match_best_reference_rows(
-            df, ref_keys, columns, ref_key_names, matcher, distance_col, spark, broadcast_ref
+            df, ref_keys, columns, ref_key_names, matcher, distance_col, spark, broadcast_ref, filter_expr
         )
         in_scope = reduce(
             py_operator.and_,
             [_get_column_expr(column).isNotNull() for column in columns],
-            safe_filter_expr(row_filter),
+            filter_expr,
         )
         has_match = F.col(distance_col).isNotNull()
         return matched.withColumn(condition_col, in_scope & (has_match if negate else ~has_match))
 
-    if as_foreign_key:
-        alias = f"{key.source_name}_{'exists_in' if negate else 'not_exists_in'}_ref_{key.reference_name}"
-    else:
-        alias = f"{key.source_name}_{'similar_to' if negate else 'not_similar_to'}_ref_{key.reference_name}"
+    alias = f"{key.source_name}_{'similar_to' if negate else 'not_similar_to'}_ref_{key.reference_name}"
 
     condition = make_condition(
         condition=F.col(condition_col),

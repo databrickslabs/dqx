@@ -5626,6 +5626,22 @@ def test_is_similar_to_levenshtein_similarity_boundary(spark: SparkSession):
     assert {row["a"] for row in rows if row["a_not_similar_to_value"] is not None} == {"abxy"}
 
 
+def test_is_similar_to_levenshtein_similarity_equal_to_threshold_passes(spark: SparkSession):
+    # 9 edits over 10 characters is a similarity of exactly 0.1, although 1 - 9 / 10 rounds to just below 0.1.
+    test_df = spark.createDataFrame([["axxxxxxxxx"], ["xxxxxxxxxx"]], "a: string")
+
+    rows = test_df.select("a", is_similar_to("a", "'abcdefghij'", {"min_similarity": 0.1})).collect()
+
+    assert {row["a"] for row in rows if row["a_not_similar_to_value"] is not None} == {"xxxxxxxxxx"}
+
+
+def test_is_similar_to_levenshtein_rejects_array_columns(spark: SparkSession):
+    test_df = spark.createDataFrame([[[1.0, 0.0], [1.0, 0.0]]], "embedding: array<float>, ref_embedding: array<float>")
+
+    with pytest.raises(AnalysisException, match="DATATYPE_MISMATCH"):
+        test_df.select(is_similar_to("embedding", "ref_embedding", {"min_similarity": 0.9})).collect()
+
+
 def test_is_similar_to_vector_l2(spark: SparkSession, skip_if_classic_compute):
     test_df = spark.createDataFrame(
         [["exact", [0.0, 0.0]], ["boundary", [3.0, 4.0]], ["far", [6.0, 8.0]], ["missing", None]],

@@ -35,8 +35,8 @@ def test_build_fuzzy_matcher_reads_all_options():
 @pytest.mark.parametrize(
     "fuzzy_matching_options, num_columns, message",
     [
-        (["levenshtein"], 1, "'fuzzy_match' must be a dictionary"),
-        ({"max_distance": 1, "distance": 1}, 1, "Unknown 'fuzzy_match' options: distance"),
+        (["levenshtein"], 1, "'fuzzy_matching_options' must be a dictionary"),
+        ({"max_distance": 1, "distance": 1}, 1, "Unknown 'fuzzy_matching_options' options: distance"),
         (
             {"method": "jaro_winkler", "max_distance": 1},
             1,

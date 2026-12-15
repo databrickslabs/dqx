@@ -164,21 +164,6 @@
       - ref_col2
       ref_df_name: ref_df_key
 
-# foreign_key check with fuzzy (levenshtein) matching
-- criticality: error
-  check:
-    function: foreign_key
-    arguments:
-      columns:
-      - col1
-      ref_columns:
-      - ref_col1
-      ref_df_name: ref_df_key
-      fuzzy_matching_options:
-        method: levenshtein
-        max_distance: 1
-        case_sensitive: false
-
 # is_similar_to_reference check using levenshtein distance
 - criticality: error
   check:

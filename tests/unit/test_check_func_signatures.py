@@ -70,7 +70,6 @@ EXPECTED_PARAMETER_ORDER = {
         "row_filter",
         "null_safe",
         "broadcast_ref",
-        "fuzzy_matching_options",
     ),
     "is_similar_to_reference": (
         "columns",

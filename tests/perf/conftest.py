@@ -31,7 +31,7 @@ REF_SCHEMA_STR = "ref_col1: int, ref_col2: int, ref_col3: int"
 SCHEMA_STR = (
     "col1: int, col2: int, col3: int, col4: array<int>, "
     "col5: date, col6: timestamp, col7: map<string, int>, "
-    "col8: struct<field1: int>, col10: int, col_ipv4: string, col_ipv6: string, "
+    "col8: struct<field1: int>, col10: int, col11: string, col_ipv4: string, col_ipv6: string, "
     "col_json_str: string, col_geo_point: string"
 )
 
@@ -108,6 +108,7 @@ def generated_df(spark, rows=DEFAULT_ROWS):
         .withColumnSpec("col7", expr="map('key', col2)")
         .withColumnSpec("col8", expr="named_struct('col8', col1)")
         .withColumnSpec("col10")
+        .withColumnSpec("col11", expr="cast(col2 as string)")
         .withColumnSpec("col_ipv4", template=r"\n.\n.\n.\n")
         .withColumnSpec("col_ipv6", template="XXXX:XXXX:XXXX:XXXX:XXXX:XXXX:XXXX:XXXX")
         .withColumnSpec("col_json_str", template=r"{'key1': '\w', 'key2': 'd\w'}")

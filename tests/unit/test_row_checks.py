@@ -527,7 +527,7 @@ def test_row_check_rejects_invalid_arguments(
     "value, fuzzy_matching_options, error, message",
     [
         (None, {"max_distance": 1}, MissingParameterError, "'value' is required"),
-        ("'a'", None, MissingParameterError, "'fuzzy_match' is required"),
+        ("'a'", None, MissingParameterError, "'fuzzy_matching_options' is required"),
         ("'a'", {"method": "jaro_winkler", "max_distance": 1}, InvalidParameterError, "Invalid fuzzy match method"),
         ("'a'", {}, InvalidParameterError, "exactly one of 'max_distance' or 'min_similarity'"),
         ([0.1], {"max_distance": 1}, InvalidParameterError, "A list 'value' requires a vector method"),

@@ -658,42 +658,6 @@ def test_is_similar_to_reference_composite_key_skips_nulls(spark: SparkSession):
     assert flagged == {("cherry", 1)}
 
 
-def test_foreign_key_with_fuzzy_match(spark: SparkSession):
-    ref_df = spark.createDataFrame([["apple"], ["banana"]], "ref_col: string")
-    checks = [
-        foreign_key(["a"], ["ref_col"], "ref_df", fuzzy_matching_options={"max_distance": 1, "case_sensitive": False})
-    ]
-
-    actual_df = _apply_checks(_fuzzy_test_df(spark), checks, {"ref_df": ref_df}, spark)
-
-    expected_df = spark.createDataFrame(
-        [
-            ["apple", 1, None],
-            ["aple", 2, None],
-            ["APPLE", 3, None],
-            ["banana", 4, None],
-            [
-                "cherry",
-                3,
-                "Value 'cherry' in column 'a' has no similar value in reference column 'ref_col' (levenshtein)",
-            ],
-            [None, 5, None],
-        ],
-        SCHEMA + ", a_not_exists_in_ref_ref_col: string",
-    )
-    assertDataFrameEqual(actual_df, expected_df)
-
-
-def test_foreign_key_exact_match_is_unchanged_by_fuzzy_support(spark: SparkSession):
-    ref_df = spark.createDataFrame([["apple"]], "ref_col: string")
-    checks = [foreign_key(["a"], ["ref_col"], "ref_df")]
-
-    actual_df = _apply_checks(_fuzzy_test_df(spark), checks, {"ref_df": ref_df}, spark)
-    flagged = {row["a"] for row in actual_df.collect() if row["a_not_exists_in_ref_ref_col"] is not None}
-
-    assert flagged == {"aple", "APPLE", "banana", "cherry"}
-
-
 def _dbr_version(spark: SparkSession) -> tuple[int, int] | None:
     version = (spark.sql("select current_version().dbr_version as v").collect()[0]["v"] or "").removeprefix("dlt:")
     parts = version.split(".")
@@ -767,23 +731,6 @@ def test_is_similar_to_reference_vector_cosine(spark: SparkSession, skip_if_clas
     assert len(rows) == 4
     assert not_similar == {"diagonal", "zero"}
     assert similar == {"same", "boundary", "diagonal"}
-
-
-def test_foreign_key_with_vector_fuzzy_match(spark: SparkSession, skip_if_classic_compute):
-    test_df = spark.createDataFrame([["near", [1.0, 0.0]], ["far", [6.0, 8.0]]], EMBEDDING_SCHEMA)
-    ref_df = spark.createDataFrame([[[0.0, 0.0]]], "ref_embedding: array<float>")
-    condition, apply = foreign_key(
-        ["embedding"], ["ref_embedding"], "ref_df", fuzzy_matching_options={"method": "vector_l2", "max_distance": 1}
-    )
-
-    rows = apply(test_df, spark, {"ref_df": ref_df}).select("a", condition.alias("violation")).collect()
-    violations = {row["a"]: row["violation"] for row in rows}
-
-    assert violations["near"] is None
-    assert violations["far"] == (
-        "Value '[6.0, 8.0]' in column 'embedding' has no similar value in reference column 'ref_embedding' "
-        "(vector_l2)"
-    )
 
 
 def test_compare_datasets_with_vector_l2_row_matching_breaks_ties(spark: SparkSession, skip_if_classic_compute):

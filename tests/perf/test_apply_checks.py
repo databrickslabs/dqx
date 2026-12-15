@@ -2581,3 +2581,76 @@ def test_benchmark_is_in_distribution(benchmark, ws, generated_distribution_df):
     checked = dq_engine.apply_checks(generated_distribution_df, checks)
     actual_count = benchmark(lambda: checked.count())
     assert actual_count == EXPECTED_ROWS
+
+
+# Levenshtein fuzzy matching compares every distinct source key with every distinct reference key, so the
+# dataset-level fuzzy benchmarks run on bounded inputs to keep the candidate join tractable.
+FUZZY_ROWS = 100_000
+FUZZY_REF_ROWS = 1_000
+
+
+def _count_rows_and_warnings(checked):
+    """Counts rows and non-NULL *_warnings*, so the check results are computed rather than pruned."""
+    totals = checked.agg(F.count(F.lit(1)).alias("rows"), F.count("_warnings").alias("warnings")).first()
+    return totals["rows"]
+
+
+def test_benchmark_is_similar_to(benchmark, ws, generated_df):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQRowRule(
+            criticality="warn",
+            check_func=check_funcs.is_similar_to,
+            column="col11",
+            check_func_kwargs={"value": "'12345'", "fuzzy_matching_options": {"max_distance": 1}},
+        ),
+    ]
+    checked = dq_engine.apply_checks(generated_df, checks)
+    actual_count = benchmark(lambda: _count_rows_and_warnings(checked))
+    assert actual_count == EXPECTED_ROWS
+
+
+@pytest.mark.parametrize(
+    "fuzzy_matching_options",
+    [{"max_distance": 1}, {"min_similarity": 0.8}],
+    ids=["max_distance", "min_similarity"],
+)
+def test_benchmark_is_similar_to_reference(benchmark, ws, generated_df, make_ref_df, fuzzy_matching_options):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.is_similar_to_reference,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df",
+                "fuzzy_matching_options": fuzzy_matching_options,
+                "broadcast_ref": True,
+            },
+        ),
+    ]
+    ref_dfs = {"ref_df": make_ref_df.limit(FUZZY_REF_ROWS)}
+    checked = dq_engine.apply_checks(generated_df.limit(FUZZY_ROWS), checks, ref_dfs=ref_dfs)
+    actual_count = benchmark(lambda: _count_rows_and_warnings(checked))
+    assert actual_count == FUZZY_ROWS
+
+
+def test_benchmark_compare_datasets_fuzzy(benchmark, ws, generated_df, make_ref_df):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.compare_datasets,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df",
+                "fuzzy_matching_options": {"max_distance": 1},
+            },
+        ),
+    ]
+    ref_dfs = {"ref_df": make_ref_df.limit(FUZZY_REF_ROWS)}
+    checked = dq_engine.apply_checks(generated_df.limit(FUZZY_ROWS), checks, ref_dfs=ref_dfs)
+    actual_count = benchmark(lambda: _count_rows_and_warnings(checked))
+    assert actual_count == FUZZY_ROWS

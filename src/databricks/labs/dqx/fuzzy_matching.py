@@ -4,7 +4,7 @@ Fuzzy matching of source rows to reference rows, shared by reference-based datas
 Two matcher families are supported:
 
 * *levenshtein*: string edit distance, portable across all supported runtimes. Every distinct source key is
-  compared with every reference row, so the cost grows with the product of the two row counts.
+  compared with every distinct reference key, so the cost grows with the product of the two key counts.
 * *vector_cosine* and *vector_l2*: distances between user-supplied *array<float>* embeddings, computed with the
   Databricks SQL vector functions and, for dataset checks, the *NEAREST BY* join. Requires Databricks Runtime
   *VECTOR_MATCH_MIN_DBR_VERSION* or above; checks declare it with *requires_dbr_version* and *uses_vector_matching*.
@@ -28,6 +28,7 @@ from databricks.labs.dqx.utils import normalize_column_expr, quote_column_name
 
 VECTOR_MATCH_MIN_DBR_VERSION = "18.1"
 NEAREST_BY_CANDIDATES = 10
+SIMILARITY_TOLERANCE = 1e-9
 
 FuzzyMatchOptions = dict[str, str | float | bool | None]
 
@@ -142,12 +143,13 @@ class FuzzyMatcher:
             value: Column or value expression to compare.
 
         Returns:
-            *value* unchanged for vector methods. For *levenshtein*, *value* cast to string, trimmed when
-            *trim_strings* is set and lowercased when *case_sensitive* is not set.
+            *value* unchanged for vector methods. For *levenshtein*, *value* trimmed when *trim_strings* is set
+            and lowercased when *case_sensitive* is not set. Spark casts atomic values such as numbers and dates
+            to string implicitly; complex values such as *array<float>* embeddings are not cast, so Spark raises
+            a *DATATYPE_MISMATCH* error instead of comparing their text form. Use a vector method for embeddings.
         """
         if self.is_vector:
             return value
-        value = value.cast("string")
         value = F.trim(value) if self.trim_strings else value
         return value if self.case_sensitive else F.lower(value)
 
@@ -162,25 +164,27 @@ class FuzzyMatcher:
 
         Returns:
             True when *distance* is within the threshold, False when it is not, NULL when *distance* is NULL.
+            A similarity within *SIMILARITY_TOLERANCE* below *min_similarity* counts as within the threshold, so
+            floating-point rounding does not reject a similarity that equals it, such as *1 - 9 / 10* for 0.1.
         """
-        if self.max_distance is not None:
+        if self.min_similarity is None:
             return distance <= F.lit(self.max_distance)
         if max_length is not None and not self.is_vector:
             distance = distance / F.greatest(max_length, F.lit(1))
-        return F.lit(1.0) - distance >= F.lit(self.min_similarity)
+        return F.lit(1.0) - distance >= F.lit(self.min_similarity - SIMILARITY_TOLERANCE)
 
 
 def uses_vector_matching(arguments: dict[str, object]) -> bool:
     """
     Returns whether check arguments select a vector fuzzy matching method.
 
-    Used as the *when* condition of *requires_dbr_version* for checks that take a *fuzzy_match* argument.
+    Used as the *when* condition of *requires_dbr_version* for checks that take a *fuzzy_matching_options* argument.
 
     Args:
         arguments: Check function arguments by parameter name.
 
     Returns:
-        True when *fuzzy_match* names a vector method.
+        True when *fuzzy_matching_options* names a vector method.
     """
     options = arguments.get("fuzzy_matching_options")
     vector_methods = {method.value for method in FuzzyMatchMethod if method.uses_nearest_by_search}
@@ -189,7 +193,7 @@ def uses_vector_matching(arguments: dict[str, object]) -> bool:
 
 def build_fuzzy_matcher(fuzzy_match_options: FuzzyMatchOptions | None, num_columns: int) -> FuzzyMatcher | None:
     """
-    Validates the *fuzzy_match* argument of a check and builds a *FuzzyMatcher*.
+    Validates the *fuzzy_matching_options* argument of a check and builds a *FuzzyMatcher*.
 
     Args:
         fuzzy_match_options: Fuzzy matching options keyed by *FuzzyMatcher* field name, or None for exact matching.
@@ -206,10 +210,10 @@ def build_fuzzy_matcher(fuzzy_match_options: FuzzyMatchOptions | None, num_colum
     if num_columns < 1:
         raise InvalidParameterError("Fuzzy matching requires at least one key column.")
     if not isinstance(fuzzy_match_options, dict):
-        raise InvalidParameterError("'fuzzy_match' must be a dictionary of matcher options.")
+        raise InvalidParameterError("'fuzzy_matching_options' must be a dictionary of matcher options.")
     unknown_options = sorted(set(fuzzy_match_options) - {field.name for field in fields(FuzzyMatcher)})
     if unknown_options:
-        raise InvalidParameterError(f"Unknown 'fuzzy_match' options: {', '.join(unknown_options)}.")
+        raise InvalidParameterError(f"Unknown 'fuzzy_matching_options' options: {', '.join(unknown_options)}.")
     matcher = FuzzyMatcher(
         method=_method_option(fuzzy_match_options),
         max_distance=_number_option(fuzzy_match_options, "max_distance"),
@@ -259,6 +263,7 @@ def match_best_reference_rows(
     distance_column: str,
     spark: SparkSession,
     broadcast_ref: bool = False,
+    source_filter: Column | None = None,
 ) -> DataFrame:
     """
     Left-joins every source row to its best-matching reference row.
@@ -278,6 +283,8 @@ def match_best_reference_rows(
         distance_column: Name of the output distance column.
         spark: The active SparkSession, used for vector matching.
         broadcast_ref: Whether to add a broadcast hint to the reference rows.
+        source_filter: Optional condition selecting the source rows to match. Other rows are kept with NULL
+            reference columns and distance, without being compared with the reference.
 
     Returns:
         The joined DataFrame. Source columns are qualified by the *df* alias; reference columns and
@@ -287,8 +294,8 @@ def match_best_reference_rows(
         InvalidParameterError: If either DataFrame is streaming, or the key columns are empty or of unequal length.
 
     Note:
-        *levenshtein* compares every distinct source key with every reference row. Keep the reference small or
-        deduplicated, and set *broadcast_ref* when it fits in executor memory.
+        *levenshtein* compares every distinct source key with every distinct reference key. Keep the reference
+        small, and set *broadcast_ref* when it fits in executor memory.
     """
     if df.isStreaming or ref_df.isStreaming:
         raise InvalidParameterError(
@@ -306,14 +313,16 @@ def match_best_reference_rows(
     reference = ref_df.withColumns(
         {name: matcher.normalize(_column_expr(column)) for name, column in zip(ref_key_columns, ref_columns)}
     ).dropna(subset=ref_key_columns)
-    if broadcast_ref:
-        reference = F.broadcast(reference)
-    keys = source.select(*key_columns).dropna().distinct()
+    in_scope = source if source_filter is None else source.where(source_filter)
+    keys = in_scope.select(*key_columns).dropna().distinct()
 
     if matcher.is_vector:
+        reference = F.broadcast(reference) if broadcast_ref else reference
         best = _nearest_by_vector(keys, reference, key_columns[0], ref_key_columns[0], matcher, distance_column, spark)
     else:
-        best = _nearest_by_levenshtein(keys, reference, key_columns, ref_key_columns, matcher, distance_column)
+        best = _nearest_by_levenshtein(
+            keys, reference, key_columns, ref_key_columns, matcher, distance_column, broadcast_ref
+        )
 
     return source.alias("df").join(best.alias("ref_df"), on=key_columns, how="left").drop(*key_columns)
 
@@ -338,13 +347,16 @@ def _nearest_by_levenshtein(
     ref_key_columns: list[str],
     matcher: FuzzyMatcher,
     distance_column: str,
+    broadcast_ref: bool = False,
 ) -> DataFrame:
     """
     Finds the best *levenshtein* match within the threshold for every distinct source key.
 
-    Every key is compared with every reference row, so the cost grows with the product of both row counts.
-    Composite keys sum the edit distances. With *max_distance*, a length-difference filter discards pairs that
-    cannot be within the threshold before the edit distance is computed.
+    Every key is compared with every distinct reference key, so the cost grows with the product of both key
+    counts. Only the key columns take part in that comparison; the full reference rows of the best key are
+    joined back afterwards and ties among them are broken by their values. Composite keys sum the edit
+    distances. With *max_distance*, a length-difference filter discards pairs that cannot be within the
+    threshold before the edit distance is computed.
 
     Args:
         keys: Distinct, non-null source keys.
@@ -353,6 +365,7 @@ def _nearest_by_levenshtein(
         ref_key_columns: Normalized reference key columns in *reference*, matched to *key_columns* by position.
         matcher: The matcher configuration.
         distance_column: Output column holding the edit distance.
+        broadcast_ref: Whether to add a broadcast hint to the distinct reference keys.
 
     Returns:
         One row per matched key, with the key columns, the reference columns and *distance_column*.
@@ -369,9 +382,15 @@ def _nearest_by_levenshtein(
     else:
         score = distance / F.greatest(max_length, F.lit(1))
 
-    candidates = keys.join(reference, on=within_threshold, how="inner")
-    return _keep_best(candidates, key_columns, score, reference.columns).select(
-        *key_columns, *_columns(reference.columns), distance.alias(distance_column)
+    ref_keys = reference.select(*ref_key_columns).distinct()
+    ref_keys = F.broadcast(ref_keys) if broadcast_ref else ref_keys
+    candidates = keys.join(ref_keys, on=within_threshold, how="inner")
+    best_keys = _keep_best(candidates, key_columns, score, ref_key_columns).select(
+        *key_columns, *ref_key_columns, distance.alias(distance_column)
+    )
+    best_rows = best_keys.join(reference, on=ref_key_columns, how="inner")
+    return _keep_best(best_rows, key_columns, F.col(distance_column), reference.columns).select(
+        *key_columns, *_columns(reference.columns), distance_column
     )
 
 
@@ -464,7 +483,7 @@ def _method_option(options: FuzzyMatchOptions) -> FuzzyMatchMethod:
     """
     value = options.get("method", FuzzyMatchMethod.LEVENSHTEIN.value)
     if not isinstance(value, str):
-        raise InvalidParameterError("'fuzzy_match' option 'method' must be a string.")
+        raise InvalidParameterError("'fuzzy_matching_options' option 'method' must be a string.")
     try:
         return FuzzyMatchMethod(value)
     except ValueError as e:
@@ -490,7 +509,7 @@ def _number_option(options: FuzzyMatchOptions, name: str) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise InvalidParameterError(f"'fuzzy_match' option '{name}' must be a number.")
+        raise InvalidParameterError(f"'fuzzy_matching_options' option '{name}' must be a number.")
     return float(value)
 
 
@@ -511,7 +530,7 @@ def _flag_option(options: FuzzyMatchOptions, name: str, default: bool) -> bool:
     """
     value = options.get(name, default)
     if not isinstance(value, bool):
-        raise InvalidParameterError(f"'fuzzy_match' option '{name}' must be a boolean.")
+        raise InvalidParameterError(f"'fuzzy_matching_options' option '{name}' must be a boolean.")
     return value
 
 

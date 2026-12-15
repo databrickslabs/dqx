@@ -1,6 +1,6 @@
 import re
 from datetime import datetime, timezone
-from unittest.mock import create_autospec, Mock
+from unittest.mock import create_autospec, Mock, PropertyMock
 
 import pytest
 import pyspark.sql.functions as F
@@ -727,6 +727,19 @@ def test_validate_dbr_version_accepts_dlt_prefixed_version_meeting_requirement_i
 _VECTOR_MATCH = {"method": "vector_cosine", "min_similarity": 0.9}
 
 
+class _InputSchemaRead(Exception):
+    """Raised by *_df_failing_after_dbr_validation* when *apply_checks* reads the input schema."""
+
+
+def _df_failing_after_dbr_validation() -> Mock:
+    # apply_checks reads the input schema right after the DBR version validation, so this error shows that
+    # the validation passed.
+    df = Mock()
+    df.columns = ["a"]
+    type(df).dtypes = PropertyMock(side_effect=_InputSchemaRead)
+    return df
+
+
 @pytest.mark.parametrize(
     "rule",
     [
@@ -736,11 +749,6 @@ _VECTOR_MATCH = {"method": "vector_cosine", "min_similarity": 0.9}
             check_func_kwargs={"value": [0.1, 0.2], "fuzzy_matching_options": _VECTOR_MATCH},
         ),
         DQRowRule(check_func=check_funcs.is_similar_to, column="a", check_func_args=[[0.1, 0.2], _VECTOR_MATCH]),
-        DQDatasetRule(
-            check_func=check_funcs.foreign_key,
-            columns=["a"],
-            check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref", "fuzzy_matching_options": _VECTOR_MATCH},
-        ),
         DQDatasetRule(
             check_func=check_funcs.is_similar_to_reference,
             columns=["a"],
@@ -770,7 +778,8 @@ def test_validate_dbr_version_accepts_vector_fuzzy_matching_on_dbr_18_1_and_abov
         column="a",
         check_func_kwargs={"value": [0.1, 0.2], "fuzzy_matching_options": _VECTOR_MATCH},
     )
-    engine._validate_dbr_version_requirements([rule])
+    with pytest.raises(_InputSchemaRead):
+        engine.apply_checks(_df_failing_after_dbr_validation(), [rule])
 
 
 @pytest.mark.parametrize(
@@ -782,7 +791,7 @@ def test_validate_dbr_version_accepts_vector_fuzzy_matching_on_dbr_18_1_and_abov
             check_func_kwargs={"value": "'x'", "fuzzy_matching_options": {"max_distance": 1}},
         ),
         DQDatasetRule(
-            check_func=check_funcs.foreign_key,
+            check_func=check_funcs.is_similar_to_reference,
             columns=["a"],
             check_func_kwargs={
                 "ref_columns": ["a"],
@@ -799,7 +808,8 @@ def test_validate_dbr_version_accepts_vector_fuzzy_matching_on_dbr_18_1_and_abov
 )
 def test_validate_dbr_version_skips_non_vector_fuzzy_matching(rule):
     engine = _engine_with_sql_side_effect(AnalysisException("current_version() not found"))
-    engine._validate_dbr_version_requirements([rule])
+    with pytest.raises(_InputSchemaRead):
+        engine.apply_checks(_df_failing_after_dbr_validation(), [rule])
 
 
 @pytest.mark.parametrize(
