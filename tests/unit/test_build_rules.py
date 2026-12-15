@@ -47,6 +47,9 @@ from databricks.labs.dqx.rule import (
     requires_dbr_version,
     CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE,
     CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE,
+    row_preserving,
 )
 from databricks.labs.dqx.checks_serializer import (
     ChecksSerializer,
@@ -2171,6 +2174,27 @@ def test_requires_dbr_version_sets_condition():
 
     assert getattr(my_check, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE) == (15, 0)
     assert getattr(my_check, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE) is applies
+
+
+def test_row_preserving_sets_condition():
+    def keeps_rows(arguments: dict[str, object]) -> bool:
+        return not arguments.get("add_rows")
+
+    @row_preserving(when=keeps_rows)
+    def my_check():
+        pass
+
+    assert getattr(my_check, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE) is True
+    assert getattr(my_check, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE) is keeps_rows
+
+
+def test_row_preserving_without_condition_sets_no_condition():
+    @row_preserving
+    def my_check():
+        pass
+
+    assert getattr(my_check, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE) is True
+    assert not hasattr(my_check, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE)
 
 
 def test_requires_dbr_version_without_condition_sets_no_condition():

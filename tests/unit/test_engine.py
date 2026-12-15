@@ -954,6 +954,15 @@ def _input_df_recording_check(column: str):
                 columns=["a"],
                 check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref"},
             ),
+            True,
+        ),
+        (
+            DQDatasetRule(
+                criticality="error",
+                check_func=check_funcs.compare_datasets,
+                columns=["a"],
+                check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref", "check_missing_records": True},
+            ),
             False,
         ),
         (
@@ -979,7 +988,7 @@ def test_keeps_input_rows_only_for_row_checks_and_row_preserving_dataset_checks(
 def test_built_in_dataset_checks_are_row_preserving_unless_known_to_change_rows(module_name):
     """A new built-in dataset check must be marked with @row_preserving, or listed here if it can change rows."""
     module = pytest.importorskip(module_name)
-    changes_rows = {"compare_datasets"}
+    changes_rows: set[str] = set()  # compare_datasets is row-preserving unless check_missing_records is set
     unmarked = {
         name
         for name, func in vars(module).items()

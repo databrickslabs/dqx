@@ -49,6 +49,7 @@ __all__ = [
     "requires_dbr_version",
     "row_preserving",
     "CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE",
+    "CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE",
     "not_for_array_paths",
     "CHECK_FUNC_NOT_FOR_ARRAY_PATHS_ATTRIBUTE",
 ]
@@ -59,6 +60,7 @@ CHECK_FUNC_REGISTRY_ORIGINAL_COLUMNS_PRESELECTION: set[str] = set()
 CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE = "dqx_requires_dbr_version"
 CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE = "dqx_requires_dbr_version_when"
 CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE = "dqx_row_preserving"
+CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE = "dqx_row_preserving_when"
 
 
 def register_rule(rule_type: str) -> Callable:
@@ -131,13 +133,18 @@ def requires_dbr_version(version: str, when: Callable[[dict[str, object]], bool]
     return wrapper
 
 
-def row_preserving(func: Callable) -> Callable:
+def row_preserving(
+    func: Callable | None = None, *, when: Callable[[dict[str, object]], bool] | None = None
+) -> Callable:
     """Marks a dataset-level check function whose closure retains all rows from the input DataFrame.
 
-    The closure must return every input row exactly once and no other rows. The engine then lets later
-    dataset-level checks read the original input DataFrame, so they can share aggregates and do not
+    The closure must return every input row exactly once and no other rows. The engine then lets this and
+    later dataset-level checks read the original input DataFrame, so they can share aggregates and do not
     re-run earlier checks. Modifying rows (e.g. by adding new columns) does not violate row-preserving.
     Unmarked checks are treated as possibly changing the rows.
+
+    When *when* is given, the check preserves rows only for rules for which *when* returns True. The engine
+    calls it with the rule's check function arguments, bound by parameter name.
 
     Example usage:
 
@@ -146,16 +153,31 @@ def row_preserving(func: Callable) -> Callable:
     @register_rule("dataset")
     def my_check(column: str) -> tuple[Column, Callable]:
         ...
+
+    @row_preserving(when=lambda arguments: not arguments.get("add_missing_rows"))
+    @register_rule("dataset")
+    def my_other_check(column: str, add_missing_rows: bool = False) -> tuple[Column, Callable]:
+        ...
     ```
 
     Args:
-        func: The check function to mark.
+        func: The check function to mark, when used without arguments.
+        when: Optional predicate over the rule's check function arguments that decides whether the check
+            preserves rows. The check always preserves rows when omitted.
 
     Returns:
-        The same function, marked with the *dqx_row_preserving* attribute.
+        The marked function when *func* is given, otherwise a decorator that marks it.
     """
-    setattr(func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, True)
-    return func
+
+    def mark(check_func: Callable) -> Callable:
+        setattr(check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, True)
+        if when is not None:
+            setattr(check_func, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE, when)
+        return check_func
+
+    if func is None:
+        return mark
+    return mark(func)
 
 
 def not_for_array_paths(func: Callable) -> Callable:

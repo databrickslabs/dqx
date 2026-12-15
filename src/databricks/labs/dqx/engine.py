@@ -57,6 +57,7 @@ from databricks.labs.dqx.rule import (
     CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE,
     CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE,
     CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE,
     DQDatasetRule,
     DQRule,
     DQRowRule,
@@ -841,9 +842,29 @@ def _keeps_input_rows(check: DQRule) -> bool:
     Return True if applying *check* keeps the rows of its input DataFrame (it may still add columns).
 
     Row-level checks always keep the rows. Dataset-level checks keep them only if their check function is marked
-    with the *row_preserving* decorator; unmarked (e.g. custom) checks are treated as possibly changing the rows.
+    with the *row_preserving* decorator, and its *when* condition, if any, holds for the check's arguments;
+    unmarked (e.g. custom) checks are treated as possibly changing the rows.
     """
-    return isinstance(check, DQRowRule) or getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False)
+    if isinstance(check, DQRowRule):
+        return True
+    if not getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False):
+        return False
+    condition = getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE, None)
+    return condition is None or bool(condition(_check_arguments(check)))
+
+
+def _check_arguments(check: DQRule) -> dict[str, object]:
+    """
+    Returns the check function arguments of *check*, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The arguments given to the check function, by parameter name; defaults are not included.
+    """
+    args, kwargs = check.prepare_check_func_args_and_kwargs()
+    return dict(inspect.signature(check.check_func).bind_partial(*args, **kwargs).arguments)
 
 
 def _required_dbr_version(check: DQRule) -> tuple[int, int] | None:
@@ -863,9 +884,7 @@ def _required_dbr_version(check: DQRule) -> tuple[int, int] | None:
     condition = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE, None)
     if required is None or condition is None:
         return required
-    args, kwargs = check.prepare_check_func_args_and_kwargs()
-    arguments = inspect.signature(check.check_func).bind_partial(*args, **kwargs).arguments
-    return required if condition(dict(arguments)) else None
+    return required if condition(_check_arguments(check)) else None
 
 
 def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:

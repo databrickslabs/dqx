@@ -3777,7 +3777,21 @@ def aggr_matches_dataset(
     return condition, apply
 
 
+def _compare_datasets_keeps_rows(arguments: dict[str, object]) -> bool:
+    """
+    Returns whether *compare_datasets* keeps the input rows: it adds reference-only rows with *check_missing_records*.
+
+    Args:
+        arguments: Check function arguments by parameter name.
+
+    Returns:
+        True unless *check_missing_records* is set.
+    """
+    return not arguments.get("check_missing_records")
+
+
 @requires_dbr_version(VECTOR_MATCH_MIN_DBR_VERSION, when=uses_vector_matching)
+@row_preserving(when=_compare_datasets_keeps_rows)
 @register_rule("dataset")
 def compare_datasets(
     columns: list[str | Column],
@@ -3934,7 +3948,11 @@ def compare_datasets(
     condition_col = f"__compare_status_{unique_id}"
     filter_col = f"__filter_{uuid.uuid4().hex}"
 
-    def apply(df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame]) -> DataFrame:
+    def apply(
+        df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame], input_df: DataFrame | None = None
+    ) -> DataFrame:
+        # With fuzzy matching, the distinct keys are matched on input_df (the untouched input, defaults to df),
+        # so the earlier checks held in df are not computed twice.
         ref_df = _get_ref_df(ref_df_name, ref_table, ref_dfs, spark)
 
         if df.isStreaming or ref_df.isStreaming:
@@ -3986,7 +4004,15 @@ def compare_datasets(
             )
         else:
             results, join_columns, ref_join_columns = _pair_rows_fuzzily(
-                df, ref_df, pk_column_names, ref_pk_column_names, matcher, filter_col, unique_id, spark
+                df,
+                ref_df,
+                pk_column_names,
+                ref_pk_column_names,
+                matcher,
+                safe_filter_expr(row_filter),
+                unique_id,
+                spark,
+                input_df,
             )
 
         results = _add_row_diffs(results, join_columns, ref_join_columns, row_missing_col, row_extra_col)
@@ -4925,14 +4951,20 @@ def _fuzzy_match_check(
     distance_col = f"__distance_{key.source_name}_{unique_str}"
     ref_key_names = [f"__ref_key_{index}_{unique_str}" for index in range(len(ref_columns))]
 
-    def apply(df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame]) -> DataFrame:
+    def apply(
+        df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame], input_df: DataFrame | None = None
+    ) -> DataFrame:
         """
         Apply the fuzzy reference check logic to the DataFrame.
+
+        The distinct keys are matched on *input_df*, and only the best matches are joined onto *df*, so the
+        earlier checks held in *df* are not computed twice.
 
         Args:
             df: The input DataFrame to validate.
             spark: SparkSession used if reading a reference table and for vector matching.
             ref_dfs: Dictionary of reference DataFrames (by name).
+            input_df: Optional untouched input DataFrame to take the distinct keys from. Defaults to *df*.
 
         Returns:
             The DataFrame with additional condition and distance columns.
@@ -4943,7 +4975,7 @@ def _fuzzy_match_check(
         ).distinct()
         filter_expr = safe_filter_expr(row_filter)
         matched = match_best_reference_rows(
-            df, ref_keys, columns, ref_key_names, matcher, distance_col, spark, broadcast_ref, filter_expr
+            df, ref_keys, columns, ref_key_names, matcher, distance_col, spark, broadcast_ref, filter_expr, input_df
         )
         in_scope = reduce(
             py_operator.and_,
@@ -5078,9 +5110,10 @@ def _pair_rows_fuzzily(
     pk_column_names: list[str],
     ref_pk_column_names: list[str],
     matcher: FuzzyMatcher,
-    filter_col: str,
+    filter_expr: Column,
     unique_id: str,
     spark: SparkSession,
+    input_df: DataFrame | None = None,
 ) -> tuple[DataFrame, list[str], list[str]]:
     """
     Joins every in-scope source row to its best fuzzy-matching reference row. Rows outside the row filter are
@@ -5095,9 +5128,10 @@ def _pair_rows_fuzzily(
         pk_column_names: Source matching-key columns.
         ref_pk_column_names: Reference matching-key columns, matched to *pk_column_names* by position.
         matcher: The matcher configuration.
-        filter_col: Boolean column of *df* marking in-scope source rows.
+        filter_expr: Condition selecting the in-scope source rows.
         unique_id: Run-unique suffix for helper column names.
         spark: The active SparkSession.
+        input_df: Optional untouched input DataFrame with the same rows as *df*, to take the distinct keys from.
 
     Returns:
         The joined DataFrame (aliased "df" and "ref_df") and the source and reference join-key columns.
@@ -5112,7 +5146,8 @@ def _pair_rows_fuzzily(
         matcher,
         distance_col,
         spark,
-        source_filter=F.coalesce(F.col(filter_col), F.lit(False)),
+        source_filter=filter_expr,
+        keys_df=input_df,
     )
     return results, [*pk_column_names, present_col], [*ref_pk_column_names, distance_col]
 

@@ -164,11 +164,12 @@ class FuzzyMatcher:
 
         Returns:
             True when *distance* is within the threshold, False when it is not, NULL when *distance* is NULL.
-            A similarity within *SIMILARITY_TOLERANCE* below *min_similarity* counts as within the threshold, so
-            floating-point rounding does not reject a similarity that equals it, such as *1 - 9 / 10* for 0.1.
+            Distances within *SIMILARITY_TOLERANCE* of the threshold count as within it, so floating-point
+            rounding does not reject a value that equals it, such as a similarity of *1 - 9 / 10* for
+            *min_similarity* 0.1, or a cosine distance computed from a float32 similarity.
         """
         if self.min_similarity is None:
-            return distance <= F.lit(self.max_distance)
+            return distance <= F.lit(self.max_distance) + F.lit(SIMILARITY_TOLERANCE)
         if max_length is not None and not self.is_vector:
             distance = distance / F.greatest(max_length, F.lit(1))
         return F.lit(1.0) - distance >= F.lit(self.min_similarity - SIMILARITY_TOLERANCE)
@@ -264,6 +265,7 @@ def match_best_reference_rows(
     spark: SparkSession,
     broadcast_ref: bool = False,
     source_filter: Column | None = None,
+    keys_df: DataFrame | None = None,
 ) -> DataFrame:
     """
     Left-joins every source row to its best-matching reference row.
@@ -284,7 +286,10 @@ def match_best_reference_rows(
         spark: The active SparkSession, used for vector matching.
         broadcast_ref: Whether to add a broadcast hint to the reference rows.
         source_filter: Optional condition selecting the source rows to match. Other rows are kept with NULL
-            reference columns and distance, without being compared with the reference.
+            reference columns and distance, without being compared with the reference. Evaluated on *keys_df*.
+        keys_df: Optional DataFrame with the same rows as *df*, such as the untouched input, to take the distinct
+            source keys from. Defaults to *df*. Passing the untouched input keeps the plan of *df*, which may
+            hold the results of earlier checks, from appearing twice in the result.
 
     Returns:
         The joined DataFrame. Source columns are qualified by the *df* alias; reference columns and
@@ -307,13 +312,13 @@ def match_best_reference_rows(
     unique_id = uuid.uuid4().hex
     key_columns = [f"__fuzzy_key_{index}_{unique_id}" for index in range(len(columns))]
     ref_key_columns = [f"__fuzzy_ref_key_{index}_{unique_id}" for index in range(len(ref_columns))]
-    source = df.withColumns(
-        {name: matcher.normalize(_column_expr(column)) for name, column in zip(key_columns, columns)}
-    )
+    key_exprs = {name: matcher.normalize(_column_expr(column)) for name, column in zip(key_columns, columns)}
+    source = df.withColumns(key_exprs)
     reference = ref_df.withColumns(
         {name: matcher.normalize(_column_expr(column)) for name, column in zip(ref_key_columns, ref_columns)}
     ).dropna(subset=ref_key_columns)
-    in_scope = source if source_filter is None else source.where(source_filter)
+    keys_source = source if keys_df is None else keys_df.withColumns(key_exprs)
+    in_scope = keys_source if source_filter is None else keys_source.where(source_filter)
     keys = in_scope.select(*key_columns).dropna().distinct()
 
     if matcher.is_vector:

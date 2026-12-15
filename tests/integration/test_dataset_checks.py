@@ -6141,6 +6141,36 @@ def test_compare_datasets_fuzzy_row_matching_respects_row_filter(spark: SparkSes
     assert all(row["violation"] is None for row in rows)
 
 
+@pytest.mark.parametrize("check_func", [check_funcs.has_fuzzy_match, check_funcs.compare_datasets])
+def test_fuzzy_matching_checks_grow_plan_linearly(ws, spark: SparkSession, capsys, check_func: Callable):
+    check_count = 8
+    ref_df = spark.createDataFrame([[i] for i in range(10)], "id long")
+    checks = [
+        DQDatasetRule(
+            name=f"fuzzy_{index}",
+            criticality="error",
+            check_func=check_func,
+            columns=["id"],
+            check_func_kwargs={
+                "ref_columns": ["id"],
+                "ref_df_name": "ref_df",
+                "fuzzy_matching_options": {"max_distance": 0},
+            },
+        )
+        for index in range(check_count)
+    ]
+
+    checked = DQEngine(ws).apply_checks(spark.range(10), checks, ref_dfs={"ref_df": ref_df})
+    capsys.readouterr()
+    checked.explain(extended=True)
+    analyzed_plan = (
+        capsys.readouterr().out.split("== Analyzed Logical Plan ==")[1].split("== Optimized Logical Plan ==")[0]
+    )
+
+    assert analyzed_plan.count("Range (") <= check_count + 1
+    assert checked.filter(F.col("_errors").isNull()).count() == 10
+
+
 def _fuzzy_test_df(spark: SparkSession) -> DataFrame:
     return spark.createDataFrame(
         [["apple", 1], ["aple", 2], ["APPLE", 3], ["banana", 4], ["cherry", 3], [None, 5]],

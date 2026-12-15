@@ -4801,7 +4801,9 @@ This can be less performant than writing a custom dataset-level where we can thi
 DQX treats a custom dataset-level check as possibly changing the rows, so later dataset-level checks read its result.
 If your check's closure returns every input row exactly once (it may add columns), add the `@row_preserving` decorator
 from `databricks.labs.dqx.rule` above `@register_rule("dataset")`. Later dataset-level checks can then read the original
-input and share aggregates. Don't use this for any checks that can add, drop, or duplicate rows.
+input and share aggregates. Don't use this for any checks that can add, drop, or duplicate rows. If the check keeps the
+rows only for some arguments, pass a condition over the rule's arguments, e.g.
+`@row_preserving(when=lambda arguments: not arguments.get("add_missing_rows"))`.
 </Admonition>
 
 <Tabs>
