@@ -64,7 +64,10 @@ def test_wheel_requires_python_matches_the_server(pyproject: Path):
     expected = tomllib.loads((_MCP_SERVER / "pyproject.toml").read_text())["project"]["requires-python"]
     actual = tomllib.loads(pyproject.read_text())["project"]["requires-python"]
 
-    assert actual == expected, f"{pyproject} requires-python is {actual!r}, the MCP server uses {expected!r}"
+    # Whitespace is not significant in a version specifier (uv.lock writes ">=3.11, <3.13"), so it is ignored.
+    assert actual.replace(" ", "") == expected.replace(" ", ""), (
+        f"{pyproject} requires-python is {actual!r}, the MCP server uses {expected!r}"
+    )
 
 
 class TestFindRunnerWheel:
