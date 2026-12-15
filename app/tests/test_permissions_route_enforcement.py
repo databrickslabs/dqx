@@ -102,6 +102,8 @@ def _build_client(fake: _FakeOltp, *, principal_ids: frozenset[str]) -> TestClie
     app.dependency_overrides[deps.get_apply_rules_service] = lambda: MagicMock()
     app.dependency_overrides[deps.get_monitored_table_service] = lambda: MagicMock()
     app.dependency_overrides[deps.get_data_product_service] = lambda: MagicMock()
+    # The lifecycle history snapshots tables through the versions service.
+    app.dependency_overrides[deps.get_monitored_table_version_service] = lambda: MagicMock()
     # Schedule-grant service depends on the SP WorkspaceClient (get_sp_ws); override
     # it so dependency resolution never constructs a real client (Task 12). It is
     # only used after the permission gate, so a 403 never reaches it.
@@ -164,6 +166,9 @@ def test_gated_route_allows_author_with_matching_grant():
     apply_rules.count_applications_for_rule.return_value = 0
     client.app.dependency_overrides[deps.get_apply_rules_service] = lambda: apply_rules
     client.app.dependency_overrides[deps.get_registry_service] = lambda: MagicMock()
+    version_svc = MagicMock()
+    version_svc.bindings_running_rule.return_value = []  # no served approved version runs it
+    client.app.dependency_overrides[deps.get_monitored_table_version_service] = lambda: version_svc
     resp = client.delete("/registry-rules/r1")
     assert resp.status_code == 200
     assert resp.json()["status"] == "deleted"

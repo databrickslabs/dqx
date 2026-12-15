@@ -128,7 +128,7 @@ You can customize the names of these result columns by specifying extra paramete
 </Tabs>
 
 <Admonition type="info" title="Info column usage">
-The `_dq_info` reporting column is an **array of structs**: one element per dataset-level check that produces info (e.g. one per `has_no_row_anomalies`). Each element has a shared schema; for row anomaly detection the populated field is `anomaly`, with fields such as `score`, `severity_percentile`, `is_anomaly`, `threshold`, `model`, `contributions`, and `confidence_std`. For the full field list and types, see [Schema of the info column (_dq_info)](/docs/guide/row_anomaly_detection#schema-of-the-info-column-_dq_info) in the Row Anomaly Detection guide.
+The `_dq_info` reporting column is an **array of structs**: one element per dataset-level check that produces info (e.g. one per `has_no_row_anomalies`). Each element has a shared schema; for row anomaly detection the populated field is `anomaly`, with fields such as `score`, `severity_percentile`, `is_anomaly`, `threshold`, `model`, `contributions`, and `confidence_std`. For the full field list and types, see [Schema of the info column (_dq_info)](/docs/guide/row_anomaly_detection/tuning#schema-of-the-info-column-_dq_info) in the Row Anomaly Detection guide.
 </Admonition>
 
 ## Suppressing skipped check entries
@@ -179,6 +179,36 @@ checked_df = dq_engine.apply_checks(df, checks)
 from pyspark.sql import functions as F
 
 skipped = checked_df.select(F.explode("_errors").alias("e")).filter(F.col("e.skipped") == True)
+```
+
+## Reading reference tables from supplied DataFrames
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+Checks such as `foreign_key` and `compare_datasets` take a reference as either `ref_df_name` (a key in the `ref_dfs` you pass when applying checks) or `ref_table` (a table read from the catalog). By default, `ref_dfs` is used only for `ref_df_name`.
+
+Set `resolve_ref_tables_from_ref_dfs=True` in `ExtraParams` to also serve a check's `ref_table` from `ref_dfs`, when you supply a DataFrame under that table name. For example, the caller can expose a table through a view and pass the view as the DataFrame. The check still names the table, so its rule fingerprint and messages are unchanged. A `ref_table` with no matching key is read from the catalog as usual.
+
+```python
+from databricks.sdk import WorkspaceClient
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.config import ExtraParams
+
+dq_engine = DQEngine(WorkspaceClient(), extra_params=ExtraParams(resolve_ref_tables_from_ref_dfs=True))
+
+checks = [
+    {
+        "criticality": "error",
+        "check": {
+            "function": "foreign_key",
+            "arguments": {"columns": ["region_id"], "ref_columns": ["id"], "ref_table": "main.sales.regions"},
+        },
+    }
+]
+# The check reads regions_df instead of the main.sales.regions table.
+checked_df = dq_engine.apply_checks_by_metadata(df, checks, ref_dfs={"main.sales.regions": regions_df})
 ```
 
 ## Defining default variables for substitution

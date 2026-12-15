@@ -16,10 +16,12 @@ from databricks_labs_dqx_app.backend.common.approvals import ApprovalMode, mark_
 from databricks_labs_dqx_app.backend.common.authorization import CurrentUser, UserRole
 from databricks_labs_dqx_app.backend.common.permissions import ObjectType, Privilege
 from databricks_labs_dqx_app.backend.dependencies import (
+    get_lifecycle_history_reader,
     CurrentPrincipalIds,
     CurrentUserRole,
     get_app_settings_service,
     get_apply_rules_service,
+    get_data_product_service,
     get_materializer,
     get_monitored_table_service,
     get_monitored_table_version_service,
@@ -32,22 +34,38 @@ from databricks_labs_dqx_app.backend.dependencies import (
 )
 from databricks_labs_dqx_app.backend.services.permissions_service import PermissionsService
 from databricks_labs_dqx_app.backend.logger import logger
+from databricks_labs_dqx_app.backend.services.lifecycle_history import LifecycleHistoryService
 from databricks_labs_dqx_app.backend.models import (
     BackfillRuleEmbeddingsOut,
     BatchImportRegistryRulesFailure,
     BatchImportRegistryRulesIn,
     BatchImportRegistryRulesOut,
+    BatchImportRuleMatch,
     CreateRegistryRuleIn,
     CreateRegistryRuleOut,
     LifecycleRationaleIn,
+    PreviewBatchImportRegistryRulesIn,
+    PreviewBatchImportRegistryRulesOut,
     RegistryRuleDetailOut,
     RegistryRuleOut,
     RegistryRuleVersionOut,
+    HistoryEventOut,
+    RegistryRuleSnapshotOut,
     UpdateRegistryRuleIn,
 )
-from databricks_labs_dqx_app.backend.registry_models import RegistryRule, canonicalize_reserved_label_values
+from databricks_labs_dqx_app.backend.registry_models import (
+    RegistryRule,
+    apply_label_defaults,
+    canonicalize_reserved_label_values,
+    generic_rule_metadata,
+    imported_severity_error,
+    missing_required_labels,
+    promote_sql_parameter_slots,
+)
+from databricks_labs_dqx_app.backend.routes.v1.check_functions import imported_native_params_error
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.apply_rules_service import ApplyRulesService
+from databricks_labs_dqx_app.backend.services.data_product_service import DataProductService
 from databricks_labs_dqx_app.backend.services.materializer import Materializer
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService
 from databricks_labs_dqx_app.backend.services.monitored_table_versions import MonitoredTableVersionService
@@ -61,6 +79,7 @@ from databricks_labs_dqx_app.backend.services.generic_rule_shape import (
     generic_name,
     has_generalized_slots,
     shape_key,
+    similar_key,
     slot_renames_between,
 )
 from databricks_labs_dqx_app.backend.services.owner_display_name_service import OwnedObject
@@ -74,19 +93,20 @@ _AUTHORS_AND_ABOVE = [UserRole.ADMIN, UserRole.RULE_APPROVER, UserRole.RULE_AUTH
 _APPROVERS_ONLY = [UserRole.ADMIN, UserRole.RULE_APPROVER]
 
 
-def _read_label_definitions(app_settings: AppSettingsService) -> list[dict]:
-    """Read the configured label vocabulary, degrading to ``[]`` on any failure.
+def _read_label_definitions(app_settings: AppSettingsService) -> list[dict] | None:
+    """Read the configured label vocabulary strictly, returning ``None`` on any failure.
 
-    Best-effort by design: canonicalizing imported tag values is a nicety, so a
-    settings read that fails (or a mocked service returning a non-list) must
-    never fail an import — the values are then persisted verbatim.
+    Callers degrade differently: canonicalizing and defaulting imported tag
+    values is a nicety, so an unreadable vocabulary imports values verbatim.
+    Submission must fail closed, so the batch import passes ``None`` through to
+    :meth:`RegistryService.submit`, which re-reads and raises.
     """
     try:
-        definitions = app_settings.get_label_definitions()
+        definitions = app_settings.get_label_definitions(strict=True)
     except Exception as e:
-        logger.warning("Could not read label_definitions; importing tag values verbatim: %s", e)
-        return []
-    return definitions if isinstance(definitions, list) else []
+        logger.warning(f"Could not read label_definitions; importing tag values verbatim: {e}")
+        return None
+    return definitions if isinstance(definitions, list) else None
 
 
 def _mark_owner_unverified(out: OwnedObject) -> None:
@@ -181,9 +201,45 @@ def list_registry_rule_versions(
         raise HTTPException(status_code=500, detail=f"Failed to list registry rule versions: {e}")
 
 
-# ------------------------------------------------------------------
-# Create / update
-# ------------------------------------------------------------------
+@router.get(
+    "/{rule_id}/history",
+    response_model=list[HistoryEventOut],
+    operation_id="listRegistryRuleHistory",
+    dependencies=[require_role(*_ALL_ROLES)],
+)
+def list_registry_rule_history(
+    rule_id: str,
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_reader)],
+) -> list[HistoryEventOut]:
+    """A registry rule's history, newest first: created, edits, and each submit, approve, reject and withdraw."""
+    try:
+        events = history.list_events("registry_rule", rule_id)
+    except Exception as e:
+        logger.error(f"Failed to list review events for registry rule {rule_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to list review events: {e}")
+    return [HistoryEventOut(**vars(e)) for e in events]
+
+
+@router.get(
+    "/{rule_id}/history/{history_id}",
+    response_model=RegistryRuleSnapshotOut,
+    operation_id="getRegistryRuleSnapshot",
+    dependencies=[require_role(*_ALL_ROLES)],
+)
+def get_registry_rule_snapshot(
+    rule_id: str,
+    history_id: int,
+    history: Annotated[LifecycleHistoryService, Depends(get_lifecycle_history_reader)],
+) -> RegistryRuleSnapshotOut:
+    """The rule as one step of its history left it, to compare with any version or other step."""
+    try:
+        found, snapshot = history.get_snapshot("registry_rule", rule_id, history_id)
+    except Exception:
+        logger.error(f"Failed to read a history step of registry rule {rule_id}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Failed to read this history step")
+    if not found:
+        raise HTTPException(status_code=404, detail=f"History step not found: {history_id}")
+    return RegistryRuleSnapshotOut(history_id=history_id, snapshot=snapshot if isinstance(snapshot, dict) else None)
 
 
 @router.post(
@@ -245,14 +301,17 @@ def _has_neutral_slots(rule: RegistryRule | RegistryRuleOut) -> bool:
     return has_generalized_slots(rule.definition)
 
 
-def _active_rules_by_shape(svc: RegistryService) -> dict[str, RegistryRuleOut]:
-    """Best active rule per shape: approved first, then neutral slot names, then curated.
+_MAX_SIMILAR_RULES = 3
+
+
+def _ranked_reusable_rules(svc: RegistryService) -> list[RegistryRule]:
+    """Active rules offered for reuse, best first: approved, then neutral slot names, then curated.
 
     Earlier per-column imports (``source == "import"`` with column-named slots,
     e.g. ``customer_id is not null``) are not offered for reuse — another
     column should get the generic rule, not a copy named after a different column.
     """
-    ranked = sorted(
+    return sorted(
         (
             r
             for r in svc.list_rules()
@@ -265,10 +324,87 @@ def _active_rules_by_shape(svc: RegistryService) -> dict[str, RegistryRuleOut]:
             str((r.user_metadata or {}).get("name") or r.rule_id).lower(),
         ),
     )
+
+
+def _best_rule_by_shape(ranked: list[RegistryRule]) -> dict[str, RegistryRuleOut]:
     best: dict[str, RegistryRuleOut] = {}
     for rule in ranked:
         best.setdefault(shape_key(rule.mode, rule.definition, rule.polarity), RegistryRuleOut.from_domain(rule))
     return best
+
+
+def _identical_active_rule(
+    svc: RegistryService,
+    rule_in: CreateRegistryRuleIn,
+    generalize_slots: bool,
+    best_by_shape: dict[str, RegistryRuleOut],
+) -> RegistryRuleOut | None:
+    """The active rule a skip_duplicates import reuses for *rule_in*, if any."""
+    match = best_by_shape.get(shape_key(rule_in.mode, rule_in.definition, rule_in.polarity))
+    if match is not None:
+        return match
+    exact = svc.get_active_rule_by_fingerprint(
+        svc.compute_definition_fingerprint(rule_in.mode, rule_in.definition, rule_in.polarity)
+    )
+    if exact is not None and (not generalize_slots or exact.source != "import" or _has_neutral_slots(exact)):
+        return RegistryRuleOut.from_domain(exact)
+    return None
+
+
+def _chosen_rules_by_index(svc: RegistryService, reuse_rule_ids: dict[int, str]) -> dict[int, RegistryRuleOut]:
+    """``reuse_rule_ids`` keyed by input index; unknown or inactive rules are skipped."""
+    chosen: dict[int, RegistryRuleOut] = {}
+    loaded: dict[str, RegistryRuleOut] = {}
+    for index, rule_id in reuse_rule_ids.items():
+        if rule_id not in loaded:
+            rule = svc.get_rule(rule_id)
+            if rule is None or rule.status not in _ACTIVE_STATUS_RANK:
+                continue
+            loaded[rule_id] = RegistryRuleOut.from_domain(rule)
+        match = loaded.get(rule_id)
+        if match is not None:
+            chosen[index] = match
+    return chosen
+
+
+@router.post(
+    "/batch-import/preview",
+    response_model=PreviewBatchImportRegistryRulesOut,
+    operation_id="previewBatchImportRegistryRules",
+    dependencies=[require_role(*_AUTHORS_AND_ABOVE)],
+)
+def preview_batch_import_registry_rules(
+    body: PreviewBatchImportRegistryRulesIn,
+    svc: Annotated[RegistryService, Depends(get_registry_service)],
+) -> PreviewBatchImportRegistryRulesOut:
+    """Report, per imported rule, the identical rule a batch import would reuse or similar existing rules.
+
+    "Similar" rules run the same check on the same slots but with different
+    parameters (e.g. ``trim_strings``); the importer decides whether to reuse
+    one by passing it in ``reuse_rule_ids`` (input index -> rule id) on the batch import.
+    """
+    ranked = _ranked_reusable_rules(svc)
+    best_by_shape = _best_rule_by_shape(ranked)
+    by_similarity: dict[str, list[RegistryRule]] = {}
+    for rule in ranked:
+        by_similarity.setdefault(similar_key(rule.mode, rule.definition, rule.polarity), []).append(rule)
+
+    matches: list[BatchImportRuleMatch] = []
+    for index, rule_in in enumerate(body.rules):
+        exact = _identical_active_rule(svc, rule_in, body.generalize_slots, best_by_shape)
+        similar = (
+            []
+            if exact is not None
+            else [
+                RegistryRuleOut.from_domain(r)
+                for r in by_similarity.get(similar_key(rule_in.mode, rule_in.definition, rule_in.polarity), [])[
+                    :_MAX_SIMILAR_RULES
+                ]
+            ]
+        )
+        if exact is not None or similar:
+            matches.append(BatchImportRuleMatch(index=index, exact=exact, similar=similar))
+    return PreviewBatchImportRegistryRulesOut(matches=matches)
 
 
 @router.post(
@@ -300,6 +436,13 @@ def batch_import_registry_rules(
     Imported ``dimension``/``severity`` tags are folded onto the configured
     label vocabulary first (an ODCS contract spells them lowercase), so they
     match the values the rest of the app filters and colours by.
+
+    When the workspace has a configured severity vocabulary, every imported
+    rule must carry a ``severity`` tag that maps onto that vocabulary —
+    missing or unknown values fail that row (Marketplace and direct API
+    callers included). Custom tags beyond the reserved keys are dropped from
+    the registry rule; callers that apply the rule should pass them as
+    applied-rule ``tags``.
     """
     # auto_approve publishes each imported rule outright; only approver-level
     # roles may bypass the queue. A non-approver asking for it is a client bug
@@ -311,6 +454,8 @@ def batch_import_registry_rules(
     # Resolved once per batch: every rule is canonicalized against the same
     # vocabulary, and the settings read is a DB round-trip.
     label_definitions = _read_label_definitions(app_settings)
+    # Canonicalizing degrades to "no vocabulary"; submission keeps ``None`` so it fails closed.
+    import_definitions = label_definitions or []
 
     created: list[CreateRegistryRuleOut] = []
     reused: list[CreateRegistryRuleOut] = []
@@ -321,35 +466,46 @@ def batch_import_registry_rules(
     # shape, so a contract that lists the same generic check on several
     # columns collapses to one rule (skip_duplicates only).
     seen_in_batch: dict[str, RegistryRuleOut] = {}
-    existing_by_shape = _active_rules_by_shape(svc) if body.skip_duplicates else {}
+    best_by_shape = _best_rule_by_shape(_ranked_reusable_rules(svc)) if body.skip_duplicates else {}
+    chosen_by_index = _chosen_rules_by_index(svc, body.reuse_rule_ids)
 
     for index, rule_in in enumerate(body.rules):
         try:
-            key: str | None = None
-            if body.skip_duplicates:
+            severity_error = imported_severity_error(rule_in.user_metadata, import_definitions)
+            if severity_error is not None:
+                raise ValueError(severity_error)
+            param_error = imported_native_params_error(rule_in.mode, rule_in.definition)
+            if param_error is not None:
+                raise ValueError(param_error)
+            # Prefer the importer's per-index choice over in-batch / skip_duplicates
+            # matches, and never let reuse_rule_ids alone turn on in-batch dedup.
+            match: RegistryRuleOut | None = None
+            chosen = chosen_by_index.get(index)
+            if chosen is not None:
+                if similar_key(chosen.mode, chosen.definition, chosen.polarity) != similar_key(
+                    rule_in.mode, rule_in.definition, rule_in.polarity
+                ):
+                    raise ValueError("Chosen rule does not run the same check")
+                match = chosen
+            elif body.skip_duplicates:
                 key = shape_key(rule_in.mode, rule_in.definition, rule_in.polarity)
-                match = seen_in_batch.get(key) or existing_by_shape.get(key)
-                if match is None:
-                    exact = svc.get_active_rule_by_fingerprint(
-                        svc.compute_definition_fingerprint(rule_in.mode, rule_in.definition, rule_in.polarity)
+                match = seen_in_batch.get(key) or _identical_active_rule(
+                    svc, rule_in, body.generalize_slots, best_by_shape
+                )
+            if match is not None:
+                renames = slot_renames_between(rule_in.definition, match.definition)
+                reused.append(
+                    CreateRegistryRuleOut(
+                        rule=match,
+                        input_index=index,
+                        slot_renames={k: v for k, v in renames.items() if k != v},
                     )
-                    if exact is not None and (
-                        not body.generalize_slots or exact.source != "import" or _has_neutral_slots(exact)
-                    ):
-                        match = RegistryRuleOut.from_domain(exact)
-                if match is not None:
-                    renames = slot_renames_between(rule_in.definition, match.definition)
-                    reused.append(
-                        CreateRegistryRuleOut(
-                            rule=match,
-                            input_index=index,
-                            slot_renames={k: v for k, v in renames.items() if k != v},
-                        )
-                    )
-                    seen_in_batch[key] = match
-                    continue
+                )
+                if body.skip_duplicates:
+                    seen_in_batch[shape_key(rule_in.mode, rule_in.definition, rule_in.polarity)] = match
+                continue
 
-            definition = rule_in.definition
+            definition = promote_sql_parameter_slots(rule_in.definition)
             user_metadata = rule_in.user_metadata
             renames: dict[str, str] = {}
             if body.generalize_slots:
@@ -361,13 +517,21 @@ def batch_import_registry_rules(
                     if name:
                         user_metadata["name"] = name
 
+            # Custom tags belong on applied rules; strip them here so the rule
+            # editor (create_rule / update_draft) can still persist Tags. Then add
+            # configured defaults and blank mandatory tags, so the registry rule
+            # starts with the tags admins require on every rule.
+            user_metadata = apply_label_defaults(
+                generic_rule_metadata(canonicalize_reserved_label_values(user_metadata, import_definitions)),
+                import_definitions,
+            )
             rule, warning = svc.create_rule(
                 mode=rule_in.mode,
                 definition=definition,
                 user_email=user_email,
                 polarity=rule_in.polarity,
                 author_kind=rule_in.author_kind,
-                user_metadata=canonicalize_reserved_label_values(user_metadata, label_definitions),
+                user_metadata=user_metadata,
                 owner=rule_in.owner,
                 owner_display_name=rule_in.owner_display_name,
                 source=body.source,
@@ -385,10 +549,18 @@ def batch_import_registry_rules(
                     slot_renames={k: v for k, v in renames.items() if k != v},
                 )
             )
-            if key is not None:
-                seen_in_batch[key] = rule_out
+            if body.skip_duplicates:
+                seen_in_batch[shape_key(rule_in.mode, rule_in.definition, rule_in.polarity)] = rule_out
 
-            if body.auto_approve:
+            missing_tags = missing_required_labels(user_metadata, import_definitions)
+            if missing_tags and (body.auto_approve or body.also_submit):
+                # Keep incomplete imports as drafts for the author to complete.
+                safe_missing = ", ".join(key.replace("\r", "\\r").replace("\n", "\\n") for key in missing_tags)
+                logger.warning(
+                    f"Batch import created rule {rule.rule_id} as a draft; missing required tags: {safe_missing}"
+                )
+                submit_failed += 1
+            elif body.auto_approve:
                 # Publish outright: submit to leave draft, then approve to
                 # bump v0 -> v1 and freeze the snapshot. A freshly-imported
                 # reusable rule has no applications yet, so no re-materialize
@@ -397,7 +569,7 @@ def batch_import_registry_rules(
                 # rule enters the suggestion corpus and shows up in Apply Rules
                 # → Suggest rules. embed_and_store is best-effort / never raises.
                 try:
-                    svc.submit(rule.rule_id, user_email)
+                    svc.submit(rule.rule_id, user_email, label_definitions=label_definitions)
                     approved = svc.approve(rule.rule_id, user_email)
                     embeddings.embed_and_store(approved)
                     submitted += 1
@@ -410,7 +582,7 @@ def batch_import_registry_rules(
                     submit_failed += 1
             elif body.also_submit:
                 try:
-                    svc.submit(rule.rule_id, user_email)
+                    svc.submit(rule.rule_id, user_email, label_definitions=label_definitions)
                     submitted += 1
                 except Exception as submit_err:
                     logger.warning(
@@ -462,10 +634,12 @@ def update_registry_rule(
 ) -> RegistryRuleOut:
     """Update a registry rule's live definition/tags in place.
 
-    Editable for ``draft`` rules and for ``approved`` rules (the edit-in-place
-    revision path — the edits stay inert behind the frozen vN snapshot until
-    the rule is re-submitted and re-approved as vN+1). Rejected with 400 for
-    any other status.
+    Editable for ``draft`` and ``approved`` rules (the edit-in-place revision
+    path — the edits stay inert behind the frozen vN snapshot until the rule
+    is re-submitted and re-approved as vN+1) and for ``pending_approval``
+    rules so an approver or admin can correct the submitted definition before
+    publishing. Authors with MODIFY cannot edit a pending rule. Rejected with
+    400 for any other status.
 
     Object-permission enforcement: requires ``MODIFY`` on the rule (direct,
     inherited, or via ownership) unless the caller is an admin/approver.
@@ -491,6 +665,7 @@ def update_registry_rule(
             author_kind=body.author_kind,
             # An explicit "polarity": null clears it; an omitted field leaves it.
             clear_polarity="polarity" in body.model_fields_set and body.polarity is None,
+            editor_role=role,
         )
         return RegistryRuleOut.from_domain(rule)
     except UnsafeSqlQueryError as e:
@@ -518,6 +693,8 @@ def delete_registry_rule(
     rule_id: str,
     svc: Annotated[RegistryService, Depends(get_registry_service)],
     apply_rules: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
+    version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
+    collections: Annotated[DataProductService, Depends(get_data_product_service)],
     user_email: CurrentUser,
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
@@ -527,7 +704,10 @@ def delete_registry_rule(
 
     Blocked (409) when the rule is currently applied to one or more
     monitored tables — remove every application first via the Apply Rules
-    flow, then delete.
+    flow, then delete. Also blocked while an approved table version that's
+    still served (a table's current approved version, or one a collection
+    member pins) runs the rule: removing it in an unapproved draft doesn't
+    change what that version runs until the change is approved.
 
     Object-permission enforcement: requires ``MODIFY`` on the rule unless the
     caller is an admin/approver.
@@ -548,6 +728,15 @@ def delete_registry_rule(
                 detail=(
                     f"Cannot delete: this rule is applied to {applied_count} monitored table(s). "
                     "Remove it from those tables before deleting."
+                ),
+            )
+        running = version_svc.bindings_running_rule(rule_id, collections.pinned_member_versions())
+        if running:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot delete: the approved checks of {len(running)} monitored table(s) still run this rule. "
+                    "Get their changes approved before deleting."
                 ),
             )
         svc.delete(rule_id, user_email)
@@ -599,6 +788,7 @@ def _activate_pending_applications(
                 p.created_by or approver,
                 row_filter=p.row_filter,
                 pass_threshold=p.pass_threshold,
+                tags=p.tags or None,
             )
             if p.id:
                 pending.delete(p.id)

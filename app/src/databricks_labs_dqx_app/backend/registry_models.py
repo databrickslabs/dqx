@@ -17,6 +17,7 @@ hand-roll ``user_metadata["dimension"]`` lookups.
 
 import hashlib
 import json
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -41,11 +42,46 @@ AuthorKind = Literal["human", "ai_generated", "ai_assisted"]
 SlotFamily = Literal["numeric", "text", "temporal", "boolean", "any"]
 SlotCardinality = Literal["one", "many"]
 
-ParamType = Literal["number", "string", "list", "boolean", "regex", "ref_table", "ref_column"]
+ParamType = Literal[
+    "number", "integer", "decimal", "date", "string", "list", "boolean", "regex", "ref_table", "ref_column"
+]
 # JSON-compatible parameter value. ``Any`` is deliberately avoided per
 # AGENTS.md — a registry-rule parameter can only ever be one of these
 # primitive/JSON shapes once it round-trips through ``dq_rules.definition``.
 RuleParamValue = str | float | int | bool | list[str] | None
+
+# SQL ``{{token}}`` names that are apply-time scalars, not column slots. The WHOLE name
+# must be (or end in a ``_``-separated token that is) one of these value words, so
+# ``{{pattern_id}}``, ``{{is_allowed}}`` and ``{{exchange_rate}}`` stay column slots.
+# This only drives the import / AI-proposal split (see ``promote_sql_parameter_slots``);
+# a rule that declares ``parameters`` explicitly is never re-inferred.
+_SQL_PARAM_NAME_RE = re.compile(
+    r"^(?:[a-z0-9]+_)*(?:max_length|min_length|min_limit|max_limit|min_value|max_value|"
+    r"decimal_scale|scale|limit|threshold|regex|pattern)$|^allowed(?:_values?)?$",
+    re.IGNORECASE,
+)
+_RANGE_BOUND_RE = re.compile(r"(?:^|_)(?:min|max)_(?:limit|value)$")
+
+
+def is_sql_param_placeholder_name(name: str) -> bool:
+    """True when a SQL ``{{token}}`` should be collected as a parameter, not a column slot."""
+    return _SQL_PARAM_NAME_RE.fullmatch(name) is not None
+
+
+def infer_sql_param_type(name: str) -> "ParamType":
+    """Value type for a SQL ``{{token}}`` parameter, mirroring the UI's ``inferSqlParamType``."""
+    lowered = name.lower()
+    tokens = lowered.split("_")
+    if lowered == "scale" or re.search(r"(?:^|_)(?:max|min)_length(?:_|$)", lowered) or lowered.endswith("_scale"):
+        return "integer"
+    if lowered in {"limit", "threshold"} or lowered.endswith("_threshold") or _RANGE_BOUND_RE.search(lowered):
+        return "decimal"
+    if "date" in tokens:
+        return "date"
+    if tokens[0] == "allowed":
+        return "list"
+    # regex / pattern are plain strings — no separate parameter type.
+    return "string"
 
 
 # ---------------------------------------------------------------------------
@@ -122,14 +158,39 @@ class RuleDefinition(BaseModel):
     filter: str | None = Field(
         default=None,
         description=(
-            "Optional rule-level row filter (a SQL WHERE predicate), mirroring "
-            "DQRule.filter. Supports {{slot}} placeholders substituted at materialize "
-            "time. Validated for SQL safety on create/update. Threaded through create/"
-            "update and frozen into each dq_rule_versions snapshot as part of the "
-            "definition. Materialized as a top-level 'filter' key on the rendered "
-            "dq_resolved_rules check when set; omitted entirely when None or empty."
+            "Default row filter (a SQL WHERE predicate) for tables this rule is "
+            "applied to. Applied rules may override it with ``row_filter``; an empty "
+            "applied filter inherits this default. Supports {{slot}} placeholders "
+            "substituted at materialize time. Validated for SQL safety on create/update. "
+            "Part of the rule fingerprint — two rules that differ only by filter "
+            "are different checks."
         ),
     )
+
+
+def promote_sql_parameter_slots(definition: RuleDefinition) -> RuleDefinition:
+    """Move value-named SQL ``{{tokens}}`` from slots to parameters.
+
+    Call this only at import / AI-proposal time, where the author can see and
+    undo the split. Inferring a slot's kind from its name on every parse would
+    rewrite real column slots such as ``{{exchange_rate}}`` or ``{{pattern_id}}``.
+    """
+    if definition.parameters or "function" in definition.body or "lowcode_ast" in definition.body:
+        return definition
+    if "predicate" not in definition.body and "sql_query" not in definition.body:
+        return definition
+    promoted = [s for s in definition.slots if s.arg_key is None and is_sql_param_placeholder_name(s.name)]
+    if not promoted:
+        return definition
+    promoted_names = {s.name for s in promoted}
+    existing = {p.name for p in definition.parameters}
+    next_definition = definition.model_copy(deep=True)
+    next_definition.slots = [s for s in definition.slots if s.name not in promoted_names]
+    next_definition.parameters = [
+        *definition.parameters,
+        *(RuleParameter(name=s.name, type=infer_sql_param_type(s.name)) for s in promoted if s.name not in existing),
+    ]
+    return next_definition
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +598,10 @@ RESERVED_DESCRIPTION_KEY = "description"
 RESERVED_DIMENSION_KEY = "dimension"
 RESERVED_SEVERITY_KEY = "severity"
 RESERVED_SLOT_TAGS_KEY = "slot_tags"
+# Parameter names that may be overridden when the rule is applied to a table.
+# Absence (or an empty list) means every parameter is fixed at the registry
+# value — no new DB column; this is part of the rule definition in JSON.
+RESERVED_OVERRIDABLE_PARAMETERS_KEY = "overridable_parameters"
 
 # The reserved user_metadata key holding a materialized check's mapped columns
 # as a JSON-encoded array string (e.g. '["city"]'). Populated by the
@@ -567,6 +632,7 @@ RESERVED_RULE_METADATA_KEYS: frozenset[str] = frozenset(
         # as a free-text tag. (``column_pass_thresholds`` is an APPLIED-rule key,
         # not a registry-rule key, so it deliberately does NOT belong here.)
         RESERVED_PASS_THRESHOLD_KEY,
+        RESERVED_OVERRIDABLE_PARAMETERS_KEY,
     }
 )
 
@@ -638,6 +704,79 @@ def set_slot_tags(user_metadata: dict[str, Any], mapping: dict[str, list[str]]) 
         updated[RESERVED_SLOT_TAGS_KEY] = cleaned
     else:
         updated.pop(RESERVED_SLOT_TAGS_KEY, None)
+    return updated
+
+
+_PARAM_VALUE_PLACEHOLDER_RE = re.compile(r"^\{\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}\}$")
+
+
+def parameter_value_is_unbound(value: RuleParamValue) -> bool:
+    """True when a registry parameter has no concrete value yet (must be filled at apply)."""
+    if value is None:
+        return True
+    return isinstance(value, str) and _PARAM_VALUE_PLACEHOLDER_RE.match(value.strip()) is not None
+
+
+def get_overridable_parameters(
+    user_metadata: dict[str, Any] | None,
+    parameters: list[RuleParameter] | None = None,
+) -> list[str]:
+    """Parameter names that may be overridden at apply time.
+
+    Empty / unbound parameters are always overridable — otherwise a blank
+    locked value could never be filled and the rule could not run. Filled
+    parameters default to fixed; names listed in ``overridable_parameters``
+    are the author's explicit unlocks of those filled defaults.
+    """
+    raw = (user_metadata or {}).get(RESERVED_OVERRIDABLE_PARAMETERS_KEY)
+    explicit: list[str] = []
+    if isinstance(raw, list):
+        seen: set[str] = set()
+        for name in raw:
+            if isinstance(name, str) and name and name not in seen:
+                seen.add(name)
+                explicit.append(name)
+    if parameters is None:
+        return explicit
+    explicit_set = set(explicit)
+    out: list[str] = []
+    for param in parameters:
+        if parameter_value_is_unbound(param.value) or param.name in explicit_set:
+            out.append(param.name)
+    return out
+
+
+def set_overridable_parameters(
+    user_metadata: dict[str, Any],
+    names: list[str],
+    *,
+    valid_names: list[str] | None = None,
+    persist_empty: bool = False,
+) -> dict[str, Any]:
+    """Return a *new* ``user_metadata`` with ``overridable_parameters`` set.
+
+    Names not in *valid_names* (when given) are dropped. Prefer omitting the
+    key when there are no unlocks — empty/unbound parameters are already
+    overridable by value, so a stored ``[]`` is misleading in the DQX JSON.
+    *persist_empty* keeps the legacy "write empty list" behaviour for tests.
+    """
+    allowed = set(valid_names) if valid_names is not None else None
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or not name or name in seen:
+            continue
+        if allowed is not None and name not in allowed:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    updated = dict(user_metadata)
+    if cleaned:
+        updated[RESERVED_OVERRIDABLE_PARAMETERS_KEY] = cleaned
+    elif persist_empty:
+        updated[RESERVED_OVERRIDABLE_PARAMETERS_KEY] = []
+    else:
+        updated.pop(RESERVED_OVERRIDABLE_PARAMETERS_KEY, None)
     return updated
 
 
@@ -839,6 +978,87 @@ def _canonical_label_value(value: str, allowed: list[str], aliases: dict[str, st
     return by_lower.get(lowered) or by_lower.get(aliases.get(lowered, ""))
 
 
+def generic_rule_metadata(user_metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the reserved keys a generic (registry) rule keeps.
+
+    Custom tags (business terms, ownership, contract provenance, …) describe
+    how a rule is used on one table, so they belong on the applied rule
+    (``dq_applied_rules.user_metadata`` / apply ``tags``), not on the reusable
+    registry rule. Batch import strips to this view before create; the rule
+    editor's create/update paths keep tags so the Tags field still works.
+    """
+    return {k: v for k, v in (user_metadata or {}).items() if k in RESERVED_RULE_METADATA_KEYS}
+
+
+def application_tags(user_metadata: dict[str, Any] | None) -> dict[str, Any]:
+    """Return the custom tags in *user_metadata* that belong on an applied rule."""
+    return {k: v for k, v in (user_metadata or {}).items() if k not in RESERVED_RULE_METADATA_KEYS}
+
+
+def _severity_value_criticality(label_definitions: list[dict]) -> dict[str, str]:
+    """Configured ``value_criticality`` map for the reserved severity label."""
+    for definition in label_definitions:
+        if definition.get("key") != _SEVERITY_LABEL_KEY:
+            continue
+        mapping = definition.get("value_criticality")
+        return {str(k): str(v) for k, v in mapping.items()} if isinstance(mapping, dict) else {}
+    return {}
+
+
+def _criticality_of_severity(value: str, label_definitions: list[dict]) -> str | None:
+    """DQX criticality for *value*, using the configured map then the built-in names."""
+    mapping = _severity_value_criticality(label_definitions)
+    if value in mapping:
+        return mapping[value]
+    by_lower = {k.lower(): v for k, v in mapping.items()}
+    if value.lower() in by_lower:
+        return by_lower[value.lower()]
+    return SEVERITY_TO_CRITICALITY.get(value) or next(
+        (crit for name, crit in SEVERITY_TO_CRITICALITY.items() if name.lower() == value.lower()),
+        None,
+    )
+
+
+def _canonical_severity_value(value: str, allowed: list[str], label_definitions: list[dict]) -> str | None:
+    """Configured severity that matches *value* by spelling or by criticality."""
+    direct = _canonical_label_value(value, allowed, {})
+    if direct is not None:
+        return direct
+    if value in allowed:
+        return None
+    crit = _criticality_of_severity(value, label_definitions)
+    if crit is None:
+        return None
+    for name in allowed:
+        if _criticality_of_severity(name, label_definitions) == crit:
+            return name
+    return None
+
+
+def imported_severity_error(user_metadata: dict[str, Any] | None, label_definitions: list[dict]) -> str | None:
+    """Why an imported rule's ``severity`` tag can't be accepted, or ``None`` if it can.
+
+    Severity is required on every rule and must be one of the configured values
+    (case-insensitive, as :func:`canonicalize_reserved_label_values` folds case).
+    Built-in names such as ``High`` that YAML back-fills from ``criticality``
+    also match a renamed vocabulary (P1–P4) via ``value_criticality``.
+    Not enforced when no severity vocabulary is configured.
+    """
+    allowed = _configured_label_values(label_definitions, _SEVERITY_LABEL_KEY)
+    if not allowed:
+        return None
+    raw = (user_metadata or {}).get(RESERVED_SEVERITY_KEY)
+    value = raw.strip() if isinstance(raw, str) else ""
+    choices = ", ".join(allowed)
+    if not value:
+        return f"Severity is required. Use one of: {choices}."
+    if value.lower() in {v.lower() for v in allowed}:
+        return None
+    if _canonical_severity_value(value, allowed, label_definitions) is not None:
+        return None
+    return f"Invalid severity '{value}'. Use one of: {choices}."
+
+
 def canonicalize_reserved_label_values(
     user_metadata: dict[str, Any] | None,
     label_definitions: list[dict],
@@ -867,7 +1087,85 @@ def canonicalize_reserved_label_values(
         value = get_reserved_tag(result, key)
         if value is None:
             continue
-        canonical = _canonical_label_value(value, _configured_label_values(label_definitions, key), aliases)
+        allowed = _configured_label_values(label_definitions, key)
+        canonical = (
+            _canonical_severity_value(value, allowed, label_definitions)
+            if key == _SEVERITY_LABEL_KEY
+            else _canonical_label_value(value, allowed, aliases)
+        )
         if canonical is not None:
             result = set_reserved_tag(result, key, canonical)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Mandatory tags + default tag values
+# ---------------------------------------------------------------------------
+
+
+def _is_boolean_label_definition(definition: dict) -> bool:
+    """Return whether this is a presence-only tag whose value is ``"true"``."""
+    values = definition.get("values")
+    return (not isinstance(values, list) or not values) and not definition.get("allow_custom_values")
+
+
+def _label_default_value(definition: dict) -> str | None:
+    """Return the default when it is one of the definition's configured values."""
+    default = definition.get("default_value")
+    if not isinstance(default, str) or not default:
+        return None
+    return default if default in _configured_label_values([definition], str(definition.get("key"))) else None
+
+
+def apply_label_defaults(
+    user_metadata: dict[str, Any] | None,
+    label_definitions: list[dict],
+) -> dict[str, Any] | None:
+    """Add every defaulted or mandatory tag absent from *user_metadata*.
+
+    Existing values are never overwritten. A missing mandatory tag starts blank
+    unless it is a boolean tag, whose only meaningful value is ``"true"``.
+
+    Args:
+        user_metadata: The rule's tags (``None`` is treated as no tags).
+        label_definitions: Raw definitions from ``AppSettingsService.get_label_definitions``.
+
+    Returns:
+        The original dict when nothing was added, otherwise a new dict.
+    """
+    result = user_metadata
+    for definition in label_definitions:
+        key = definition.get("key")
+        if not isinstance(key, str) or not key or (result and key in result):
+            continue
+        value = _label_default_value(definition)
+        if value is None and definition.get("required"):
+            value = "true" if _is_boolean_label_definition(definition) else ""
+        if value is not None:
+            result = {**(result or {}), key: value}
+    return result
+
+
+def missing_required_labels(user_metadata: dict[str, Any] | None, label_definitions: list[dict]) -> list[str]:
+    """Return mandatory tag keys that are absent or have an empty value.
+
+    Reserved ``dimension`` and ``severity`` keys are skipped because their
+    dedicated rule fields already gate submission.
+
+    Args:
+        user_metadata: The rule's tags.
+        label_definitions: Raw definitions from ``AppSettingsService.get_label_definitions``.
+
+    Returns:
+        Missing keys in definition order; empty when all mandatory tags have values.
+    """
+    metadata = user_metadata or {}
+    missing: list[str] = []
+    for definition in label_definitions:
+        key = definition.get("key")
+        if not isinstance(key, str) or not key or key in (_DIMENSION_LABEL_KEY, _SEVERITY_LABEL_KEY):
+            continue
+        value = get_reserved_tag(metadata, key)
+        if definition.get("required") and (value is None or not value.strip()):
+            missing.append(key)
+    return missing

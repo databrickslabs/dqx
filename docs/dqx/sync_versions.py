@@ -22,18 +22,21 @@ def get_dqx_version(version_path: Path) -> str:
 
 
 def update_mdx_files(mdx_dir: Path, version: str) -> None:
-    """Pin Core source URLs to its version and keep Studio app URLs on main."""
+    """Pin Core source URLs to its version and keep Studio app and CONTRIBUTING.md URLs on main."""
     mdx_files = list(mdx_dir.rglob("*.mdx"))  # Recursive search
 
     if not mdx_files:
         return
 
-    pattern = re.compile(r"(https://github.com/databrickslabs/dqx/blob/)(?:main|v\d+\.\d+\.\d+)/(?P<app_path>app/)?")
+    # The contribution process in CONTRIBUTING.md applies to new pull requests, so it always links to main.
+    pattern = re.compile(
+        r"(https://github.com/databrickslabs/dqx/blob/)(?:main|v\d+\.\d+\.\d+)/(?P<main_path>app/|CONTRIBUTING\.md)?"
+    )
 
     def replace_source_ref(match: re.Match[str]) -> str:
-        app_path = match.group("app_path") or ""
-        ref = "main" if app_path else f"v{version}"
-        return f"{match.group(1)}{ref}/{app_path}"
+        main_path = match.group("main_path") or ""
+        ref = "main" if main_path else f"v{version}"
+        return f"{match.group(1)}{ref}/{main_path}"
 
     for mdx_file in mdx_files:
         content = mdx_file.read_text(encoding="utf-8")

@@ -17,6 +17,7 @@ import {
   getListRegistryRulesQueryKey,
   getListMonitoredTablesQueryKey,
   getGetRegistryRuleQueryKey,
+  getListProfilingSuggestionsQueryKey,
 } from "@/lib/api";
 
 const MONITORED_TABLES_PATH_PREFIX = "/api/v1/monitored-tables/";
@@ -65,4 +66,20 @@ export function invalidateAfterRegistryRuleApprovalChange(queryClient: QueryClie
 export function invalidateAfterRegistryRuleEdit(queryClient: QueryClient, ruleId: string): void {
   queryClient.invalidateQueries({ queryKey: getGetRegistryRuleQueryKey(ruleId) });
   queryClient.invalidateQueries({ queryKey: getListRegistryRulesQueryKey() });
+}
+
+/**
+ * Invalidate after profiler suggestions are applied to a monitored table.
+ *
+ * Applying a suggestion can create registry rules on the server, so besides
+ * the table's suggestion list we refresh the registry rules list. The table
+ * page reads that list (5-minute *staleTime*) to count checks per rule and to
+ * find rules that block submission; without the refresh, a rule the profiler
+ * just created is missing from it and its column mappings are undercounted.
+ */
+export function invalidateAfterProfilingSuggestionsApplied(queryClient: QueryClient, bindingId: string): Promise<void> {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: getListProfilingSuggestionsQueryKey(bindingId) }),
+    queryClient.invalidateQueries({ queryKey: getListRegistryRulesQueryKey() }),
+  ]).then(() => undefined);
 }
