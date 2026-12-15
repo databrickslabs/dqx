@@ -5,8 +5,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import dspy  # type: ignore
+import pandas as pd
 
+from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name
 from databricks.labs.dqx.table_manager import TableManager
+from databricks.labs.dqx.utils import sanitize_for_logging
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +37,17 @@ class PredictionResult:
 
 @dataclass
 class ValidationResult:
-    """Result from primary key validation."""
+    """Result from primary key validation.
+
+    *status*, when set, is the detection's final status if validation stops there; otherwise the status is
+    derived from *error*.
+    """
 
     valid: bool
     should_retry: bool = False
     error: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    status: str = ""
 
 
 @dataclass
@@ -140,14 +148,27 @@ class DuplicateValidator:
         Returns:
             ValidationResult with valid=False if duplicates are found.
         """
-        has_duplicates, duplicate_count = self._check_duplicates(table, pk_columns)
+        duplicate_count = self._check_duplicates(table, pk_columns)
+        if duplicate_count is None:
+            # Uniqueness was never checked, so the key must not be reported as valid. A different key wouldn't make
+            # the query succeed, so asking the LLM again doesn't help.
+            return ValidationResult(
+                valid=False,
+                should_retry=False,
+                error="Couldn't verify that the predicted primary key is unique: the uniqueness query failed",
+                metadata={"duplicate_check_failed": True},
+                status="duplicate_check_failed",
+            )
+        has_duplicates = duplicate_count > 0
 
         # Update result with validation info
         result["has_duplicates"] = has_duplicates
         result["duplicate_count"] = duplicate_count
 
         if has_duplicates:
-            logger.warning(f"Found {duplicate_count} duplicate key combinations for: {', '.join(pk_columns)}")
+            logger.warning(
+                f"Found {duplicate_count} duplicate key combinations for: {sanitize_for_logging(', '.join(pk_columns))}"
+            )
             return ValidationResult(
                 valid=False,
                 should_retry=True,
@@ -155,10 +176,10 @@ class DuplicateValidator:
                 metadata={"duplicate_count": duplicate_count, "has_duplicates": True},
             )
 
-        logger.info(f"✅ No duplicates found for predicted primary key: {', '.join(pk_columns)}")
+        logger.info(f"✅ No duplicates found for predicted primary key: {sanitize_for_logging(', '.join(pk_columns))}")
         return ValidationResult(valid=True, metadata={"has_duplicates": False, "duplicate_count": 0})
 
-    def _check_duplicates(self, table: str, pk_columns: list[str]) -> tuple[bool, int]:
+    def _check_duplicates(self, table: str, pk_columns: list[str]) -> int | None:
         """
         Execute duplicate check query.
 
@@ -167,35 +188,38 @@ class DuplicateValidator:
             pk_columns: Primary key columns to check.
 
         Returns:
-            Tuple of (has_duplicates, duplicate_count).
+            The number of duplicate key combinations, or None if the query failed.
         """
-        pk_cols_str = ", ".join([f"`{col}`" for col in pk_columns])
-        logger.debug(f"🔍 Checking for duplicates in {table} using columns: {pk_cols_str}")
+        pk_cols_str = ", ".join(quote_column_name(col) for col in pk_columns)
+        logger.debug(
+            f"🔍 Checking for duplicates in {sanitize_for_logging(table)} "
+            f"using columns: {sanitize_for_logging(pk_cols_str)}"
+        )
 
+        quoted_table = quote_table_name(table)
         # Treats nulls as NOT distinct (NULL and NULL is considered equal)
         duplicate_query = f"""
         SELECT {pk_cols_str}, COUNT(*) as duplicate_count
-        FROM {table}
+        FROM {quoted_table}
         GROUP BY {pk_cols_str}
         HAVING COUNT(*) > 1
         """
 
         try:
             duplicate_result = self.table_manager.run_sql(duplicate_query)
-            duplicates_df = duplicate_result.toPandas()
+            duplicates_df: pd.DataFrame = duplicate_result.toPandas()
         except Exception as e:
-            logger.error(f"Error checking duplicates: {e}")
-            return False, 0
+            logger.error(f"Error checking duplicates: {sanitize_for_logging(str(e))}")
+            return None
 
-        has_duplicates = len(duplicates_df) > 0
         duplicate_count = len(duplicates_df)
 
-        if has_duplicates:
+        if duplicate_count > 0:
             total_duplicate_records = duplicates_df["duplicate_count"].sum()
             logger.warning(f"Sample duplicates affecting {total_duplicate_records} total records:")
-            logger.warning(duplicates_df.head().to_string(index=False))
+            logger.warning(sanitize_for_logging(duplicates_df.head().to_string(index=False)))
 
-        return has_duplicates, duplicate_count
+        return duplicate_count
 
 
 class ValidationChain:
@@ -796,8 +820,12 @@ class LLMPrimaryKeyDetector:
             TableMetadata containing all necessary information.
 
         Raises:
+            InvalidParameterError: If *table* is not a valid table or view name.
             Exception: If metadata retrieval fails.
         """
+        # Validate the name once, up front, whatever repository the table manager uses. The caller turns the
+        # error into a "metadata_error" result, so an invalid name can't reach the validators, which raise on it.
+        quote_table_name(table)
         columns = self.table_manager.get_table_column_names(table)
         table_definition = self.table_manager.get_table_definition(table)
         metadata_info = self.table_manager.get_table_metadata_info(table)
@@ -850,8 +878,10 @@ class LLMPrimaryKeyDetector:
 
             # Check if we should retry
             if not self.retry_strategy.should_retry(attempt, validation):
-                # Determine final status based on validation error
-                if "duplicate" in validation.error.lower():
+                # Determine final status: the validator's own status if it set one, else from the validation error
+                if validation.status:
+                    status = validation.status
+                elif "duplicate" in validation.error.lower():
                     status = "max_retries_reached_with_duplicates"
                 elif "not exist" in validation.error.lower():
                     status = "invalid_columns"
