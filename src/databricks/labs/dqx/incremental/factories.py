@@ -9,8 +9,8 @@ from pyspark.sql import Column, types
 from databricks.labs.dqx.check_funcs import (
     build_filtered_aggregate_input,
     resolve_aggregate_column,
-    _IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES,
-    _is_in_distribution_validate_column_key_compatibility,
+    IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES,
+    is_in_distribution_validate_column_key_compatibility,
 )
 from databricks.labs.dqx.rule import DQDatasetRule
 from databricks.labs.dqx.errors import InvalidParameterError
@@ -79,10 +79,10 @@ def distribution_state(
     if not isinstance(distance, (int, float)) or isinstance(distance, bool):
         return None
     column_type = schema[columns[0]].dataType
-    if not isinstance(column_type, _IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES):
+    if not isinstance(column_type, IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES):
         return None
     try:
-        _is_in_distribution_validate_column_key_compatibility(column_type, distribution, columns[0])
+        is_in_distribution_validate_column_key_compatibility(column_type, distribution, columns[0])
     except InvalidParameterError:
         return None
     return DistributionState(
