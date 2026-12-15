@@ -72,7 +72,7 @@ from databricks.labs.dqx.checks_serializer import (
 from databricks.labs.dqx.checks_validator import ChecksValidator
 from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 from databricks.labs.dqx.rule import compute_rule_fingerprint
-from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name, quote_table_name, unquote_table_name
+from databricks.labs.dqx.sql_utils import quote_column_name, quote_table_name, unquote_table_name
 from databricks.labs.dqx.utils import get_file_extension, safe_json_load
 from databricks.labs.dqx.config_serializer import ConfigSerializer
 from databricks.labs.dqx.installer.mixins import InstallationMixin
@@ -107,23 +107,6 @@ CHECKS_TABLE_SCHEMA = (
     " message_expr STRING, created_at TIMESTAMP, rule_fingerprint STRING, rule_set_fingerprint STRING,"
     " expanded_rule_fingerprints ARRAY<STRING>"
 )
-
-
-def _quote_table_name(location: str) -> str:
-    """Validate a table name and quote each part with backticks for use in a Spark SQL statement.
-
-    Args:
-        location: Full table name (e.g., "catalog.schema.table" or "`schema`.`table`").
-
-    Returns:
-        The table name with each part quoted, e.g. "`catalog`.`schema`.`table`".
-
-    Raises:
-        UnsafeSqlQueryError: If the table name contains unsafe SQL (e.g. DML/DDL keywords).
-    """
-    if not is_sql_query_safe(location):
-        raise UnsafeSqlQueryError(f"Table name must not contain unsafe SQL; got '{location}'.")
-    return ".".join(f"`{part}`" for part in location.replace("`", "").split("."))
 
 
 class DataFrameConverter:
@@ -562,12 +545,12 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
             & (F.col("rule_set_fingerprint") == rule_set_fingerprint)
             & F.col("expanded_rule_fingerprints").isNull()
         )
-        target = _quote_table_name(config.location)
         source_view = f"dqx_expanded_rule_fingerprints_{uuid.uuid4().hex}"
         keys = ["run_config_name", "rule_set_fingerprint", "rule_fingerprint"]
         try:
             if missing.isEmpty():
                 return
+            target = quote_table_name(config.location)
             rules_df.select(*keys, "expanded_rule_fingerprints").dropDuplicates(keys).createOrReplaceTempView(
                 source_view
             )
