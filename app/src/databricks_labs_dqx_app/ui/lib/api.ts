@@ -321,11 +321,27 @@ export interface AiWriteSqlIn {
 /**
  * Configuration for row anomaly detection.
  */
-export interface AnomalyConfig {
+export interface AnomalyConfigInput {
   columns?: string[] | null;
-  segment_by?: string[] | null;
   model_name?: string | null;
   registry_table?: string | null;
+  baseline_by?: string[] | null;
+  profile?: string | null;
+  baseline_over_time?: string | null;
+  segment_by?: string[] | null;
+}
+
+/**
+ * Configuration for row anomaly detection.
+ */
+export interface AnomalyConfigOutput {
+  columns?: string[] | null;
+  model_name?: string | null;
+  registry_table?: string | null;
+  baseline_by?: string[] | null;
+  profile?: string | null;
+  baseline_over_time?: string | null;
+  segment_by?: unknown | null;
 }
 
 /**
@@ -868,6 +884,14 @@ export interface BatchRunFromCatalogIn {
      * @maximum 10000
      */
   sample_size?: number;
+  /** Optional lookback window in minutes. When set, each table's sample is restricted to rows within the window and ordered by the most recently detected timestamp/date column, most recent first (or, with sample_size unset/0, every row within the window — no row limit). The window has no upper bound: rows dated in the future (clock skew, placeholder dates such as 9999-12-31) are always inside it and, with a row limit, are sampled first. Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' behaves the same as the real scheduled trigger would. */
+  sample_interval_minutes?: number | null;
+  /** IANA timezone name (e.g. 'America/New_York'). When sample_interval_minutes is also set and the detected time column has no timezone info (a naive timestamp or a string column), its values are interpreted as wall-clock time in this zone before comparing against the current UTC instant. Defaults to UTC (no reinterpretation) when unset. */
+  sample_interval_timezone?: string | null;
+  /** Optional candidate time-column names, checked in order, overriding the task runner's default priority list. Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' behaves the same as the real scheduled trigger would. */
+  sample_interval_columns?: string[] | null;
+  /** Optional explicit column pin. When set and present on a table, this column is used directly instead of walking sample_interval_columns. Mirrors the same setting on a schedule's Row Scope config. */
+  sample_interval_selected_column?: string | null;
 }
 
 export interface DryRunSubmitOut {
@@ -1296,14 +1320,14 @@ export interface ProfilerConfig {
   geospatial_srid?: number;
 }
 
-export type RunConfigReferenceTables = {[key: string]: InputConfig};
+export type RunConfigInputReferenceTables = {[key: string]: InputConfig};
 
-export type RunConfigCustomCheckFunctions = {[key: string]: string};
+export type RunConfigInputCustomCheckFunctions = {[key: string]: string};
 
 /**
  * Configuration class for the data quality checks
  */
-export interface RunConfig {
+export interface RunConfigInput {
   name?: string;
   input_config?: InputConfig | null;
   output_config?: OutputConfig | null;
@@ -1313,9 +1337,9 @@ export interface RunConfig {
   checks_user_requirements?: string | null;
   checks_location?: string;
   warehouse_id?: string | null;
-  reference_tables?: RunConfigReferenceTables;
-  custom_check_functions?: RunConfigCustomCheckFunctions;
-  anomaly_config?: AnomalyConfig | null;
+  reference_tables?: RunConfigInputReferenceTables;
+  custom_check_functions?: RunConfigInputCustomCheckFunctions;
+  anomaly_config?: AnomalyConfigInput | null;
   lakebase_instance_name?: string | null;
   lakebase_client_id?: string | null;
   lakebase_port?: string | null;
@@ -1362,39 +1386,39 @@ export interface LLMConfig {
   model?: LLMModelConfig;
 }
 
-export type WorkspaceConfigProfilerOverrideClusters = {[key: string]: string} | null;
+export type WorkspaceConfigInputProfilerOverrideClusters = {[key: string]: string} | null;
 
-export type WorkspaceConfigQualityCheckerOverrideClusters = {[key: string]: string} | null;
+export type WorkspaceConfigInputQualityCheckerOverrideClusters = {[key: string]: string} | null;
 
-export type WorkspaceConfigE2eOverrideClusters = {[key: string]: string} | null;
+export type WorkspaceConfigInputE2eOverrideClusters = {[key: string]: string} | null;
 
-export type WorkspaceConfigAnomalyOverrideClusters = {[key: string]: string} | null;
+export type WorkspaceConfigInputAnomalyOverrideClusters = {[key: string]: string} | null;
 
-export type WorkspaceConfigProfilerSparkConf = {[key: string]: string} | null;
+export type WorkspaceConfigInputProfilerSparkConf = {[key: string]: string} | null;
 
-export type WorkspaceConfigQualityCheckerSparkConf = {[key: string]: string} | null;
+export type WorkspaceConfigInputQualityCheckerSparkConf = {[key: string]: string} | null;
 
-export type WorkspaceConfigE2eSparkConf = {[key: string]: string} | null;
+export type WorkspaceConfigInputE2eSparkConf = {[key: string]: string} | null;
 
-export type WorkspaceConfigAnomalySparkConf = {[key: string]: string} | null;
+export type WorkspaceConfigInputAnomalySparkConf = {[key: string]: string} | null;
 
 /**
  * Configuration class for the workspace
  */
-export interface WorkspaceConfig {
-  run_configs: RunConfig[];
+export interface WorkspaceConfigInput {
+  run_configs: RunConfigInput[];
   log_level?: string | null;
   serverless_clusters?: boolean;
   upload_dependencies?: boolean;
   extra_params?: ExtraParams | null;
-  profiler_override_clusters?: WorkspaceConfigProfilerOverrideClusters;
-  quality_checker_override_clusters?: WorkspaceConfigQualityCheckerOverrideClusters;
-  e2e_override_clusters?: WorkspaceConfigE2eOverrideClusters;
-  anomaly_override_clusters?: WorkspaceConfigAnomalyOverrideClusters;
-  profiler_spark_conf?: WorkspaceConfigProfilerSparkConf;
-  quality_checker_spark_conf?: WorkspaceConfigQualityCheckerSparkConf;
-  e2e_spark_conf?: WorkspaceConfigE2eSparkConf;
-  anomaly_spark_conf?: WorkspaceConfigAnomalySparkConf;
+  profiler_override_clusters?: WorkspaceConfigInputProfilerOverrideClusters;
+  quality_checker_override_clusters?: WorkspaceConfigInputQualityCheckerOverrideClusters;
+  e2e_override_clusters?: WorkspaceConfigInputE2eOverrideClusters;
+  anomaly_override_clusters?: WorkspaceConfigInputAnomalyOverrideClusters;
+  profiler_spark_conf?: WorkspaceConfigInputProfilerSparkConf;
+  quality_checker_spark_conf?: WorkspaceConfigInputQualityCheckerSparkConf;
+  e2e_spark_conf?: WorkspaceConfigInputE2eSparkConf;
+  anomaly_spark_conf?: WorkspaceConfigInputAnomalySparkConf;
   profiler_max_parallelism?: number;
   quality_checker_max_parallelism?: number;
   custom_metrics?: string[] | null;
@@ -1402,11 +1426,77 @@ export interface WorkspaceConfig {
 }
 
 export interface ConfigIn {
-  config: WorkspaceConfig;
+  config: WorkspaceConfigInput;
+}
+
+export type RunConfigOutputReferenceTables = {[key: string]: InputConfig};
+
+export type RunConfigOutputCustomCheckFunctions = {[key: string]: string};
+
+/**
+ * Configuration class for the data quality checks
+ */
+export interface RunConfigOutput {
+  name?: string;
+  input_config?: InputConfig | null;
+  output_config?: OutputConfig | null;
+  quarantine_config?: OutputConfig | null;
+  metrics_config?: OutputConfig | null;
+  profiler_config?: ProfilerConfig;
+  checks_user_requirements?: string | null;
+  checks_location?: string;
+  warehouse_id?: string | null;
+  reference_tables?: RunConfigOutputReferenceTables;
+  custom_check_functions?: RunConfigOutputCustomCheckFunctions;
+  anomaly_config?: AnomalyConfigOutput | null;
+  lakebase_instance_name?: string | null;
+  lakebase_client_id?: string | null;
+  lakebase_port?: string | null;
+  actions_location?: string | null;
+  action_events_location?: string | null;
+}
+
+export type WorkspaceConfigOutputProfilerOverrideClusters = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputQualityCheckerOverrideClusters = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputE2eOverrideClusters = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputAnomalyOverrideClusters = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputProfilerSparkConf = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputQualityCheckerSparkConf = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputE2eSparkConf = {[key: string]: string} | null;
+
+export type WorkspaceConfigOutputAnomalySparkConf = {[key: string]: string} | null;
+
+/**
+ * Configuration class for the workspace
+ */
+export interface WorkspaceConfigOutput {
+  run_configs: RunConfigOutput[];
+  log_level?: string | null;
+  serverless_clusters?: boolean;
+  upload_dependencies?: boolean;
+  extra_params?: ExtraParams | null;
+  profiler_override_clusters?: WorkspaceConfigOutputProfilerOverrideClusters;
+  quality_checker_override_clusters?: WorkspaceConfigOutputQualityCheckerOverrideClusters;
+  e2e_override_clusters?: WorkspaceConfigOutputE2eOverrideClusters;
+  anomaly_override_clusters?: WorkspaceConfigOutputAnomalyOverrideClusters;
+  profiler_spark_conf?: WorkspaceConfigOutputProfilerSparkConf;
+  quality_checker_spark_conf?: WorkspaceConfigOutputQualityCheckerSparkConf;
+  e2e_spark_conf?: WorkspaceConfigOutputE2eSparkConf;
+  anomaly_spark_conf?: WorkspaceConfigOutputAnomalySparkConf;
+  profiler_max_parallelism?: number;
+  quality_checker_max_parallelism?: number;
+  custom_metrics?: string[] | null;
+  llm_config?: LLMConfig;
 }
 
 export interface ConfigOut {
-  config: WorkspaceConfig;
+  config: WorkspaceConfigOutput;
 }
 
 /**
@@ -3479,11 +3569,11 @@ export interface RulesRegistrySettingsOut {
 }
 
 export interface RunConfigIn {
-  config: RunConfig;
+  config: RunConfigInput;
 }
 
 export interface RunConfigOut {
-  config: RunConfig;
+  config: RunConfigOutput;
 }
 
 /**
@@ -18837,7 +18927,10 @@ export const useUpdateRegistryRule = <TError = AxiosError<HTTPValidationError>,
  *
  * Blocked (409) when the rule is currently applied to one or more
  * monitored tables — remove every application first via the Apply Rules
- * flow, then delete.
+ * flow, then delete. Also blocked while an approved table version that's
+ * still served (a table's current approved version, or one a collection
+ * member pins) runs the rule: removing it in an unapproved draft doesn't
+ * change what that version runs until the change is approved.
  *
  * Object-permission enforcement: requires ``MODIFY`` on the rule unless the
  * caller is an admin/approver.
@@ -18908,7 +19001,10 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  *
  * Blocked (409) when the rule is currently applied to one or more
  * monitored tables — remove every application first via the Apply Rules
- * flow, then delete.
+ * flow, then delete. Also blocked while an approved table version that's
+ * still served (a table's current approved version, or one a collection
+ * member pins) runs the rule: removing it in an unapproved draft doesn't
+ * change what that version runs until the change is approved.
  *
  * Object-permission enforcement: requires ``MODIFY`` on the rule unless the
  * caller is an admin/approver.
@@ -21137,6 +21233,10 @@ export function useGetMonitoredTableSuspense<TData = Awaited<ReturnType<typeof g
  * Requires ``MODIFY`` on the monitored table (direct/inherited/owner) unless
  * the caller is an admin/approver.
  *
+ * Blocked (409) while the table is in a collection: its membership would be
+ * left pointing at a table that no longer exists. Remove it from those
+ * collections first (an edit their review approves), then delete.
+ *
  * TODO(Phase 3C): once the materializer exists, block/handle
  * de-materialization of any ``dq_resolved_rules`` rows tied to this
  * binding's applications before allowing deletion.
@@ -21207,6 +21307,10 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  *
  * Requires ``MODIFY`` on the monitored table (direct/inherited/owner) unless
  * the caller is an admin/approver.
+ *
+ * Blocked (409) while the table is in a collection: its membership would be
+ * left pointing at a table that no longer exists. Remove it from those
+ * collections first (an edit their review approves), then delete.
  *
  * TODO(Phase 3C): once the materializer exists, block/handle
  * de-materialization of any ``dq_resolved_rules`` rows tied to this
