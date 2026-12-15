@@ -147,7 +147,7 @@ class _MockField:
 
 
 def _make_handler_with_existing_table(
-    schema_fields: list,
+    schema_fields: list, location: str = "catalog.schema.table"
 ) -> tuple[TableChecksStorageHandler, TableChecksStorageConfig, MagicMock]:
     """Return a handler/config pair where the table already exists.
 
@@ -161,7 +161,7 @@ def _make_handler_with_existing_table(
     # No matching fingerprint in the table → idempotency guard does not short-circuit
     spark.read.table.return_value.filter.return_value.limit.return_value.isEmpty.return_value = True
     handler = TableChecksStorageHandler(ws, spark)
-    config = TableChecksStorageConfig(location="catalog.schema.table", run_config_name="default")
+    config = TableChecksStorageConfig(location=location, run_config_name="default")
     return handler, config, spark
 
 
@@ -408,10 +408,50 @@ def test_save_backfill_rejects_unsafe_location():
         has_null_expanded_fingerprints=True, location="catalog.schema.table; DROP TABLE other"
     )
 
-    with pytest.raises(UnsafeSqlQueryError):
+    with pytest.raises(InvalidParameterError, match="Invalid table or view name"):
         handler.save(_SIMPLE_CHECK, config)
 
     spark.sql.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "location, quoted_location",
+    [
+        # Parts named like SQL keywords are valid identifiers once quoted.
+        ("main.analyze.dq_checks", "`main`.`analyze`.`dq_checks`"),
+        ("main.default.merge", "`main`.`default`.`merge`"),
+        # A backtick-quoted part keeps its dot instead of being split into two parts.
+        ("`my.cat`.schema.checks", "`my.cat`.`schema`.`checks`"),
+    ],
+)
+def test_save_backfill_quotes_each_part_of_location(location: str, quoted_location: str):
+    """The backfill MERGE targets the table named by the location, whatever its parts are called."""
+    handler, config, spark = _make_handler_with_stored_rule_set(has_null_expanded_fingerprints=True, location=location)
+
+    handler.save(_SIMPLE_CHECK, config)
+
+    statements = [call.args[0] for call in spark.sql.call_args_list]
+    assert any(stmt.startswith(f"MERGE INTO {quoted_location} AS target") for stmt in statements)
+
+
+@pytest.mark.parametrize(
+    "location, quoted_location",
+    [
+        ("main.analyze.dq_checks", "`main`.`analyze`.`dq_checks`"),
+        ("`my.cat`.schema.checks", "`my.cat`.`schema`.`checks`"),
+    ],
+)
+def test_ensure_columns_quotes_each_part_of_location(location: str, quoted_location: str):
+    """Columns are added to the table named by the location, whatever its parts are called."""
+    handler, config, spark = _make_handler_with_existing_table(
+        schema_fields=[_MockField(col) for col in (*_VERSIONING_COLUMNS, "message_expr")], location=location
+    )
+
+    handler.save(_SIMPLE_CHECK, config)
+
+    spark.sql.assert_called_once_with(
+        f"ALTER TABLE {quoted_location} ADD COLUMN `expanded_rule_fingerprints` ARRAY<STRING>"
+    )
 
 
 def _resolve_stored_fingerprints(check: dict, custom_checks: dict[str, Callable] | None = None):

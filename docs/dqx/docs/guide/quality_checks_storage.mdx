@@ -224,6 +224,32 @@ When checks with custom functions are saved to a table, DQX stores only the func
   </TabItem>
 </Tabs>
 
+### Upgrading an existing checks table
+
+Checks tables now have an `expanded_rule_fingerprints` column. `DQEngine.save_checks` adds it to an existing table the first time it saves to that table, so the identity that saves checks must be allowed to alter the table:
+
+- **Delta table:** `MODIFY` on the table (plus `USE CATALOG` and `USE SCHEMA`), which an identity that writes checks usually has already.
+- **Lakebase table:** ownership of the table. Postgres requires it for `ALTER TABLE`, and `INSERT` and `SELECT` are not enough.
+
+If the identity that saves checks can't alter the table, for example a pipeline service principal with only `INSERT` and `SELECT` on a Lakebase table, `save_checks` fails until the column exists. Add it once as the table owner before you upgrade DQX for that identity. After that, saving needs no extra privileges.
+
+<Tabs>
+  <TabItem value="Delta" label="Delta" default>
+    ```sql
+    ALTER TABLE main.default.dqx_checks_table ADD COLUMN expanded_rule_fingerprints ARRAY<STRING>;
+    ```
+  </TabItem>
+  <TabItem value="Lakebase" label="Lakebase">
+    Run in the database of the checks table (for `location="dqx.config.checks"`, the `dqx` database):
+
+    ```sql
+    ALTER TABLE config.checks ADD COLUMN IF NOT EXISTS expanded_rule_fingerprints JSONB;
+    ```
+  </TabItem>
+</Tabs>
+
+Rows that already exist keep a NULL `expanded_rule_fingerprints` until their rule set is saved again, as described in [Saving quality checks to a storage](#saving-quality-checks-to-a-storage). Results still join to them through the `rule_fingerprint` fallback.
+
 ## Loading quality checks from a storage
 
 You can load quality checks from various storage locations. You can then apply the loaded checks using the methods described [here](/docs/guide/quality_checks_apply).
