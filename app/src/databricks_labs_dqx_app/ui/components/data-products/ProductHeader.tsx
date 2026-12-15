@@ -30,7 +30,14 @@ import {
   type DataProductOut,
   type DataProductMemberOut,
 } from "@/lib/api";
-import { DEFAULT_RUN_SCAN_MODE, type ScanMode } from "@/lib/scan-mode";
+import {
+  collectionRunOutcome,
+  DEFAULT_RUN_SCAN_MODE,
+  NO_CHANGES,
+  RUN_IN_PROGRESS,
+  RUN_SKIP_TOAST,
+  type ScanMode,
+} from "@/lib/scan-mode";
 import {
   exportDataProduct,
   useApproveDataProductWithRationale,
@@ -436,8 +443,9 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
         // draft runs are never accidentally sent as full-table (sample_size 0).
         data: { source, sample_size: sampleSize, scan_mode: scanMode },
       });
-      if ((resp.data.submitted?.length ?? 0) === 0 && (resp.data.unchanged?.length ?? 0) > 0) {
-        toast.info(t("scan.toastNoChanges"));
+      const outcome = collectionRunOutcome(resp.data);
+      if (outcome === NO_CHANGES || outcome === RUN_IN_PROGRESS) {
+        toast.info(t(RUN_SKIP_TOAST[outcome]));
         return;
       }
       // The run endpoint returns 200 even when EVERY member failed to launch
@@ -446,7 +454,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
       // empty `submitted` as a failure: surface it and do NOT enter the
       // "Running…" bridge state, which would otherwise stick forever since no
       // active run set will ever confirm it.
-      if ((resp.data.submitted?.length ?? 0) === 0) {
+      if (outcome === "none_started") {
         toast.error(t("dataProducts.toastRunNoneStarted"), { duration: 6000 });
         return;
       }

@@ -27,6 +27,7 @@ class BaseRun:
         schema_hash: Hash of the table schema it read.
         scan_state_json: Its row-check totals (the fold's base).
         last_full_scan_at: When the last full scan that seeded the state finished.
+        row_key: Row key columns its state is keyed by, or None when the state doesn't record them.
     """
 
     run_id: str
@@ -35,6 +36,7 @@ class BaseRun:
     schema_hash: str | None
     scan_state_json: str
     last_full_scan_at: datetime | None
+    row_key: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -89,12 +91,24 @@ def rewrite_operation(history: Iterable[HistoryEntry]) -> str | None:
     return None
 
 
+def match_row_key(row_key: list[str], column_names: list[str]) -> list[str] | None:
+    """Return the table's spelling of each *row_key* column, matched case-insensitively.
+
+    Returns:
+        The matched column names in *row_key* order, or None when one isn't a column of the table.
+    """
+    by_lower = {name.lower(): name for name in column_names}
+    if any(name.lower() not in by_lower for name in row_key):
+        return None
+    return [by_lower[name.lower()] for name in row_key]
+
+
 def plan_incremental(
     *,
     end_version: int,
     row_key: list[str],
     rule_set_fingerprint: str,
-    schema_hash: str | None,
+    schema_hash: str,
     base: BaseRun | None,
     history: Iterable[HistoryEntry],
     now: datetime,
@@ -106,7 +120,7 @@ def plan_incremental(
         end_version: Latest table version, read at submit time.
         row_key: Columns identifying a row; empty when the table has none.
         rule_set_fingerprint: Fingerprint of the rules to run.
-        schema_hash: Hash of the current table schema, or None when unknown.
+        schema_hash: Hash of the current table schema.
         base: The latest run that left per-row state, or None.
         history: History entries for versions after the base run up to *end_version*.
         now: Current time, for the re-baseline check.
@@ -122,13 +136,17 @@ def plan_incremental(
         return FullPlan(end_version, "no_base_run")
     if base.rule_set_fingerprint != rule_set_fingerprint:
         return FullPlan(end_version, "fingerprint_changed")
-    if schema_hash is not None and base.schema_hash is not None and base.schema_hash != schema_hash:
+    if base.schema_hash != schema_hash:
         return FullPlan(end_version, "schema_changed")
+    if base.row_key != row_key:
+        return FullPlan(end_version, "row_key_changed")
+    if end_version < base.end_version:
+        return FullPlan(end_version, "version_regressed")
+    if base.last_full_scan_at is None or now - base.last_full_scan_at > timedelta(days=rebaseline_days):
+        return FullPlan(end_version, "rebaseline_due")
     start_version = base.end_version + 1
     if start_version > end_version:
         return SkipPlan(end_version, base.run_id)
-    if base.last_full_scan_at is None or now - base.last_full_scan_at > timedelta(days=rebaseline_days):
-        return FullPlan(end_version, "rebaseline_due")
     in_range = [entry for entry in history if start_version <= entry.version <= end_version]
     if len({entry.version for entry in in_range}) < end_version - start_version + 1:
         return FullPlan(end_version, "history_unavailable")

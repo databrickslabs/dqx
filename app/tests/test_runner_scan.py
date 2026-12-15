@@ -38,7 +38,7 @@ def _config(mode: str, **scan: object) -> dict:
             "end_version": 15,
             "start_version": 12,
             "base_run_id": "base-1",
-            "base_state": "{}",
+            "base_state": '{"row_key":["id"],"tracked_dataset_checks":[]}',
             "row_key": ["id"],
             "reference_time": "2026-12-01T00:00:00+00:00",
             "schema_hash": "sh",
@@ -370,6 +370,41 @@ def test_the_guard_accepts_exactly_the_base_runs_committed_state(runner_module, 
     assert store.real_guard(_ctx(runner_module, store)) == "base_run_superseded"
 
 
+def test_the_guard_ignores_runs_without_a_fingerprint_when_finding_the_latest_state(runner_module, store):
+    spark = MagicMock()
+    spark.sql.side_effect = store.sql
+    ctx = runner_module._ScanContext(
+        spark, MagicMock(), _config("incremental"), "main", "dqx_studio", RUN_ID, "dqx_app_scheduled", []
+    )
+    store.real_guard(ctx)
+    latest_query = next(c.args[0] for c in spark.sql.call_args_list if "status = 'SUCCESS'" in c.args[0])
+    assert "rule_set_fingerprint IS NOT NULL" in latest_query
+
+
+@pytest.mark.parametrize(
+    ("base_state", "reason"),
+    [
+        ('{"row_key":["other"],"tracked_dataset_checks":[]}', "row_key_changed"),
+        ('{"input_row_count":3}', "row_key_changed"),
+        ('{"row_key":["id"],"tracked_dataset_checks":["k_is_not_unique"]}', "tracked_checks_changed"),
+    ],
+)
+def test_the_guard_rebuilds_a_state_keyed_or_tracked_differently(runner_module, store, base_state, reason):
+    spark = MagicMock()
+    spark.sql.side_effect = store.sql
+    ctx = runner_module._ScanContext(
+        spark,
+        MagicMock(),
+        _config("incremental", base_state=base_state),
+        "main",
+        "dqx_studio",
+        RUN_ID,
+        "dqx_app_scheduled",
+        [],
+    )
+    assert store.real_guard(ctx) == reason
+
+
 def test_merge_after_a_concurrent_rebuild_changes_no_rows_and_the_next_run_folds_the_rebuild(
     runner_module, monkeypatch, store
 ):
@@ -475,7 +510,7 @@ def test_change_feed_errors_are_not_retried(runner_module, monkeypatch):
     assert spark.table.call_count == 1
 
 
-def test_incremental_quarantine_includes_changed_rows_flagged_only_by_dataset_checks(runner_module, monkeypatch):
+def test_incremental_quarantine_adds_the_full_table_dataset_results(runner_module, monkeypatch):
     import databricks.labs.dqx.engine as dqx_engine
     import databricks.labs.dqx.metrics_observer as dqx_observer
 
@@ -491,13 +526,13 @@ def test_incremental_quarantine_includes_changed_rows_flagged_only_by_dataset_ch
     monkeypatch.setattr(inc, "latest_changes", MagicMock())
     monkeypatch.setattr(inc, "totals_from_state", lambda *a: (inc.CheckTotals(input_row_count=2), True))
     monkeypatch.setattr(inc, "dataset_issues", lambda *a: inc.DatasetIssues())
-    combined = MagicMock(name="combined")
-    merge = MagicMock(return_value=combined)
-    monkeypatch.setattr(inc, "with_dataset_results", merge)
+    merged = MagicMock(name="merged")
+    add = MagicMock(return_value=merged)
+    monkeypatch.setattr(runner_module, "_with_full_table_dataset_results", add)
 
     ctx = MagicMock()
     ctx.scan = {
-        "base_state": inc.totals_to_json(inc.CheckTotals(input_row_count=3)),
+        "base_state": inc.totals_to_json(inc.CheckTotals(input_row_count=3), ["id"], []),
         "changes_view_fqn": "v",
         "start_version": 12,
     }
@@ -512,11 +547,147 @@ def test_incremental_quarantine_includes_changed_rows_flagged_only_by_dataset_ch
 
     outcome = runner_module._incremental_scan_pass(ctx, full_df)
 
-    merge.assert_called_once()
-    assert merge.call_args.args[0] is batch_checked
-    assert merge.call_args.args[1] is dataset_engine.get_invalid.return_value.withColumn.return_value
-    batch_engine.get_invalid.assert_called_with(combined)
+    flagged = dataset_engine.get_invalid.return_value.withColumn.return_value
+    assert add.call_args.args[:4] == (ctx, full_df, batch_checked, flagged)
+    batch_engine.get_invalid.assert_called_with(merged)
     assert outcome.invalid_df is batch_engine.get_invalid.return_value
+
+
+class _Key:
+    """Stand-in for the row key expression: the row key of a row, optionally under an alias."""
+
+    def __init__(self, columns: list[str], name: str | None = None) -> None:
+        self.columns = columns
+        self.name = name
+
+    def alias(self, name: str) -> "_Key":
+        return _Key(self.columns, name)
+
+    def of(self, row: dict) -> str:
+        return "|".join(str(row[c]) for c in self.columns)
+
+
+class _Frame:
+    """In-memory stand-in for the DataFrame operations the full-table merge uses."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = [dict(row) for row in rows]
+
+    def select(self, *columns: object) -> "_Frame":
+        return _Frame(
+            [
+                {c.name if isinstance(c, _Key) else c: c.of(r) if isinstance(c, _Key) else r[c] for c in columns}
+                for r in self.rows
+            ]
+        )
+
+    def withColumn(self, name: str, key: _Key) -> "_Frame":
+        return _Frame([{**r, name: key.of(r)} for r in self.rows])
+
+    def join(self, other: "_Frame", on: str, how: str) -> "_Frame":
+        keys = {r[on] for r in other.rows}
+        assert how in ("left_semi", "left_anti")
+        return _Frame([r for r in self.rows if (r[on] in keys) == (how == "left_semi")])
+
+    def drop(self, *columns: str) -> "_Frame":
+        return _Frame([{k: v for k, v in r.items() if k not in columns} for r in self.rows])
+
+    def unionByName(self, other: "_Frame") -> "_Frame":
+        return _Frame(self.rows + other.rows)
+
+
+class _Rule:
+    """A check over a frame's rows: *failing* returns the ids of the rows it flags among them."""
+
+    def __init__(self, name: str, criticality: str, failing) -> None:
+        self.name = name
+        self.criticality = criticality
+        self.failing = failing
+
+
+class _Engine:
+    """Applies *_Rule*s to a *_Frame* the way DQEngine.apply_checks reports results."""
+
+    def __init__(self, **_: object) -> None:
+        pass
+
+    def apply_checks(self, frame: _Frame, rules: list[_Rule]) -> _Frame:
+        failing = {rule.name: rule.failing(frame.rows) for rule in rules}
+
+        def results(row: dict, criticality: str) -> list[dict] | None:
+            names = [r.name for r in rules if r.criticality == criticality and row["id"] in failing[r.name]]
+            return [{"name": n} for n in names] or None
+
+        return _Frame([{**r, "_errors": results(r, "error"), "_warnings": results(r, "warn")} for r in frame.rows])
+
+
+def _merge_dataset_results(checked: _Frame, flagged: _Frame, key: _Key) -> _Frame:
+    dataset: dict[str, dict] = {}
+    for row in flagged.rows:
+        dataset.setdefault(row["row_key"], row)
+
+    def concat(a: list | None, b: list | None) -> list | None:
+        return None if a is None and b is None else (a or []) + (b or [])
+
+    return _Frame(
+        [
+            {
+                **r,
+                "_errors": concat(r["_errors"], dataset.get(key.of(r), {}).get("_errors")),
+                "_warnings": concat(r["_warnings"], dataset.get(key.of(r), {}).get("_warnings")),
+            }
+            for r in checked.rows
+        ]
+    )
+
+
+def test_quarantine_rows_carry_every_row_tracked_and_untracked_failure_exactly_once(runner_module, monkeypatch):
+    import databricks.labs.dqx.engine as dqx_engine
+
+    inc = runner_module.incremental
+    monkeypatch.setattr(dqx_engine, "DQEngine", _Engine)
+    monkeypatch.setattr(inc, "with_dataset_results", _merge_dataset_results)
+    monkeypatch.setattr(inc, "row_rules_of", lambda rules: [r for r in rules if r.name == "v_present"])
+
+    def duplicated_k(rows: list[dict]) -> set[int]:
+        return {r["id"] for r in rows if sum(other["k"] == r["k"] for other in rows) > 1}
+
+    row_rule = _Rule("v_present", "warn", lambda rows: {r["id"] for r in rows if r["v"] is None})
+    tracked = _Rule("k_is_unique", "error", duplicated_k)
+    untracked = _Rule("amount_under_limit", "warn", lambda rows: {r["id"] for r in rows if r["big"]})
+    full_df = _Frame(
+        [
+            {"id": 1, "k": "a", "v": None, "big": True},
+            {"id": 2, "k": "a", "v": "x", "big": False},
+            {"id": 3, "k": "c", "v": "x", "big": True},
+            {"id": 4, "k": "b", "v": "x", "big": True},
+            {"id": 5, "k": "b", "v": "x", "big": True},
+            {"id": 6, "k": "d", "v": "x", "big": False},
+        ]
+    )
+    key = _Key(["id"])
+    ctx = MagicMock()
+    ctx.rules = [row_rule, tracked, untracked]
+    ctx.tracked_rules = [tracked]
+    whole_table = _Engine().apply_checks(full_df, [row_rule, tracked])
+    changed_and_newly_failing = _Frame([r for r in whole_table.rows if r["id"] in (1, 2)])
+    flagged = _Frame([r for r in _Engine().apply_checks(full_df, [untracked]).rows if r["_warnings"]]).withColumn(
+        "row_key", key
+    )
+
+    out = runner_module._with_full_table_dataset_results(ctx, full_df, changed_and_newly_failing, flagged, key)
+
+    quarantined = [r for r in out.rows if r["_errors"] or r["_warnings"]]
+    assert sorted(r["id"] for r in quarantined) == [1, 2, 3, 4, 5]
+    full_scan = {r["id"]: r for r in _Engine().apply_checks(full_df, [row_rule, tracked, untracked]).rows}
+
+    def failures(row: dict) -> set[str]:
+        return {e["name"] for e in (row["_errors"] or []) + (row["_warnings"] or [])}
+
+    for row in quarantined:
+        assert failures(row) == failures(full_scan[row["id"]])
+    for name in ("v_present", "k_is_unique", "amount_under_limit"):
+        assert sum(name in failures(r) for r in quarantined) == sum(name in failures(r) for r in full_scan.values())
 
 
 def test_incremental_pass_validates_the_row_count_before_writing(runner_module, monkeypatch):
@@ -535,7 +706,11 @@ def test_incremental_pass_validates_the_row_count_before_writing(runner_module, 
     merge = MagicMock()
     monkeypatch.setattr(runner_module, "_write_incremental_state", merge)
     ctx = MagicMock()
-    ctx.scan = {"base_state": inc.totals_to_json(inc.CheckTotals()), "changes_view_fqn": "v", "start_version": 12}
+    ctx.scan = {
+        "base_state": inc.totals_to_json(inc.CheckTotals(), ["id"], []),
+        "changes_view_fqn": "v",
+        "start_version": 12,
+    }
     ctx.rules = []
     ctx.tracked = {}
     full_df = MagicMock()
@@ -547,6 +722,7 @@ def test_incremental_pass_validates_the_row_count_before_writing(runner_module, 
 
 
 def _tracked_config(mode: str, **scan: object) -> dict:
+    scan = {"base_state": '{"row_key":["id"],"tracked_dataset_checks":["k_is_not_unique"]}', **scan}
     config = _config(mode, **scan)
     config["checks"] = [
         *config["checks"],
@@ -599,7 +775,8 @@ def test_incremental_write_claims_and_commits_both_states(runner_module, tracked
     ]
     assert (tracked_store.marker, tracked_store.dataset_marker) == ((RUN_ID, 15), (RUN_ID, 15))
     assert tracked_store.dataset_writes == [("merge", RUN_ID)]
-    assert _result_values(spark)["scan_state_json"] is not None
+    state = json.loads(_result_values(spark)["scan_state_json"])
+    assert (state["row_key"], state["tracked_dataset_checks"]) == (["id"], ["k_is_not_unique"])
 
 
 def test_full_rebuild_replaces_the_dataset_state_before_the_row_state(runner_module, tracked_store):
@@ -805,7 +982,7 @@ def test_row_checks_keep_their_folded_entries_whatever_the_batch_observed(runner
 
     ctx = MagicMock()
     ctx.scan = {
-        "base_state": inc.totals_to_json(inc.totals_of(base_rows.values())),
+        "base_state": inc.totals_to_json(inc.totals_of(base_rows.values()), ["id"], []),
         "changes_view_fqn": "v",
         "start_version": 12,
     }

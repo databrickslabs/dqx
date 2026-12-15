@@ -3679,8 +3679,16 @@
       "base_run_superseded": "Un'altra esecuzione è terminata prima.",
       "retry_after_partial_write": "L'esecuzione è stata ritentata dopo una scrittura interrotta.",
       "global_verdict_changed": "Il verdetto di un controllo sul dataset per l'intera tabella è cambiato.",
-      "dataset_state_missing": "Uno o più controlli sul dataset non avevano uno stato memorizzato."
+      "dataset_state_missing": "Uno o più controlli sul dataset non avevano uno stato memorizzato.",
+      "version_regressed": "La versione della tabella è tornata indietro dall'ultima scansione.",
+      "schema_unavailable": "Non è stato possibile leggere lo schema della tabella.",
+      "row_key_invalid": "1 o più colonne della chiave di riga non sono nella tabella.",
+      "row_key_changed": "La chiave di riga è cambiata dall'ultima scansione incrementale.",
+      "tracked_checks_changed": "I controlli sul dataset monitorati in modo incrementale sono cambiati dall'ultima scansione.",
+      "cdf_files_removed": "Alcuni file del change data feed sono stati eliminati, ad esempio da VACUUM."
     },
-    "toastRunInProgress": "Un'esecuzione di questa tabella è in corso; riprova la scansione incrementale al termine."
+    "toastRunInProgress": "Un'esecuzione di questa tabella è in corso; riprova la scansione incrementale al termine.",
+    "toastRunInProgressCount_one": "{{count}} aveva un'esecuzione ancora in corso, quindi non è stata avviata alcuna esecuzione.",
+    "toastRunInProgressCount_other": "{{count}} avevano un'esecuzione ancora in corso, quindi non è stata avviata alcuna esecuzione."
   }
 }

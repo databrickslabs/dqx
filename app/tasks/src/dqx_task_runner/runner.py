@@ -707,7 +707,7 @@ def _run_dryrun(
     from databricks.labs.dqx.engine import DQEngine
     from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 
-    fingerprint = _compute_fingerprint(checks)
+    fingerprint = _compute_fingerprint_or_none(checks)
 
     df = _read_view_with_retry(spark, view_fqn)
     df, window = _apply_sample_scope(
@@ -1111,19 +1111,24 @@ def _full_scan_pass(
 def _incremental_guard(ctx: _ScanContext, at_pin: bool = False) -> str | None:
     """Return why the base run's state can't be folded into now, or None when it can.
 
-    The base run must still be the table's latest successful state run, and the stored per-row state and,
+    The base run must still be the table's latest successful state run, its state must be keyed by the same
+    row key and track the same dataset checks as this scan, and the stored per-row state and,
     when the rules have tracked dataset checks, the stored dataset-check state must be exactly the state that
     run wrote. With *at_pin*, the states are checked at the versions the scan pinned and reads.
     """
     runs_table = _quote_fqn(f"{ctx.result_catalog}.{ctx.result_schema}.dq_validation_runs")
     latest = ctx.spark.sql(
         f"SELECT run_id FROM {runs_table} WHERE source_table_fqn = :table_fqn AND status = 'SUCCESS' "
-        "AND end_version IS NOT NULL AND scan_state_json IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+        "AND end_version IS NOT NULL AND scan_state_json IS NOT NULL AND rule_set_fingerprint IS NOT NULL "
+        "ORDER BY updated_at DESC LIMIT 1",
         args={"table_fqn": ctx.source_table_fqn},
     ).collect()
     base_run_id = str(ctx.scan.get("base_run_id"))
     if not latest or latest[0]["run_id"] != base_run_id:
         return "base_run_superseded"
+    basis = incremental.state_basis_reason(str(ctx.scan["base_state"]), ctx.key_columns, ctx.tracked)
+    if basis is not None:
+        return basis
     base_version = int(ctx.scan["start_version"]) - 1
     row_marker = ctx.read_marker(ctx.row_marker, at_pin)
     reason = incremental.state_marker_reason(ctx.run_id, base_run_id, base_version, row_marker)
@@ -1373,7 +1378,7 @@ def _incremental_scan_pass(ctx: _ScanContext, full_df: DataFrame) -> _ScanOutcom
             post_state,
         )
         dataset_entries = json.loads(dataset_observed.get("check_metrics") or "[]")
-        combined = incremental.with_dataset_results(combined, flagged, key)
+        combined = _with_full_table_dataset_results(ctx, full_df, combined, flagged, key)
     invalid_df = engine.get_invalid(combined)
 
     uncertain = tracked.uncertain if tracked else []
@@ -1402,6 +1407,33 @@ def _incremental_scan_pass(ctx: _ScanContext, full_df: DataFrame) -> _ScanOutcom
         ),
         changed_rows=changed_rows,
         dataset_modes=ctx.dataset_modes(full_table, uncertain),
+    )
+
+
+def _with_full_table_dataset_results(
+    ctx: _ScanContext, full_df: DataFrame, checked: DataFrame, flagged: DataFrame, key: Column
+) -> DataFrame:
+    """Add the results of the dataset checks re-run on the full table to *checked*, plus the other rows they flag.
+
+    The other rows are checked on the whole table with the row checks and the tracked dataset checks, so each
+    carries every failure a full scan would give it.
+
+    Args:
+        ctx: The scan.
+        full_df: The table at the pinned version.
+        checked: The rows the scan already reports, with their results.
+        flagged: Full-table rows flagged by the dataset checks re-run on the full table, with a *row_key* column.
+        key: The row key expression.
+    """
+    from databricks.labs.dqx.engine import DQEngine
+
+    others = flagged.select("row_key").join(checked.select(key.alias("row_key")), "row_key", "left_anti")
+    engine = DQEngine(workspace_client=ctx.ws, spark=ctx.spark)
+    rules = [*incremental.row_rules_of(ctx.rules), *ctx.tracked_rules]
+    rechecked = cast(DataFrame, engine.apply_checks(full_df, rules))
+    rows = rechecked.withColumn("row_key", key).join(others, "row_key", "left_semi").drop("row_key")
+    return incremental.with_dataset_results(checked, flagged, key).unionByName(
+        incremental.with_dataset_results(rows, flagged, key)
     )
 
 
@@ -1732,7 +1764,7 @@ def _run_scan(
                 outcome.fallback_reason,
                 ctx.scan.get("schema_hash"),
                 (
-                    incremental.totals_to_json(outcome.state_totals)
+                    incremental.totals_to_json(outcome.state_totals, ctx.key_columns, ctx.tracked)
                     if state_is_base and outcome.state_totals is not None
                     else None
                 ),
@@ -1801,7 +1833,7 @@ def _run_dryrun_sql_check(
     invalid_rows = violation_df.count()
     total_rows = invalid_rows
     valid_rows = 0
-    fingerprint = _compute_fingerprint(checks)
+    fingerprint = _compute_fingerprint_or_none(checks)
 
     check_name = checks[0].get("name", source_table_fqn) if checks else source_table_fqn
     error_summary: list[dict[str, Any]] = []
@@ -2100,6 +2132,25 @@ def _compute_fingerprint(checks: list[dict[str, Any]]) -> str | None:
     return compute_rule_set_fingerprint_by_metadata(checks)
 
 
+def _compute_fingerprint_or_none(checks: list[dict[str, Any]]) -> str | None:
+    """Computes the rule set fingerprint of a run that neither reads nor writes incremental state.
+
+    Such a run is never an incremental base, so a fingerprint that can't be computed is stored as NULL
+    and the run continues.
+
+    Args:
+        checks: The check dictionaries the run applies.
+
+    Returns:
+        The fingerprint, or None for an empty rule set or when it can't be computed.
+    """
+    try:
+        return _compute_fingerprint(checks)
+    except Exception as exc:
+        logger.warning("Rule set fingerprint can't be computed; storing NULL: %s", exc)
+        return None
+
+
 _CUSTOM_METRIC_RE = re.compile(r"^[A-Za-z0-9_(),.\s'\"\-+*/=<>!|&%:?\[\]]+ as [A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -2304,7 +2355,7 @@ def _run_scheduled(
     from databricks.labs.dqx.engine import DQEngine
     from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 
-    fingerprint = _compute_fingerprint(checks)
+    fingerprint = _compute_fingerprint_or_none(checks)
     df = _read_view_with_retry(spark, view_fqn)
     df, window = _apply_sample_scope(
         df,
@@ -2443,7 +2494,7 @@ def _write_error(
     callers that submit ``scheduled`` directly and pass no config run_type.
     """
     checks_str = _json_dumps(checks) if checks else None
-    fingerprint = _compute_fingerprint(checks or [])
+    fingerprint = _compute_fingerprint_or_none(checks or [])
     if task_type == "profile":
         table = f"{result_catalog}.{result_schema}.dq_profiling_results"
         row = spark.createDataFrame(

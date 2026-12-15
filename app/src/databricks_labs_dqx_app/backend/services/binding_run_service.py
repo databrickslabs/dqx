@@ -15,6 +15,7 @@ run set — a run set of one for single-table runs — so run history can be
 grouped consistently with product runs (Task 4).
 """
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -47,6 +48,7 @@ from databricks_labs_dqx_app.backend.services.incremental_planner import (
     IncrementalPlan,
     ScanPlan,
     SkipPlan,
+    match_row_key,
     plan_incremental,
 )
 from databricks_labs_dqx_app.backend.services.view_service import ViewService, schema_hash
@@ -88,6 +90,9 @@ class NeverApprovedError(BindingRunError, ValueError):
 
 class IncrementalNotAllowedError(BindingRunError, ValueError):
     """An incremental scan was requested for a sampled or draft run."""
+
+
+NO_NEW_VERSIONS_CODE = "no_new_versions"
 
 
 class NoNewVersionsError(BindingRunError):
@@ -167,6 +172,15 @@ def _parse_utc(value: str) -> datetime:
     """Parse a warehouse timestamp string as UTC."""
     parsed = datetime.fromisoformat(value.replace(" ", "T"))
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _state_row_key(scan_state_json: str) -> list[str] | None:
+    """Return the row key columns a run's stored state is keyed by, or None when it doesn't record them."""
+    try:
+        row_key = json.loads(scan_state_json).get("row_key")
+    except (ValueError, AttributeError):
+        return None
+    return [str(name) for name in row_key] if isinstance(row_key, list) else None
 
 
 def _extract_sql_query(checks: list[dict[str, Any]]) -> str | None:
@@ -481,8 +495,10 @@ class BindingRunService:
 
         Each approved, unsampled run is pinned to the table's latest version and, when the table has a
         row key, rebuilds or folds its per-row state. A full run while another run of the table is still
-        running leaves the state alone. An incremental request whose rule fingerprint can't be computed,
-        for example for *has_valid_json_schema* with a DDL schema, which needs Spark, scans in full.
+        running leaves the state alone. Row key columns are matched to the table's columns case-insensitively.
+        An incremental request scans in full when the table's columns can't be read, when a row key column
+        isn't in the table, or when its rule fingerprint can't be computed, for example for
+        *has_valid_json_schema* with a DDL schema, which needs Spark.
 
         Returns:
             The *scan* config. *end_version* is None when the table has no Delta history; the run then
@@ -500,10 +516,9 @@ class BindingRunService:
         if end_version is None:
             return {"mode": "full", "end_version": None}
         columns = self._view_service.column_types(table_fqn)
-        column_names = {name for name, _ in columns}
-        row_key = self._view_service.primary_key_columns(table_fqn) or row_key_columns
-        if (row_key and columns and not set(row_key) <= column_names) or running:
-            row_key = []
+        key = self._view_service.primary_key_columns(table_fqn) or row_key_columns
+        matched = match_row_key(key, [name for name, _ in columns])
+        row_key = [] if running else matched or []
         current_schema_hash = schema_hash(columns) if columns else None
         full_scan: dict[str, Any] = {
             "mode": "full",
@@ -515,6 +530,10 @@ class BindingRunService:
         }
         if scan_mode == "full":
             return full_scan
+        if current_schema_hash is None:
+            return {**full_scan, "fallback_reason": "schema_unavailable"}
+        if key and matched is None:
+            return {**full_scan, "fallback_reason": "row_key_invalid"}
         try:
             fingerprint = compute_rule_set_fingerprint_by_metadata(checks)
         except DQXError as exc:
@@ -576,7 +595,7 @@ class BindingRunService:
         fqn = escape_sql_string(table_fqn)
         state_runs = (
             f"FROM {self._runs_table} WHERE source_table_fqn = '{fqn}' AND status = 'SUCCESS' "
-            "AND end_version IS NOT NULL AND scan_state_json IS NOT NULL"
+            "AND end_version IS NOT NULL AND scan_state_json IS NOT NULL AND rule_set_fingerprint IS NOT NULL"
         )
         sql = (
             "SELECT run_id, end_version, rule_set_fingerprint, schema_hash, scan_state_json, "
@@ -599,6 +618,7 @@ class BindingRunService:
             schema_hash=row.get("schema_hash"),
             scan_state_json=str(row["scan_state_json"]),
             last_full_scan_at=_parse_utc(last_full) if last_full else None,
+            row_key=_state_row_key(str(row["scan_state_json"])),
         )
 
     def _resolve_checks(

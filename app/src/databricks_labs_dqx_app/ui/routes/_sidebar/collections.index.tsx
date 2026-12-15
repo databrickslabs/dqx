@@ -5,7 +5,14 @@ import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
 import { ErrorBoundary } from "react-error-boundary";
 import { toast } from "sonner";
 import { RunSplitButton } from "@/components/common/RunSplitButton";
-import { collectionRunOutcome, DEFAULT_RUN_SCAN_MODE, NO_CHANGES, type ScanMode } from "@/lib/scan-mode";
+import {
+  collectionRunOutcome,
+  DEFAULT_RUN_SCAN_MODE,
+  NO_CHANGES,
+  RUN_IN_PROGRESS,
+  RUN_SKIP_TOAST,
+  type ScanMode,
+} from "@/lib/scan-mode";
 import { PageBreadcrumb } from "@/components/layout/PageBreadcrumb";
 import { FadeIn } from "@/components/anim/FadeIn";
 import { Pagination } from "@/components/Pagination";
@@ -321,11 +328,17 @@ function DataProductsPage() {
       let ok = 0;
       let fail = 0;
       let unchanged = 0;
+      let inProgress = 0;
       let lastDetail = "";
       for (const p of productsToAct) {
         try {
-          if ((await mutate(p.product_id)) === NO_CHANGES) {
+          const outcome = await mutate(p.product_id);
+          if (outcome === NO_CHANGES) {
             unchanged++;
+            continue;
+          }
+          if (outcome === RUN_IN_PROGRESS) {
+            inProgress++;
             continue;
           }
           ok++;
@@ -339,6 +352,7 @@ function DataProductsPage() {
       setBulkBusy(false);
       setSelectedIds(new Set());
       if (unchanged > 0) toast.info(t("scan.toastNoChangesCount", { count: unchanged }));
+      if (inProgress > 0) toast.info(t("scan.toastRunInProgressCount", { count: inProgress }));
       if (ok + fail === 0) return;
       if (fail === 0) {
         toast.success(t("dataProducts.bulkSucceeded", { count: ok, msg: successMsg }));
@@ -509,8 +523,8 @@ function DataProductsPage() {
       .mutateAsync({ productId: product.product_id, data: { source: "approved", scan_mode: scanMode } })
       .then((resp) => {
         const outcome = collectionRunOutcome(resp.data);
-        if (outcome === NO_CHANGES) {
-          toast.info(t("scan.toastNoChanges"));
+        if (outcome === NO_CHANGES || outcome === RUN_IN_PROGRESS) {
+          toast.info(t(RUN_SKIP_TOAST[outcome]));
           return;
         }
         if (outcome === "none_started") {

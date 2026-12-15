@@ -3679,8 +3679,16 @@
       "base_run_superseded": "Une autre exécution s'est terminée avant.",
       "retry_after_partial_write": "L'exécution a été relancée après une écriture interrompue.",
       "global_verdict_changed": "Le verdict d'une vérification de jeu de données pour toute la table a changé.",
-      "dataset_state_missing": "Une ou plusieurs vérifications de jeu de données n'avaient pas d'état enregistré."
+      "dataset_state_missing": "Une ou plusieurs vérifications de jeu de données n'avaient pas d'état enregistré.",
+      "version_regressed": "La version de la table a reculé depuis la dernière analyse.",
+      "schema_unavailable": "Le schéma de la table n'a pas pu être lu.",
+      "row_key_invalid": "1 ou plusieurs colonnes de la clé de ligne ne sont pas dans la table.",
+      "row_key_changed": "La clé de ligne a changé depuis la dernière analyse incrémentale.",
+      "tracked_checks_changed": "Les contrôles de jeu de données suivis de façon incrémentale ont changé depuis la dernière analyse.",
+      "cdf_files_removed": "Des fichiers du flux de données modifiées ont été supprimés, par exemple par VACUUM."
     },
-    "toastRunInProgress": "Une exécution de cette table est en cours ; relancez l'analyse incrémentale une fois terminée."
+    "toastRunInProgress": "Une exécution de cette table est en cours ; relancez l'analyse incrémentale une fois terminée.",
+    "toastRunInProgressCount_one": "{{count}} avait une exécution encore en cours, aucune exécution n'a donc été lancée pour elle.",
+    "toastRunInProgressCount_other": "{{count}} avaient une exécution encore en cours, aucune exécution n'a donc été lancée pour elles."
   }
 }

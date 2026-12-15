@@ -3715,6 +3715,8 @@ export interface RunDataProductOut {
   skipped?: string[];
   /** Member tables an incremental run skipped because nothing changed */
   unchanged?: string[];
+  /** Member tables an incremental run skipped because a run is in progress */
+  in_progress?: string[];
 }
 
 /**
@@ -22238,7 +22240,8 @@ export const useUpdateMonitoredTableOwner = <TError = AxiosError<HTTPValidationE
  * Set the columns that identify a row, used by incremental scans when the table has no primary key.
  *
  * Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
- * binding's review status.
+ * binding's review status. The columns are checked against the table's columns, read as the caller:
+ * unknown columns return 400 and a failed lookup returns 502.
  * @summary Update Monitored Table Row Key
  */
 export const updateMonitoredTableRowKey = (
@@ -22307,7 +22310,8 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  * Set the columns that identify a row, used by incremental scans when the table has no primary key.
  *
  * Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
- * binding's review status.
+ * binding's review status. The columns are checked against the table's columns, read as the caller:
+ * unknown columns return 400 and a failed lookup returns 502.
  * @summary Update Monitored Table Row Key
  */
 export const useUpdateMonitoredTableRowKey = <TError = AxiosError<HTTPValidationError>,

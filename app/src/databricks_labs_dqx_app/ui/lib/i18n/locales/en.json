@@ -3679,8 +3679,16 @@
       "base_run_superseded": "Another run finished first.",
       "retry_after_partial_write": "The run was retried after an interrupted write.",
       "global_verdict_changed": "A dataset check's verdict for the whole table changed.",
-      "dataset_state_missing": "1 or more dataset checks did not have stored state."
+      "dataset_state_missing": "1 or more dataset checks did not have stored state.",
+      "version_regressed": "Table version went backwards since the last scan.",
+      "schema_unavailable": "Table schema could not be read.",
+      "row_key_invalid": "1 or more row key columns are not in the table.",
+      "row_key_changed": "Row key changed since the last incremental scan.",
+      "tracked_checks_changed": "Dataset checks tracked incrementally changed since the last scan.",
+      "cdf_files_removed": "Change data feed files were deleted, for example by VACUUM."
     },
-    "toastRunInProgress": "A run of this table is still in progress; try the incremental scan when it finishes."
+    "toastRunInProgress": "A run of this table is still in progress; try the incremental scan when it finishes.",
+    "toastRunInProgressCount_one": "{{count}} had a run still in progress, so no run was started for it.",
+    "toastRunInProgressCount_other": "{{count}} had a run still in progress, so no run was started for them."
   }
 }

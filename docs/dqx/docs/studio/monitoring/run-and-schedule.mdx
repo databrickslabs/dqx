@@ -19,11 +19,12 @@ in the background, so you can leave the page. When it finishes it appears in
 **Runs History** with its status and duration, and its results show up on the
 [Review results](/docs/studio/running/) view.
 
-**Run now** (and every scheduled run, unless it is set to incremental) evaluates the **full table** — it
-never samples. To check only the rows changed since the last scan, choose **Run incremental** from the
-run menu (see [Incremental scans](/docs/studio/monitoring/incremental-scans)). These are the runs your real, ongoing monitoring relies on:
-because they cover every row, their scores and failing-row counts are exact. To
-try unpublished changes cheaply, use **Run draft** below, which samples.
+**Run now** is incremental by default: it checks only the rows changed since the last scan and falls back
+to a full scan when it can't (see [Incremental scans](/docs/studio/monitoring/incremental-scans)). To check
+every row, choose **Run full** from the menu next to **Run now**. Scheduled runs are full unless the schedule
+is set to incremental. None of these runs sample. These are the runs your real, ongoing monitoring relies on:
+their scores and failing-row counts are exact. To try unpublished changes cheaply, use **Run draft** below,
+which samples.
 
 <Admonition type="note" title="Who can run checks">
 Running is part of the **Rule Author** role (Admins can run too); Approvers and

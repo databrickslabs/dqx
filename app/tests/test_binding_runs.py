@@ -716,7 +716,7 @@ class TestCustomMetrics:
         assert "custom_metrics" not in kwargs["config"]
 
 
-_STATE = '{"input_row_count":3}'
+_STATE = '{"input_row_count":3,"row_key":["id"],"tracked_dataset_checks":[]}'
 
 
 @pytest.fixture
@@ -917,6 +917,70 @@ class TestIncrementalScans:
         incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
         assert _submitted_scan(job_service)["row_key"] == ["id"]
         assert _submitted_scan(job_service)["mode"] == "incremental"
+
+    def test_user_row_key_matches_columns_case_insensitively(
+        self, incremental_service, monitored_tables, view_service, job_service
+    ):
+        view_service.primary_key_columns.return_value = []
+        detail = _detail()
+        detail.table.row_key_columns = ["ID"]
+        monitored_tables.get.return_value = detail
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert (_submitted_scan(job_service)["mode"], _submitted_scan(job_service)["row_key"]) == (
+            "incremental",
+            ["id"],
+        )
+
+    def test_unknown_row_key_column_scans_in_full_without_state(
+        self, incremental_service, monitored_tables, view_service, job_service
+    ):
+        view_service.primary_key_columns.return_value = []
+        detail = _detail()
+        detail.table.row_key_columns = ["missing"]
+        monitored_tables.get.return_value = detail
+        result = incremental_service.run_binding(
+            "b1", source="approved", version=None, user_email="u", scan_mode="incremental"
+        )
+        scan = _submitted_scan(job_service)
+        assert (scan["mode"], scan["row_key"], scan["fallback_reason"]) == ("full", [], "row_key_invalid")
+        assert result.fallback_reason == "row_key_invalid"
+
+    def test_unreadable_schema_scans_in_full_without_state(self, incremental_service, view_service, job_service):
+        view_service.column_types.return_value = []
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        scan = _submitted_scan(job_service)
+        assert (scan["mode"], scan["row_key"], scan["fallback_reason"]) == ("full", [], "schema_unavailable")
+        assert scan["schema_hash"] is None
+
+    def test_full_run_with_an_unreadable_schema_keeps_no_state(self, incremental_service, view_service, job_service):
+        view_service.column_types.return_value = []
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u")
+        scan = _submitted_scan(job_service)
+        assert (scan["mode"], scan["row_key"], scan["fallback_reason"]) == ("full", [], None)
+
+    def test_base_state_keyed_by_another_row_key_rebuilds(self, incremental_service, runs_sql, job_service):
+        runs_sql.query_dicts.return_value[0]["scan_state_json"] = '{"input_row_count":3,"row_key":["other"]}'
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert _submitted_scan(job_service)["fallback_reason"] == "row_key_changed"
+
+    def test_base_state_without_a_row_key_rebuilds(self, incremental_service, runs_sql, job_service):
+        runs_sql.query_dicts.return_value[0]["scan_state_json"] = "not json"
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert _submitted_scan(job_service)["fallback_reason"] == "row_key_changed"
+
+    def test_failed_base_run_lookup_rebuilds_from_a_full_scan(self, incremental_service, runs_sql, job_service):
+        runs_sql.query_dicts.side_effect = RuntimeError("warehouse down")
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert _submitted_scan(job_service)["fallback_reason"] == "no_base_run"
+
+    def test_failed_running_run_lookup_does_not_block_the_scan(self, incremental_service, runs_sql, job_service):
+        runs_sql.query.side_effect = RuntimeError("warehouse down")
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert _submitted_scan(job_service)["mode"] == "incremental"
+
+    def test_base_run_lookup_ignores_runs_without_a_fingerprint(self, incremental_service, runs_sql):
+        incremental_service.run_binding("b1", source="approved", version=None, user_email="u", scan_mode="incremental")
+        assert "rule_set_fingerprint IS NOT NULL" in runs_sql.query_dicts.call_args.args[0]
 
     def test_change_feed_view_failure_falls_back_to_a_full_scan(self, incremental_service, view_service, job_service):
         view_service.create_changes_view.side_effect = RuntimeError("[DELTA_MISSING_CHANGE_DATA] x")

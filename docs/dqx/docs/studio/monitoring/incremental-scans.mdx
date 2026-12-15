@@ -4,12 +4,13 @@ title: Incremental scans
 ---
 
 import Admonition from '@theme/Admonition';
-import { FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
+import { FeatureLifecycleStage, AvailableSinceVersion, FeatureTags } from '@site/src/components/FeatureTags';
 
 # Incremental scans
 
 <FeatureTags>
   <FeatureLifecycleStage stage="beta" heading={false} />
+  <AvailableSinceVersion version="0.17.3" heading={false} />
 </FeatureTags>
 
 An **incremental scan** checks only the rows that changed since the table's last scan, instead of every
@@ -34,7 +35,8 @@ appends and small updates between scheduled runs.
 
 Incremental scans run the **latest approved** rules on the **whole set of changed rows**. Draft runs and
 sampled runs can't be incremental: running a draft is always a full scan, and the API rejects incremental
-draft or sampled requests. If nothing changed since the last scan, no run starts. The run API keeps
+draft or sampled requests. If nothing changed since the last scan, no run starts, unless the periodic
+re-baseline is due, which runs a full scan. The run API keeps
 `scan_mode: full` as its default, so API callers get an incremental scan only when they ask for one. While another run of the same table is still in progress, Studio refuses an incremental
 request; try again when that run finishes. A full run started while another run of the table is in
 progress still checks the table, but doesn't rebuild the stored row results, so it isn't a starting
@@ -46,8 +48,9 @@ point for a later incremental scan.
   history are scanned in full.
 - **A row key.** Studio tracks each row's result by a key. It uses the table's primary key constraint. If
   the table has none, set **Row key for incremental scans** on the monitored table's **Schedule** tab to
-  the columns that uniquely identify a row (for example `order_id, line_no`). Without a key, every
-  incremental request runs as a full scan.
+  the columns that uniquely identify a row (for example `order_id, line_no`). Column names are matched to
+  the table's columns regardless of case, and Studio refuses to save names that aren't columns of the
+  table. Without a key, every incremental request runs as a full scan.
 - **Change Data Feed access.** The table must record change data (`delta.enableChangeDataFeed`, or row
   tracking on runtimes that serve the feed from it). Studio doesn't check the property up front: it tries
   to read the changes and falls back to a full scan if it can't.
@@ -82,8 +85,9 @@ point for a later incremental scan.
    starting point only when both its row results and its dataset check states are its own.
 
 Quarantine records and the run's sample of failing rows come from the changed rows, including changed rows
-flagged by dataset-level checks, and from unchanged rows that start failing a dataset check because of the
-changes (for example the other row of a key that is now duplicated). Custom metrics
+flagged by dataset-level checks, from unchanged rows that start failing an incrementally evaluated dataset
+check because of the changes (for example the other row of a key that is now duplicated), and from every
+row that fails a dataset check re-run on the whole table. Custom metrics
 are computed over the changed rows and saved as `batch_<name>`; the run also saves `batch_*` copies of
 the row counts and per-check counts for the changed rows.
 
@@ -173,6 +177,12 @@ An incremental request runs as a full scan, and Runs History shows **Full** with
 | A rule filter uses a subquery. | Evaluated rows of such filters can't be tracked per row. |
 | A dataset check's verdict for the whole table changed. | A dataset check without `group_by` passed before the changes and fails after them, or the other way round, so every row's result changes. |
 | 1 or more dataset checks did not have stored state. | The last scan didn't store the state of the rules' dataset checks, for example because it ran before Studio tracked them. |
+| Table version went backwards since the last scan. | The table's latest version is lower than the version the last scan read, for example because the table was dropped and recreated. |
+| Table schema could not be read. | Studio couldn't read the table's columns, so it can't tell whether the schema or row key changed. |
+| 1 or more row key columns are not in the table. | The row key names a column the table doesn't have. |
+| Row key changed since the last incremental scan. | The stored results are keyed by other columns than the current row key. |
+| Dataset checks tracked incrementally changed since the last scan. | The set of dataset checks Studio can evaluate incrementally differs from the last scan's, for example after a runtime change. |
+| Change data feed files were deleted, for example by VACUUM. | The change data files for the range no longer exist. |
 
 Administrators set the re-baseline interval under **Settings** > **Compute** > **Incremental scans**:
 enter a whole number of days from 1 to 365. The change is saved when you leave the field. The same value
@@ -197,5 +207,6 @@ is available through `GET` and `PUT /api/v1/config/incremental-rebaseline-days`.
 
 <Admonition type="note" title="Collections">
 A collection's incremental run plans each member table on its own: some members can run incrementally
-while others fall back to a full scan or, if nothing changed, don't run.
+while others fall back to a full scan or, if nothing changed or a run of the table is still in progress,
+don't run.
 </Admonition>
