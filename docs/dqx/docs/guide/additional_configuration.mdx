@@ -183,9 +183,13 @@ skipped = checked_df.select(F.explode("_errors").alias("e")).filter(F.col("e.ski
 
 ## Failing instead of skipping invalid checks
 
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
 By default, DQX validates every check against the input DataFrame before applying it. A check whose columns, filter, custom message expression, or SQL expression cannot be resolved is skipped and reported as described above, and the remaining checks are still applied.
 
-If your checks are known to match the input schema, you can turn this off by setting `eagerly_validate_checks=False` in `ExtraParams`. Checks are then applied without validation, and an invalid check makes Spark reject the query with an `AnalysisException` when it is analyzed (on Spark Connect, typically at the first action, e.g. when the results are saved), before any data is processed. A check with an unsafe filter raises an `UnsafeSqlQueryError` instead of being skipped. No check is ever reported as skipped, so `suppress_skipped` has no effect.
+If your checks are known to match the input schema, you can turn this off by setting `eagerly_validate_checks=False` in `ExtraParams`. Checks are then applied without validation, and an invalid check makes the run fail, typically with an `AnalysisException` when Spark analyzes the query (on Spark Connect, typically at the first action, e.g. when the results are saved), before any data is processed. Checks that look a column up in the input schema, such as `has_no_outliers` and the time-window aggregate checks, raise a `KeyError` (`PySparkKeyError`) when the column is missing instead. A check with an unsafe filter raises an `UnsafeSqlQueryError` instead of being skipped. No check is ever reported as skipped, so `suppress_skipped` has no effect.
 
 This avoids the schema analysis that validation needs. On Spark Connect (e.g. serverless compute), each analysis is a round trip to the server, which can take several seconds for complex input plans.
 

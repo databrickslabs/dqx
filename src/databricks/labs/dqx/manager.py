@@ -284,9 +284,11 @@ class DQRuleManager:
         """
         Returns True if the check filter contains unsafe SQL (e.g. a destructive statement keyword).
 
-        This is a non-raising check: an unsafe filter causes the check to be skipped (like any other
-        invalid filter) rather than aborting evaluation of the whole rule set. Note this does not apply to
-        the *sql_query* check, whose query runs via *spark.sql* and is still hard-rejected in the executor.
+        This is a non-raising check. With *eagerly_validate_checks* True (the default), an unsafe filter causes
+        the check to be skipped (like any other invalid filter) rather than aborting evaluation of the whole rule
+        set. With *eagerly_validate_checks* False, the check is not skipped and *filter_condition* raises
+        *UnsafeSqlQueryError* instead. Note this does not apply to the *sql_query* check, whose query runs via
+        *spark.sql* and is still hard-rejected in the executor.
         """
         filter_expr = self.check.effective_filter
         if not filter_expr:
@@ -356,6 +358,8 @@ class DQRuleManager:
 
         An unsafe filter is short-circuited here so that ``filter_condition`` (which rejects unsafe SQL by
         raising) is never compiled for it; the check is reported as skipped via ``_get_invalid_cols_message``.
+        This only applies with *eagerly_validate_checks* True (the default). With it False, the filter is not
+        validated, so ``filter_condition`` raises for an unsafe filter when the check is applied.
         """
         filter_expr = self.check.effective_filter
         if not filter_expr:
