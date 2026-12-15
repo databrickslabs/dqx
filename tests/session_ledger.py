@@ -12,6 +12,8 @@ compares it:
 It records only when *DQX_TEST_LEDGER_DIR* is set and *TEST_FILTER* is not: the action sets
 *TEST_FILTER* when it re-runs a single failed test, and that re-run must not overwrite the ledger.
 After the suite, ``python -m tests.session_ledger <dir>`` checks it.
+
+Remove this plugin once the action fails such sessions itself (databrickslabs/sandbox#1024).
 """
 
 import argparse
