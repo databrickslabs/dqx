@@ -118,6 +118,7 @@ from databricks_labs_dqx_app.backend.services.binding_run_service import (
     BindingRunService,
     MissingSnapshotError,
     NeverApprovedError,
+    NO_NEW_VERSIONS_CODE,
     NoNewVersionsError,
     ConcurrentScanError,
 )
@@ -627,6 +628,7 @@ def update_monitored_table_row_key(
     body: UpdateMonitoredTableRowKeyIn,
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
     perms: Annotated[PermissionsService, Depends(get_permissions_service)],
@@ -634,7 +636,8 @@ def update_monitored_table_row_key(
     """Set the columns that identify a row, used by incremental scans when the table has no primary key.
 
     Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
-    binding's review status.
+    binding's review status. The columns are checked against the table's columns, read as the caller:
+    unknown columns return 400 and a failed lookup returns 502.
     """
     user_email = _current_user_email(obo_ws)
     perms.require_object(
@@ -645,8 +648,23 @@ def update_monitored_table_row_key(
         principal_ids=set(principal_ids),
         principal_email=user_email,
     )
+    detail = svc.get(binding_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Monitored table not found: {binding_id}.")
+    table_columns: list[str] = []
+    if body.row_key_columns:
+        try:
+            catalog, schema, table = (part.strip("`") for part in validate_fqn(detail.table.table_fqn).split("."))
+            table_columns = [column.name for column in discovery.get_table_columns(catalog, schema, table)]
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.warning(f"Column lookup failed for monitored table {binding_id}: {e}")
+            raise HTTPException(status_code=502, detail="Could not read the table's columns to check the row key.")
     try:
-        return MonitoredTableOut.from_domain(svc.update_row_key_columns(binding_id, body.row_key_columns, user_email))
+        return MonitoredTableOut.from_domain(
+            svc.update_row_key_columns(binding_id, body.row_key_columns, table_columns, user_email)
+        )
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
@@ -1022,7 +1040,9 @@ def run_monitored_table(
         )
     except BindingNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    except (NeverApprovedError, NoNewVersionsError) as e:
+    except NoNewVersionsError as e:
+        raise HTTPException(status_code=409, detail={"code": NO_NEW_VERSIONS_CODE, "message": str(e)})
+    except NeverApprovedError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except ConcurrentScanError as e:
         raise HTTPException(status_code=423, detail=str(e))

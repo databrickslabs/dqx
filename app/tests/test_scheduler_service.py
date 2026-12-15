@@ -1154,6 +1154,30 @@ class TestTickOneTable:
         assert value_cols["last_run_id"] == "r1"
         assert "2026-05-02T09:00:00+00:00" in value_cols["next_run_at"].expr
 
+    def test_incremental_schedule_without_new_versions_advances_as_success(self, make_scheduler):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import NoNewVersionsError
+
+        svc, mocks, br_service = _make_table_scheduler(make_scheduler)
+        mocks.oltp.query.return_value = [_tracker_row("table:b1", "2026-05-01T09:00:00+00:00")]
+        br_service.run_binding.side_effect = NoNewVersionsError("nothing new")
+        now = datetime(2026, 5, 1, 9, 0, 5, tzinfo=timezone.utc)
+
+        svc._tick_one_table(
+            {
+                "binding_id": "b1",
+                "schedule_cron": "0 9 * * *",
+                "schedule_tz": "UTC",
+                "schedule_kind": "dq_only",
+                "schedule_scan_mode": "incremental",
+            },
+            now,
+        )
+
+        assert br_service.run_binding.call_args.kwargs["scan_mode"] == "incremental"
+        value_cols = mocks.oltp.upsert.call_args.kwargs["value_cols"]
+        assert value_cols["status"] == "success"
+        assert "2026-05-02T09:00:00+00:00" in value_cols["next_run_at"].expr
+
     def test_skips_when_previous_table_run_is_still_active(self, make_scheduler):
         svc, mocks, br_service = _make_table_scheduler(make_scheduler)
         svc._job_id = "7"

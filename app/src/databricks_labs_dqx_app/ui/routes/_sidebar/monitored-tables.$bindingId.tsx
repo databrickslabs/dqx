@@ -119,7 +119,13 @@ import { Pagination } from "@/components/Pagination";
 import { StatusBadge } from "@/components/RegistryRuleBadges";
 import { PermissionsTab } from "@/components/permissions/PermissionsTab";
 import { invalidateAfterMonitoredTableChange } from "@/lib/monitored-table-invalidation";
-import { DEFAULT_RUN_SCAN_MODE, fallbackReasonLabel, type ScanMode } from "@/lib/scan-mode";
+import {
+  DEFAULT_RUN_SCAN_MODE,
+  fallbackReasonLabel,
+  RUN_SKIP_TOAST,
+  runSkipReason,
+  type ScanMode,
+} from "@/lib/scan-mode";
 import { invalidateResultsAfterRuleApplicationChange } from "@/lib/results-invalidation";
 import {
   exportMonitoredTable,
@@ -1179,9 +1185,9 @@ function RunTableAction({
           });
         },
         onError: (err: unknown) => {
-          const status = (err as { response?: { status?: number } })?.response?.status;
-          if (scanMode === "incremental" && (status === 409 || status === 423)) {
-            toast.info(t(status === 409 ? "scan.toastNoChanges" : "scan.toastRunInProgress"));
+          const skip = scanMode === "incremental" ? runSkipReason(err) : null;
+          if (skip) {
+            toast.info(t(RUN_SKIP_TOAST[skip]));
             return;
           }
           toast.error(extractApiError(err, t("monitoredTables.toastRunFailed")), { duration: 6000 });

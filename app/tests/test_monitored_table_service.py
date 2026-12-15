@@ -988,17 +988,45 @@ class TestUpdateSchedule:
         assert table.schedule_scan_mode == "incremental"
         assert table.row_key_columns == ["order_id", "line_no"]
 
+    @pytest.mark.parametrize(
+        ("stored", "expected"),
+        [(["id", "", 3], ["id"]), ("not json", []), ('{"id": 1}', []), (None, [])],
+    )
+    def test_reads_unexpected_row_key_cells_as_column_lists(self, svc, sql, stored, expected):
+        sql.query.return_value = [_table_row(binding_id="b1", row_key_columns=stored)]
+        assert svc.update_owner("b1", "bob@x", "alice@x").row_key_columns == expected
+
+    def test_row_key_of_a_missing_table_raises(self, svc, sql):
+        sql.query.return_value = []
+        with pytest.raises(RuntimeError):
+            svc.update_row_key_columns("nope", ["id"], ["id"], "alice@x")
+
     def test_saves_row_key_columns(self, svc, sql):
         sql.query.return_value = [_table_row(binding_id="b1")]
-        table = svc.update_row_key_columns("b1", [" order_id ", "line_no"], "alice@x")
+        table = svc.update_row_key_columns("b1", [" order_id ", "line_no"], ["order_id", "line_no", "x"], "alice@x")
         assert table.row_key_columns == ["order_id", "line_no"]
         assert '["order_id", "line_no"]' in sql.execute.call_args[0][0]
 
+    def test_saves_row_key_columns_as_the_table_spells_them(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1")]
+        table = svc.update_row_key_columns("b1", ["ORDER_ID"], ["order_id"], "alice@x")
+        assert table.row_key_columns == ["order_id"]
+
+    def test_clears_row_key_columns_without_table_columns(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1")]
+        assert svc.update_row_key_columns("b1", [], [], "alice@x").row_key_columns == []
+
     def test_rejects_blank_or_repeated_row_key_columns(self, svc, sql):
         sql.query.return_value = [_table_row(binding_id="b1")]
-        for columns in (["id", " "], ["id", "id"]):
+        for columns in (["id", " "], ["id", "id"], ["id", "ID"]):
             with pytest.raises(ValueError):
-                svc.update_row_key_columns("b1", columns, "alice@x")
+                svc.update_row_key_columns("b1", columns, ["id"], "alice@x")
+
+    def test_rejects_row_key_columns_not_in_the_table(self, svc, sql):
+        sql.query.return_value = [_table_row(binding_id="b1")]
+        with pytest.raises(ValueError, match="missing"):
+            svc.update_row_key_columns("b1", ["id", "missing"], ["id"], "alice@x")
+        sql.execute.assert_not_called()
 
     def test_clearing_cron_also_nulls_sample_size(self, svc, sql):
         sql.query.return_value = [_table_row(binding_id="b1", status="approved", schedule_cron="0 6 * * *")]

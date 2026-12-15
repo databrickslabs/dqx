@@ -6,7 +6,14 @@ import { QueryErrorResetBoundary, useQueryClient } from "@tanstack/react-query";
 import { ErrorBoundary } from "react-error-boundary";
 import { toast } from "sonner";
 import { RunSplitButton } from "@/components/common/RunSplitButton";
-import { DEFAULT_RUN_SCAN_MODE, isNoChangesError, NO_CHANGES, type ScanMode } from "@/lib/scan-mode";
+import {
+  DEFAULT_RUN_SCAN_MODE,
+  NO_CHANGES,
+  RUN_IN_PROGRESS,
+  RUN_SKIP_TOAST,
+  runSkipReason,
+  type ScanMode,
+} from "@/lib/scan-mode";
 import { PageBreadcrumb } from "@/components/layout/PageBreadcrumb";
 import { FadeIn } from "@/components/anim/FadeIn";
 import { Pagination } from "@/components/Pagination";
@@ -406,11 +413,17 @@ function MonitoredTablesPage() {
       let ok = 0;
       let fail = 0;
       let unchanged = 0;
+      let inProgress = 0;
       let lastDetail = "";
       for (const r of rowsToAct) {
         try {
-          if ((await mutate(r.table.binding_id)) === NO_CHANGES) {
+          const outcome = await mutate(r.table.binding_id);
+          if (outcome === NO_CHANGES) {
             unchanged++;
+            continue;
+          }
+          if (outcome === RUN_IN_PROGRESS) {
+            inProgress++;
             continue;
           }
           ok++;
@@ -424,6 +437,7 @@ function MonitoredTablesPage() {
       setBulkBusy(false);
       setSelectedIds(new Set());
       if (unchanged > 0) toast.info(t("scan.toastNoChangesCount", { count: unchanged }));
+      if (inProgress > 0) toast.info(t("scan.toastRunInProgressCount", { count: inProgress }));
       if (ok + fail === 0) return;
       if (fail === 0) {
         toast.success(t("monitoredTables.bulkSucceeded", { count: ok, msg: successMsg }));
@@ -449,7 +463,8 @@ function MonitoredTablesPage() {
         runMutation
           .mutateAsync({ bindingId, data: { source: "approved", scan_mode: bulkRunMode } })
           .catch((err: unknown) => {
-            if (bulkRunMode === "incremental" && isNoChangesError(err)) return NO_CHANGES;
+            const skip = bulkRunMode === "incremental" ? runSkipReason(err) : null;
+            if (skip) return skip;
             throw err;
           }),
       t("monitoredTables.bulkRunStarted"),
@@ -594,8 +609,9 @@ function MonitoredTablesPage() {
         invalidateAfterMonitoredTableChange(queryClient, bindingId);
       })
       .catch((err: unknown) => {
-        if (scanMode === "incremental" && isNoChangesError(err)) {
-          toast.info(t("scan.toastNoChanges"));
+        const skip = scanMode === "incremental" ? runSkipReason(err) : null;
+        if (skip) {
+          toast.info(t(RUN_SKIP_TOAST[skip]));
           return;
         }
         toast.error(extractApiError(err, t("monitoredTables.toastRunFailed")), { duration: 6000 });

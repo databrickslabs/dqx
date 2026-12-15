@@ -220,3 +220,49 @@ def test_schema_hash_changes_with_column_types() -> None:
 
     assert schema_hash([("id", "bigint")]) == schema_hash([("id", "bigint")])
     assert schema_hash([("id", "bigint")]) != schema_hash([("id", "string")])
+
+
+def test_history_ignores_unreadable_operation_parameters(sql_executor_mock: MagicMock) -> None:
+    from databricks_labs_dqx_app.backend.services.incremental_planner import HistoryEntry
+
+    sql_executor_mock.query_dicts.return_value = [
+        {"version": "3", "operation": "WRITE", "operationParameters": {"mode": "Append"}},
+        {"version": "2", "operation": "WRITE", "operationParameters": "not json"},
+        {"version": "1", "operation": "WRITE", "operationParameters": "[1]"},
+        {"version": None, "operation": "CREATE TABLE"},
+    ]
+    service = ViewService(sql_executor_mock, cleanup_principal=CLEANUP)
+
+    assert service.history("cat.sch.orders", 4) == [
+        HistoryEntry(3, "WRITE", {"mode": "Append"}),
+        HistoryEntry(2, "WRITE", {}),
+        HistoryEntry(1, "WRITE", {}),
+    ]
+
+
+def test_primary_key_columns_are_read_in_key_order(sql_executor_mock: MagicMock) -> None:
+    sql_executor_mock.query.return_value = [["order_id"], ["line_no"], [None]]
+    service = ViewService(sql_executor_mock, cleanup_principal=CLEANUP)
+
+    assert service.primary_key_columns("cat.Sales.Orders") == ["order_id", "line_no"]
+    sql = sql_executor_mock.query.call_args.args[0]
+    assert "c.table_schema = 'sales' AND c.table_name = 'orders'" in sql
+    assert "ORDER BY k.ordinal_position" in sql
+
+
+def test_column_types_are_read_in_column_order(sql_executor_mock: MagicMock) -> None:
+    sql_executor_mock.query.return_value = [["id", "bigint"], ["amount", "decimal(10,2)"]]
+    service = ViewService(sql_executor_mock, cleanup_principal=CLEANUP)
+
+    assert service.column_types("cat.Sales.Orders") == [("id", "bigint"), ("amount", "decimal(10,2)")]
+    sql = sql_executor_mock.query.call_args.args[0]
+    assert "WHERE table_schema = 'sales' AND table_name = 'orders'" in sql
+    assert "ORDER BY ordinal_position" in sql
+
+
+@pytest.mark.parametrize("lookup", ["primary_key_columns", "column_types"])
+def test_failed_schema_lookups_return_nothing(sql_executor_mock: MagicMock, lookup: str) -> None:
+    sql_executor_mock.query.side_effect = RuntimeError("PERMISSION_DENIED")
+    service = ViewService(sql_executor_mock, cleanup_principal=CLEANUP)
+
+    assert getattr(service, lookup)("cat.sch.orders") == []

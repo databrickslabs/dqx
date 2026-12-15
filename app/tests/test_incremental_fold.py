@@ -25,6 +25,7 @@ from dqx_task_runner.incremental import (  # type: ignore[import-not-found]  # n
     fold_changes,
     observed_metrics,
     reference_time_argument,
+    state_basis_reason,
     tracked_dataset_checks,
     totals_from_json,
     totals_of,
@@ -137,7 +138,30 @@ def test_postimage_wins_over_delete_in_the_same_commit():
 
 def test_totals_round_trip_through_json():
     totals = _full(_state(a=NOT_NULL_FAIL, b=FRESH_FAIL, c=PASS))
-    assert totals_from_json(totals_to_json(totals)) == totals
+    assert totals_from_json(totals_to_json(totals, ["id"], ["id_unique"])) == totals
+
+
+def test_a_state_built_the_same_way_can_be_folded_into():
+    raw = totals_to_json(CheckTotals(), ["id", "line_no"], ["b_unique", "a_unique"])
+    assert state_basis_reason(raw, ["id", "line_no"], {"a_unique": None, "b_unique": None}) is None
+
+
+@pytest.mark.parametrize(
+    ("row_key", "tracked", "reason"),
+    [
+        (["line_no", "id"], ["a_unique"], "row_key_changed"),
+        (["id"], ["a_unique"], "row_key_changed"),
+        (["id", "line_no"], [], "tracked_checks_changed"),
+        (["id", "line_no"], ["a_unique", "c_unique"], "tracked_checks_changed"),
+    ],
+)
+def test_a_state_built_another_way_is_rebuilt(row_key: list[str], tracked: list[str], reason: str):
+    raw = totals_to_json(CheckTotals(), ["id", "line_no"], ["a_unique"])
+    assert state_basis_reason(raw, row_key, tracked) == reason
+
+
+def test_a_state_that_does_not_record_how_it_was_built_is_rebuilt():
+    assert state_basis_reason('{"input_row_count": 1}', ["id"], []) == "row_key_changed"
 
 
 def test_dataset_issues_union_with_row_issues():
@@ -180,6 +204,12 @@ def test_batch_metrics_are_prefixed():
         ("[DELTA_MISSING_ROW_TRACKING_FOR_CDC] row tracking", "cdf_unavailable"),
         ("[DELTA_CDC_START_VERSION_AFTER_LATEST] start 9 after 7", "cdf_out_of_range"),
         ("[DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE] column dropped", "cdf_schema_change"),
+        (
+            "[FAILED_READ_FILE.DBR_FILE_NOT_EXIST] Error while reading file s3://b/t/_change_data/cdc-00000.parquet. "
+            "[DELTA_CHANGE_DATA_FILE_NOT_FOUND] File s3://b/t/_change_data/cdc-00000.parquet referenced in the "
+            "transaction log cannot be found. SQLSTATE: KD001",
+            "cdf_files_removed",
+        ),
         ("[TABLE_OR_VIEW_NOT_FOUND] nope", None),
     ],
 )

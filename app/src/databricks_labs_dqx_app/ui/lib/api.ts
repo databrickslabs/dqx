@@ -868,6 +868,14 @@ export interface BatchRunFromCatalogIn {
      * @maximum 10000
      */
   sample_size?: number;
+  /** Optional lookback window in minutes. When set, each table's sample is restricted to rows within the window and ordered by the most recently detected timestamp/date column, most recent first (or, with sample_size unset/0, every row within the window — no row limit). The window has no upper bound: rows dated in the future (clock skew, placeholder dates such as 9999-12-31) are always inside it and, with a row limit, are sampled first. Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' behaves the same as the real scheduled trigger would. */
+  sample_interval_minutes?: number | null;
+  /** IANA timezone name (e.g. 'America/New_York'). When sample_interval_minutes is also set and the detected time column has no timezone info (a naive timestamp or a string column), its values are interpreted as wall-clock time in this zone before comparing against the current UTC instant. Defaults to UTC (no reinterpretation) when unset. */
+  sample_interval_timezone?: string | null;
+  /** Optional candidate time-column names, checked in order, overriding the task runner's default priority list. Mirrors the same setting on a schedule's Row Scope config, forwarded here so 'Run Now' behaves the same as the real scheduled trigger would. */
+  sample_interval_columns?: string[] | null;
+  /** Optional explicit column pin. When set and present on a table, this column is used directly instead of walking sample_interval_columns. Mirrors the same setting on a schedule's Row Scope config. */
+  sample_interval_selected_column?: string | null;
 }
 
 export interface DryRunSubmitOut {
@@ -3604,6 +3612,8 @@ export interface RunDataProductOut {
   skipped?: string[];
   /** Member tables an incremental run skipped because nothing changed */
   unchanged?: string[];
+  /** Member tables an incremental run skipped because a run is in progress */
+  in_progress?: string[];
 }
 
 /**
@@ -22113,7 +22123,8 @@ export const useUpdateMonitoredTableOwner = <TError = AxiosError<HTTPValidationE
  * Set the columns that identify a row, used by incremental scans when the table has no primary key.
  *
  * Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
- * binding's review status.
+ * binding's review status. The columns are checked against the table's columns, read as the caller:
+ * unknown columns return 400 and a failed lookup returns 502.
  * @summary Update Monitored Table Row Key
  */
 export const updateMonitoredTableRowKey = (
@@ -22182,7 +22193,8 @@ const {mutation: mutationOptions, axios: axiosOptions} = options ?
  * Set the columns that identify a row, used by incremental scans when the table has no primary key.
  *
  * Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
- * binding's review status.
+ * binding's review status. The columns are checked against the table's columns, read as the caller:
+ * unknown columns return 400 and a failed lookup returns 502.
  * @summary Update Monitored Table Row Key
  */
 export const useUpdateMonitoredTableRowKey = <TError = AxiosError<HTTPValidationError>,

@@ -3668,8 +3668,16 @@
       "base_run_superseded": "Outra execução terminou antes.",
       "retry_after_partial_write": "A execução foi repetida após uma gravação interrompida.",
       "global_verdict_changed": "O veredito de uma verificação de conjunto de dados para a tabela inteira mudou.",
-      "dataset_state_missing": "Uma ou mais verificações de conjunto de dados não tinham estado armazenado."
+      "dataset_state_missing": "Uma ou mais verificações de conjunto de dados não tinham estado armazenado.",
+      "version_regressed": "A versão da tabela retrocedeu desde a última verificação.",
+      "schema_unavailable": "Não foi possível ler o esquema da tabela.",
+      "row_key_invalid": "1 ou mais colunas da chave de linha não estão na tabela.",
+      "row_key_changed": "A chave de linha mudou desde a última verificação incremental.",
+      "tracked_checks_changed": "As verificações de conjunto de dados acompanhadas de forma incremental mudaram desde a última verificação.",
+      "cdf_files_removed": "Arquivos do feed de dados de alterações foram excluídos, por exemplo pelo VACUUM."
     },
-    "toastRunInProgress": "Há uma execução desta tabela em andamento; tente a varredura incremental quando ela terminar."
+    "toastRunInProgress": "Há uma execução desta tabela em andamento; tente a varredura incremental quando ela terminar.",
+    "toastRunInProgressCount_one": "{{count}} tinha uma execução ainda em andamento, então nenhuma execução foi iniciada para ela.",
+    "toastRunInProgressCount_other": "{{count}} tinham uma execução ainda em andamento, então nenhuma execução foi iniciada para elas."
   }
 }

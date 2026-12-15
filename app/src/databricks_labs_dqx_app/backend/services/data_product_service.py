@@ -66,6 +66,7 @@ from databricks_labs_dqx_app.backend.common.permissions import ObjectType
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.binding_run_service import (
     BindingRunService,
+    ConcurrentScanError,
     NoNewVersionsError,
     check_incremental_allowed,
 )
@@ -298,6 +299,7 @@ class DataProductRunResult:
     submitted: list[DataProductRunSubmission] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
+    in_progress: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1083,7 +1085,9 @@ class DataProductService:
         """Resolve every member's checks and submit through a shared run set.
 
         *scan_mode* applies to every member. A member with no changes since its
-        last scan is not run and is listed in ``unchanged``.
+        last scan is not run and is listed in ``unchanged``; a member with a run
+        still in progress is not run by an incremental scan and is listed in
+        ``in_progress``.
 
         Resolution per member (design spec §4.2):
         - ``source == "draft"``: every member is submitted (draft render),
@@ -1146,6 +1150,7 @@ class DataProductService:
 
         submitted: list[DataProductRunSubmission] = []
         unchanged: list[str] = []
+        in_progress: list[str] = []
         for row, resolved_source, resolved_version in to_run:
             table = table_map[row.binding_id].table
             try:
@@ -1161,6 +1166,9 @@ class DataProductService:
                 )
             except NoNewVersionsError:
                 unchanged.append(table.table_fqn)
+                continue
+            except ConcurrentScanError:
+                in_progress.append(table.table_fqn)
                 continue
             except Exception as exc:  # collect-and-continue: one member's failure must not abort the fan-out
                 logger.error(
@@ -1191,7 +1199,11 @@ class DataProductService:
                 )
 
         return DataProductRunResult(
-            run_set_id=run_set_id if submitted else None, submitted=submitted, skipped=skipped, unchanged=unchanged
+            run_set_id=run_set_id if submitted else None,
+            submitted=submitted,
+            skipped=skipped,
+            unchanged=unchanged,
+            in_progress=in_progress,
         )
 
     def member_table_fqns(self, product_id: str) -> list[str]:

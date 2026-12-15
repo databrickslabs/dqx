@@ -65,19 +65,23 @@ from databricks_labs_dqx_app.backend.routes.v1.monitored_tables import (
     submit_monitored_table,
     suggest_rules_for_table,
     update_monitored_table_owner,
+    update_monitored_table_row_key,
     update_monitored_table_schedule,
 )
 from databricks_labs_dqx_app.backend.models import (
     RunMonitoredTableIn,
     UpdateMonitoredTableOwnerIn,
+    UpdateMonitoredTableRowKeyIn,
     UpdateMonitoredTableScheduleIn,
 )
 from databricks_labs_dqx_app.backend.services.binding_run_service import (
     BindingNotFoundError,
     BindingRunError,
     BindingRunResult,
+    ConcurrentScanError,
     MissingSnapshotError,
     NeverApprovedError,
+    NoNewVersionsError,
 )
 from databricks_labs_dqx_app.backend.services.apply_rules_service import (
     MappingIncompleteError,
@@ -690,6 +694,67 @@ class TestDelete:
                 perms=MagicMock(),
                 history=MagicMock(),
             )
+        assert excinfo.value.status_code == 404
+
+
+class TestUpdateRowKey:
+    @staticmethod
+    def _call(svc: MagicMock, discovery: MagicMock, columns: list[str]):
+        return update_monitored_table_row_key(
+            "b1",
+            body=UpdateMonitoredTableRowKeyIn(row_key_columns=columns),
+            svc=svc,
+            obo_ws=_mock_obo_ws(),
+            discovery=discovery,
+            role=UserRole.ADMIN,
+            principal_ids=frozenset(),
+            perms=MagicMock(),
+        )
+
+    @staticmethod
+    def _svc() -> MagicMock:
+        svc = MagicMock()
+        svc.get.return_value = MagicMock(table=_table())
+        svc.update_row_key_columns.return_value = _table()
+        return svc
+
+    def test_checks_the_columns_against_the_table(self):
+        svc = self._svc()
+        discovery = MagicMock()
+        discovery.get_table_columns.return_value = [MagicMock(name="c")]
+        discovery.get_table_columns.return_value[0].name = "order_id"
+        self._call(svc, discovery, ["ORDER_ID"])
+        discovery.get_table_columns.assert_called_once_with("cat", "schema", "tbl")
+        svc.update_row_key_columns.assert_called_once_with("b1", ["ORDER_ID"], ["order_id"], "alice@x")
+
+    def test_clearing_needs_no_column_lookup(self):
+        svc = self._svc()
+        discovery = MagicMock()
+        self._call(svc, discovery, [])
+        discovery.get_table_columns.assert_not_called()
+        svc.update_row_key_columns.assert_called_once_with("b1", [], [], "alice@x")
+
+    def test_unknown_columns_raise_400(self):
+        svc = self._svc()
+        svc.update_row_key_columns.side_effect = ValueError("Row key columns are not columns of the table: x.")
+        with pytest.raises(HTTPException) as excinfo:
+            self._call(svc, MagicMock(), ["x"])
+        assert excinfo.value.status_code == 400
+
+    def test_failed_column_lookup_raises_502(self):
+        svc = self._svc()
+        discovery = MagicMock()
+        discovery.get_table_columns.side_effect = PermissionDenied("no")
+        with pytest.raises(HTTPException) as excinfo:
+            self._call(svc, discovery, ["id"])
+        assert excinfo.value.status_code == 502
+        svc.update_row_key_columns.assert_not_called()
+
+    def test_missing_table_raises_404(self):
+        svc = self._svc()
+        svc.get.return_value = None
+        with pytest.raises(HTTPException) as excinfo:
+            self._call(svc, MagicMock(), ["id"])
         assert excinfo.value.status_code == 404
 
 
@@ -2241,6 +2306,30 @@ class TestRunMonitoredTable:
                 wake=create_autospec(SchedulerWakeMarker, instance=True),
             )
         assert excinfo.value.status_code == 409
+        assert excinfo.value.detail == "never approved"
+
+    @pytest.mark.parametrize(
+        ("error", "status", "detail"),
+        [
+            (NoNewVersionsError("nothing new"), 409, {"code": "no_new_versions", "message": "nothing new"}),
+            (ConcurrentScanError("busy"), 423, "busy"),
+        ],
+    )
+    def test_skipped_incremental_runs_have_distinct_responses(self, error, status, detail):
+        svc = MagicMock()
+        svc.run_binding.side_effect = error
+        with pytest.raises(HTTPException) as excinfo:
+            run_monitored_table(
+                "b1",
+                body=RunMonitoredTableIn(source="approved", scan_mode="incremental"),
+                obo_ws=_mock_obo_ws(),
+                run_svc=svc,
+                role=UserRole.ADMIN,
+                principal_ids=frozenset(),
+                perms=MagicMock(),
+                wake=create_autospec(SchedulerWakeMarker, instance=True),
+            )
+        assert (excinfo.value.status_code, excinfo.value.detail) == (status, detail)
 
     def test_missing_snapshot_maps_to_422(self):
         svc = MagicMock()
