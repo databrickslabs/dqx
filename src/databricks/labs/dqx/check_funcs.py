@@ -2955,8 +2955,10 @@ def sql_query(
 
         # A query that reads the streaming input returns a streaming result, which the aggregation and join below
         # cannot run on in Structured Streaming. A query over static reference data only is a supported stream-static
-        # plan. Building the query plan reads no data, so this fails before the streaming query starts.
-        if df.isStreaming and spark.sql(query_resolved).isStreaming:
+        # plan. Building the query plan reads no data, so this fails before the streaming query starts. The untouched
+        # input is tested rather than df, whose plan grows with every previous check and costs more to analyze on
+        # Spark Connect; df is streaming exactly when the input is.
+        if (input_df if input_df is not None else df).isStreaming and spark.sql(query_resolved).isStreaming:
             raise InvalidCheckError(
                 "sql_query reads the streaming input DataFrame, which Structured Streaming cannot aggregate or join "
                 "back to the input. Apply it to a batch DataFrame, or to each micro-batch inside foreachBatch. "

@@ -518,17 +518,12 @@ class DQEngineCore(DQEngineCoreBase):
         Raises:
             InvalidCheckError: If *df* is streaming and any check function is marked as not supported in streaming.
         """
-        if not df.isStreaming:
-            return
-
-        unsupported = sorted(
-            {
-                f"{check.name} ({check.check_func.__name__})"
-                for check in checks
-                if getattr(check.check_func, CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE, False)
-            }
-        )
-        if unsupported:
+        flagged = [
+            check for check in checks if getattr(check.check_func, CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE, False)
+        ]
+        # Reading df.isStreaming is an RPC on Spark Connect, so it is skipped when no check needs it.
+        if flagged and df.isStreaming:
+            unsupported = sorted({f"{check.name} ({check.check_func.__name__})" for check in flagged})
             raise InvalidCheckError(
                 "These dataset-level checks are not supported on streaming DataFrames, because Structured "
                 "Streaming cannot run the window functions or aggregations they use: "

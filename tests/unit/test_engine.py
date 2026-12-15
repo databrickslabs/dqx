@@ -654,10 +654,10 @@ def test_sql_query_allows_static_query_on_streaming_input(make_streaming_df):
     input_df = make_streaming_df(["a"])
     _, apply = check_funcs.sql_query("SELECT count(*) > 1 AS condition FROM {{ ref_ids }}")
 
-    apply(input_df, spark, {"ref_ids": ref_df})
+    result = apply(input_df, spark, {"ref_ids": ref_df})
 
-    ref_df.createOrReplaceTempView.assert_called_once()
-    input_df.crossJoin.assert_called_once()
+    # The check runs instead of raising: the condition is joined onto the streaming input.
+    assert result is input_df.crossJoin.return_value
 
 
 # --- DBR version validation error path tests ---
