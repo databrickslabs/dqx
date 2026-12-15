@@ -558,10 +558,18 @@ def test_get_limit_expr_temporal_strings(limit: str, expected_expr: Column):
             datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=5, microseconds=1))),
             F.to_timestamp_ltz(F.lit("2024-01-01 04:59:59.999999+00:00")),
         ),
-        # Too close to datetime.min to convert to UTC, so its own offset is passed.
+        # Beyond the datetime range in UTC, so clamped to its nearest end (also for offsets Spark can't parse).
         (
             datetime.min.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))),
-            F.to_timestamp_ltz(F.lit("0001-01-01 00:00:00+05:30")),
+            F.to_timestamp_ltz(F.lit("0001-01-01 00:00:00+00:00")),
+        ),
+        (
+            datetime.min.replace(tzinfo=timezone(timedelta(hours=19))),
+            F.to_timestamp_ltz(F.lit("0001-01-01 00:00:00+00:00")),
+        ),
+        (
+            datetime.max.replace(tzinfo=timezone(timedelta(hours=-19))),
+            F.to_timestamp_ltz(F.lit("9999-12-31 23:59:59.999999+00:00")),
         ),
         (date(2024, 1, 1), F.lit(date(2024, 1, 1))),
     ],

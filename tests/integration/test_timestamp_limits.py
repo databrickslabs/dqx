@@ -7,7 +7,13 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 from pyspark.sql import Column
 
-from databricks.labs.dqx.check_funcs import is_data_fresh, is_in_list, is_in_range, is_not_less_than
+from databricks.labs.dqx.check_funcs import (
+    is_data_fresh,
+    is_in_list,
+    is_in_range,
+    is_not_greater_than,
+    is_not_less_than,
+)
 from tests.conftest import apply_tz
 
 # Timestamps at 11:59:59, 12:00:00 and 16:00:00 UTC (as instants) or wall-clock time (as TIMESTAMP_NTZ), around a
@@ -107,3 +113,22 @@ def test_timestamp_limit_follows_the_session_time_zone_unless_it_has_an_offset(
 ):
     """A limit without an offset follows the session time zone; one with an offset is an exact instant."""
     assert _flagged_ids(spark, lambda: is_not_less_than("ts", limit), session_time_zone) == expected_ids
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        # Later than datetime.max in UTC: every row is below it.
+        lambda: is_not_less_than("ts", datetime.max.replace(tzinfo=timezone(timedelta(hours=-19)))),
+        # Earlier than datetime.min in UTC: every row is above it.
+        lambda: is_not_greater_than("ts", datetime.min.replace(tzinfo=timezone(timedelta(hours=19)))),
+    ],
+    ids=["beyond-max", "beyond-min"],
+)
+def test_timestamp_limit_beyond_the_datetime_range_is_not_null(spark, condition: Callable[[], Column]):
+    """A limit whose instant is beyond the datetime range in UTC still compares, instead of becoming NULL.
+
+    Its offset (-19:00 / +19:00) is one Spark can't parse, so passing it through would make the limit NULL, and a
+    NULL limit flags no row.
+    """
+    assert _flagged_ids(spark, condition) == [1, 2, 3]

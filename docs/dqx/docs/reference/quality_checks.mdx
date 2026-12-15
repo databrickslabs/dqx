@@ -139,6 +139,8 @@ Timestamp limits work like SQL `TIMESTAMP '...'` literals, so a check flags the 
 
 In DQX v0.17.2 and earlier, a limit without an offset was read in the time zone of the machine running your code, so the same check could flag different rows over Databricks Connect.
 
+If your code builds a limit from the local clock, for example `base_timestamp=datetime.now()` in `is_data_fresh`, make it timezone-aware with `datetime.now(timezone.utc)`. A `datetime` without `tzinfo` is now read in the session time zone, so where that differs from the machine's time zone, a naive `datetime.now()` limit is shifted by the difference.
+
 ### Usage examples
 
 Below are fully specified examples of how to define row-level checks declaratively in YAML format and programmatically with DQX classes. Both are equivalent and can be used interchangeably.
