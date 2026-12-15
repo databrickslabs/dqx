@@ -4200,6 +4200,8 @@ checks = [
 
 When enabled, `3.0` corresponds to a roughly 3-sigma deviation from training statistics (about 99.7% of values fall within ±3σ under a normal assumption), which is a common starting point to avoid noisy drift alerts. Omit `drift_threshold` (or pass `None`) to disable drift detection.
 
+A feature that had the same value on every training row is always reported as drift once it changes at check time, whether it starts to vary or takes a different value. Its score is at least `drift_threshold`. The model learned nothing from that feature, so it cannot judge rows by it until you retrain on data where it varies. Training uses a sample, so a rare value can be missing from the training data altogether. If that happens, increase `sample_fraction` or `max_rows` before retraining.
+
 When drift is detected, a warning is issued with:
 - Specific columns experiencing drift
 - Drift score magnitude
