@@ -72,7 +72,8 @@ from databricks.labs.dqx.checks_serializer import (
 from databricks.labs.dqx.checks_validator import ChecksValidator
 from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 from databricks.labs.dqx.rule import compute_rule_fingerprint
-from databricks.labs.dqx.utils import get_file_extension, is_sql_query_safe, safe_json_load
+from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name, quote_table_name, unquote_table_name
+from databricks.labs.dqx.utils import get_file_extension, safe_json_load
 from databricks.labs.dqx.config_serializer import ConfigSerializer
 from databricks.labs.dqx.installer.mixins import InstallationMixin
 from databricks.labs.dqx.telemetry import telemetry_logger
@@ -600,7 +601,7 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
         """
         try:
             # to be handled by the sdk: https://github.com/databricks/databricks-sdk-py/issues/1266
-            url_safe_table_name = urllib.parse.quote(location.replace("`", ""))
+            url_safe_table_name = urllib.parse.quote(unquote_table_name(location))
             self.ws.tables.get(full_name=url_safe_table_name)
             return True
         except NotFound:
@@ -629,10 +630,10 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
         if not missing:
             return False
 
-        quoted = _quote_table_name(location)
+        quoted_table = quote_table_name(location)
         for col in missing:
             col_type = column_types[col]
-            self.spark.sql(f"ALTER TABLE {quoted} ADD COLUMN {col} {col_type}")
+            self.spark.sql(f"ALTER TABLE {quoted_table} ADD COLUMN {quote_column_name(col)} {col_type}")
         logger.info(f"Added columns {missing} to table '{location}'.")
         return True
 
