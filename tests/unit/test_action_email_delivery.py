@@ -25,7 +25,9 @@ _RECIPIENT = "oncall@example.com"
 class FakeSmtpConnection:
     """Records SMTP calls; raises the queued error for the first matching step."""
 
-    def __init__(self, errors: dict[str, Exception] | None = None, refused: dict | None = None) -> None:
+    def __init__(
+        self, errors: dict[str, Exception] | None = None, refused: dict[str, tuple[int, bytes]] | None = None
+    ) -> None:
         self.calls: list[str] = []
         self.login_args: tuple[str, str] | None = None
         self.sent: list[EmailMessage] = []
@@ -46,7 +48,7 @@ class FakeSmtpConnection:
         self._step("login")
         self.login_args = (user, password)
 
-    def send_message(self, msg: EmailMessage) -> dict:
+    def send_message(self, msg: EmailMessage) -> dict[str, tuple[int, bytes]]:
         self._step("send_message")
         self.sent.append(msg)
         return self._refused
@@ -95,7 +97,7 @@ _CREDENTIALS = SmtpCredentials(username="smtp-user", password=_PASSWORD)
 # ---------------------------------------------------------------------------
 
 
-def test_starttls_then_login_then_send():
+def test_starttls_then_login_then_send() -> None:
     conn = FakeSmtpConnection()
     _client([conn]).send(_message(), _SERVER, _CREDENTIALS)
 
@@ -104,28 +106,28 @@ def test_starttls_then_login_then_send():
     assert len(conn.sent) == 1
 
 
-def test_implicit_tls_skips_starttls():
+def test_implicit_tls_skips_starttls() -> None:
     conn = FakeSmtpConnection()
     _client([conn]).send(_message(), SmtpServer(host="smtp.example.com", port=465, use_ssl=True), _CREDENTIALS)
 
     assert conn.calls == ["login", "send_message", "quit"]
 
 
-def test_no_login_without_credentials():
+def test_no_login_without_credentials() -> None:
     conn = FakeSmtpConnection()
     _client([conn]).send(_message(), _SERVER)
 
     assert conn.calls == ["starttls", "send_message", "quit"]
 
 
-def test_close_when_quit_fails():
+def test_close_when_quit_fails() -> None:
     conn = FakeSmtpConnection(errors={"quit": smtplib.SMTPServerDisconnected("gone")})
     _client([conn]).send(_message(), _SERVER)
 
     assert conn.calls[-2:] == ["quit", "close"]
 
 
-def test_credentials_repr_hides_password():
+def test_credentials_repr_hides_password() -> None:
     assert _PASSWORD not in repr(_CREDENTIALS)
 
 
@@ -144,7 +146,7 @@ def test_credentials_repr_hides_password():
         smtplib.SMTPRecipientsRefused({_RECIPIENT: (450, b"mailbox busy")}),
     ],
 )
-def test_temporary_failure_is_retried(error: Exception):
+def test_temporary_failure_is_retried(error: Exception) -> None:
     sleeps: list[float] = []
     failing = FakeSmtpConnection(errors={"send_message": error})
     healthy = FakeSmtpConnection()
@@ -154,7 +156,7 @@ def test_temporary_failure_is_retried(error: Exception):
     assert sleeps == [1.0]
 
 
-def test_retries_back_off_then_give_up():
+def test_retries_back_off_then_give_up() -> None:
     sleeps: list[float] = []
     connections = [FakeSmtpConnection(errors={"send_message": smtplib.SMTPDataError(451, b"later")}) for _ in range(4)]
     with pytest.raises(AlertDeliveryError, match="after 4 attempt"):
@@ -167,13 +169,14 @@ def test_retries_back_off_then_give_up():
     "step, error, match",
     [
         ("login", smtplib.SMTPAuthenticationError(535, b"bad credentials"), "login"),
-        ("starttls", smtplib.SMTPNotSupportedError("no STARTTLS"), "STARTTLS"),
+        ("starttls", smtplib.SMTPNotSupportedError("STARTTLS extension not supported by server."), "STARTTLS"),
+        ("login", smtplib.SMTPNotSupportedError("SMTP AUTH extension not supported by server."), r"login \(AUTH\)"),
         ("starttls", ssl.SSLCertVerificationError("certificate verify failed"), "SSLCertVerificationError"),
         ("send_message", smtplib.SMTPDataError(554, b"rejected"), "SMTPDataError"),
         ("send_message", smtplib.SMTPRecipientsRefused({_RECIPIENT: (550, b"no such user")}), "SMTPRecipients"),
     ],
 )
-def test_permanent_failure_is_not_retried(step: str, error: Exception, match: str):
+def test_permanent_failure_is_not_retried(step: str, error: Exception, match: str) -> None:
     sleeps: list[float] = []
     conn = FakeSmtpConnection(errors={step: error})
     with pytest.raises(AlertDeliveryError, match=match):
@@ -182,7 +185,7 @@ def test_permanent_failure_is_not_retried(step: str, error: Exception, match: st
     assert not sleeps
 
 
-def test_partly_refused_recipients_raise_without_resending():
+def test_partly_refused_recipients_raise_without_resending() -> None:
     sleeps: list[float] = []
     conn = FakeSmtpConnection(refused={_RECIPIENT: (550, b"no such user")})
     with pytest.raises(AlertDeliveryError, match="refused 1 recipient") as exc_info:
@@ -193,7 +196,7 @@ def test_partly_refused_recipients_raise_without_resending():
     assert _RECIPIENT not in str(exc_info.value)
 
 
-def test_errors_never_include_password_or_recipients():
+def test_errors_never_include_password_or_recipients() -> None:
     conn = FakeSmtpConnection(errors={"login": smtplib.SMTPAuthenticationError(535, _PASSWORD.encode())})
     with pytest.raises(AlertDeliveryError) as exc_info:
         _client([conn]).send(_message(), _SERVER, _CREDENTIALS)
@@ -202,7 +205,7 @@ def test_errors_never_include_password_or_recipients():
     assert exc_info.value.__cause__ is None
 
 
-def test_server_is_validated_before_connecting():
+def test_server_is_validated_before_connecting() -> None:
     connector = FakeConnector([])
     client = EmailClient(connector=connector)
     with pytest.raises(InvalidParameterError, match="loopback"):
@@ -220,7 +223,7 @@ def test_server_is_validated_before_connecting():
     "host",
     ["smtp.example.com", "email-smtp.us-east-1.amazonaws.com", "smtp.azurecomm.net", "smtp.example.com.", "8.8.8.8"],
 )
-def test_public_hosts_are_allowed(host: str):
+def test_public_hosts_are_allowed(host: str) -> None:
     validate_smtp_server(host, 587)
 
 
@@ -243,13 +246,13 @@ def test_public_hosts_are_allowed(host: str):
         ("smtp.example.com\r\n", "not a valid host"),
     ],
 )
-def test_unsafe_or_malformed_hosts_are_rejected(host: str, match: str):
+def test_unsafe_or_malformed_hosts_are_rejected(host: str, match: str) -> None:
     with pytest.raises(InvalidParameterError, match=match):
         validate_smtp_server(host, 587)
 
 
 @pytest.mark.parametrize("host", ["10.0.0.5", "172.16.0.1", "192.168.1.10", "fd00::25", "::ffff:10.0.0.5"])
-def test_private_hosts_allowed_on_opt_in(host: str):
+def test_private_hosts_allowed_on_opt_in(host: str) -> None:
     validate_smtp_server(host, 587, allow_private_hosts=True)
 
 
@@ -264,18 +267,18 @@ def test_private_hosts_allowed_on_opt_in(host: str):
         ("0.0.0.0", "unspecified"),
     ],
 )
-def test_loopback_metadata_and_link_local_blocked_even_on_opt_in(host: str, match: str):
+def test_loopback_metadata_and_link_local_blocked_even_on_opt_in(host: str, match: str) -> None:
     with pytest.raises(InvalidParameterError, match=match):
         validate_smtp_server(host, 587, allow_private_hosts=True)
 
 
 @pytest.mark.parametrize("port", [25, 465, 587, 2525])
-def test_standard_ports_are_allowed(port: int):
+def test_standard_ports_are_allowed(port: int) -> None:
     validate_smtp_server("smtp.example.com", port)
 
 
 @pytest.mark.parametrize("port", [0, 22, 80, 443, 8025])
-def test_other_ports_are_rejected(port: int):
+def test_other_ports_are_rejected(port: int) -> None:
     with pytest.raises(InvalidParameterError, match="port"):
         validate_smtp_server("smtp.example.com", port)
 
@@ -285,7 +288,7 @@ def test_other_ports_are_rejected(port: int):
 # ---------------------------------------------------------------------------
 
 
-def test_default_tls_context_verifies_certificates():
+def test_default_tls_context_verifies_certificates() -> None:
     context = build_tls_context()
 
     assert context.verify_mode == ssl.CERT_REQUIRED
@@ -293,7 +296,7 @@ def test_default_tls_context_verifies_certificates():
     assert context.minimum_version == ssl.TLSVersion.TLSv1_2
 
 
-def test_private_certificate_authority_is_trusted():
+def test_private_certificate_authority_is_trusted() -> None:
     certifi = pytest.importorskip("certifi")
     with open(certifi.where(), encoding="utf-8") as bundle:
         pem = bundle.read()
@@ -305,6 +308,6 @@ def test_private_certificate_authority_is_trusted():
     assert len(context.get_ca_certs()) == 1
 
 
-def test_invalid_certificate_authority_is_rejected():
+def test_invalid_certificate_authority_is_rejected() -> None:
     with pytest.raises(InvalidParameterError, match="PEM"):
         build_tls_context("not a certificate")

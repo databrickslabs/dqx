@@ -22,7 +22,7 @@ from databricks.labs.dqx.actions import (
 )
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.email_delivery import EmailClient, SmtpCredentials, SmtpServer
-from databricks.labs.dqx.actions.message import StandardMessageBuilder
+from databricks.labs.dqx.actions.message import AlertMessage, StandardMessageBuilder
 from databricks.labs.dqx.actions.secrets import SecretResolver
 from databricks.labs.dqx.config import DQSecret
 from databricks.labs.dqx.errors import AlertDeliveryError, InvalidActionError
@@ -56,7 +56,7 @@ def _context() -> ActionContext:
     return ActionContext(metrics={"error_row_count": 12}, run_id="run-1", run_time=_RUN_TIME)
 
 
-def _message():
+def _message() -> AlertMessage:
     return StandardMessageBuilder.build(
         action_name="orders_errors",
         condition="error_row_count > 0",
@@ -80,7 +80,7 @@ def _sent(email_client: MagicMock) -> tuple[EmailMessage, SmtpServer, SmtpCreden
 # ---------------------------------------------------------------------------
 
 
-def test_delivers_plain_text_email():
+def test_delivers_plain_text_email() -> None:
     services, email_client = _services()
     _destination().deliver(_message(), _context(), services)
 
@@ -106,7 +106,7 @@ def test_delivers_plain_text_email():
     assert credentials is None
 
 
-def test_secrets_are_resolved_at_delivery():
+def test_secrets_are_resolved_at_delivery() -> None:
     services, email_client = _services(
         {"smtp/user": "AKIAEXAMPLE", "smtp/password": "secret-pw", "smtp/ca": "PEM-TEXT"}
     )
@@ -122,7 +122,7 @@ def test_secrets_are_resolved_at_delivery():
     assert server.ca_certificate == "PEM-TEXT"
 
 
-def test_subject_stays_on_one_line():
+def test_subject_stays_on_one_line() -> None:
     services, email_client = _services()
     message = StandardMessageBuilder.build(
         action_name="evil\r\nBcc: attacker@example.com",
@@ -139,7 +139,7 @@ def test_subject_stays_on_one_line():
     assert sent["Bcc"] is None
 
 
-def test_delivery_failure_is_isolated_by_dq_alert():
+def test_delivery_failure_is_isolated_by_dq_alert() -> None:
     services, email_client = _services()
     email_client.send.side_effect = AlertDeliveryError("Email delivery to 'smtp' failed")
     alert = DQAlert(destinations=[_destination()])
@@ -155,7 +155,7 @@ def test_delivery_failure_is_isolated_by_dq_alert():
 # ---------------------------------------------------------------------------
 
 
-def test_implicit_tls_on_port_465():
+def test_implicit_tls_on_port_465() -> None:
     destination = _destination(smtp_port=465, use_ssl=True)
 
     assert destination.use_ssl
@@ -183,25 +183,25 @@ def test_implicit_tls_on_port_465():
         ({"name": ""}, "name"),
     ],
 )
-def test_invalid_settings_are_rejected(overrides: dict[str, object], match: str):
+def test_invalid_settings_are_rejected(overrides: dict[str, object], match: str) -> None:
     with pytest.raises(InvalidActionError, match=match):
         _destination(**overrides)
 
 
-def test_private_relay_allowed_on_opt_in():
+def test_private_relay_allowed_on_opt_in() -> None:
     destination = _destination(smtp_host="10.0.0.25", smtp_port=25, allow_private_hosts=True)
 
     assert destination.smtp_host == "10.0.0.25"
 
 
-def test_invalid_address_is_not_echoed_in_error():
+def test_invalid_address_is_not_echoed_in_error() -> None:
     with pytest.raises(InvalidActionError) as exc_info:
         _destination(recipients=["person.name@@example.com"])
 
     assert "person.name" not in str(exc_info.value)
 
 
-def test_plaintext_password_warns_once(caplog: pytest.LogCaptureFixture):
+def test_plaintext_password_warns_once(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         DQAlert(destinations=[_destination(username="user", password="plaintext")])
 
@@ -209,7 +209,16 @@ def test_plaintext_password_warns_once(caplog: pytest.LogCaptureFixture):
     assert len(warnings) == 1
 
 
-def test_secret_password_does_not_warn(caplog: pytest.LogCaptureFixture):
+def test_repr_hides_credentials() -> None:
+    destination = _destination(username="AKIAEXAMPLEUSER", password="plaintext-smtp-password")
+
+    for text in (repr(destination), str(destination), repr(DQAlert(destinations=[destination]))):
+        assert "plaintext-smtp-password" not in text
+        assert "AKIAEXAMPLEUSER" not in text
+    assert destination.model_dump()["password"] == "plaintext-smtp-password"
+
+
+def test_secret_password_does_not_warn(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.WARNING):
         _destination(username=DQSecret(scope="smtp", key="user"), password=DQSecret(scope="smtp", key="pw"))
 
@@ -221,8 +230,8 @@ def test_secret_password_does_not_warn(caplog: pytest.LogCaptureFixture):
 # ---------------------------------------------------------------------------
 
 
-def test_metadata_round_trip():
-    metadata = [
+def test_metadata_round_trip() -> None:
+    metadata: list[dict[str, object]] = [
         {
             "condition": "error_row_count > 0",
             "action": {
@@ -252,7 +261,7 @@ def test_metadata_round_trip():
     assert deserialize_actions(serialize_actions(actions)) == actions
 
 
-def test_class_and_metadata_forms_match():
+def test_class_and_metadata_forms_match() -> None:
     from_class = DQAction(
         condition="error_row_count > 0",
         action=DQAlert(destinations=[_destination()]),

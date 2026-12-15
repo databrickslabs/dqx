@@ -171,7 +171,8 @@ def _is_transient(exc: Exception) -> bool:
     """Return True if a failed SMTP attempt is worth retrying.
 
     Temporary SMTP replies (4xx), dropped connections, and network errors are retried. Failed logins,
-    a server without STARTTLS, TLS and certificate errors, and permanent replies (5xx) are not.
+    a server without a required extension (STARTTLS, AUTH, SMTPUTF8), TLS and certificate errors, and
+    permanent replies (5xx) are not.
     """
     if isinstance(exc, (smtplib.SMTPAuthenticationError, smtplib.SMTPNotSupportedError, ssl.SSLError)):
         return False
@@ -238,8 +239,6 @@ class EmailClient:
                 refused = self._send_once(message, server, credentials, context)
             except smtplib.SMTPAuthenticationError as exc:
                 raise AlertDeliveryError(f"SMTP login to '{host}' failed (code {exc.smtp_code})") from None
-            except smtplib.SMTPNotSupportedError:
-                raise AlertDeliveryError(f"SMTP server '{host}' does not support STARTTLS") from None
             except OSError as exc:  # SMTPException and ssl.SSLError are OSError subclasses
                 if not _is_transient(exc) or attempt == total_attempts - 1:
                     raise AlertDeliveryError(
@@ -259,13 +258,27 @@ class EmailClient:
         credentials: SmtpCredentials | None,
         context: ssl.SSLContext,
     ) -> dict[str, tuple[int, bytes]]:
-        """Connect, secure the connection, log in, and send *message* once; return any refused recipients."""
+        """Connect, secure the connection, log in, and send *message* once; return any refused recipients.
+
+        Raises:
+            AlertDeliveryError: When the server does not support STARTTLS, or does not support login
+                while *credentials* are given. Neither is retried.
+        """
+        host = sanitize_for_log(server.host)
         connection = self._connector(server, context, self._timeout)
         try:
+            # smtplib raises SMTPNotSupportedError both for a missing STARTTLS and a missing AUTH
+            # extension, so each call reports its own cause.
             if not server.use_ssl:
-                connection.starttls(context=context)
+                try:
+                    connection.starttls(context=context)
+                except smtplib.SMTPNotSupportedError:
+                    raise AlertDeliveryError(f"SMTP server '{host}' does not support STARTTLS") from None
             if credentials is not None:
-                connection.login(credentials.username, credentials.password)
+                try:
+                    connection.login(credentials.username, credentials.password)
+                except smtplib.SMTPNotSupportedError:
+                    raise AlertDeliveryError(f"SMTP server '{host}' does not support login (AUTH)") from None
             return connection.send_message(message)
         finally:
             _close_quietly(connection)

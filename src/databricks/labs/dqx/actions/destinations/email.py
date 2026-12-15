@@ -13,7 +13,7 @@ from email.policy import SMTP
 from email.utils import formatdate, make_msgid
 from typing import Literal
 
-from pydantic import PrivateAttr, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from databricks.labs.dqx.actions.base import ActionContext, ActionServices
 from databricks.labs.dqx.actions.destinations.base import AlertDestination
@@ -51,8 +51,10 @@ class DQEmailAlertDestination(AlertDestination):
         sender: The *From* address. Must be an address the SMTP server is allowed to send from.
         recipients: One or more *To* addresses.
         username: Optional SMTP user name (plain string or *DQSecret*). Set together with *password*.
+            Not shown in the destination's repr.
         password: Optional SMTP password (plain string or *DQSecret*). Set together with *username*.
-            Treat plaintext values as development-only; use *DQSecret* in production.
+            Not shown in the destination's repr. Treat plaintext values as development-only; use
+            *DQSecret* in production.
         allow_private_hosts: Allow a private IP address as *smtp_host*, for an internal mail relay.
             Defaults to *False*. Loopback, link-local, and the cloud metadata endpoint stay blocked.
         ca_certificate: Optional PEM text of a private certificate authority (plain string or
@@ -66,8 +68,9 @@ class DQEmailAlertDestination(AlertDestination):
     use_ssl: bool = False
     sender: str
     recipients: list[str]
-    username: SecretOrStr | None = None
-    password: SecretOrStr | None = None
+    # Hidden from repr so plaintext credentials never reach logs, tracebacks or debug output.
+    username: SecretOrStr | None = Field(default=None, repr=False)
+    password: SecretOrStr | None = Field(default=None, repr=False)
     allow_private_hosts: bool = False
     ca_certificate: SecretOrStr | None = None
 
