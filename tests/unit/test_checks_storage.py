@@ -58,6 +58,8 @@ _CUSTOM_CHECK_FUNCTIONS = {"custom_not_null": custom_not_null}
         ("catalog.schema.table.json", False),  # File path with known extension
         ("", False),  # Empty string
         ("invalid_location", False),  # Malformed input
+        ("catalog.schema.table\n", False),  # Trailing newline: quote_table_name would reject it
+        ("catalog.`tick``name`.table", True),  # Escaped backtick inside a backticked part
     ],
 )
 def test_is_table_location(location: str, expected: bool):
@@ -215,6 +217,17 @@ def test_ensure_versioning_columns_adds_only_missing_columns():
     assert "created_at" in altered_columns
     assert "message_expr" in altered_columns
     assert "rule_fingerprint " not in altered_columns
+
+
+def test_ensure_columns_quotes_added_column_names():
+    """Columns added via ALTER TABLE are backtick-quoted, like the table name."""
+    handler, config, spark = _make_handler_with_existing_table(
+        schema_fields=[_MockField(col) for col in _VERSIONING_COLUMNS]
+    )
+
+    handler.save(_SIMPLE_CHECK, config)
+
+    spark.sql.assert_called_once_with("ALTER TABLE `catalog`.`schema`.`table` ADD COLUMN `message_expr` STRING")
 
 
 def test_save_in_append_mode_with_none_config_fingerprint_writes_to_new_table():
@@ -734,3 +747,16 @@ def _mock_spark_without_table() -> tuple[MagicMock, MagicMock]:
     ws.tables.get.side_effect = NotFound("table not found")
     spark = create_autospec(SparkSession)
     return ws, spark
+
+
+def test_save_to_table_looks_up_quoted_location_by_its_unquoted_name():
+    """A quoted part with an escaped backtick is looked up in Unity Catalog as the name it stands for."""
+    spark = create_autospec(SparkSession)
+    ws = create_autospec(WorkspaceClient)
+    ws.tables.get.side_effect = NotFound("table not found")
+
+    handler = TableChecksStorageHandler(ws, spark)
+    config = TableChecksStorageConfig(location="catalog.`tick``name`.table", run_config_name="default", mode="append")
+    handler.save(_SIMPLE_CHECK, config)
+
+    assert ws.tables.get.call_args.kwargs["full_name"] == "catalog.tick%60name.table"
