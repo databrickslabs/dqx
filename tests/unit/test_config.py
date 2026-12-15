@@ -361,11 +361,12 @@ def test_llm_model_config_with_resolved_secrets_returns_resolved_copy():
     assert config.api_key == DQSecret("my_scope", "api_key")
 
 
-def test_llm_model_config_repr_leaves_out_api_key():
-    config = LLMModelConfig(model_name="custom-model", api_key="plain-key")
+def test_llm_model_config_repr_leaves_out_api_key_and_api_base():
+    config = LLMModelConfig(model_name="custom-model", api_key="plain-key", api_base="https://private-host/serving")
 
     assert "plain-key" not in repr(config)
     assert "plain-key" not in f"{config}"
+    assert "private-host" not in repr(config)
     assert "custom-model" in repr(config)
 
 

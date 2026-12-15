@@ -377,13 +377,14 @@ class LLMModelConfig:
     model_name: str = "databricks/databricks-claude-sonnet-4-5"
     # Optional API key for the model, as plain text or as a *DQSecret* reference (recommended). A
     # reference is resolved by *DQGenerator* / *DQProfiler* when they are created with the *llm*
-    # extra installed. Not required by foundational models. Left out of the repr, so a resolved key
-    # is never printed.
+    # extra installed. Not required by foundational models. Left out of the repr (as is *api_base*), so
+    # a resolved value is never printed.
     api_key: str | DQSecret = field(default="", repr=False)
     # Optional API base URL for the model, as plain text or as a *DQSecret* reference. Not required
-    # by foundational models. Used by the LLM rule-generation / profiler path; the anomaly
-    # AI-explanation path runs via Spark SQL ``ai_query`` against a Databricks Model Serving
-    # endpoint resolved from *model_name* and does not use *api_base*.
+    # by foundational models. Left out of the repr, as the resolved URL may come from a secret. Used by
+    # the LLM rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
+    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does not
+    # use *api_base*.
     #
     # This URL is passed to the outbound LLM client (litellm via DSPy) on
     # the rule-generation path, so it must be a trusted, admin-controlled endpoint — a Databricks
@@ -391,7 +392,7 @@ class LLMModelConfig:
     # config or a secret reference. Do NOT populate it from untrusted or end-user input, and do not
     # point it at arbitrary internal hosts; doing so lets the profiler job issue requests to that
     # target. Prefer HTTPS endpoints.
-    api_base: str | DQSecret = ""
+    api_base: str | DQSecret = field(default="", repr=False)
     # Per-call output token cap. Bounds cost and latency for pathological prompts (OWASP LLM04).
     max_tokens: int = 1000
     # Sampling temperature. 0.0 is deterministic; raise for more creative narratives.
