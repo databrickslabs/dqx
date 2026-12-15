@@ -121,3 +121,19 @@ def test_get_table_column_dicts_strips_whitespace_from_uc_values(mock_workspace_
         {"name": "id", "type": "string"},
         {"name": "age", "type": "int"},
     ]
+
+
+@pytest.mark.parametrize(
+    "table, full_name",
+    [
+        ("`my-catalog`.`my-schema`.`my-table`", "my-catalog.my-schema.my-table"),
+        ("main.`tick``name`.users", "main.tick`name.users"),
+        ("my-catalog.sales.orders", "my-catalog.sales.orders"),
+    ],
+)
+def test_get_table_column_metadata_looks_up_the_unquoted_name(mock_workspace_client, table, full_name):
+    mock_workspace_client.tables.get.return_value = TableInfo(columns=[])
+
+    get_table_column_metadata(mock_workspace_client, table)
+
+    mock_workspace_client.tables.get.assert_called_once_with(full_name)

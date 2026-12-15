@@ -2,7 +2,10 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Protocol
 from pandas import DataFrame  # type: ignore
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame as SparkDataFrame, SparkSession
+
+from databricks.labs.dqx.errors import UnsafeSqlQueryError
+from databricks.labs.dqx.sql_utils import is_read_only_sql_statement, quote_table_name
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +81,7 @@ class TableDataProvider(Protocol):
             List of column names.
         """
 
-    def execute_query(self, query: str) -> DataFrame:
+    def execute_query(self, query: str) -> SparkDataFrame:
         """
         Execute a SQL query and return results.
 
@@ -183,7 +186,7 @@ class SparkTableDataProvider:
             ValueError: If table is not found.
             TypeError: If there's a type error in processing.
         """
-        describe_query = f"DESCRIBE TABLE EXTENDED {table}"
+        describe_query = f"DESCRIBE TABLE EXTENDED {quote_table_name(table)}"
         describe_result = self.spark.sql(describe_query)
         return describe_result.toPandas()
 
@@ -198,7 +201,7 @@ class SparkTableDataProvider:
             Primary key constraint string if exists, None otherwise.
         """
         try:
-            pk_query = f"SHOW TBLPROPERTIES {table}"
+            pk_query = f"SHOW TBLPROPERTIES {quote_table_name(table)}"
             pk_result = self.spark.sql(pk_query)
             pk_df: DataFrame = pk_result.toPandas()
 
@@ -220,7 +223,7 @@ class SparkTableDataProvider:
         Returns:
             Pandas DataFrame with columns: key, value.
         """
-        stats_query = f"SHOW TBLPROPERTIES {table}"
+        stats_query = f"SHOW TBLPROPERTIES {quote_table_name(table)}"
         stats_result = self.spark.sql(stats_query)
         return stats_result.toPandas()
 
@@ -252,7 +255,7 @@ class SparkTableDataProvider:
         Returns:
             Pandas DataFrame with column information.
         """
-        col_stats_query = f"DESCRIBE TABLE EXTENDED {table}"
+        col_stats_query = f"DESCRIBE TABLE EXTENDED {quote_table_name(table)}"
         col_result = self.spark.sql(col_stats_query)
         return col_result.toPandas()
 
@@ -266,12 +269,18 @@ class SparkTableDataProvider:
         Returns:
             List of column names.
         """
-        df = self.spark.table(table)
+        df = self.spark.table(quote_table_name(table))
         return df.columns
 
-    def execute_query(self, query: str) -> DataFrame:
+    def execute_query(self, query: str) -> SparkDataFrame:
         """
         Execute a SQL query and return Spark DataFrame.
+
+        This path is read-only by design: the query must pass *is_read_only_sql_statement* before it runs, so
+        only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query without comments is accepted. Every other
+        statement, such as DELETE, DROP, CREATE, ALTER, VACUUM or EXECUTE IMMEDIATE, is rejected. Only the
+        statement type is checked, not the functions a query calls. Run DQX's own DDL directly with *spark.sql*
+        rather than through this method.
 
         Args:
             query: SQL query string.
@@ -280,8 +289,13 @@ class SparkTableDataProvider:
             Spark DataFrame containing query results.
 
         Raises:
+            UnsafeSqlQueryError: If the query is not a single read-only statement.
             Exception: If query execution fails.
         """
+        if not is_read_only_sql_statement(query):
+            raise UnsafeSqlQueryError(
+                "Unsafe SQL query: only a single SELECT, SHOW, DESCRIBE or WITH query can be run on this path"
+            )
         return self.spark.sql(query)
 
 
@@ -612,14 +626,23 @@ class TableManager:
         """
         return self.repository.get_table_column_names(table)
 
-    def run_sql(self, query: str):
+    def run_sql(self, query: str) -> SparkDataFrame:
         """
-        Run a SQL query and return the result DataFrame.
+        Run a read-only SQL query and return the result DataFrame.
+
+        The default repository runs only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query without comments
+        and rejects every other statement (see *SparkTableDataProvider.execute_query*), so do not route DQX's own
+        DDL through this method. A *WITH* query is also scanned for SQL keywords, so one that uses a function or
+        column name that is also a keyword (e.g. *replace* or *update*) is rejected; write it without the common
+        table expression.
 
         Args:
             query: SQL query string.
 
         Returns:
             Spark DataFrame containing query results.
+
+        Raises:
+            UnsafeSqlQueryError: If the default repository rejects a statement that isn't read-only.
         """
         return self.repository.execute_query(query)
