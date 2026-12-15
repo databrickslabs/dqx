@@ -10,7 +10,7 @@ import pyspark.sql.functions as F
 from pyspark.sql import Column, DataFrame, types
 
 from databricks.labs.dqx.check_funcs import (
-    _build_aggr_condition_result,
+    build_aggr_condition_result,
     build_filtered_aggregate_input,
     get_limit_expr,
     is_in_distribution_grouping,
@@ -409,7 +409,7 @@ class AggregateState(DatasetCheckState):
             .where(F.col("rows").isNotNull())
         )
         metric = self._metric(F.coalesce(F.col("values"), F.lit(0)), F.col("total"))
-        condition = _build_aggr_condition_result(metric, self._limit, self._compare_op, *self._tolerances, False)
+        condition = build_aggr_condition_result(metric, self._limit, self._compare_op, *self._tolerances, False)
         return groups.select(
             "group_key",
             F.coalesce(condition, F.lit(False)).alias("failed"),

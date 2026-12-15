@@ -10,7 +10,7 @@ from functools import reduce
 import pyspark.sql.functions as F
 from pyspark.sql import Column, DataFrame, Window
 
-from databricks.labs.dqx.check_funcs import _build_aggr_condition_result, get_limit_expr
+from databricks.labs.dqx.check_funcs import build_aggr_condition_result, get_limit_expr
 from databricks.labs.dqx.rule import DQDatasetRule
 from databricks.labs.dqx.incremental.expressions import json_key, verdict_error_probability_column
 from databricks.labs.dqx.incremental.state import (
@@ -163,7 +163,7 @@ class SketchState(DatasetCheckState):
             .where(F.col("rows").isNotNull())
         )
         estimate, distance, band, sigma = self._estimate(F.col("sketch"), F.col("values"), F.col("deleted"))
-        condition = _build_aggr_condition_result(estimate, self._limit_expr, self._compare_op, 0.0, 0.0, False)
+        condition = build_aggr_condition_result(estimate, self._limit_expr, self._compare_op, 0.0, 0.0, False)
         p_wrong = F.when(F.col("values") == 0, F.lit(0.0)).otherwise(
             verdict_error_probability_column(distance, band, sigma)
         )

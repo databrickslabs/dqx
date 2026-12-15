@@ -365,7 +365,8 @@ def test_has_valid_schema_builds_without_spark_session():
 
 
 def test_has_valid_schema_rejects_expected_schema_of_another_type():
-    with pytest.raises(InvalidParameterError, match="'input_schema' must be str or StructType, got int"):
+    """Rejects schemas that are neither DDL strings nor StructType objects."""
+    with pytest.raises(InvalidParameterError, match="'expected_schema' must be str or StructType, got int"):
         DQDatasetRule(
             criticality="warn",
             check_func=check_funcs.has_valid_schema,
