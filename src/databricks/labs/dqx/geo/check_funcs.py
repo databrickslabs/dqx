@@ -7,7 +7,13 @@ from typing import Literal, NamedTuple
 from pyspark.sql import Column, DataFrame
 import pyspark.sql.functions as F
 
-from databricks.labs.dqx.rule import not_supported_in_streaming, register_rule, requires_dbr_version, row_preserving
+from databricks.labs.dqx.rule import (
+    not_for_array_paths,
+    not_supported_in_streaming,
+    register_rule,
+    requires_dbr_version,
+    row_preserving,
+)
 from databricks.labs.dqx.check_funcs import make_condition, get_normalized_column_and_expr, get_limit_expr
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.utils import is_spark_column, safe_filter_expr
@@ -60,6 +66,7 @@ _APPROXIMATE_MESSAGE_SUFFIX = {
 }
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_latitude(column: str | Column) -> Column:
     """Checks whether the values in the input column are valid latitudes.
@@ -83,6 +90,7 @@ def is_latitude(column: str | Column) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_longitude(column: str | Column) -> Column:
     """Checks whether the values in the input column are valid longitudes.
@@ -107,6 +115,7 @@ def is_longitude(column: str | Column) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geometry(column: str | Column) -> Column:
     """Checks whether the values in the input column are valid geometries.
@@ -135,6 +144,7 @@ def is_geometry(column: str | Column) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geography(column: str | Column) -> Column:
     """Checks whether the values in the input column are valid geographies.
@@ -163,6 +173,7 @@ def is_geography(column: str | Column) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_point(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are point geometries.
@@ -192,6 +203,7 @@ def is_point(column: str | Column, convert_column: bool = True) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_linestring(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are linestring geometries.
@@ -221,6 +233,7 @@ def is_linestring(column: str | Column, convert_column: bool = True) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_polygon(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are polygon geometries.
@@ -250,6 +263,7 @@ def is_polygon(column: str | Column, convert_column: bool = True) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_multipoint(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are multipoint geometries.
@@ -279,6 +293,7 @@ def is_multipoint(column: str | Column, convert_column: bool = True) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_multilinestring(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are multilinestring geometries.
@@ -308,6 +323,7 @@ def is_multilinestring(column: str | Column, convert_column: bool = True) -> Col
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_multipolygon(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are multipolygon geometries.
@@ -337,6 +353,7 @@ def is_multipolygon(column: str | Column, convert_column: bool = True) -> Column
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geometrycollection(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are geometrycollection geometries.
@@ -366,6 +383,7 @@ def is_geometrycollection(column: str | Column, convert_column: bool = True) -> 
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_ogc_valid(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are valid geometries in the OGC sense.
@@ -395,6 +413,7 @@ def is_ogc_valid(column: str | Column, convert_column: bool = True) -> Column:
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_non_empty_geometry(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are empty geometries.
@@ -424,6 +443,7 @@ def is_non_empty_geometry(column: str | Column, convert_column: bool = True) -> 
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_not_null_island(column: str | Column, convert_column: bool = True) -> Column:
     """Checks whether the values in the input column are NULL island geometries (e.g. POINT(0 0), POINTZ(0 0 0), or
@@ -460,6 +480,7 @@ def is_not_null_island(column: str | Column, convert_column: bool = True) -> Col
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def has_dimension(column: str | Column, dimension: int, convert_column: bool = True) -> Column:
     """Checks whether the geometries in the input column have a given dimension.
@@ -490,6 +511,7 @@ def has_dimension(column: str | Column, dimension: int, convert_column: bool = T
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def has_x_coordinate_between(
     column: str | Column, min_value: float, max_value: float, convert_column: bool = True
@@ -523,6 +545,7 @@ def has_x_coordinate_between(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def has_y_coordinate_between(
     column: str | Column, min_value: float, max_value: float, convert_column: bool = True
@@ -556,6 +579,7 @@ def has_y_coordinate_between(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_area_equal_to(
     column: str | Column,
@@ -602,6 +626,7 @@ def is_area_equal_to(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_area_not_equal_to(
     column: str | Column,
@@ -648,6 +673,7 @@ def is_area_not_equal_to(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_area_not_greater_than(
     column: str | Column,
@@ -694,6 +720,7 @@ def is_area_not_greater_than(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_area_not_less_than(
     column: str | Column,
@@ -740,6 +767,7 @@ def is_area_not_less_than(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_num_points_equal_to(
     column: str | Column, value: int | float | str | Column, convert_column: bool = True
@@ -775,6 +803,7 @@ def is_num_points_equal_to(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_num_points_not_equal_to(
     column: str | Column, value: int | float | str | Column, convert_column: bool = True
@@ -810,6 +839,7 @@ def is_num_points_not_equal_to(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_num_points_not_greater_than(
     column: str | Column, value: int | float | str | Column, convert_column: bool = True
@@ -845,6 +875,7 @@ def is_num_points_not_greater_than(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_num_points_not_less_than(
     column: str | Column, value: int | float | str | Column, convert_column: bool = True
@@ -1343,6 +1374,7 @@ def _has_topological_relationship_approximate(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geo_contains(
     column: str | Column,
@@ -1387,6 +1419,7 @@ def is_geo_contains(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geo_covers(
     column: str | Column,
@@ -1455,6 +1488,7 @@ def is_geo_covers(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geo_intersects(
     column: str | Column,
@@ -1521,6 +1555,7 @@ def is_geo_intersects(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geo_touches(
     column: str | Column,
@@ -1563,6 +1598,7 @@ def is_geo_touches(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geo_within(
     column: str | Column,
@@ -1609,6 +1645,7 @@ def is_geo_within(
 
 
 @requires_dbr_version("17.1")
+@not_for_array_paths
 @register_rule("row")
 def is_geo_within_distance(
     column: str | Column,

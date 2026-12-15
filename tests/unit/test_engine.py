@@ -6,6 +6,7 @@ import pytest
 import pyspark.sql.functions as F
 from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import Column, SparkSession
+from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import DatabricksError
@@ -24,6 +25,7 @@ from databricks.labs.dqx.base import DQEngineBase
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.engine import InvalidCheckError, InvalidParameterError
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
+from databricks.labs.dqx.schema import dq_result_schema
 from databricks.labs.dqx.rule import DQDatasetRule, CHECK_FUNC_REGISTRY_ORIGINAL_COLUMNS_PRESELECTION
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.check_funcs import make_condition
@@ -1020,3 +1022,75 @@ def test_skipped_dataset_check_is_logged_once(mock_workspace_client, caplog):
     skip_messages = [record.message for record in caplog.records if "Skipping check" in record.message]
     assert len(skip_messages) == 1
     assert "Skipping check 'custom': Check evaluation skipped due to invalid check columns: ['b']" in skip_messages[0]
+
+
+def _spark_with_case_sensitivity(case_sensitive: str) -> tuple[SparkSession, Mock]:
+    conf = Mock()
+    conf.get.side_effect = lambda key, default=None: case_sensitive if key == "spark.sql.caseSensitive" else None
+    spark = create_autospec(SparkSession)
+    spark.conf = conf
+    return spark, conf
+
+
+def _case_sensitivity_reads(conf: Mock) -> int:
+    return len([call for call in conf.get.call_args_list if call.args[0] == "spark.sql.caseSensitive"])
+
+
+def _tags_df() -> engine_module.DataFrame:
+    df = create_autospec(engine_module.DataFrame)
+    df.columns = ["tags"]
+    df.dtypes = [("tags", "array<string>")]
+    df.schema = StructType([StructField("tags", ArrayType(StringType()))])
+    return df
+
+
+def test_apply_checks_reads_case_sensitivity_once_for_all_array_path_rules(mock_workspace_client, caplog):
+    spark, conf = _spark_with_case_sensitivity("true")
+    checks = [
+        DQRowRule(name=f"tags_check_{index}", criticality="error", check_func=check_funcs.is_not_null, column="TAGS[*]")
+        for index in range(2)
+    ]
+
+    with caplog.at_level("WARNING", logger="databricks.labs.dqx.manager"):
+        DQEngineCore(mock_workspace_client, spark).apply_checks(_tags_df(), checks)
+
+    # the session resolves names case-sensitively, so the mixed-case path doesn't match the schema
+    assert caplog.text.count("Check evaluation skipped due to invalid check columns: ['TAGS[*]']") == 2
+    assert _case_sensitivity_reads(conf) == 1
+
+
+def test_apply_checks_does_not_read_case_sensitivity_without_array_paths(mock_workspace_client):
+    spark, conf = _spark_with_case_sensitivity("true")
+
+    DQEngineCore(mock_workspace_client, spark).apply_checks(
+        _tags_df(), [DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="tags")]
+    )
+
+    assert _case_sensitivity_reads(conf) == 0
+
+
+def test_compute_summary_metrics_reads_case_sensitivity_once_for_all_array_path_rules(mock_workspace_client):
+    spark, conf = _spark_with_case_sensitivity("false")
+    checked_df = _tags_df()
+    checked_df.columns = ["tags", "_errors", "_warnings"]
+    checked_df.schema = StructType(
+        [
+            *checked_df.schema.fields,
+            StructField("_errors", dq_result_schema),
+            StructField("_warnings", dq_result_schema),
+        ]
+    )
+    checks = [
+        {
+            "name": f"tags_check_{index}",
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "tags[*]"}},
+        }
+        for index in range(2)
+    ]
+
+    DQEngine(mock_workspace_client, spark, observer=DQMetricsObserver()).compute_summary_metrics(
+        checked_df, checks=checks
+    )
+
+    assert _case_sensitivity_reads(conf) == 1
