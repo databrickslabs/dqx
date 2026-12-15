@@ -20,7 +20,12 @@ from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql.window import Window
 
 from databricks.labs.dqx.profiling_utils import median_absolute_deviation_bounds_df
-from databricks.labs.dqx.rule import register_rule, register_for_original_columns_preselection, row_preserving
+from databricks.labs.dqx.rule import (
+    not_for_array_paths,
+    register_rule,
+    register_for_original_columns_preselection,
+    row_preserving,
+)
 from databricks.labs.dqx.utils import (
     get_column_name_or_alias,
     is_sql_query_safe,
@@ -2391,6 +2396,7 @@ def is_ipv4_address_in_cidr(column: str | Column, cidr_block: str) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_valid_ipv6_address(column: str | Column) -> Column:
     """
@@ -2422,6 +2428,7 @@ def is_valid_ipv6_address(column: str | Column) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_ipv6_address_in_cidr(column: str | Column, cidr_block: str) -> Column:
     """
@@ -4303,6 +4310,7 @@ def has_valid_schema(
     return condition, apply
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_valid_json(column: str | Column) -> Column:
     """
@@ -4327,6 +4335,7 @@ def is_valid_json(column: str | Column) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def has_json_keys(column: str | Column, keys: list[str], require_all: bool = True) -> Column:
     """
@@ -4393,6 +4402,7 @@ def has_json_keys(column: str | Column, keys: list[str], require_all: bool = Tru
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def has_valid_json_schema(column: str | Column, schema: str | types.StructType) -> Column:
     """
