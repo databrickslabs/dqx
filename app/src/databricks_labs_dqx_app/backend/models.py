@@ -2314,6 +2314,9 @@ class RunDataProductOut(BaseModel):
     unchanged: list[str] = Field(
         default_factory=list, description="Member tables an incremental run skipped because nothing changed"
     )
+    in_progress: list[str] = Field(
+        default_factory=list, description="Member tables an incremental run skipped because a run is in progress"
+    )
 
     @classmethod
     def from_domain(cls, result: DataProductRunResult) -> "RunDataProductOut":
@@ -2322,6 +2325,7 @@ class RunDataProductOut(BaseModel):
             submitted=[DataProductRunSubmissionOut.from_domain(s) for s in result.submitted],
             skipped=result.skipped,
             unchanged=result.unchanged,
+            in_progress=result.in_progress,
         )
 
 

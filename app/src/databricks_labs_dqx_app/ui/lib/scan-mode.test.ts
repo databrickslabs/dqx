@@ -9,12 +9,15 @@ import {
   collectionRunOutcome,
   compareScanLabels,
   fallbackReasonLabel,
-  isNoChangesError,
   KNOWN_FALLBACK_REASONS,
   NO_CHANGES,
+  NO_NEW_VERSIONS_CODE,
   parseRebaselineDays,
   parseRowKeyColumns,
   parseUncertaintyThreshold,
+  RUN_IN_PROGRESS,
+  RUN_SKIP_TOAST,
+  runSkipReason,
   sampleSizeForScanMode,
   scanBadge,
 } from "./scan-mode";
@@ -114,13 +117,37 @@ describe("parseUncertaintyThreshold", () => {
   });
 });
 
-describe("isNoChangesError", () => {
-  test("only a 409 response means no new versions", () => {
-    expect(isNoChangesError({ response: { status: 409 } })).toBe(true);
-    expect(isNoChangesError({ response: { status: 423 } })).toBe(false);
-    expect(isNoChangesError({ response: { status: 500 } })).toBe(false);
-    expect(isNoChangesError(new Error("network"))).toBe(false);
-    expect(isNoChangesError(undefined)).toBe(false);
+describe("runSkipReason", () => {
+  test("a 409 with the no-new-versions code means no changes", () => {
+    const err = { response: { status: 409, data: { detail: { code: NO_NEW_VERSIONS_CODE, message: "m" } } } };
+    expect(runSkipReason(err)).toBe(NO_CHANGES);
+  });
+
+  test("a 423 means a run is in progress", () => {
+    expect(runSkipReason({ response: { status: 423, data: { detail: "busy" } } })).toBe(RUN_IN_PROGRESS);
+  });
+
+  test("any other 409, such as a never-approved table, is an error", () => {
+    expect(runSkipReason({ response: { status: 409, data: { detail: "never approved" } } })).toBeNull();
+    expect(runSkipReason({ response: { status: 409, data: { detail: { code: "other" } } } })).toBeNull();
+    expect(runSkipReason({ response: { status: 409 } })).toBeNull();
+  });
+
+  test("other errors are errors", () => {
+    expect(runSkipReason({ response: { status: 500 } })).toBeNull();
+    expect(runSkipReason(new Error("network"))).toBeNull();
+    expect(runSkipReason(undefined)).toBeNull();
+  });
+
+  test("every skip reason has a toast in every locale", () => {
+    for (const locale of [en, es, fr, it, ptBR]) {
+      const scan: Record<string, unknown> = locale.scan;
+      for (const key of Object.values(RUN_SKIP_TOAST)) {
+        expect(typeof scan[key.replace("scan.", "")]).toBe("string");
+      }
+      expect(typeof scan.toastRunInProgressCount_one).toBe("string");
+      expect(typeof scan.toastRunInProgressCount_other).toBe("string");
+    }
   });
 });
 
@@ -131,6 +158,10 @@ describe("collectionRunOutcome", () => {
 
   test("no changes when nothing was submitted and members were unchanged", () => {
     expect(collectionRunOutcome({ submitted: [], unchanged: ["b"] })).toBe(NO_CHANGES);
+  });
+
+  test("run in progress when nothing was submitted and a member had a run in progress", () => {
+    expect(collectionRunOutcome({ submitted: [], unchanged: ["b"], in_progress: ["c"] })).toBe(RUN_IN_PROGRESS);
   });
 
   test("none started when nothing was submitted or unchanged", () => {

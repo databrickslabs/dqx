@@ -49,6 +49,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks.sdk import WorkspaceClient
 
 from databricks_labs_dqx_app.backend.common.permissions import ObjectType
+from databricks_labs_dqx_app.backend.services.incremental_planner import match_row_key
 from databricks_labs_dqx_app.backend.services.permissions_service import PermissionsService
 from databricks_labs_dqx_app.backend.services.score_cache_service import parse_cached_score
 from databricks_labs_dqx_app.backend.services.owner_display_name_service import (
@@ -1107,19 +1108,28 @@ class MonitoredTableService:
         )
         return table
 
-    def update_row_key_columns(self, binding_id: str, columns: list[str], user_email: str) -> MonitoredTable:
+    def update_row_key_columns(
+        self, binding_id: str, columns: list[str], table_columns: list[str], user_email: str
+    ) -> MonitoredTable:
         """Set the columns that identify a row for incremental scans (empty clears them).
 
         Used only when the table has no primary key constraint. Like the schedule, this is operational
-        config and does not change the binding's review status.
+        config and does not change the binding's review status. Names are matched to *table_columns*
+        case-insensitively and stored as the table spells them.
 
         Raises:
             RuntimeError: *binding_id* does not exist.
-            ValueError: A column name is blank or repeated.
+            ValueError: A column name is blank, repeated or not a column of the table.
         """
         cleaned = [c.strip() for c in columns]
-        if any(not c for c in cleaned) or len(set(cleaned)) != len(cleaned):
+        if any(not c for c in cleaned) or len({c.lower() for c in cleaned}) != len(cleaned):
             raise ValueError("Row key columns must be non-empty and unique.")
+        matched = match_row_key(cleaned, table_columns) if cleaned else []
+        if matched is None:
+            known = {name.lower() for name in table_columns}
+            unknown = ", ".join(c for c in cleaned if c.lower() not in known)
+            raise ValueError(f"Row key columns are not columns of the table: {unknown}.")
+        cleaned = matched
         table = self._get(binding_id)
         if table is None:
             raise RuntimeError(f"Monitored table not found: {binding_id}.")

@@ -58,6 +58,7 @@ CDF_FALLBACK_ERRORS = {
     "DELTA_CDC_START_VERSION_AFTER_LATEST": "cdf_out_of_range",
     "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE": "cdf_schema_change",
     "DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_DATA_SCHEMA": "cdf_schema_change",
+    "DELTA_CHANGE_DATA_FILE_NOT_FOUND": "cdf_files_removed",
 }
 
 
@@ -270,10 +271,18 @@ def batch_metrics(observed: Mapping[str, object]) -> dict[str, object]:
     return {f"batch_{name}": value for name, value in observed.items() if value is not None}
 
 
-def totals_to_json(totals: CheckTotals) -> str:
-    """Serialize *totals* for *dq_validation_runs.scan_state_json*."""
+def totals_to_json(totals: CheckTotals, row_key: list[str], tracked: Iterable[str]) -> str:
+    """Serialize *totals* for *dq_validation_runs.scan_state_json*, with the row key and tracked dataset checks.
+
+    Args:
+        totals: Row-check totals of the state.
+        row_key: Row key columns the state is keyed by.
+        tracked: Names of the dataset checks the state tracks.
+    """
     return json.dumps(
         {
+            "row_key": list(row_key),
+            "tracked_dataset_checks": sorted(tracked),
             "input_row_count": totals.input_row_count,
             "error_row_count": totals.error_row_count,
             "warning_row_count": totals.warning_row_count,
@@ -299,6 +308,26 @@ def totals_from_json(raw: str) -> CheckTotals:
         warning_counts={str(k): int(v) for k, v in data.get("warning_counts", {}).items()},
         evaluated_counts={str(k): int(v) for k, v in data.get("evaluated_counts", {}).items()},
     )
+
+
+def state_basis_reason(raw: str, row_key: list[str], tracked: Iterable[str]) -> str | None:
+    """Return why a scan can't fold into the state *raw* describes, or None when it was built the same way.
+
+    Args:
+        raw: The base run's *scan_state_json*.
+        row_key: The scan's row key columns.
+        tracked: Names of the dataset checks the scan tracks.
+
+    Returns:
+        *row_key_changed* when the state is keyed by other columns, *tracked_checks_changed* when it tracks
+        other dataset checks, otherwise None. A state that doesn't record them counts as changed.
+    """
+    data = json.loads(raw)
+    if data.get("row_key") != list(row_key):
+        return "row_key_changed"
+    if data.get("tracked_dataset_checks") != sorted(tracked):
+        return "tracked_checks_changed"
+    return None
 
 
 def state_marker_reason(

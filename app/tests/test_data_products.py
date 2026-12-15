@@ -1260,6 +1260,20 @@ class TestRunScanMode:
         run_set_service.delete_empty.assert_called_once()
         assert binding_run_service.run_binding.call_args.kwargs["scan_mode"] == "incremental"
 
+    def test_members_with_a_run_in_progress_are_reported_not_skipped(
+        self, service, sql, monitored_tables, run_set_service, binding_run_service
+    ):
+        from databricks_labs_dqx_app.backend.services.binding_run_service import ConcurrentScanError
+
+        sql.query.side_effect = [[_product_row(product_id="p1")], [_member_row("m1", "b1")]]
+        monitored_tables.list_monitored_tables.return_value = [
+            _table_summary(binding_id="b1", status="approved", version=2)
+        ]
+        binding_run_service.run_binding.side_effect = ConcurrentScanError("busy")
+        result = service.run("p1", "approved", "bob@x", scan_mode="incremental")
+        assert (result.in_progress, result.unchanged, result.skipped) == (["cat.schema.tbl"], [], [])
+        assert result.run_set_id is None
+
 
 class TestRun:
     def test_draft_source_runs_never_approved_members_instead_of_skipping(

@@ -263,7 +263,7 @@ class Migration:
     sql_template: str
 
 
-# Order is significant: v1 before v2 before v3 before v4 before v5.
+# Order is significant: v1 before v2 before v3 before v4 before v5 before v6.
 #
 # v1 and v2 are baselines — every table is defined at its final shape
 # with liquid clustering, primary keys, and CHECK constraints. Editing a

@@ -3679,8 +3679,16 @@
       "base_run_superseded": "Otra ejecución terminó antes.",
       "retry_after_partial_write": "La ejecución se reintentó tras una escritura interrumpida.",
       "global_verdict_changed": "Cambió el veredicto de una comprobación de conjunto de datos para toda la tabla.",
-      "dataset_state_missing": "Una o más comprobaciones de conjunto de datos no tenían estado almacenado."
+      "dataset_state_missing": "Una o más comprobaciones de conjunto de datos no tenían estado almacenado.",
+      "version_regressed": "La versión de la tabla retrocedió desde el último análisis.",
+      "schema_unavailable": "No se pudo leer el esquema de la tabla.",
+      "row_key_invalid": "1 o más columnas de la clave de fila no están en la tabla.",
+      "row_key_changed": "La clave de fila cambió desde el último análisis incremental.",
+      "tracked_checks_changed": "Las comprobaciones de conjunto de datos seguidas de forma incremental cambiaron desde el último análisis.",
+      "cdf_files_removed": "Se eliminaron archivos del flujo de datos de cambios, por ejemplo con VACUUM."
     },
-    "toastRunInProgress": "Hay una ejecución de esta tabla en curso; intente el análisis incremental cuando termine."
+    "toastRunInProgress": "Hay una ejecución de esta tabla en curso; intente el análisis incremental cuando termine.",
+    "toastRunInProgressCount_one": "{{count}} tenía una ejecución todavía en curso, así que no se inició ninguna ejecución para ella.",
+    "toastRunInProgressCount_other": "{{count}} tenían una ejecución todavía en curso, así que no se inició ninguna ejecución para ellas."
   }
 }

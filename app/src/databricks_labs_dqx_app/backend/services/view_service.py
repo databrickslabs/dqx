@@ -345,8 +345,9 @@ class ViewService:
             f"JOIN {quote_ident(catalog)}.information_schema.key_column_usage k "
             "ON k.constraint_catalog = c.constraint_catalog AND k.constraint_schema = c.constraint_schema "
             "AND k.constraint_name = c.constraint_name "
-            f"WHERE c.constraint_type = 'PRIMARY KEY' AND c.table_schema = '{escape_sql_string(schema.strip('`'))}' "
-            f"AND c.table_name = '{escape_sql_string(table.strip('`'))}' "
+            "WHERE c.constraint_type = 'PRIMARY KEY' "
+            f"AND c.table_schema = '{escape_sql_string(schema.strip('`').lower())}' "
+            f"AND c.table_name = '{escape_sql_string(table.strip('`').lower())}' "
             "ORDER BY k.ordinal_position"
         )
         try:
@@ -361,8 +362,8 @@ class ViewService:
         sql = (
             "SELECT column_name, full_data_type "
             f"FROM {quote_ident(catalog)}.information_schema.columns "
-            f"WHERE table_schema = '{escape_sql_string(schema.strip('`'))}' "
-            f"AND table_name = '{escape_sql_string(table.strip('`'))}' "
+            f"WHERE table_schema = '{escape_sql_string(schema.strip('`').lower())}' "
+            f"AND table_name = '{escape_sql_string(table.strip('`').lower())}' "
             "ORDER BY ordinal_position"
         )
         try:

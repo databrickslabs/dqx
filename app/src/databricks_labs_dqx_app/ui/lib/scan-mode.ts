@@ -33,6 +33,12 @@ export const KNOWN_FALLBACK_REASONS = [
   "subquery_filter",
   "global_verdict_changed",
   "dataset_state_missing",
+  "version_regressed",
+  "schema_unavailable",
+  "row_key_invalid",
+  "row_key_changed",
+  "tracked_checks_changed",
+  "cdf_files_removed",
 ] as const;
 
 export interface ScanProvenance {
@@ -44,10 +50,13 @@ export interface ScanProvenance {
   dataset_check_modes?: DatasetCheckModes | null;
 }
 
-/** Which dataset-level checks an incremental run evaluated incrementally and which it re-ran on the full table. */
+/** Which dataset-level checks an incremental run evaluated incrementally and which it re-ran on the full table,
+ *  plus those whose verdict was estimated from a sketch and those re-run because the estimate was uncertain. */
 export interface DatasetCheckModes {
   incremental: string[];
   full_table: string[];
+  approximate?: string[];
+  uncertain?: string[];
 }
 
 /** Translated label of a fallback reason, or the raw reason when it isn't known. */
@@ -112,16 +121,38 @@ export function parseUncertaintyThreshold(text: string, max: number): number | n
 /** Marker a run mutation resolves to when the run found no new table versions. */
 export const NO_CHANGES = "no_changes" as const;
 
-/** Whether a run request failed because the table has no new versions since its last scan (HTTP 409). */
-export function isNoChangesError(err: unknown): boolean {
-  return (err as { response?: { status?: number } })?.response?.status === 409;
+/** Marker a run mutation resolves to when another run of the table is still in progress. */
+export const RUN_IN_PROGRESS = "run_in_progress" as const;
+
+/** Why an incremental run request started no run. */
+export type RunSkipReason = typeof NO_CHANGES | typeof RUN_IN_PROGRESS;
+
+/** Error code the backend sends with HTTP 409 when the table has no new versions since its last scan. */
+export const NO_NEW_VERSIONS_CODE = "no_new_versions";
+
+/** Translation key of the toast for each run skip reason. */
+export const RUN_SKIP_TOAST: Record<RunSkipReason, string> = {
+  [NO_CHANGES]: "scan.toastNoChanges",
+  [RUN_IN_PROGRESS]: "scan.toastRunInProgress",
+};
+
+/** Why a run request started no run: no new table versions (HTTP 409 with the *no_new_versions* code) or a
+ *  run in progress (HTTP 423). Null for any other error, which the caller shows as an error. */
+export function runSkipReason(err: unknown): RunSkipReason | null {
+  const response = (err as { response?: { status?: number; data?: { detail?: unknown } } })?.response;
+  if (response?.status === 423) return RUN_IN_PROGRESS;
+  const code = (response?.data?.detail as { code?: unknown } | null | undefined)?.code;
+  return response?.status === 409 && code === NO_NEW_VERSIONS_CODE ? NO_CHANGES : null;
 }
 
-/** Outcome of a collection run response: some members started, none changed, or none started. */
+/** Outcome of a collection run response: some members started, none changed, a run was in progress, or none
+ *  started. A run in progress wins over no changes, since it is the one the user can act on. */
 export function collectionRunOutcome(data: {
   submitted?: unknown[] | null;
   unchanged?: unknown[] | null;
-}): "started" | "no_changes" | "none_started" {
+  in_progress?: unknown[] | null;
+}): "started" | RunSkipReason | "none_started" {
   if ((data.submitted?.length ?? 0) > 0) return "started";
+  if ((data.in_progress?.length ?? 0) > 0) return RUN_IN_PROGRESS;
   return (data.unchanged?.length ?? 0) > 0 ? NO_CHANGES : "none_started";
 }
