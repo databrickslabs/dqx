@@ -62,6 +62,14 @@ def test_an_unseen_group_is_never_admitted():
     assert np.isnan(severity).all()
 
 
+def test_a_calibrated_group_missing_from_the_known_groups_is_unseen():
+    """Scoring nulls a row whose key is not a known group, even one with a curve, so the gate skips it too."""
+    gate = AttributionGate.from_calibrations(GROUP_POINTS, GLOBAL_POINTS, known_keys=["wide"])
+    severity = gate.severity(np.array([9.45, 9.45]), np.array(["narrow", "wide"], dtype=object))
+    assert np.isnan(severity[0])
+    assert severity[1] == severity_from_scores(np.array([9.45]), GROUP_POINTS["wide"])[0]
+
+
 def test_without_recorded_groups_no_key_is_unseen():
     """Scoring treats nothing as unseen when no known groups were recorded, so neither does the gate."""
     gate = AttributionGate.from_calibrations(GROUP_POINTS, GLOBAL_POINTS)
