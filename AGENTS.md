@@ -491,6 +491,9 @@ discoverable, tested end-to-end, and covered by the repo's consistency guards:
    `pii/pii_detection_funcs.py` for PII) with `@register_rule("row")` or `@register_rule("dataset")`,
    returning a PySpark `Column` (row-level) or the `(condition, closure)` shape (dataset-level). Add to
    `__all__` if public.
+   If a row-level check cannot run inside Spark's higher-order functions (it uses a Python or pandas UDF, or
+   looks the column up by name), also decorate it with `@not_for_array_paths`, so rules applying it to array
+   elements with a `[*]` path fail when they are built.
 2. **Unit tests** — add positive + negative cases in the matching file: `tests/unit/test_row_checks.py`
    (row-level) or `tests/unit/test_dataset_checks.py` (dataset-level); geo/PII have their own test files.
 3. **Parameter-order contract** — add the check to `EXPECTED_PARAMETER_ORDER` in
