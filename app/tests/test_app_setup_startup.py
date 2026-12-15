@@ -3,6 +3,7 @@
 import asyncio
 import io
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -1177,6 +1178,93 @@ async def test_failed_rebind_leaves_no_stale_binding_and_recovers(
     with pytest.raises(RuntimeError, match="resources are not ready"):
         startup.application_runtime.require_resources()
     harness.pg_executor.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_stop_keeps_lakebase_open_until_an_in_flight_migration_worker_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the reconcile must not close Lakebase under a migration still running on a worker thread."""
+    from databricks_labs_dqx_app.backend import startup
+
+    harness = _deployment_startup(monkeypatch, "main")
+    migration_started = threading.Event()
+    release_migration = threading.Event()
+    lakebase_closed = threading.Event()
+    events: list[str] = []
+
+    def run_migrations() -> None:
+        migration_started.set()
+        release_migration.wait(timeout=5)
+        events.append("migration finished")
+
+    def close_lakebase() -> None:
+        events.append("lakebase closed")
+        lakebase_closed.set()
+
+    migrations = MagicMock()
+    migrations.run_all.side_effect = run_migrations
+    monkeypatch.setattr(startup, "PgMigrationRunner", lambda *_args: migrations)
+    harness.pg_executor.close.side_effect = close_lakebase
+
+    lifecycle = await startup.start_studio(harness.app)
+    assert lifecycle is not None
+    assert await asyncio.to_thread(migration_started.wait, 5)
+
+    stopping = asyncio.create_task(startup.stop_studio(lifecycle))
+    closed_early = await asyncio.to_thread(lakebase_closed.wait, 0.2)
+    release_migration.set()
+    await stopping
+
+    assert not closed_early
+    assert events == ["migration finished", "lakebase closed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending_view", ["score", "entitlement"])
+async def test_requests_are_served_while_activation_view_ddl_is_pending(
+    resources: ActiveResources, monkeypatch: pytest.MonkeyPatch, pending_view: str
+) -> None:
+    """Slow activation DDL must run off the event loop, so other coroutines (requests) keep running."""
+    from databricks_labs_dqx_app.backend import startup
+
+    ddl_started = threading.Event()
+    release_ddl = threading.Event()
+    released_by_event_loop: list[bool] = []
+
+    def pending_ddl() -> None:
+        ddl_started.set()
+        released_by_event_loop.append(release_ddl.wait(timeout=5))
+
+    view_service = MagicMock()
+    view_service.ensure_views.side_effect = pending_ddl
+    view_service.ensure_objects.side_effect = pending_ddl
+    captured = _patch_startup(monkeypatch, resources)
+    monkeypatch.setattr(startup, "_ensure_metadata_dims", AsyncMock())
+    if pending_view == "score":
+        monkeypatch.setattr(startup, "ScoreViewService", lambda **_kwargs: view_service)
+        monkeypatch.setattr(startup, "ensure_entitlement_objects", lambda *_args: None)
+    else:
+        monkeypatch.setattr(startup, "EntitlementService", lambda **_kwargs: view_service)
+        monkeypatch.setattr(startup, "_ensure_score_views", lambda *_args: None)
+    monkeypatch.setattr(startup, "_ensure_genie_space", lambda *_args: None)
+    monkeypatch.setattr(startup, "mark_tmp_schema_ready", lambda: None)
+    monkeypatch.setattr(startup, "_stop_background_services", AsyncMock())
+
+    lifecycle = await startup.start_studio(FastAPI())
+    assert lifecycle is not None
+    await lifecycle.reconciled()
+    try:
+        bound = await captured["binder"].bind(resources)
+        activation = asyncio.create_task(bound.activation.activate())
+        assert await asyncio.to_thread(ddl_started.wait, 5)
+        # Only reachable while the DDL is pending if the DDL is not blocking the event loop.
+        release_ddl.set()
+        await activation
+    finally:
+        await startup.stop_studio(lifecycle)
+
+    assert released_by_event_loop == [True]
 
 
 class FakeVolumeFiles:

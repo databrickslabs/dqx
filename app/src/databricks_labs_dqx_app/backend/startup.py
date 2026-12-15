@@ -92,6 +92,7 @@ from databricks_labs_dqx_app.backend.setup.resources import ActiveResources, Boo
 from databricks_labs_dqx_app.backend.setup.resources import resolve_lakebase_connection
 from databricks_labs_dqx_app.backend.setup.runtime import setup_runtime
 from databricks_labs_dqx_app.backend.sql_executor import OltpExecutorProtocol, SqlExecutor
+from databricks_labs_dqx_app.backend.worker_threads import run_in_worker
 
 StartupHook = Callable[[], Awaitable[None] | None]
 
@@ -316,7 +317,11 @@ class StudioLifecycle:
             await asyncio.wait([self.reconcile_task])
 
     async def stop(self) -> None:
-        """Cancel the startup reconcile, deactivate the bound Studio context and close Lakebase exactly once."""
+        """Cancel the startup reconcile, deactivate the bound Studio context and close Lakebase exactly once.
+
+        The reconcile runs its blocking work through *run_in_worker*, so the cancelled task only
+        finishes once any in-flight worker thread has returned; Lakebase is never closed under it.
+        """
         failures: list[BaseException] = []
         task = self.reconcile_task
         if task is not None:
@@ -334,7 +339,7 @@ class StudioLifecycle:
         if not self.closed:
             self.closed = True
             try:
-                await asyncio.to_thread(self.pg_executor.close)
+                await run_in_worker(self.pg_executor.close)
             except BaseException as error:
                 failures.append(error)
         _raise_cleanup_failures(failures)
@@ -394,7 +399,7 @@ async def start_studio(
     pg_executor: PgExecutor | None = None
     try:
         sp_ws = await get_sp_ws()
-        pg_executor = await asyncio.to_thread(
+        pg_executor = await run_in_worker(
             build_pg_executor_from_connection,
             sp_ws,
             bootstrap.lakebase,
@@ -408,7 +413,7 @@ async def start_studio(
     except Exception:
         logger.exception("Lakebase connection initialization failed")
         if pg_executor is not None:
-            await asyncio.to_thread(pg_executor.close)
+            await run_in_worker(pg_executor.close)
         _publish_unavailable(
             SetupStepId.LAKEBASE,
             "lakebase_connection_unavailable",
@@ -641,15 +646,15 @@ async def publish_wheels_to_volume(workspace: WorkspaceClient, volume_path: str)
     if not wheels:
         return []
     local_hash = _compute_wheels_hash(wheels)
-    remote_hash = await asyncio.to_thread(_read_remote_hash, workspace, volume_path)
+    remote_hash = await run_in_worker(_read_remote_hash, workspace, volume_path)
     paths = [f"{volume_path}/{wheel.name}" for wheel in wheels]
-    if local_hash == remote_hash and await asyncio.to_thread(_wheels_exist, workspace, paths):
+    if local_hash == remote_hash and await run_in_worker(_wheels_exist, workspace, paths):
         return paths
 
     for wheel_path, destination in zip(wheels, paths, strict=True):
         with open(wheel_path, "rb") as wheel_file:
-            await asyncio.to_thread(workspace.files.upload, destination, wheel_file, overwrite=True)
-    await asyncio.to_thread(_write_remote_hash, workspace, volume_path, local_hash)
+            await run_in_worker(workspace.files.upload, destination, wheel_file, overwrite=True)
+    await run_in_worker(_write_remote_hash, workspace, volume_path, local_hash)
     return paths
 
 
@@ -661,20 +666,34 @@ async def _run_post_migration_startup(
     resources: ActiveResources,
     resource_tagger: ResourceTaggingService,
 ) -> None:
-    _mark_interrupted_admin_jobs(oltp)
-    _ensure_score_views(delta_sql, resources)
+    # Each step blocks on Lakebase or the warehouse, so run it off the event loop: requests keep being
+    # served (setup status, health) while activation is in progress.
+    await run_in_worker(_mark_interrupted_admin_jobs, oltp)
+    await run_in_worker(_ensure_score_views, delta_sql, resources)
     await _ensure_metadata_dims(workspace, delta_sql, oltp, resources)
-    ensure_entitlement_objects(delta_sql, resources)
+    await run_in_worker(ensure_entitlement_objects, delta_sql, resources)
     targets = startup_tag_targets(
         resources,
         include_bundle_resources=conf.tag_bundle_owned_resources,
         app_name=conf.app_slug_name,
     )
-    await asyncio.to_thread(resource_tagger.reconcile, targets)
-    space_id = await asyncio.to_thread(_ensure_genie_space, workspace, resources, oltp)
+    await run_in_worker(resource_tagger.reconcile, targets)
+    space_id = await run_in_worker(_ensure_genie_space, workspace, resources, oltp)
     # The space may only exist from this call on (first setup), so tag it here.
-    await asyncio.to_thread(resource_tagger.tag_genie_space, space_id)
+    await run_in_worker(resource_tagger.tag_genie_space, space_id)
 
+    await run_in_worker(_seed_default_settings, oltp)
+
+    try:
+        await run_in_worker(RegistryService(sql=oltp).refresh_fingerprints)
+    except Exception:
+        logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
+
+    mark_tmp_schema_ready()
+
+
+def _seed_default_settings(oltp: OltpExecutorProtocol) -> None:
+    """Seed default run review statuses and reserved label definitions, logging (not raising) failures."""
     settings = AppSettingsService(sql=oltp)
     try:
         settings.seed_run_review_statuses_if_absent()
@@ -688,13 +707,6 @@ async def _run_post_migration_startup(
         settings.backfill_reserved_value_descriptions_if_missing()
     except Exception:
         logger.warning("Could not seed reserved label definitions")
-
-    try:
-        await asyncio.to_thread(RegistryService(sql=oltp).refresh_fingerprints)
-    except Exception:
-        logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
-
-    mark_tmp_schema_ready()
 
 
 def _mark_interrupted_admin_jobs(oltp: OltpExecutorProtocol) -> None:
@@ -741,7 +753,7 @@ async def _ensure_metadata_dims(
         # The access step grants and verifies these tables. A refresh that fails after an
         # earlier one created them leaves slightly stale data, which the next refresh fixes;
         # only a first refresh that never created them must block activation.
-        if not await asyncio.to_thread(_metadata_dims_exist, workspace, resources):
+        if not await run_in_worker(_metadata_dims_exist, workspace, resources):
             raise RequiredViewSetupError() from None
 
 
@@ -903,7 +915,7 @@ async def _start_scheduler(
         logger.warning("Could not start the Studio scheduler")
 
 
-def _maybe_start_ai_bootstrap(
+async def _maybe_start_ai_bootstrap(
     app: FastAPI,
     workspace: WorkspaceClient,
     delta_sql: SqlExecutor,
@@ -911,7 +923,7 @@ def _maybe_start_ai_bootstrap(
 ) -> None:
     try:
         app_settings = AppSettingsService(sql=oltp)
-        if not app_settings.get_ai_enabled():
+        if not await run_in_worker(app_settings.get_ai_enabled):
             return
         bootstrap = AiBootstrap(
             embeddings=RuleEmbeddingsService(sql=oltp, sp_ws=workspace, app_settings=app_settings),
