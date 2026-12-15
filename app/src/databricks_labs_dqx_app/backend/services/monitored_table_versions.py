@@ -110,8 +110,12 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
     """Pair two check lists by applied rule and classify each, like files in a git diff.
 
     A rule's checks are matched across the sides by its applied-rule id, so a
-    reordered or renamed check reads as one change, not scattered lines. Order:
-    the *after* side's rules as they appear, then rules only *before* had.
+    reordered or renamed check reads as one change, not scattered lines. A rule
+    re-applied with different columns gets a new applied-rule id; a rule only on
+    one side is therefore paired with one only on the other that applies the
+    same registry rule, so the edit reads as one modified rule rather than a
+    removal and an addition. Order: the *after* side's rules as they appear,
+    then rules only *before* had.
     """
     grouped_before: dict[str, list[dict[str, Any]]] = {}
     grouped_after: dict[str, list[dict[str, Any]]] = {}
@@ -119,19 +123,102 @@ def compare_checks(before: list[dict[str, Any]], after: list[dict[str, Any]]) ->
         for check in checks:
             if isinstance(check, dict):
                 grouped.setdefault(_rule_key(check), []).append(_without_run_stamps(check))
+    reapplied = _pair_reapplied_rules(grouped_before, grouped_after)
+    paired_before_keys = set(reapplied.values())
     changes: list[RuleChange] = []
-    for key in [*grouped_after, *(k for k in grouped_before if k not in grouped_after)]:
-        old, new = grouped_before.get(key, []), grouped_after.get(key, [])
+    for key in [*grouped_after, *(k for k in grouped_before if k not in grouped_after and k not in paired_before_keys)]:
+        if key in reapplied:
+            old = [_without_applied_rule_id(check) for check in grouped_before[reapplied[key]]]
+            new = [_without_applied_rule_id(check) for check in grouped_after[key]]
+        else:
+            old, new = grouped_before.get(key, []), grouped_after.get(key, [])
         if not old:
             status: RuleChangeStatus = "added"
         elif not new:
             status = "removed"
-        elif _canonical(old) != _canonical(new):
+        elif _canonical_checks(old) != _canonical_checks(new):
             status = "modified"
         else:
             status = "unchanged"
         changes.append(RuleChange(key, _rule_name(new or old), status, old, new))
     return changes
+
+
+def _registry_rule_id(checks: list[dict[str, Any]]) -> str | None:
+    for check in checks:
+        rule_id = (check.get("user_metadata") or {}).get("registry_rule_id")
+        if rule_id:
+            return str(rule_id)
+    return None
+
+
+def _pair_reapplied_rules(
+    grouped_before: dict[str, list[dict[str, Any]]], grouped_after: dict[str, list[dict[str, Any]]]
+) -> dict[str, str]:
+    """Map each after-only rule key to a before-only rule key applying the same registry rule, one to one.
+
+    Among the applications of one registry rule, those sharing the most mapped columns pair
+    first (so ``r1@a, r1@b`` -> ``r1@b, r1@c`` pairs ``b`` with ``b``); the rest pair in order.
+    """
+    removed_by_rule: dict[str, list[str]] = {}
+    added_by_rule: dict[str, list[str]] = {}
+    for grouped, other, by_rule in (
+        (grouped_before, grouped_after, removed_by_rule),
+        (grouped_after, grouped_before, added_by_rule),
+    ):
+        for key, checks in grouped.items():
+            rule_id = _registry_rule_id(checks)
+            if key not in other and rule_id:
+                by_rule.setdefault(rule_id, []).append(key)
+    pairs: dict[str, str] = {}
+    for rule_id, added in added_by_rule.items():
+        removed = removed_by_rule.get(rule_id, [])
+        columns = {key: _mapped_columns(grouped_before[key]) for key in removed}
+        columns.update({key: _mapped_columns(grouped_after[key]) for key in added})
+        # Most shared columns first; ties keep list order (sort is stable).
+        candidates = sorted(
+            ((new, old) for new in added for old in removed if columns[new] & columns[old]),
+            key=lambda pair: -len(columns[pair[0]] & columns[pair[1]]),
+        )
+        for new, old in candidates:
+            if new not in pairs and old not in pairs.values():
+                pairs[new] = old
+        leftover = [old for old in removed if old not in pairs.values()]
+        for new in added:
+            if new not in pairs and leftover:
+                pairs[new] = leftover.pop(0)
+    return pairs
+
+
+def _mapped_columns(checks: list[dict[str, Any]]) -> frozenset[str]:
+    """The columns an application of a rule maps, across its checks (``user_metadata.mapped_columns`` JSON lists)."""
+    columns: set[str] = set()
+    for check in checks:
+        raw = (check.get("user_metadata") or {}).get("mapped_columns")
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            continue
+        if isinstance(parsed, list):
+            columns.update(str(column) for column in parsed)
+    return frozenset(columns)
+
+
+def _without_applied_rule_id(check: dict[str, Any]) -> dict[str, Any]:
+    """*check* without its applied-rule id: for a re-applied rule it identifies the application, not a change."""
+    meta = check.get("user_metadata")
+    if not isinstance(meta, dict):
+        return check
+    return {**check, "user_metadata": {k: v for k, v in meta.items() if k != "applied_rule_id"}}
+
+
+def _canonical_checks(checks: list[dict[str, Any]]) -> list[str]:
+    """A rule's checks in a comparable form that ignores their order, which is not a change."""
+    return sorted(_canonical(check) for check in checks)
+
+
+# Marks a field a legacy snapshot never recorded (distinct from a recorded ``None``).
+_NOT_RECORDED = object()
 
 
 def _canonical(value: Any) -> str:
@@ -368,8 +455,10 @@ class MonitoredTableVersionService:
         approved table with a saved edit still reads ``approved`` and the frozen
         version keeps running — and a removal leaves no check to review at all.
         This compares what a run would use: the set of applied rules and, per
-        rule, its rule, column mapping, severity override, pass threshold, tags
-        and version pin. A field a legacy snapshot didn't record isn't compared.
+        rule, its rule, column mapping, severity override, pass threshold, row filter, tags
+        and version pin. A field a legacy snapshot didn't record isn't compared,
+        except the row filter: a snapshot without one was rendered without any
+        table-level filter, so a filter on the live rule is a real difference.
         False when there is no frozen *version*. Pass *detail* when the caller has
         already loaded the table, to skip reading it again. (A newer approved
         version of a rule reaches the table through
@@ -400,10 +489,13 @@ class MonitoredTableVersionService:
                 "column_mapping": applied.column_mapping,
                 "severity_override": applied.severity_override,
                 "pass_threshold": applied.pass_threshold,
+                "row_filter": applied.row_filter,
                 "user_metadata": applied.user_metadata,
             }
             for key, value in live.items():
-                if key in ref and _canonical(ref[key]) != _canonical(value):
+                # Snapshots frozen before row_filter was recorded ran without it (a no-filter default).
+                frozen = ref.get(key) if key == "row_filter" else ref.get(key, _NOT_RECORDED)
+                if frozen is not _NOT_RECORDED and _canonical(frozen) != _canonical(value):
                     return True
             frozen_pin = pins.get(applied_id, {})
             if "pinned_version" in frozen_pin and frozen_pin["pinned_version"] != applied.pinned_version:
@@ -451,6 +543,47 @@ class MonitoredTableVersionService:
         version-pinned product member reports the counts of the PINNED
         snapshot rather than the binding's current (possibly newer) live state.
         """
+        result: dict[tuple[str, int], tuple[int, int]] = {}
+        for pin, state in self._states_for(pins).items():
+            refs = state.get("rule_refs")
+            rules_count = len(refs) if isinstance(refs, list) else 0
+            check_count = state.get("check_count")
+            checks_total = int(check_count) if isinstance(check_count, int) else rules_count
+            result[pin] = (rules_count, checks_total)
+        return result
+
+    def bindings_running_rule(self, rule_id: str, pinned: set[tuple[str, int]]) -> list[str]:
+        """Monitored tables whose served approved version still runs registry rule *rule_id*.
+
+        A served version is a table's current approved version (what its approved
+        and scheduled runs use) or one of *pinned*, the versions collection members
+        pin (what those collections' runs use). Older versions don't count: they no
+        longer run. Guards deleting a rule: an author can remove a rule in an
+        unapproved draft, and deleting the rule then would change what the approved
+        version runs without a review.
+
+        Returns:
+            The binding ids, sorted.
+        """
+        current = {
+            (str(row[0]), int(row[1]))
+            for row in self._sql.select_rows(self._tables, ["binding_id", "version"])
+            if row and row[0] and row[1] not in (None, "") and int(row[1]) > 0
+        }
+        served = self._states_for(sorted(current | pinned))
+        return sorted(
+            {
+                binding_id
+                for (binding_id, _version), state in served.items()
+                if any(isinstance(ref, dict) and ref.get("rule_id") == rule_id for ref in state.get("rule_refs") or [])
+            }
+        )
+
+    def _states_for(self, pins: list[tuple[str, int]]) -> dict[tuple[str, int], dict[str, Any]]:
+        """The frozen ``state_json`` of each *(binding_id, version)* pin, in ONE query.
+
+        A pin with no snapshot row is absent from the result.
+        """
         if not pins:
             return {}
         state_text = self._sql.select_json_text("state_json")
@@ -458,21 +591,12 @@ class MonitoredTableVersionService:
             f"(binding_id = '{escape_sql_string(binding_id)}' AND version = {int(version)})"
             for binding_id, version in sorted(set(pins))
         )
-        sql = (
-            f"SELECT binding_id, version, {state_text} AS state_json "  # noqa: S608
-            f"FROM {self._versions_table} WHERE {predicates}"
-        )
-        rows = self._sql.query(sql)
-        result: dict[tuple[str, int], tuple[int, int]] = {}
-        for row in rows:
-            state = self._parse_state(row[2])
-            refs = state.get("rule_refs")
-            rules_count = len(refs) if isinstance(refs, list) else 0
-            check_count = state.get("check_count")
-            checks_total = int(check_count) if isinstance(check_count, int) else rules_count
+        sql = f"SELECT binding_id, version, {state_text} AS state_json FROM {self._versions_table} WHERE {predicates}"
+        states: dict[tuple[str, int], dict[str, Any]] = {}
+        for row in self._sql.query(sql):
             version = int(row[1]) if row[1] not in (None, "") else 0
-            result[(row[0], version)] = (rules_count, checks_total)
-        return result
+            states[(row[0], version)] = self._parse_state(row[2])
+        return states
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -529,6 +653,11 @@ class MonitoredTableVersionService:
         # run. ``0`` is a real value, so preserve it with ``isinstance(int)``,
         # never truthiness. Legacy snapshots predating this key carry None.
         pass_threshold = ref.get("pass_threshold")
+        # The per-application row filter MUST round-trip too: it replaces the rule's
+        # default filter at render time, so a snapshot that drops it makes every
+        # approved-version run silently use the default filter. Legacy snapshots
+        # predating this key carry None, which renders the rule's default filter.
+        row_filter = ref.get("row_filter")
         return AppliedRule(
             id=ref.get("applied_rule_id"),
             binding_id=binding_id,
@@ -536,6 +665,7 @@ class MonitoredTableVersionService:
             pinned_version=int(registry_version) if isinstance(registry_version, int) else None,
             severity_override=ref.get("severity_override"),
             pass_threshold=pass_threshold if isinstance(pass_threshold, int) else None,
+            row_filter=row_filter if isinstance(row_filter, str) and row_filter.strip() else None,
             column_mapping=column_mapping if isinstance(column_mapping, list) else [],
             user_metadata=user_metadata if isinstance(user_metadata, dict) else {},
         )
@@ -607,6 +737,7 @@ class MonitoredTableVersionService:
                     "registry_version": registry_version,
                     "severity_override": ar.severity_override,
                     "pass_threshold": ar.pass_threshold,
+                    "row_filter": ar.row_filter,
                     "column_mapping": ar.column_mapping,
                     "user_metadata": ar.user_metadata,
                 }

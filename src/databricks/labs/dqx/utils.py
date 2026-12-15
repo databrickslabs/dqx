@@ -6,11 +6,11 @@ import re
 from decimal import Decimal
 from enum import Enum
 from importlib.util import find_spec
-from typing import Any, TypeGuard, TypeVar, overload, Annotated
+from typing import Any, Literal, TypeGuard, TypeVar, overload, Annotated
 from fnmatch import fnmatch
 from pathlib import Path
 
-from pyspark.sql import Column
+from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql.types import StructType
 import pyspark.sql.functions as F
 
@@ -20,11 +20,16 @@ try:
 except ImportError:
     ConnectColumn = None  # type: ignore
 
+from pydantic import BaseModel, ConfigDict
 from pydantic.functional_validators import PlainValidator
 from pydantic.json_schema import WithJsonSchema
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.service.catalog import TableInfo
 from databricks.labs.blueprint.limiter import rate_limited
 from databricks.labs.dqx.errors import InvalidParameterError, UnsafeSqlQueryError
+
+# Re-exported: is_sql_query_safe and quote_column_name live in sql_utils; existing callers import them from here.
+from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name, unquote_table_name
 from databricks.labs.dqx.table_manager import SparkTableDataProvider
 from databricks.sdk.errors import NotFound
 
@@ -181,52 +186,6 @@ ANSI_RESERVED_KEYWORDS = frozenset(
 SQL_EXPRESSION_STRUCTURE_PATTERN = re.compile(r"""[()\[\]{},;'"`*]""")
 SQL_EXPRESSION_OPERATOR_PATTERN = re.compile(r"[-+/%<>=!&|~^]\s|\s[-+/%<>=!&|~^]")
 _UNRESOLVED_PLACEHOLDER_PATTERN = re.compile(r"\{\{[^}]*\}\}")
-
-# Destructive SQL statement keywords rejected by `is_sql_query_safe`. SELECT is intentionally
-# omitted: filters may legitimately use subqueries and are authored by trusted operators.
-_FORBIDDEN_SQL_KEYWORDS = (
-    "delete",
-    "insert",
-    "update",
-    "drop",
-    "truncate",
-    "alter",
-    "create",
-    "replace",
-    "grant",
-    "revoke",
-    "merge",
-    "use",
-    "refresh",
-    "analyze",
-    "optimize",
-    "zorder",
-)
-# Precompiled once at module scope (this helper is on the LLM / rule-validation hot path).
-_FORBIDDEN_SQL_KEYWORDS_PATTERN = re.compile(rf"\b(?:{'|'.join(_FORBIDDEN_SQL_KEYWORDS)})\b")
-# Matches SQL comments (line `-- ...`, block `/* ... */`), quoted string literals, and backtick-quoted
-# identifiers. Scanned left-to-right so a comment marker inside a string literal (e.g. '-- not a comment')
-# is correctly treated as data, and a quote inside a comment is treated as part of the comment.
-# String literals recognise both doubled-quote ('') and backslash (\') escapes, matching Spark's default
-# parser, so a closing quote is not detected prematurely (e.g. 'can\'t drop' is one literal, not two).
-_SQL_COMMENT_OR_LITERAL_PATTERN = re.compile(
-    r"(?P<comment>--[^\n]*|/\*.*?\*/)"  # line or block comment
-    r"|'(?:[^'\\]|''|\\.)*'"  # single-quoted string literal ('' and \\ escapes)
-    r"|\"(?:[^\"\\]|\"\"|\\.)*\""  # double-quoted string literal ('' and \\ escapes)
-    r"|`(?:[^`]|``)*`",  # backtick-quoted identifier (with `` escapes)
-    re.DOTALL,
-)
-
-
-def _strip_literals_keep_comments(match: "re.Match[str]") -> str:
-    """Replace a quoted literal/identifier with a space, keeping comment text so its keywords are scanned."""
-    return match.group() if match.group("comment") is not None else " "
-
-
-def _strip_literals_and_comments(match: "re.Match[str]") -> str:
-    """Remove a comment entirely and replace a quoted literal/identifier with a space."""
-    return "" if match.group("comment") is not None else " "
-
 
 _SCALAR_VARIABLE_TYPES: tuple[type, ...] = (
     str,
@@ -426,24 +385,6 @@ def escape_sql_string_literal(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def quote_column_name(name: str) -> str:
-    """
-    Wraps a column name in backticks so it can be used as a SQL identifier.
-
-    Column names containing spaces, non-ASCII characters, or other characters that require escaping
-    (e.g. "Customer Name", "Ääkkönen") are not valid bare SQL identifiers and must be back-quoted before
-    being parsed by *F.expr*.
-
-    Args:
-        name: Column name to quote.
-
-    Returns:
-        The column name wrapped in backticks with embedded backticks escaped.
-    """
-    escaped = name.replace("`", "``")
-    return f"`{escaped}`"
-
-
 def unquote_column_name(name: str) -> str:
     """
     Removes surrounding back-quotes from a column name, reversing *quote_column_name*.
@@ -521,39 +462,6 @@ def normalize_col_str(col_str: str) -> str:
     """
     max_chars = 255
     return re.sub(COLUMN_NORMALIZE_EXPRESSION, "_", col_str[:max_chars].lower()).rstrip("_")
-
-
-def is_sql_query_safe(query: str) -> bool:
-    """
-    Returns True if the query contains no destructive SQL statement keyword, otherwise False.
-
-    Quoted string literals and backtick-quoted identifiers are stripped before scanning so that a
-    forbidden keyword appearing as data (e.g. ``status = 'drop'``) or as a quoted column name
-    (e.g. `` `drop` ``) is not mistaken for a statement. Comments are checked two ways so both a
-    keyword *inside* a comment (e.g. ``/* delete */``) and a keyword *split* by a comment
-    (e.g. ``dr/**/op``) are caught. ``SELECT`` is allowed: filters may legitimately use subqueries
-    and are authored by trusted operators.
-
-    Args:
-        query: The SQL query or filter predicate to validate.
-
-    Returns:
-        True if the query is free of destructive statement keywords, False otherwise.
-    """
-    # Strip quoted literals/identifiers so keywords appearing as data are not flagged, keeping comment
-    # text so a keyword hidden inside a comment (e.g. /* delete */) is still caught. Lowercase for a
-    # case-insensitive match.
-    with_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_keep_comments, query).lower()
-    if _FORBIDDEN_SQL_KEYWORDS_PATTERN.search(with_comments):
-        return False
-
-    # The first pass is clean. Only when a comment is present do we re-scan with comments removed, to
-    # catch a keyword split by an inline comment (e.g. dr/**/op). This second pass is skipped for the
-    # common comment-free query (this helper is on the LLM / rule-validation hot path).
-    if "--" not in with_comments and "/*" not in with_comments:
-        return True
-    without_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).lower()
-    return not _FORBIDDEN_SQL_KEYWORDS_PATTERN.search(without_comments)
 
 
 def safe_filter_expr(filter_expr: str | None) -> Column:
@@ -897,6 +805,24 @@ def get_table_primary_keys(table: str, spark: Any) -> set[str]:
         return set()
 
 
+def extract_column_dicts(table_info: TableInfo) -> list[dict[str, str]]:
+    """Return the ``[{"name","type"}]`` column list derived from an already-fetched *TableInfo*.
+
+    Factored out so callers that have a *TableInfo* in hand (for example, the enriched UC
+    path in *DQGenerator._get_schema_info*, which needs the comment and column data from
+    the same SDK call) can avoid an extra *tables.get* round-trip.
+    """
+    return [
+        {"name": (col.name or "").strip(), "type": (col.type_text or "").strip().lower()}
+        for col in (table_info.columns or [])
+    ]
+
+
+def get_table_column_dicts(workspace_client: WorkspaceClient, table: str) -> list[dict[str, str]]:
+    """Return the ``[{"name","type"}]`` column list used to seed the LLM schema prompt."""
+    return extract_column_dicts(workspace_client.tables.get(unquote_table_name(table)))
+
+
 def get_table_column_metadata(workspace_client: WorkspaceClient, table: str) -> str:
     """
     Gets column metadata for a Unity Catalog table using the Databricks SDK.
@@ -917,9 +843,7 @@ def get_table_column_metadata(workspace_client: WorkspaceClient, table: str) -> 
     Raises:
         NotFound: If the table does not exist or is not accessible.
     """
-    table_info = workspace_client.tables.get(table.replace("`", ""))
-    columns = [{"name": col.name or "", "type": (col.type_text or "").lower()} for col in (table_info.columns or [])]
-    return json.dumps({"columns": columns})
+    return json.dumps({"columns": get_table_column_dicts(workspace_client, table)})
 
 
 def missing_required_packages(packages: list[str]) -> bool:
@@ -1015,7 +939,7 @@ def _substitute_variables(obj: Any, variables: dict[str, str]) -> Any:
 
 
 def _validate_variable_types(variables: dict[str, VariableValue]) -> None:
-    """Raise :class:`InvalidParameterError` if any variable value is not a supported scalar type."""
+    """Raise *InvalidParameterError* if any variable value is not a supported scalar type."""
     for key, val in variables.items():
         if not isinstance(val, _SCALAR_VARIABLE_TYPES):
             raise InvalidParameterError(
@@ -1077,3 +1001,276 @@ def get_file_extension(file_path: str | os.PathLike) -> str:
         File extension (e.g., ".json", ".yaml", ".yml") or empty string if no extension.
     """
     return Path(file_path).suffix
+
+
+# ---------------------------------------------------------------------------
+# Shared lineage SQL helpers.
+#
+# Recursive-CTE walkers over the Unity Catalog *system.access.table_lineage* and
+# *system.access.column_lineage* views, plus the single-quote / backslash escape rule used
+# by every DQX query that inlines a Python string into Spark SQL. Imported by both
+# *actions/lineage.py* and *profiler/unity_catalog_metadata.py* so a single implementation
+# owns the escape semantics, the in-CTE cycle guard, and the LIMIT pattern.
+# ---------------------------------------------------------------------------
+
+
+SYSTEM_ACCESS_TABLE_LINEAGE = "system.access.table_lineage"
+SYSTEM_ACCESS_COLUMN_LINEAGE = "system.access.column_lineage"
+
+
+class InlineColumnSeeds(BaseModel):
+    """Seed set for *walk_column_lineage*'s profiler path.
+
+    Produces an inlined ``IN ('a', 'b', …)`` filter against the column-lineage anchor;
+    each entry is escaped via *escape_sql_string_literal* so user-supplied column names cannot
+    inject SQL. Immutable: the model is frozen once constructed.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    columns: list[str]
+
+
+class ViewColumnSeeds(BaseModel):
+    """Seed set for *walk_column_lineage*'s actions path.
+
+    Produces an ``IN (SELECT col_name FROM <view_name>)`` filter against the
+    column-lineage anchor. *view_name* names a session temp view (owned by the caller)
+    with a single ``col_name STRING`` column. Immutable: the model is frozen once
+    constructed.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    view_name: str
+
+
+ColumnLineageSeed = InlineColumnSeeds | ViewColumnSeeds
+"""Discriminated input type consumed by *walk_column_lineage*."""
+
+
+def walk_table_lineage(
+    spark: SparkSession,
+    *,
+    table: str,
+    direction: Literal["upstream", "downstream"],
+    depth: int | None,
+    lookback_days: int,
+    max_nodes: int,
+) -> DataFrame:
+    """Walk *table*'s upstream or downstream neighbours over *system.access.table_lineage*.
+
+    Builds a single ``WITH RECURSIVE edges(anchor, neighbour, depth, path)`` query with an
+    in-CTE full-path cycle guard (``array_contains(path, …)``), a *lookback_days* window
+    applied via ``INTERVAL n DAYS``, and *max_nodes* applied as a ``LIMIT`` inside both
+    the anchor and recursive members **and** once more at the tail. Each member is
+    ``SELECT DISTINCT`` so duplicate event rows for the same ``(anchor, neighbour, depth,
+    path)`` tuple are collapsed **before** the member ``LIMIT`` applies —
+    ``system.access.table_lineage`` holds one row per lineage *event*, so without this a
+    daily-written edge would consume ~*lookback_days* slots out of *max_nodes*. Returns
+    the lazy DataFrame produced by *spark.sql(query)* — materialisation (and the
+    try/except that isolates non-fatal lineage read failures) is the caller's job.
+
+    *depth* is an optional guardrail: when *None* the recursive member omits the
+    ``e.depth < N`` predicate (unbounded walk, still bounded by *max_nodes* and the cycle
+    guard). Requires DBR 17+ for the recursive-CTE SQL feature.
+
+    Args:
+        spark: SparkSession used to issue the recursive-CTE query.
+        table: Fully qualified Unity Catalog name of the anchor table. Escaped via
+            *escape_sql_string_literal* before interpolation — callers do not need to pre-escape.
+        direction: ``"upstream"`` or ``"downstream"``; chooses which side of the lineage
+            edge seeds the walk.
+        depth: Max hops from the anchor (``>= 1``). *None* opts into an unbounded walk.
+        lookback_days: *INTERVAL* window over *event_time*. Expected to be a
+            Pydantic-validated int (``>= 1``) supplied by the caller's config.
+        max_nodes: Row cap applied inside each CTE member and at the tail. Expected to
+            be a Pydantic-validated int (``>= 1``) supplied by the caller's config.
+
+    Returns:
+        A lazy DataFrame with columns ``anchor``, ``neighbour``, ``depth`` — the raw
+        walked edges. Callers project to their own final shape; the shared walker does
+        not stamp run metadata.
+    """
+    key_source = "target_table_full_name" if direction == "upstream" else "source_table_full_name"
+    key_other = "source_table_full_name" if direction == "upstream" else "target_table_full_name"
+    table_literal = f"'{escape_sql_string_literal(table)}'"
+    depth_predicate = f"e.depth < {int(depth)} AND " if depth is not None else ""
+    # nosec B608: the anchor table name is escaped and single-quoted before interpolation.
+    # *depth* (when set), *lookback_days*,
+    # and *max_nodes* are expected to be Pydantic-validated ints (>= 1) interpolated as bare
+    # constants.
+    # ORDER BY before each LIMIT makes truncation deterministic — without it Spark picks
+    # arbitrary rows when the result set exceeds *max_nodes*, and two runs can produce
+    # different lineage subsets for the same inputs.
+    query = (
+        "WITH RECURSIVE edges(anchor, neighbour, depth, path) AS ("
+        " ("
+        f"  SELECT DISTINCT {table_literal} AS anchor, {key_other} AS neighbour, 1 AS depth, "
+        f"         array({table_literal}, {key_other}) AS path "
+        f"  FROM {SYSTEM_ACCESS_TABLE_LINEAGE} "
+        f"  WHERE {key_source} = {table_literal} "
+        f"    AND {key_other} IS NOT NULL "
+        f"    AND {key_other} <> {table_literal} "
+        f"    AND event_time >= current_timestamp() - INTERVAL {int(lookback_days)} DAYS "
+        f"  ORDER BY neighbour "
+        f"  LIMIT {int(max_nodes)} "
+        " )"
+        "  UNION ALL "
+        f" ("
+        f"  SELECT DISTINCT e.neighbour AS anchor, t.{key_other} AS neighbour, e.depth + 1, "
+        f"         array_append(e.path, t.{key_other}) "
+        f"  FROM edges e JOIN {SYSTEM_ACCESS_TABLE_LINEAGE} t "
+        f"    ON t.{key_source} = e.neighbour "
+        f"  WHERE {depth_predicate}t.{key_other} IS NOT NULL "
+        f"    AND NOT array_contains(e.path, t.{key_other}) "
+        f"    AND t.event_time >= current_timestamp() - INTERVAL {int(lookback_days)} DAYS "
+        f"  ORDER BY anchor, neighbour "
+        f"  LIMIT {int(max_nodes)} "
+        " )"
+        ") "
+        "SELECT DISTINCT anchor, neighbour, depth "
+        "FROM edges "
+        "ORDER BY depth, anchor, neighbour "
+        f"LIMIT {int(max_nodes)}"
+    )
+    return spark.sql(query)
+
+
+def walk_column_lineage(
+    spark: SparkSession,
+    *,
+    table: str,
+    direction: Literal["upstream", "downstream"],
+    depth: int | None,
+    lookback_days: int,
+    max_nodes: int,
+    column_seed: ColumnLineageSeed,
+) -> DataFrame:
+    """Walk *table*'s per-column lineage over *system.access.column_lineage*.
+
+    Mirrors *walk_table_lineage* against *system.access.column_lineage*. The path tracks
+    table/column pairs, starting with the seed, and the anchor excludes direct self-edges. Each member
+    is ``SELECT DISTINCT`` so duplicate event rows for the same
+    ``(frontier_table, frontier_column, predecessor, source_column, target_column,
+    depth, path)`` tuple are collapsed **before** the member ``LIMIT`` applies —
+    ``system.access.column_lineage`` holds one row per lineage *event*, so without this a
+    daily-written edge would consume ~*lookback_days* slots out of *max_nodes*.
+
+    *column_seed* chooses the seed-filter dialect:
+
+      - *InlineColumnSeeds*: inlines ``IN (<escaped-literal>, …)`` for each entry in
+        *columns* (profiler path).
+      - *ViewColumnSeeds*: references ``IN (SELECT col_name FROM <view_name>)`` where
+        *view_name* names a session temp view with a single ``col_name STRING`` column
+        (actions path). Adds the actions-side ``NOT (frontier_table = <table> AND
+        frontier_column IN (...))`` guard against revisiting the originally-seeded
+        ``(anchor_table, failed_col)`` pair.
+
+    Args:
+        spark: SparkSession used to issue the recursive-CTE query.
+        table: Fully qualified Unity Catalog name of the anchor table. Escaped via
+            *escape_sql_string_literal* before interpolation.
+        direction: ``"upstream"`` or ``"downstream"``.
+        depth: Max hops from the anchor (``>= 1``); *None* for an unbounded walk.
+        lookback_days: *INTERVAL* window over *event_time*. Pydantic-validated by the
+            caller (``>= 1``).
+        max_nodes: Row cap inside each CTE member and at the tail. Pydantic-validated
+            by the caller (``>= 1``).
+        column_seed: Either *InlineColumnSeeds* or *ViewColumnSeeds* — see above.
+
+    Returns:
+        A lazy DataFrame with columns ``predecessor``, ``frontier_table``,
+        ``frontier_column``, ``source_column``, ``target_column``, ``depth`` — the
+        superset of columns the two existing implementations project.
+    """
+    if direction == "upstream":
+        anchor_key, anchor_col_key = "target_table_full_name", "target_column_name"
+        frontier_key, frontier_col_key = "source_table_full_name", "source_column_name"
+    else:
+        anchor_key, anchor_col_key = "source_table_full_name", "source_column_name"
+        frontier_key, frontier_col_key = "target_table_full_name", "target_column_name"
+
+    table_literal = f"'{escape_sql_string_literal(table)}'"
+    depth_predicate = f"e.depth < {int(depth)} AND " if depth is not None else ""
+
+    if isinstance(column_seed, InlineColumnSeeds):
+        seed_in = ", ".join(f"'{escape_sql_string_literal(column)}'" for column in column_seed.columns)
+        anchor_col_filter = f"{anchor_col_key} IN ({seed_in})"
+        revisit_guard = ""
+    else:
+        failed_in_subquery = f"SELECT col_name FROM {column_seed.view_name}"
+        anchor_col_filter = f"{anchor_col_key} IN ({failed_in_subquery})"
+        revisit_guard = (
+            f"    AND NOT (t.{frontier_key} = {table_literal} "
+            f"             AND t.{frontier_col_key} IN ({failed_in_subquery})) "
+        )
+
+    # nosec B608: identifiers + validated ints only; the anchor table name and every
+    # *InlineColumnSeeds* entry are escaped with *escape_sql_string_literal*. The *ViewColumnSeeds*
+    # view name is a caller-owned internal identifier (UUID-suffixed when minted by
+    # DQX actions). *depth* (when set), *lookback_days*, and *max_nodes* are expected
+    # to be Pydantic-validated ints (>= 1) interpolated as bare constants.
+    # ORDER BY before each LIMIT makes truncation deterministic — without it Spark picks
+    # arbitrary rows when the result set exceeds *max_nodes*, and two runs can produce
+    # different lineage subsets for the same inputs.
+    query = (
+        "WITH RECURSIVE edges("
+        "frontier_table, frontier_column, predecessor, "
+        "source_column, target_column, depth, path) AS ( "
+        "("
+        f" SELECT DISTINCT {frontier_key} AS frontier_table, "
+        f"        {frontier_col_key} AS frontier_column, "
+        f"        {table_literal} AS predecessor, "
+        f"        source_column_name AS source_column, "
+        f"        target_column_name AS target_column, "
+        f"        1 AS depth, "
+        f"        array(array({anchor_key}, {anchor_col_key}), array({frontier_key}, {frontier_col_key})) AS path "
+        f" FROM {SYSTEM_ACCESS_COLUMN_LINEAGE} "
+        f" WHERE {anchor_key} = {table_literal} "
+        f"   AND {anchor_col_filter} "
+        f"   AND {frontier_key} IS NOT NULL "
+        f"   AND {frontier_col_key} IS NOT NULL "
+        f"   AND ({frontier_key} <> {anchor_key} OR {frontier_col_key} <> {anchor_col_key}) "
+        f"   AND event_time >= current_timestamp() - INTERVAL {int(lookback_days)} DAYS "
+        f" ORDER BY frontier_table, frontier_column, source_column, target_column "
+        f" LIMIT {int(max_nodes)} "
+        ") UNION ALL ("
+        f" SELECT DISTINCT t.{frontier_key} AS frontier_table, t.{frontier_col_key} AS frontier_column, "
+        f"        e.frontier_table AS predecessor, "
+        f"        t.source_column_name AS source_column, "
+        f"        t.target_column_name AS target_column, "
+        f"        e.depth + 1 AS depth, "
+        f"        array_append(e.path, array(t.{frontier_key}, t.{frontier_col_key})) AS path "
+        f" FROM edges e JOIN {SYSTEM_ACCESS_COLUMN_LINEAGE} t "
+        f"   ON t.{anchor_key} = e.frontier_table "
+        f"  AND t.{anchor_col_key} = e.frontier_column "
+        f" WHERE {depth_predicate}t.{frontier_key} IS NOT NULL "
+        f"   AND t.{frontier_col_key} IS NOT NULL "
+        f"   AND NOT array_contains(e.path, array(t.{frontier_key}, t.{frontier_col_key})) "
+        f"{revisit_guard}"
+        f"   AND t.event_time >= current_timestamp() - INTERVAL {int(lookback_days)} DAYS "
+        f" ORDER BY predecessor, frontier_table, frontier_column, source_column, target_column "
+        f" LIMIT {int(max_nodes)} "
+        ") ) "
+        "SELECT DISTINCT predecessor, frontier_table, frontier_column, "
+        "source_column, target_column, depth "
+        "FROM edges "
+        "ORDER BY depth, predecessor, frontier_table, frontier_column, source_column, target_column "
+        f"LIMIT {int(max_nodes)}"
+    )
+    return spark.sql(query)
+
+
+__all__ = [
+    "SYSTEM_ACCESS_TABLE_LINEAGE",
+    "SYSTEM_ACCESS_COLUMN_LINEAGE",
+    "InlineColumnSeeds",
+    "ViewColumnSeeds",
+    "ColumnLineageSeed",
+    "walk_table_lineage",
+    "walk_column_lineage",
+    # Moved to sql_utils; re-exported so imports from databricks.labs.dqx.utils keep working, type checkers included.
+    "is_sql_query_safe",
+    "quote_column_name",
+]

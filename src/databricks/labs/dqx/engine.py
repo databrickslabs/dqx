@@ -43,8 +43,14 @@ from databricks.labs.dqx.config import (
     TableActionsStorageConfig,
     LakebaseActionsStorageConfig,
 )
-from databricks.labs.dqx.check_funcs import add_dataset_aggregates
-from databricks.labs.dqx.manager import DQRuleManager, KnownInputSchema, KnownInputSchemaCache, build_known_input_schema
+from databricks.labs.dqx.check_funcs import RefTableDataFrames, add_dataset_aggregates
+from databricks.labs.dqx.manager import (
+    DQRuleManager,
+    KnownInputSchema,
+    KnownInputSchemaCache,
+    build_known_input_schema,
+    is_case_sensitive_resolution,
+)
 from databricks.labs.dqx.reporting_columns import ColumnArguments, DefaultColumnNames, merge_info_columns
 from databricks.labs.dqx.rule import (
     Criticality,
@@ -127,6 +133,7 @@ class DQEngineCore(DQEngineCoreBase):
         self.engine_user_metadata = extra_params.user_metadata
         self.suppress_skipped = extra_params.suppress_skipped
         self.eagerly_validate_checks = extra_params.eagerly_validate_checks
+        self.resolve_ref_tables_from_ref_dfs = extra_params.resolve_ref_tables_from_ref_dfs
 
         self.observer = observer
         if self.observer:
@@ -168,6 +175,8 @@ class DQEngineCore(DQEngineCoreBase):
             InvalidCheckError: If any of the checks are invalid.
         """
         self._validate_result_column_collisions(df)
+        if ref_dfs is not None and self.resolve_ref_tables_from_ref_dfs:
+            ref_dfs = RefTableDataFrames(ref_dfs)
 
         if not checks:
             observed_result = self._observe_metrics(self._append_empty_checks(df))
@@ -188,6 +197,7 @@ class DQEngineCore(DQEngineCoreBase):
 
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
         reference_cache: dict[tuple[str, str], DataFrame] = {}
+        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, checks)
         # One schema analysis validates the SQL expressions of every check that sees the input's rows and columns.
         # Without eager validation, checks are not validated at all, so there is nothing to resolve up front.
         known_input = (
@@ -211,6 +221,7 @@ class DQEngineCore(DQEngineCoreBase):
                 rule_set_fingerprint=rule_set_fingerprint,
                 input_df=df,
                 reference_cache=reference_cache,
+                case_sensitive=case_sensitive,
                 known_input=known_input,
             )
             for check in checks_before_row_changes
@@ -233,6 +244,7 @@ class DQEngineCore(DQEngineCoreBase):
             input_df=df,
             reference_cache=reference_cache,
             input_managers=input_managers,
+            case_sensitive=case_sensitive,
             # The shared aggregates only add columns, so the input's schema facts still hold for result_df
             known_input_cache=KnownInputSchemaCache(known_input),
         )
@@ -246,6 +258,7 @@ class DQEngineCore(DQEngineCoreBase):
             input_df=df,
             reference_cache=reference_cache,
             input_managers=input_managers,
+            case_sensitive=case_sensitive,
             known_input_cache=known_input_cache_after_errors,
         )
         if shared_aggregates:
@@ -622,6 +635,7 @@ class DQEngineCore(DQEngineCoreBase):
         input_df: DataFrame | None = None,
         reference_cache: dict[tuple[str, str], DataFrame] | None = None,
         input_managers: dict[int, DQRuleManager] | None = None,
+        case_sensitive: bool | None = None,
         known_input_cache: KnownInputSchemaCache | None = None,
     ) -> tuple[DataFrame, set[str], KnownInputSchemaCache]:
         """
@@ -644,6 +658,8 @@ class DQEngineCore(DQEngineCoreBase):
             input_managers: Managers of the checks that read *input_df*, keyed by check id. The metric columns of
                 their built-in aggregates must already be present in *df*. Other checks read *df*, or the result of
                 the last check that may have changed the rows.
+            case_sensitive: Optional case sensitivity of name resolution, read once per run and used to match array
+                paths against the schema.
             known_input_cache: Cache of the schema facts of *input_df* used to validate checks without a schema
                 analysis (an RPC on Spark Connect). Reuse ends once a check may have changed the rows, and the facts
                 are only used for a DataFrame whose column names and types still match the input's.
@@ -681,6 +697,7 @@ class DQEngineCore(DQEngineCoreBase):
                 rule_set_fingerprint=rule_set_fingerprint,
                 input_df=check_input_df,
                 reference_cache=reference_cache,
+                case_sensitive=case_sensitive,
                 known_input=check_known_input,
             )
 
@@ -721,7 +738,6 @@ class DQEngineCore(DQEngineCoreBase):
         )
 
         result_df = merge_info_columns(dest_info_col, result_df, info_col_names=info_col_names)
-
         # Only checks that return a new DataFrame (e.g. dataset-level checks) can add temporary columns, so skip reading
         # the result schema (an RPC on Spark Connect) when every check returned the input DataFrame unchanged.
         if current_df is not df:
@@ -808,6 +824,24 @@ def _checks_validated_before_row_changes(checks: list[DQRule]) -> list[DQRule]:
         if not _keeps_input_rows(check):
             break
     return validated
+
+
+def _read_case_sensitivity_for_array_paths(spark: SparkSession, checks: list[DQRule]) -> bool | None:
+    """Reads the case sensitivity of name resolution once per run, if any check uses an array path.
+
+    Array paths are matched against the schema with it. Reading it once rather than once per rule avoids a
+    round trip per rule on compute that does not expose the setting.
+
+    Args:
+        spark: The Spark session.
+        checks: The checks to apply.
+
+    Returns:
+        True or False if a check uses an array path, otherwise None (not read).
+    """
+    if any(isinstance(check, DQRowRule) and check.array_path is not None for check in checks):
+        return is_case_sensitive_resolution(spark)
+    return None
 
 
 def _keeps_input_rows(check: DQRule) -> bool:
@@ -2126,6 +2160,7 @@ class DQEngine(DQEngineBase):
 
         rules = deserialize_checks(checks, custom_check_functions) if checks else []
         rule_set_fingerprint = compute_rule_set_fingerprint(rules) if rules else None
+        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, rules)
         skipped_checks = {
             rule.rule_fingerprint
             for rule in rules
@@ -2137,6 +2172,7 @@ class DQEngine(DQEngineBase):
                 run_time_overwrite=self._engine.run_time_overwrite,
                 run_id=self._engine.run_id,
                 eagerly_validate_checks=self._engine.eagerly_validate_checks,
+                case_sensitive=case_sensitive,
             ).is_skipped
         }
 
