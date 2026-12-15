@@ -36,6 +36,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DatabaseError, ProgrammingError, OperationalError, IntegrityError
 
 import yaml
+from py4j.protocol import Py4JJavaError
 from pyspark.errors import PySparkException
 from pyspark.sql import DataFrame, Row, SparkSession, functions as F
 from databricks.sdk.errors import NotFound
@@ -530,9 +531,11 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
 
         Only rows with a NULL *expanded_rule_fingerprints* are updated, matched on
         (*run_config_name*, *rule_set_fingerprint*, *rule_fingerprint*). Rows whose stored *rule_fingerprint*
-        does not match the recomputed one stay NULL. Nothing is written when every row is already populated.
+        does not match the recomputed one stay NULL. Nothing is written when no NULL row matches a check being
+        saved, so such rows don't trigger a write on every save.
         The backfill is best-effort: a Spark error (e.g. missing MODIFY permission or a concurrent write
-        conflict) is logged as a warning instead of failing a save that would otherwise be a no-op.
+        conflict) is logged as a warning instead of failing a save that would otherwise be a no-op. On classic
+        clusters, errors PySpark doesn't map (e.g. Delta's ConcurrentAppendException) arrive as *Py4JJavaError*.
 
         Args:
             config: configuration for saving checks, including the table location and run configuration name.
@@ -540,13 +543,14 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
             rules_df: DataFrame of the checks being saved, as built by *DataFrameConverter.to_dataframe*.
             rule_set_fingerprint: Fingerprint of the rule set being saved.
         """
+        keys = ["run_config_name", "rule_set_fingerprint", "rule_fingerprint"]
+        # Only NULL rows that a MERGE would match, i.e. whose keys belong to a check being saved.
         missing = existing_df.filter(
             (F.col("run_config_name") == config.run_config_name)
             & (F.col("rule_set_fingerprint") == rule_set_fingerprint)
             & F.col("expanded_rule_fingerprints").isNull()
-        )
+        ).join(rules_df.select(*keys), on=keys, how="left_semi")
         source_view = f"dqx_expanded_rule_fingerprints_{uuid.uuid4().hex}"
-        keys = ["run_config_name", "rule_set_fingerprint", "rule_fingerprint"]
         try:
             if missing.isEmpty():
                 return
@@ -565,7 +569,7 @@ class TableChecksStorageHandler(ChecksStorageHandler[TableChecksStorageConfig]):
                 )
             finally:
                 self.spark.sql(f"DROP VIEW IF EXISTS {source_view}")
-        except PySparkException as e:
+        except (PySparkException, Py4JJavaError) as e:
             logger.warning(
                 f"Could not backfill expanded_rule_fingerprints for rule_set_fingerprint '{rule_set_fingerprint}'; "
                 f"the stored rule set is unchanged: {type(e).__name__}"
@@ -1009,8 +1013,9 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
 
         Only rows with a NULL *expanded_rule_fingerprints* are updated, matched on
         (*run_config_name*, *rule_set_fingerprint*, *rule_fingerprint*). Rows whose stored *rule_fingerprint*
-        does not match the recomputed one stay NULL. Nothing is written when every row is already populated;
-        otherwise all rows are updated with one batched statement. The backfill runs in a savepoint and is
+        does not match the recomputed one stay NULL. Nothing is written when no NULL row matches a check being
+        saved, so such rows don't trigger a write on every save; otherwise all rows are updated with one
+        batched statement. The backfill runs in a savepoint and is
         best-effort: a database error (e.g. missing UPDATE privilege) is logged as a warning instead of
         failing a save that would otherwise be a no-op.
 
@@ -1040,7 +1045,13 @@ class LakebaseChecksStorageHandler(ChecksStorageHandler[LakebaseChecksStorageCon
         ]
         try:
             with conn.begin_nested():
-                if conn.execute(select(table.c.rule_fingerprint).where(*rule_set_filter).limit(1)).first() is None:
+                saved_fingerprints = [check["rule_fingerprint"] for check in normalized_checks]
+                matching_null_row = (
+                    select(table.c.rule_fingerprint)
+                    .where(*rule_set_filter, table.c.rule_fingerprint.in_(saved_fingerprints))
+                    .limit(1)
+                )
+                if conn.execute(matching_null_row).first() is None:
                     return
                 conn.execute(stmt, params)
         except DatabaseError as e:
