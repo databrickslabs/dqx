@@ -643,7 +643,7 @@ def collect_unity_catalog_metadata(
     enables (table / column comments, tags, column upstream lineage, upstream-table
     lineage, external lineage). When *config* is *None*, the returned record carries
     only the baseline columns. *DQGenerator.generate_dq_rules_ai_assisted* calls this function
-    internally; call it directly (together with :func:`serialize_unity_catalog_metadata`) to
+    internally; call it directly (together with *serialize_unity_catalog_metadata*) to
     inspect the exact JSON the LLM will consume.
 
     Args:
@@ -720,8 +720,8 @@ def build_unity_catalog_metadata(
 ) -> UnityCatalogMetadata:
     """Build the enriched Unity Catalog metadata record for the LLM prompt.
 
-    Produces a :class:`UnityCatalogMetadata` whose top-level fields map one-to-one onto the
-    schema JSON the LLM consumes; call :func:`serialize_unity_catalog_metadata` to serialise.
+    Produces a *UnityCatalogMetadata* whose top-level fields map one-to-one onto the
+    schema JSON the LLM consumes; call *serialize_unity_catalog_metadata* to serialise.
     Each enrichment sub-feature is skipped (field stays *None*) when it is disabled on
     *config* or when its dependency (ws / spark) is missing.
 

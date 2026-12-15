@@ -98,7 +98,7 @@ Setup first tries effective UC grant inspection with app credentials. If unavail
 
 Checks include inherited permissions and ownership; table-specific output grants alone do not satisfy the main-schema requirement, and schema ownership alone does not establish `SELECT` or `MODIFY` on its tables. Because the grant covers every table in the main schema, keep unrelated data out of the Studio schema. Verification is never cached across startups and setup never changes `run_as`.
 
-**Task-runner job visibility.** The Studio audience group (and a custom administrator group, if set) gets `CAN_VIEW` on the task-runner job (named `dqx-studio-task-runner`), so Studio users can open its runs and see why a run failed. Workspace users outside the audience are not granted access; in broad audience mode (`users`) every workspace user is. Viewers cannot run, edit, or manage the job. Setup adds it on every startup with an additive permission update, for both bundle and Marketplace installs; existing grants are kept. The job is tagged `app=dqx-studio` only. Setup removes `dqx_studio_managed=true` and `dqx_component=task_runner` from the job: Studio 0.1.2 and earlier adopt the first job they can see that carries both, so a job tagged that way could be taken over by an older install in the same workspace. If the app service principal can't update the job's permissions, setup logs a warning and carries on. A viewer can also see each run's parameters, including the requesting user, the rule configuration JSON, and the view name. Do not put secrets in rule configuration. Source-data access remains run-specific. Runner Lakebase roles and privileges are outside setup verification (see [Task-runner Lakebase access](#task-runner-lakebase-access)). Successful metadata-dimension refreshes retry the two explicit metadata-table `SELECT` grants.
+**Task-runner job visibility.** The Studio audience group (and a custom administrator group, if set) gets `CAN_VIEW` on the task-runner job (named `dqx-studio-task-runner`), so Studio users can open its runs and see why a run failed. Workspace users outside the audience are not granted access; in broad audience mode (`users`) every workspace user is. Viewers cannot run, edit, or manage the job. Setup adds it on every startup with an additive permission update, for both bundle and Marketplace installs; existing grants are kept. The job is tagged `app=dqx-studio` only. Setup removes `dqx_studio_managed=true` and `dqx_component=task_runner` from the job: Studio 0.1.2 and earlier adopt the first job they can see that carries both, so a job tagged that way could be taken over by an older install in the same workspace. If the app service principal can't update the job's permissions, setup logs a warning and carries on. A viewer can also see each run's parameters, including the requesting user, the rule configuration JSON, and the view name. Do not put secrets in rule configuration. Source-data access remains run-specific. The task runner does not connect to Lakebase, so it has no Lakebase role or grants for setup to verify. Successful metadata-dimension refreshes retry the two explicit metadata-table `SELECT` grants.
 
 ## App sharing
 
@@ -159,7 +159,7 @@ Before you start, confirm you have **all** of the items below. The single most c
 
 ### Tooling
 
-- **Databricks CLI** v1.4.0+ installed and authenticated against your workspace (`databricks auth login -p <profile>`). `make app-deploy` enforces this via a preflight `app-check-cli` step (`databricks --version`) and aborts before building if the CLI is older. v1.4.0 is required because the `postgres_projects` / `postgres_roles` resources (used to provision Lakebase and the app SP's Postgres role) are only accepted by CLI ≥ 1.4.0; `lifecycle.prevent_destroy` itself needs only v0.268+.
+- **Databricks CLI** v1.17.0+ installed and authenticated against your workspace (`databricks auth login -p <profile>`); we recommend the latest release. `make app-deploy` enforces the minimum via a preflight `app-check-cli` step (`databricks --version`) and aborts before building if the CLI is older. v1.17.0 is the newest release the bundle is tested on and includes the direct-engine Lakebase fixes it relies on: before v1.15.0, edits to duration fields such as the Lakebase project's `suspend_timeout_duration` were silently ignored.
 - **Git** to check out a Studio release tag. The prebuilt DAB release target needs no local `make`, uv, Node.js, yarn, or bun.
 
 Building from source requires **`make`** on macOS/Linux or the experimental PowerShell helper on Windows, plus **uv**, **Node.js 22.18+**, **yarn**, and **bun**. See [DEVELOPMENT.md → Prerequisites](DEVELOPMENT.md#prerequisites).
@@ -174,7 +174,7 @@ The deploying user (you) needs the permissions below. Both `databricks bundle de
 | 2 | **Databricks SQL access** entitlement | You, in the workspace | `bundle deploy` calling the create-warehouse API (the bundle always manages its own warehouse) | `Error: not authorized to create SQL Endpoint` |
 | 3 | **Allow cluster create** entitlement | You, in the workspace | `bundle deploy` for the warehouse and job compute | Warehouse / job creation rejected |
 | 4 | **Databricks Apps: Can Manage** workspace permission | You, in the workspace | `bundle deploy` of the App resource | App creation rejected |
-| 5 | **Databricks Database (Lakebase): Manager** entitlement | You, in the workspace | `bundle deploy` of the `postgres_projects` / `postgres_roles` resources | `Error: User does not have permission to create database instances` |
+| 5 | **Databricks Database (Lakebase): Manager** entitlement | You, in the workspace | `bundle deploy` of the `postgres_projects` resource and the Lakebase app binding | `Error: User does not have permission to create database instances` |
 | 6 | **USE CATALOG** + **CREATE SCHEMA** on `<catalog_name>` | Your user or an admin group you're in | `bundle deploy` of the `schemas` and `volumes` resources | `Error: User does not have CREATE_SCHEMA on catalog '<catalog>'` |
 | 7 | **MANAGE** on `<catalog_name>` (or be the catalog owner) | Your user or an admin group you're in | The one-time `GRANT USE CATALOG` to the intended **audience** (and a custom admin group), the **app SP**, and the **task-runner SP** (see [The USE CATALOG prerequisite](#the-use-catalog-prerequisite)) | `Error: User does not have privilege MANAGE on catalog '<catalog>'` |
 | 8 | **Service Principal: User** role on the task-runner SP | Your user, on the SP you'll use as `dqx_service_principal_application_id` | `bundle deploy` of the `jobs.dqx_task_runner` resource (sets `run_as.service_principal_name`) | `Error: User is not authorized to use this service principal` |
@@ -191,7 +191,7 @@ These are configured at the workspace or account level — not by you, not by th
 - **Databricks Apps** is enabled on the workspace
 - **User token passthrough** (a.k.a. user authorization / OBO) is enabled for Databricks Apps — see [Step 2](#step-2-enable-user-token-passthrough). Without this the app can't make OBO calls and Unity Catalog browsing fails.
 - **Serverless compute** is enabled on the workspace — the task-runner job runs exclusively on serverless
-- **Lakebase Postgres** is enabled on the workspace. Lakebase is mandatory for DQX Studio's transactional state. In the DAB path it is declared as a Postgres *project* bundle resource (`resources.postgres_projects.dqx_studio`, plus `resources.postgres_roles.app_sp` for the app SP's role) with `lifecycle.prevent_destroy: true` so a `bundle destroy` cannot drop it and wipe OLTP state — see [Stateful storage and destroy protection](#step-3-stateful-storage-and-destroy-protection). The app connects to the always-present `databricks_postgres` admin database via the project endpoint (`DQX_LAKEBASE_ENDPOINT`) and creates its own `dqx_studio` Postgres schema inside it on first connection — no separate logical-DB provisioning step.
+- **Lakebase Postgres** is enabled on the workspace. Lakebase is mandatory for DQX Studio's transactional state. In the DAB path it is declared as a Postgres *project* bundle resource (`resources.postgres_projects.dqx_studio`) with `lifecycle.prevent_destroy: true` so a `bundle destroy` cannot drop it and wipe OLTP state. The app is bound to the database as the app resource `dqx-lakebase` (`CAN_CONNECT_AND_CREATE`), so Databricks Apps creates and keeps the app's Postgres role. The bundle does not declare that role — see [Stateful storage and destroy protection](#step-3-stateful-storage-and-destroy-protection). The app connects to the always-present `databricks_postgres` admin database via the project endpoint (`DQX_LAKEBASE_ENDPOINT`) and creates its own `dqx_studio` Postgres schema inside it on first connection — no separate logical-DB provisioning step.
 
 ### The catalog must already exist
 
@@ -279,7 +279,7 @@ GRANT USE_CATALOG ON CATALOG <catalog> TO `<uc-audience-principal>`;
 GRANT USE_CATALOG ON CATALOG <catalog> TO `<admin-group>`;
 ```
 
-`<uc-audience-principal>` is `studio_user_group`, or `account users` in broad mode (`studio_uc_principal`). Setup attempts the audience grants itself when the app SP has grant authority, then verifies them; anything it cannot apply is printed as a `GRANT` statement and blocks readiness until done. Separately provision the runner's Lakebase role and scoped grants below.
+`<uc-audience-principal>` is `studio_user_group`, or `account users` in broad mode (`studio_uc_principal`). Setup attempts the audience grants itself when the app SP has grant authority, then verifies them; anything it cannot apply is printed as a `GRANT` statement and blocks readiness until done.
 
 ## Step 4: Configure `databricks.yml`
 
@@ -310,7 +310,7 @@ The bundle **always** creates and manages a dedicated serverless warehouse (`res
 
 ### Lakebase
 
-Lakebase is a bundle-managed Postgres **project** (`resources.postgres_projects.dqx_studio`) plus the app SP's Postgres role (`resources.postgres_roles.app_sp`, a `DATABRICKS_SUPERUSER` member so the app can create its own schema). The project auto-creates its default branch (`lakebase_branch`, default `dqx`) and a `primary` read/write endpoint; the app connects via that endpoint path (`DQX_LAKEBASE_ENDPOINT`). The endpoint scales to zero after `lakebase_suspend_timeout` of inactivity — the app's connection pool pre-pings on checkout and transparently reconnects (waking the endpoint) on the next request.
+Lakebase is a bundle-managed Postgres **project** (`resources.postgres_projects.dqx_studio`). The app is bound to its database as the app resource `dqx-lakebase` (`CAN_CONNECT_AND_CREATE`), so Databricks Apps creates and keeps the app SP's Postgres role, which can create the app's own schema. The bundle does not declare that role. The project auto-creates its default branch (`lakebase_branch`, default `dqx`) and a `primary` read/write endpoint; the app connects via that endpoint path (`DQX_LAKEBASE_ENDPOINT`). The endpoint scales to zero after `lakebase_suspend_timeout` of inactivity — the app's connection pool pre-pings on checkout and transparently reconnects (waking the endpoint) on the next request.
 
 > **The default warehouse and Lakebase sizes are deliberately small.** The bundle ships a `Small` SQL warehouse and a 0.5–1 CU autoscaling, scale-to-zero Lakebase project — sized for a typical rules catalog (low-thousands of rows) and light concurrent use, and chosen to keep idle cost near zero. They are a sensible **starting point, not a tuned production configuration.** Watch the app logs and the warehouse / Lakebase metrics under real load and raise `sql_warehouse_size`, `lakebase_max_cu`, or `DQX_LAKEBASE_POOL_MAX_SIZE` if you see query queueing or connection-pool exhaustion (see [Troubleshooting](#troubleshooting)).
 
@@ -335,8 +335,9 @@ All target-level variables, their defaults, and what they control:
 | `studio_uc_principal` | `${var.studio_user_group}` | No | UC grantee for the audience on the catalog-adjacent schemas. `make app-deploy STUDIO_USER_GROUP=users` sets it to `account users` (account-wide broad mode) unless `studio_uc_principal` or `studio_user_group` is passed explicitly in `BUNDLE_VARS`. |
 | `lakebase_project_id` | `dqx-studio-db` | No | Lakebase Postgres project id for OLTP state. Declared as `resources.postgres_projects.dqx_studio` with `lifecycle.prevent_destroy: true`. Autoscaling + scale-to-zero per [Lakebase Autoscaling](https://docs.databricks.com/aws/en/oltp/upgrade-to-autoscaling). |
 | `lakebase_branch` | `dqx` | No | Project branch the app uses; auto-created with a `primary` endpoint on first deploy. |
+| `lakebase_database_id` | `databricks-postgres` | No | Resource ID of the database on that branch the app is bound to (`dqx-lakebase` app resource). The admin database `databricks_postgres` has this ID. Must name the same database as `lakebase_database_name`; the app refuses to start with `lakebase_database_mismatch` otherwise. |
 | `lakebase_endpoint` | `projects/<project>/branches/<branch>/endpoints/primary` | No | Required endpoint resource path (`DQX_LAKEBASE_ENDPOINT`) driving host resolution + OAuth. Derived from project + branch. |
-| `lakebase_database_name` | `databricks_postgres` | No | Logical Postgres database inside the Lakebase instance the app connects to. Defaults to `databricks_postgres` (always present, no provisioning step). Override only if you've manually created a different logical DB you want to use. |
+| `lakebase_database_name` | `databricks_postgres` | No | Logical Postgres database inside the Lakebase instance the app connects to. Defaults to `databricks_postgres` (always present, no provisioning step). Override only if you've manually created a different logical DB you want to use, and set `lakebase_database_id` to that database's ID too. |
 | `lakebase_schema_name` | `dqx_studio` | No | Postgres schema inside that database where OLTP tables live (`DQX_LAKEBASE_SCHEMA`). Created by the app on first start. Isolate per target (e.g. `dqx_studio_v2`) when two apps share a Lakebase project — otherwise migrations fail with `must be owner of table …` against tables owned by another app SP. |
 | `lakebase_min_cu` / `lakebase_max_cu` | `0.5` / `1` | No | Autoscaling compute-unit range for the project endpoint. Raise the max if Lakebase queries queue in the app logs. |
 | `lakebase_suspend_timeout` | `300s` | No | Idle window before the endpoint scales to zero (60s–604800s). The app pre-pings and reconnects transparently on the next request after suspension. |
@@ -352,6 +353,8 @@ git clone --branch studio-vX.Y.Z https://github.com/databrickslabs/dqx.git
 cd dqx/app
 databricks bundle deploy -p <your-profile> -t release --var catalog_name=<your-catalog> --var dqx_service_principal_application_id=<your-sp-application-id>
 ```
+
+Upgrading an install from Studio 0.1.2 or earlier? Do the [one-time Lakebase role unbind](#deploy-with-the-databricks-cli-directly) before this deploy.
 
 The release target uses the compiled app source and task-runner wheel in `marketplace/`. The bundle still provisions and grants its own workspace resources. Grant the catalog prerequisites on the pre-existing catalog after deploy, then start the app:
 
@@ -389,27 +392,29 @@ On Windows, run the experimental PowerShell helper from the repository root:
 .\make.ps1 app-deploy -Profile <your-profile> -Target <your-target>
 ```
 
-The script requires `uv`, Node.js 22.18+, yarn classic v1, and Databricks CLI v1.4.0+ on `PATH`. It builds the app, deploys the bundle, and starts it. Pass `-Force` to overwrite remote bundle edits, `-AppName` to set the bundle's `app_name` variable (the deployed app name), or `-BundleVars 'catalog_name=foo','other_name=value'` to forward bundle variables. The `bundle run` resource key remains `dqx-studio`.
+The script requires `uv`, Node.js 22.18+, yarn classic v1, and Databricks CLI v1.17.0+ on `PATH`. It builds the app, deploys the bundle, and starts it. Pass `-Force` to overwrite remote bundle edits, `-AppName` to set the bundle's `app_name` variable (the deployed app name), or `-BundleVars 'catalog_name=foo','other_name=value'` to forward bundle variables. The `bundle run` resource key remains `dqx-studio`.
 
 `make app-deploy` runs the following steps automatically:
 1. `make app-build` — builds the frontend and wheels.
-2. `databricks bundle deploy` — provisions or updates the schemas, wheels volume, Lakebase project (+ endpoint + the app SP's Postgres role), the SQL warehouse, the task-runner job, and the Databricks App in dependency order, and applies **bundle-declared grants** via the `grants:` / `permissions:` blocks in `databricks.yml`. Stateful resources carry `lifecycle.prevent_destroy: true` so a future destroy can't drop them — see [Step 3](#step-3-stateful-storage-and-destroy-protection).
+2. `databricks bundle deploy` — provisions or updates the schemas, wheels volume, Lakebase project (+ endpoint, bound to the app), the SQL warehouse, the task-runner job, and the Databricks App in dependency order, and applies **bundle-declared grants** via the `grants:` / `permissions:` blocks in `databricks.yml`. Stateful resources carry `lifecycle.prevent_destroy: true` so a future destroy can't drop them — see [Step 3](#step-3-stateful-storage-and-destroy-protection).
 3. `databricks bundle run` — starts the app.
 
 Remember the manual prerequisites: the [catalog grants](#the-use-catalog-prerequisite) for the app SP (`USE CATALOG`, `CREATE SCHEMA`), task-runner SP, and audience. Cold-start UC checks must pass before Studio is ready. The task runner needs no Lakebase role or grants.
+
+`make app-deploy` also checks whether the target's bundle state still holds Studio 0.1.2's Lakebase role (`postgres_roles.app_sp`). If it does, it unbinds it before the deploy, so the bundle forgets the role without dropping it. Other installs skip that step. See [Deploy with the Databricks CLI directly](#deploy-with-the-databricks-cli-directly).
 
 > **First start**: The app runs Delta analytical and Lakebase application migrations on startup, and publishes the task-runner wheel to the UC volume. Wait for the setup checks to report that wheel publishing is ready before triggering runs. Also wait for `"Lakebase OLTP routing enabled"` before opening the UI. If Lakebase initialization fails, the app refuses to start and the Apps platform restarts the container. It never falls back to Delta-backed application state.
 
 ### Step-by-step alternative
 
-If you prefer to run each step individually:
+If you prefer to run each step individually, first read [Deploy with the Databricks CLI directly](#deploy-with-the-databricks-cli-directly) if you're upgrading from 0.1.2 or earlier: it covers the one-time unbind those installs need.
 
 ```bash
 # Build
 make app-build
 
 # Deploy the bundle (creates / updates schemas, volume, Lakebase project +
-# endpoint + role, the SQL warehouse, task-runner job, and app, and applies
+# endpoint, the SQL warehouse, task-runner job, and app, and applies
 # bundle-declared grants natively)
 cd app && databricks bundle deploy -p <your-profile> -t <your-target>
 
@@ -494,7 +499,7 @@ DQX Studio stores its **OLTP state** — rules catalog, app settings, RBAC, comm
 | Delta Lake | `dq_validation_runs`, `dq_profiling_results`, `dq_quarantine_records`, `dq_metrics`, `dq_run_configs` | High-volume append; Spark task runner reads and writes them; columnar reads. |
 | Lakebase Postgres | `dq_app_settings`, `dq_role_mappings`, `dq_quality_rules`, `dq_quality_rules_history`, `dq_comments`, `dq_schedule_configs`, `dq_schedule_configs_history`, `dq_schedule_runs` | OLTP — sub-ms reads from FastAPI handlers, row-level upserts, primary keys. |
 
-Lakebase is declared as a Postgres *project* bundle resource (`postgres_projects.dqx_studio`, plus `postgres_roles.app_sp`) and provisioned by `databricks bundle deploy` with `lifecycle.prevent_destroy: true` — see [Step 3](#step-3-stateful-storage-and-destroy-protection). The app connects to the always-present `databricks_postgres` admin database via the project endpoint (`DQX_LAKEBASE_ENDPOINT`) and creates its own `dqx_studio` Postgres schema there on first start. The bundle creates the app SP's migration role. The task runner does not connect to Lakebase.
+Lakebase is declared as a Postgres *project* bundle resource (`postgres_projects.dqx_studio`), bound to the app as `dqx-lakebase`, and provisioned by `databricks bundle deploy` with `lifecycle.prevent_destroy: true` — see [Step 3](#step-3-stateful-storage-and-destroy-protection). The app connects to the always-present `databricks_postgres` admin database via the project endpoint (`DQX_LAKEBASE_ENDPOINT`) and creates its own `dqx_studio` Postgres schema there on first start. Databricks Apps creates the app SP's Postgres role from that binding. The task runner does not connect to Lakebase.
 
 ### Lakebase token rotation
 
@@ -504,13 +509,40 @@ Lakebase OAuth tokens expire after one hour. The app's `PgExecutor` runs a backg
 
 DAB and Marketplace declare the supported user scopes, including `sql` for OBO queries and grant inspection and `genie` for Ask Genie. Check **Apps → `<app-name>` → User authorization** if a feature reports missing consent, then sign in again to approve updated scopes after deployment. OAuth consent does not grant UC privileges, warehouse access, or Genie space access; apply the scoped permissions described above. Runner setup and schedule grant inspection use SQL rather than requiring broader grants REST API scopes.
 
+## Deploy with the Databricks CLI directly
+
+`make app-deploy` and `make.ps1` do everything in this section for you. Read it if you run `databricks bundle deploy` yourself, by hand or from CI.
+
+> [!WARNING]
+> **Upgrading from Studio 0.1.2 or earlier?** Do the [one-time unbind](#upgrading-from-studio-012-or-earlier-unbind-the-lakebase-role-once) below **before** your first deploy of this version. Nothing in the CLI stops you if you skip it: the deploy deletes Studio's Lakebase role without a prompt, and Studio fails to start with `lakebase_migration_failed` (SQLSTATE 42501). Fresh installs need nothing extra.
+
+### Upgrading from Studio 0.1.2 or earlier: unbind the Lakebase role once
+
+Studio 0.1.2 created the app SP's Lakebase Postgres role as a bundle resource (`postgres_roles.app_sp`). Studio 0.1.3 binds Lakebase to the app instead, and Databricks Apps keeps the role. If the old role is still in bundle state, the next deploy deletes it without a confirmation prompt. Lakebase then hands Studio's `dqx_studio` schema and tables to the deployer, Databricks Apps creates a new role for the app that owns nothing, and Studio fails to start with `lakebase_migration_failed` (SQLSTATE 42501).
+
+Before the first 0.1.3 deploy, make the bundle forget the role without dropping it. Run this from the new checkout, with the same profile, target and `--var` flags you deploy with. The unbind needs the old role's definition, so copy the overlay in first and delete the copy straight after:
+
+```bash
+cd dqx/app   # the checkout you are deploying
+cp scripts/legacy_lakebase_role.yml target.legacy-lakebase-role.yml
+databricks bundle deployment unbind app_sp -p <your-profile> -t <your-target> <your --var flags>
+rm target.legacy-lakebase-role.yml
+databricks bundle plan -p <your-profile> -t <your-target> <your --var flags>
+```
+
+The plan must not show `delete postgres_roles.app_sp`. Then deploy as usual. The role keeps its table ownership and grants, and later deploys leave it alone. The unbind is safe to repeat: it does nothing when the role isn't in state.
+
+To check whether a target still holds the role, copy the overlay in as above and run `databricks bundle summary -p <your-profile> -t <your-target> --force-pull -o json <your --var flags>`, then delete the copy. The role is still in state only if `resources.postgres_roles.app_sp` has an `id`. This is the check `make app-deploy` runs.
+
+If a deploy has already deleted the role, see [Troubleshooting](#troubleshooting): *Startup fails with `lakebase_migration_failed` (SQLSTATE 42501)*.
+
 ## Redeploying After Code Changes
 
 ```bash
 make app-deploy PROFILE=<your-profile> TARGET=<your-target>
 ```
 
-Or manually:
+Or manually (see [Deploy with the Databricks CLI directly](#deploy-with-the-databricks-cli-directly) first if you're upgrading from 0.1.2 or earlier):
 ```bash
 make app-build
 cd app && databricks bundle deploy -p <your-profile> -t <your-target>
@@ -539,9 +571,6 @@ rm -rf .databricks                                          # clean local bundle
 databricks bundle deploy -p <your-profile> --force          # or force deploy
 ```
 
-**First deploy fails with `cannot create resources.postgres_roles.app_sp: Project with name 'projects/<id>' not found (404)`:**
-This happens on a fresh workspace right after the Lakebase project is created (eventual consistency). Re-run `make app-deploy`; the second run succeeds.
-
 **Profiler or dry-run not starting:**
 1. Check `DQX_JOB_ID` is set (visible in the app's environment config in the UI)
 2. Confirm the job exists: `databricks jobs list -p <your-profile>`
@@ -568,11 +597,58 @@ make app-deploy PROFILE=<your-profile> TARGET=<your-target>
 The app deliberately refuses to start when Lakebase initialization fails — it never falls back to Delta-backed application state. Diagnose with the steps below; the Apps platform will pick up the next successful start automatically.
 
 1. Confirm the Lakebase project + endpoint exist and are running (Compute → Database Instances in the workspace UI). If missing, re-run `databricks bundle deploy`; if the endpoint is still `STARTING`, wait and the next restart will succeed. (A suspended endpoint is fine — the app's pre-ping pool wakes it on connect.)
-2. Confirm the app SP's Postgres role exists on the project branch — it's created by the `postgres_roles.app_sp` resource. Redeploy if the role is missing.
-3. If the failure is specifically a Postgres `permission denied for database databricks_postgres` (or `permission denied to create schema`), the app SP can connect but lacks `CREATE` on the system `databricks_postgres` database — that privilege comes from the `DATABRICKS_SUPERUSER` membership in `postgres_roles.app_sp`. Confirm that block deployed (CLI ≥ 1.4.0), or run a one-time `GRANT CREATE ON DATABASE databricks_postgres TO "<app-sp-client-id>"` against the project endpoint.
-4. If the failure is `must be owner of table <name>` during startup migrations, the Lakebase `dqx_studio` schema objects are owned by a Postgres role other than the app's service principal — most often the human deployer after local dev (`make app-start-dev`) or `seed_demo.py` against the same Lakebase project. Postgres requires table ownership for `ALTER TABLE`; the app SP's `DATABRICKS_SUPERUSER` membership grants broad DML but does not let a non-owner add columns. Avoid pointing local dev at production Lakebase endpoints, and resolve ownership before retrying the deployment.
+2. Confirm the app is bound to the Lakebase database (the `dqx-lakebase` app resource, `CAN_CONNECT_AND_CREATE`) and that the app SP's Postgres role exists on the project branch. Databricks Apps creates the role from the binding. Redeploy if either is missing.
+3. If the failure is specifically a Postgres `permission denied for database databricks_postgres` (or `permission denied to create schema`), the app SP can connect but lacks `CREATE` on the system `databricks_postgres` database — that privilege comes from the `CAN_CONNECT_AND_CREATE` permission on the `dqx-lakebase` app resource. Confirm the binding is in place, or run a one-time `GRANT CREATE ON DATABASE databricks_postgres TO "<app-sp-client-id>"` against the project endpoint.
+4. If the failure is `must be owner of table <name>` or `permission denied for table <name>`, some `dqx_studio` objects are owned by a Postgres role other than the app's service principal. Usually that's the human deployer, after local dev (`make app-start-dev`) or a manual session created tables against the same Lakebase project. On fresh installs the app SP can't use those tables at all: its role comes from the app binding and isn't a `DATABRICKS_SUPERUSER` member. Upgraded installs keep that membership, so they can read and write them, but only the owner can `ALTER` a table. Move the objects to an owner role the app SP belongs to, as described under *Startup fails with `lakebase_migration_failed` (SQLSTATE 42501)* below. Don't point local dev at a deployed Studio's Lakebase endpoint.
 5. Confirm OAuth token issuance is healthy — Lakebase tokens currently expire after one hour; a misconfigured OAuth integration or revoked SP credential will surface here.
 6. Recheck that the Lakebase endpoint and the caller's Postgres role are valid. DQX Studio requires Lakebase; there is no Delta-only mode or migration from the removed Delta-backed application state.
+7. If the app reports `lakebase_database_mismatch`, the app's Lakebase binding (`lakebase_database_id`) is for a different database than the one it connects to (`lakebase_database_name`). The binding only grants `CONNECT` and `CREATE` on its own database, so set both variables to the same database and redeploy.
+
+**Startup fails with `lakebase_migration_failed` (SQLSTATE 42501, `InsufficientPrivilege`) and the API returns 503 after a redeploy:**
+A deploy deleted the app's Lakebase role. Studio 0.1.2 and earlier declared the role as a bundle resource (`postgres_roles.app_sp`), and two kinds of deploy delete it: a 0.1.2 redeploy that ships new app source, and a first 0.1.3 deploy with the Databricks CLI that skipped the [one-time unbind](#upgrading-from-studio-012-or-earlier-unbind-the-lakebase-role-once). Lakebase then hands the `dqx_studio` schema and tables to the deployer, and Databricks Apps creates a new role for the app SP that owns nothing.
+
+First stop it recurring. Deploy 0.1.3 with `make app-deploy`, which unbinds the old role when it is still in state, or do the [one-time unbind](#upgrading-from-studio-012-or-earlier-unbind-the-lakebase-role-once) yourself. If a 0.1.3 deploy already deleted the role, it's gone from bundle state and the next deploys leave the new role alone.
+
+Then restore the app's access. The SQL below uses the default Lakebase schema `dqx_studio`; substitute yours if you set `lakebase_schema_name`. The deployer can't hand the objects straight to the app SP (`ALTER ... OWNER TO` fails with `must be able to SET ROLE`), so move them to an owner role that the app SP belongs to. Back up first, or take a Lakebase branch snapshot. Connect as the role that now owns the objects (usually the deployer who created the Lakebase project, whose role has `CREATEROLE`) with `databricks psql --project <project-id> -- -d databricks_postgres`, then:
+
+1. Check who owns the objects now:
+   ```sql
+   SELECT tableowner, count(*) FROM pg_tables WHERE schemaname = 'dqx_studio' GROUP BY 1;
+   ```
+2. Create the owner role, grant it to the app SP, and move the schema and its objects to it. `ALTER TABLE` also moves the sequences each table owns.
+   ```sql
+   CREATE ROLE dqx_studio_owner NOLOGIN;
+   GRANT dqx_studio_owner TO CURRENT_USER WITH SET TRUE;
+   GRANT dqx_studio_owner TO "<app-sp-client-id>";
+   ALTER SCHEMA dqx_studio OWNER TO dqx_studio_owner;
+
+   DO $$
+   DECLARE obj record;
+   BEGIN
+     FOR obj IN
+       SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'dqx_studio' AND c.relkind IN ('r', 'p', 'v', 'm')
+     LOOP
+       EXECUTE format('ALTER TABLE dqx_studio.%I OWNER TO dqx_studio_owner', obj.relname);
+     END LOOP;
+   END $$;
+   ```
+
+Optionally, drop the deployer's own access to the new role afterwards with `REVOKE dqx_studio_owner FROM CURRENT_USER;`.
+
+Restart the app and confirm it reports ready. The app SP uses the objects through its `dqx_studio_owner` membership, and tables it creates later are its own.
+
+**Optional: least privilege on upgraded installs.** Upgraded installs keep the old role's `DATABRICKS_SUPERUSER` membership and its `createdb`, `createrole`, and `bypassrls` attributes. Once Studio is healthy on the new build, a project owner can remove them:
+
+```sql
+REVOKE databricks_superuser FROM "<app-sp-client-id>";
+ALTER ROLE "<app-sp-client-id>" NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+```
+
+Restart the app and confirm it still reports ready. The app SP owns its `dqx_studio` schema and tables (or, after the 42501 recovery above, belongs to the `dqx_studio_owner` role that does), so it keeps full access to them. New installs never had these grants.
+
+**First deploy fails with a Lakebase project, branch or database `not found (404)`:**
+This can happen on a fresh target right after the bundle creates the Lakebase project (eventual consistency). Re-run the deploy; the second run succeeds.
 
 **`databricks bundle deploy` fails with `"already exists"` on the first deploy of a target:**
 A schema, volume, or Lakebase project of the same name was created out-of-band. Either rename it via the corresponding variable (`prefix`, `lakebase_project_id`) or `databricks bundle deployment bind <key> <existing-id> -t <target>` to adopt the existing resource, then redeploy.
