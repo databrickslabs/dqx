@@ -958,7 +958,9 @@ class DataContractRulesGenerator(DQEngineBase):
         try:
             return yaml.load(contract_text, Loader=_ContractLoader)
         except _InvalidTimestampError as e:
-            raise ODCSContractError(f"Failed to parse ODCS contract{source}: '{e.value}' isn't a valid date") from e
+            raise ODCSContractError(
+                f"Failed to parse ODCS contract{source}: '{e.value}' isn't a valid date or timestamp"
+            ) from e
         except ValueError as e:
             raise ODCSContractError(f"Failed to parse ODCS contract{source}: {e}") from e
 

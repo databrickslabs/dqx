@@ -1425,6 +1425,16 @@ class TestDataContractGeneratorContractLoading(DataContractGeneratorTestBase):
         with pytest.raises(ODCSContractError, match=r"'2024-13-01' isn't a valid date"):
             generator.generate_rules_from_contract(contract=contract, process_text_rules=False)
 
+    def test_impossible_unquoted_timestamp_in_contract_file_raises_odcs_error(self, generator, tmp_path):
+        """Test that an impossible time of day is reported as an invalid date or timestamp."""
+        contract_path = tmp_path / "contract.yaml"
+        contract_path.write_text(
+            self._CONTRACT_WITH_IMPOSSIBLE_DATE.replace("2024-13-01", "2024-01-01 25:00:00"), encoding="utf-8"
+        )
+
+        with pytest.raises(ODCSContractError, match=r"'2024-01-01 25:00:00' isn't a valid date or timestamp"):
+            generator.generate_rules_from_contract(contract_file=str(contract_path), process_text_rules=False)
+
     @pytest.mark.parametrize(
         "earlier_text",
         [
