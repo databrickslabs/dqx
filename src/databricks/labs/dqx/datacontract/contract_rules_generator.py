@@ -1380,6 +1380,12 @@ class DataContractRulesGenerator(DQEngineBase):
                 self._generate_string_length_rules_from_options(column, field_metadata, default_criticality, opts)
             )
 
+        # Handle array size constraints (no rule if neither minItems nor maxItems is set)
+        if prop.logicalType == 'array':
+            rules.extend(
+                self._generate_array_size_rules_from_options(column, field_metadata, default_criticality, opts)
+            )
+
         # Handle date and timestamp format constraints
         if prop.logicalType in _DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE and opts.get('format'):
             rules.extend(
@@ -1616,6 +1622,63 @@ class DataContractRulesGenerator(DQEngineBase):
             ]
 
         return []
+
+    def _generate_array_size_rules_from_options(
+        self, column: str, field_metadata: dict, criticality: str, opts: dict
+    ) -> list[dict]:
+        """Generate array size rules from logicalTypeOptions minItems/maxItems."""
+        min_items = opts.get("minItems")
+        max_items = opts.get("maxItems")
+
+        if min_items is None and max_items is None:
+            return []
+
+        # ODCS defines both as integers of 0 or more; checking that keeps contract values out of the SQL.
+        for option, value in (("minItems", min_items), ("maxItems", max_items)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                logger.warning(
+                    f"Skipping array size on '{sanitize_for_logging(column)}': {option} must be an integer of 0 "
+                    f"or more, got '{sanitize_for_logging(str(value))}'."
+                )
+                return []
+        if min_items is not None and max_items is not None and min_items > max_items:
+            logger.warning(
+                f"Skipping array size on '{sanitize_for_logging(column)}': minItems {min_items} is greater than "
+                f"maxItems {max_items}."
+            )
+            return []
+
+        if min_items is not None and max_items is not None:
+            if min_items == max_items:
+                expression = f"{column} IS NULL OR size({column}) = {min_items}"
+            else:
+                expression = f"{column} IS NULL OR (size({column}) >= {min_items} AND size({column}) <= {max_items})"
+            suffix = "invalid_size"
+        elif min_items is not None:
+            expression = f"{column} IS NULL OR size({column}) >= {min_items}"
+            suffix = "too_few_items"
+        else:
+            expression = f"{column} IS NULL OR size({column}) <= {max_items}"
+            suffix = "too_many_items"
+
+        return [
+            {
+                "check": {
+                    "function": "sql_expression",
+                    "arguments": {
+                        "expression": expression,
+                        "columns": [column],
+                    },
+                },
+                "name": f"{field_metadata['field']}_{suffix}",
+                "criticality": criticality,
+                "user_metadata": {
+                    **field_metadata,
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
 
     def _generate_datetime_format_rules_from_options(
         self, column: str, logical_type: str, field_metadata: dict, criticality: str, opts: dict
