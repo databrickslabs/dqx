@@ -999,3 +999,24 @@ def test_save_backfills_expanded_rule_fingerprints_of_existing_rule_set(ws, make
         )
     }
     assert {row.rule_fingerprint: row.expanded_rule_fingerprints for row in saved_df.collect()} == expected
+
+
+def test_save_does_not_rewrite_rows_whose_stored_fingerprint_is_stale(ws, make_schema, make_random, spark):
+    """NULL rows that no saved check matches (e.g. fingerprints from an older DQX) don't cause a write on each save."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+    # versioned table from before the expanded_rule_fingerprints column was added, with rule fingerprints
+    # that no longer match the ones DQX computes for the same checks
+    DataFrameConverter.to_dataframe(spark, INPUT_CHECKS).drop("expanded_rule_fingerprints").withColumn(
+        "rule_fingerprint", F.concat(F.lit("stale-"), F.col("rule_fingerprint"))
+    ).write.saveAsTable(table_name)
+    engine = DQEngine(ws, spark)
+    config = TableChecksStorageConfig(location=table_name, mode="append")
+    engine.save_checks(INPUT_CHECKS, config=config)  # adds the column; no row can be backfilled
+    version_after_first_save = spark.sql(f"DESCRIBE HISTORY {table_name}").agg(F.max("version")).first()[0]
+
+    engine.save_checks(INPUT_CHECKS, config=config)
+
+    assert spark.sql(f"DESCRIBE HISTORY {table_name}").agg(F.max("version")).first()[0] == version_after_first_save
+    assert spark.read.table(table_name).filter(F.col("expanded_rule_fingerprints").isNotNull()).isEmpty()

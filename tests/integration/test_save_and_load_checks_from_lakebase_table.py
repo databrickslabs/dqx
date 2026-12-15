@@ -9,9 +9,9 @@ from functools import partial
 
 import pytest
 import pyspark.sql.functions as F
-from pyspark.sql import Column
+from pyspark.sql import Column, SparkSession
 
-from sqlalchemy import insert, select
+from sqlalchemy import Engine, insert, select
 from sqlalchemy.schema import CreateSchema
 
 from databricks.labs.dqx.check_funcs import make_condition
@@ -21,6 +21,7 @@ from databricks.labs.dqx.config import InstallationChecksStorageConfig, Lakebase
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.checks_storage import DataFrameConverter, LakebaseChecksStorageHandler
 from databricks.labs.dqx.rule import register_rule
+from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 
 from tests.conftest import compare_checks
@@ -532,20 +533,18 @@ def test_save_to_legacy_lakebase_table_adds_versioning_columns(
     compare_checks(checks, TEST_CHECKS[:1])
 
 
-def test_save_backfills_expanded_rule_fingerprints_of_existing_lakebase_rule_set(
-    ws, spark, make_lakebase_instance, lakebase_client_id, make_random
-):
-    """A rule set stored before expanded_rule_fingerprints existed gets the column added and filled on re-save."""
-    dq_engine = DQEngine(ws, spark)
-    instance = make_lakebase_instance()
-    location = _create_lakebase_location(instance.database_name, make_random)
-    config = LakebaseChecksStorageConfig(location=location, client_id=lakebase_client_id, instance_name=instance.name)
-    checks = [
-        {"criticality": "error", "check": {"function": "is_not_null", "for_each_column": ["col1", "col2"]}},
-        TEST_CHECKS[3],
-    ]
+def _create_pre_expanded_fingerprints_lakebase_table(
+    ws: WorkspaceClient,
+    spark: SparkSession,
+    config: LakebaseChecksStorageConfig,
+    checks: list[dict],
+    rule_fingerprint_prefix: str = "",
+) -> tuple[Engine, list[dict]]:
+    """Create a versioned table from before expanded_rule_fingerprints was added, holding *checks*.
 
-    # versioned table from before the expanded_rule_fingerprints column was added
+    A *rule_fingerprint_prefix* makes the stored rule fingerprints differ from the ones DQX computes, as for
+    rows written by an older DQX version.
+    """
     engine = LakebaseChecksStorageHandler(ws=ws, spark=spark).get_engine(config)
     pre_column_table = LakebaseChecksStorageHandler.get_table_definition(
         config.schema_name, config.table_name, include_expanded_fingerprints=False
@@ -566,12 +565,29 @@ def test_save_backfills_expanded_rule_fingerprints_of_existing_lakebase_rule_set
                 "run_config_name": config.run_config_name,
                 "user_metadata": normalized.get("user_metadata"),
                 "created_at": datetime.now(timezone.utc),
-                "rule_fingerprint": rule_fingerprint,
+                "rule_fingerprint": f"{rule_fingerprint_prefix}{rule_fingerprint}",
                 "rule_set_fingerprint": rule_set_fingerprint,
             }
         )
     with engine.begin() as conn:
         conn.execute(insert(pre_column_table), rows)
+    return engine, rows
+
+
+def test_save_backfills_expanded_rule_fingerprints_of_existing_lakebase_rule_set(
+    ws, spark, make_lakebase_instance, lakebase_client_id, make_random
+):
+    """A rule set stored before expanded_rule_fingerprints existed gets the column added and filled on re-save."""
+    dq_engine = DQEngine(ws, spark)
+    instance = make_lakebase_instance()
+    location = _create_lakebase_location(instance.database_name, make_random)
+    config = LakebaseChecksStorageConfig(location=location, client_id=lakebase_client_id, instance_name=instance.name)
+    checks = [
+        {"criticality": "error", "check": {"function": "is_not_null", "for_each_column": ["col1", "col2"]}},
+        TEST_CHECKS[3],
+    ]
+
+    engine, rows = _create_pre_expanded_fingerprints_lakebase_table(ws, spark, config, checks)
 
     dq_engine.save_checks(checks=checks, config=config)
 
@@ -584,6 +600,28 @@ def test_save_backfills_expanded_rule_fingerprints_of_existing_lakebase_rule_set
     }
     assert dict(stored) == expected
     assert len(expected[rows[0]["rule_fingerprint"]]) == 2
+
+
+def test_save_does_not_backfill_lakebase_rows_whose_stored_fingerprint_is_stale(
+    ws, spark, make_lakebase_instance, lakebase_client_id, make_random, caplog
+):
+    """NULL rows that no saved check matches (e.g. fingerprints from an older DQX) are not updated on each save."""
+    dq_engine = DQEngine(ws, spark)
+    instance = make_lakebase_instance()
+    location = _create_lakebase_location(instance.database_name, make_random)
+    config = LakebaseChecksStorageConfig(location=location, client_id=lakebase_client_id, instance_name=instance.name)
+    checks = [TEST_CHECKS[3]]
+    engine, _ = _create_pre_expanded_fingerprints_lakebase_table(
+        ws, spark, config, checks, rule_fingerprint_prefix="stale-"
+    )
+
+    with caplog.at_level(logging.INFO, logger="databricks.labs.dqx.checks_storage"):
+        dq_engine.save_checks(checks=checks, config=config)
+
+    assert "Backfilled expanded_rule_fingerprints" not in caplog.text
+    table = LakebaseChecksStorageHandler.get_table_definition(config.schema_name, config.table_name)
+    with engine.connect() as conn:
+        assert conn.execute(select(table.c.expanded_rule_fingerprints)).scalars().all() == [None]
 
 
 def test_load_from_legacy_lakebase_table_adds_versioning_columns(

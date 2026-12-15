@@ -2,6 +2,7 @@ from collections.abc import Callable
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
+from py4j.protocol import Py4JJavaError
 from pyspark.errors import AnalysisException
 from pyspark.sql import Column, DataFrame, Row, SparkSession
 from pyspark.sql.functions import col, lit
@@ -271,9 +272,10 @@ def test_save_in_append_mode_skips_write_when_computed_fingerprint_already_exist
     ws = create_autospec(WorkspaceClient)
     # _table_exists → True (ws.tables.get does not raise)
     spark.read.table.return_value.schema.fields = [_MockField(c) for c in _VERSIONING_COLUMNS]
-    # First isEmpty() → fingerprint already in table → idempotency guard fires;
-    # second isEmpty() → no rows with NULL expanded_rule_fingerprints → no backfill
-    spark.read.table.return_value.filter.return_value.isEmpty.side_effect = [False, True]
+    # isEmpty() → fingerprint already in table → idempotency guard fires;
+    # no saved row has a NULL expanded_rule_fingerprints → no backfill
+    spark.read.table.return_value.filter.return_value.isEmpty.return_value = False
+    spark.read.table.return_value.filter.return_value.join.return_value.isEmpty.return_value = True
 
     handler = TableChecksStorageHandler(ws, spark)
     config = TableChecksStorageConfig(
@@ -325,9 +327,10 @@ def test_save_skips_write_when_only_user_metadata_differs():
     spark = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
     spark.read.table.return_value.schema.fields = [_MockField(c) for c in _VERSIONING_COLUMNS]
-    # First isEmpty() → computed fingerprint already exists in the table;
-    # second isEmpty() → no rows with NULL expanded_rule_fingerprints → no backfill
-    spark.read.table.return_value.filter.return_value.isEmpty.side_effect = [False, True]
+    # isEmpty() → computed fingerprint already exists in the table;
+    # no saved row has a NULL expanded_rule_fingerprints → no backfill
+    spark.read.table.return_value.filter.return_value.isEmpty.return_value = False
+    spark.read.table.return_value.filter.return_value.join.return_value.isEmpty.return_value = True
 
     handler = TableChecksStorageHandler(ws, spark)
     config = TableChecksStorageConfig(location="catalog.schema.table", run_config_name="default", mode="append")
@@ -345,15 +348,19 @@ def test_save_skips_write_when_only_user_metadata_differs():
     spark.createDataFrame.return_value.write.saveAsTable.assert_not_called()
 
 
-def _make_handler_with_stored_rule_set(has_null_expanded_fingerprints: bool, location: str = "catalog.schema.table"):
+def _make_handler_with_stored_rule_set(
+    has_null_expanded_fingerprints: bool, location: str = "catalog.schema.table"
+) -> tuple[TableChecksStorageHandler, TableChecksStorageConfig, MagicMock]:
     """Build a handler whose existing table already holds the rule set being saved."""
     spark = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
     spark.read.table.return_value.schema.fields = [
         _MockField(c) for c in (*_VERSIONING_COLUMNS, "message_expr", "expanded_rule_fingerprints")
     ]
-    # First isEmpty() → the rule set is already stored; second → whether any row lacks expanded fingerprints
-    spark.read.table.return_value.filter.return_value.isEmpty.side_effect = [False, not has_null_expanded_fingerprints]
+    # The rule set is already stored; the backfill checks whether a row being saved lacks expanded fingerprints
+    existing_rows = spark.read.table.return_value.filter.return_value
+    existing_rows.isEmpty.return_value = False
+    existing_rows.join.return_value.isEmpty.return_value = not has_null_expanded_fingerprints
     handler = TableChecksStorageHandler(ws, spark)
     config = TableChecksStorageConfig(location=location, run_config_name="default", mode="append")
     return handler, config, spark
@@ -385,13 +392,23 @@ def test_save_skips_backfill_when_expanded_fingerprints_present():
     spark.createDataFrame.return_value.write.saveAsTable.assert_not_called()
 
 
-def test_save_skips_rule_set_when_backfill_fails():
+@pytest.mark.parametrize(
+    "error",
+    [
+        AnalysisException(message="DELTA_CONCURRENT_APPEND"),
+        # On classic clusters, Java errors PySpark doesn't map (e.g. ConcurrentAppendException) arrive unmapped.
+        # Its constructor needs a live JVM object, so the error is created without calling it.
+        Py4JJavaError.__new__(Py4JJavaError),
+    ],
+    ids=["pyspark", "py4j"],
+)
+def test_save_skips_rule_set_when_backfill_fails(error: Exception):
     """A failing backfill (e.g. a concurrent write or missing MODIFY permission) does not fail the no-op save."""
     handler, config, spark = _make_handler_with_stored_rule_set(has_null_expanded_fingerprints=True)
 
     def fail_merge(statement: str) -> None:
         if statement.startswith("MERGE INTO"):
-            raise AnalysisException(message="DELTA_CONCURRENT_APPEND")
+            raise error
 
     spark.sql.side_effect = fail_merge
 
@@ -454,7 +471,9 @@ def test_ensure_columns_quotes_each_part_of_location(location: str, quoted_locat
     )
 
 
-def _resolve_stored_fingerprints(check: dict, custom_checks: dict[str, Callable] | None = None):
+def _resolve_stored_fingerprints(
+    check: dict, custom_checks: dict[str, Callable] | None = None
+) -> tuple[str | None, str, list[str]]:
     return DataFrameConverter.resolve_stored_fingerprints(check, ChecksNormalizer.normalize([check])[0], custom_checks)
 
 
