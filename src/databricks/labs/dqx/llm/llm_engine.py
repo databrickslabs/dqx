@@ -10,6 +10,7 @@ from databricks.labs.dqx.llm.llm_utils import (
     get_required_check_functions_definitions,
     get_required_summary_stats,
 )
+from databricks.labs.dqx.llm.prompt_breakdown import PromptBreakdown
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,7 @@ class DQLLMEngine:
         self,
         model_config: LLMModelConfig,
         custom_check_functions: dict[str, Callable] | None = None,
+        rule_compiler: LLMRuleCompiler | None = None,
     ):
         """
         Initializes the LLM engine.
@@ -37,6 +39,7 @@ class DQLLMEngine:
         Args:
             model_config: Configuration for the LLM model.
             custom_check_functions: Optional custom check functions to include.
+            rule_compiler: Optional rule compiler; built from *custom_check_functions* when not given.
         """
         self._available_check_functions = json.dumps(get_required_check_functions_definitions(custom_check_functions))
 
@@ -44,7 +47,7 @@ class DQLLMEngine:
         # Store configurator for creating per-request LM instances with current token
         # We do NOT call configure() - each request uses context() with the current token
         self._configurator = LLMModelConfigurator(model_config)
-        self._llm_rule_compiler = LLMRuleCompiler(custom_check_functions=custom_check_functions)
+        self._llm_rule_compiler = rule_compiler or LLMRuleCompiler(custom_check_functions=custom_check_functions)
 
     @property
     def model_config(self) -> LLMModelConfig:
@@ -57,13 +60,15 @@ class DQLLMEngine:
         """
         Detect DQX rules based on natural language request with optional schema or summary statistics.
 
-        If schema_info is empty (default), it will automatically infer the schema
-        from the user_input before generating rules.
+        With *summary_stats*, the rules are generated from the statistics together with
+        *user_input* and *schema_info* (when given). Without them, an empty *schema_info*
+        (default) is first inferred from *user_input*.
 
         Args:
             user_input: Optional natural language description of data quality requirements.
-            schema_info: Optional JSON string containing table schema.
-                        If empty (default), triggers schema inference.
+            schema_info: Optional JSON string containing the table schema, with any Unity
+                Catalog context. If empty (default) and no *summary_stats* are given, the
+                schema is inferred from *user_input*.
             summary_stats: Optional dictionary containing summary statistics of the input data.
 
         Returns:
@@ -74,11 +79,19 @@ class DQLLMEngine:
                 - assumptions_bullets: Assumptions made (if schema was inferred)
                 - schema_info: The final schema used (if schema was inferred)
         """
+        stats_json = (
+            json.dumps(get_required_summary_stats(summary_stats=summary_stats)) if summary_stats is not None else None
+        )
+        prompt_breakdown = PromptBreakdown.from_prompt_parts(
+            self._available_check_functions, user_input, schema_info, stats_json
+        )
+        logger.info(prompt_breakdown.render())
         with self._configurator.lm_context():
-            if summary_stats is not None:
+            if stats_json is not None:
                 return self._llm_rule_compiler.model_using_data_stats(
                     business_description=user_input or None,
-                    data_summary_stats=json.dumps(get_required_summary_stats(summary_stats=summary_stats)),
+                    data_summary_stats=stats_json,
+                    schema_info=schema_info,
                     available_functions=self._available_check_functions,
                 )
             return self._llm_rule_compiler.model(

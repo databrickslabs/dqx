@@ -1554,6 +1554,8 @@ function SlotsPanel({
   const canDrag = Boolean(!disabled && onMoveToParameters);
   const canDrop = Boolean(!disabled && (onAcceptParameter || onMoveToParameters));
   const columnTokenClass = colorPlaceholders ? COLUMN_PLACEHOLDER_CLASS : "font-mono";
+  // Coloured placeholders colour the whole {{name}} token; plain ones keep the braces muted.
+  const columnBraceClass = cn("select-none", !colorPlaceholders && "text-muted-foreground");
   const reorder = useReorderIndicator(value.length);
   // Highlight the panel only for a parameter dropped in from the other panel;
   // reordering within the panel shows the drop line instead.
@@ -1734,7 +1736,7 @@ function SlotsPanel({
                       )}
                       aria-label={t("rulesRegistry.slotsPanelNameLabel")}
                     >
-                      <span className="text-muted-foreground select-none">{"{{"}</span>
+                      <span className={columnBraceClass}>{"{{"}</span>
                       <input
                         value={slot.name}
                         onChange={(e) => setAt(i, { name: e.target.value })}
@@ -1744,7 +1746,7 @@ function SlotsPanel({
                         style={{ width: `${slot.name.length || 1}ch` }}
                         spellCheck={false}
                       />
-                      <span className="text-muted-foreground select-none">{"}}"}</span>
+                      <span className={columnBraceClass}>{"}}"}</span>
                     </label>
                   )}
                   <SlotTagRegion

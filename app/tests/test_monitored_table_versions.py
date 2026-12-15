@@ -168,6 +168,23 @@ class TestFreezeNewVersion:
         state = json.loads(sql.json_literal_expr.call_args_list[0].args[0])
         assert state["rule_refs"][0]["pass_threshold"] == 0
 
+    def test_ref_carries_per_application_row_filter(self, service, sql, monitored_tables, rules_catalog):
+        # The applied row filter replaces the rule's default filter at render time, so the
+        # frozen ref must record it; otherwise an approved-version run re-renders with the default.
+        detail = _detail(["ar1", "ar2"])
+        detail.applied_rules[0].applied_rule.row_filter = "region = 'EU'"
+        monitored_tables.get.return_value = detail
+        rules_catalog.get_approved_checks_for_table.return_value = [_check("ar1", "id"), _check("ar2", "name")]
+        _dispatch(sql, {f"FROM {_TABLES}": [["0"]]})
+
+        service.freeze_new_version("b1", "alice@x")
+
+        refs = {
+            r["applied_rule_id"]: r for r in json.loads(sql.json_literal_expr.call_args_list[0].args[0])["rule_refs"]
+        }
+        assert refs["ar1"]["row_filter"] == "region = 'EU'"
+        assert refs["ar2"]["row_filter"] is None
+
     def test_state_json_carries_applied_rule_display_metadata(self, service, sql, monitored_tables, rules_catalog):
         monitored_tables.get.return_value = _detail(["ar1"])
         rules_catalog.get_approved_checks_for_table.return_value = [_check("ar1", "id")]
@@ -376,6 +393,51 @@ class TestGetChecks:
         # literal 0 preserved, not coerced to None (which would resolve to admin default)
         assert applied[0].pass_threshold == 0
 
+    def test_row_filter_round_trips_through_a_freeze(self, service, sql, monitored_tables, rules_catalog, materializer):
+        # Regression: the row filter set on an applied rule overrides the rule's default filter, but
+        # the frozen snapshot never recorded it, so every run of the approved version used the
+        # default filter (a wrong or different filter entered on the table had no effect at all).
+        detail = _detail(["ar1"])
+        detail.applied_rules[0].applied_rule.row_filter = "order_ts < dateadd(YEAR, -3, current_date())"
+        monitored_tables.get.return_value = detail
+        rules_catalog.get_approved_checks_for_table.return_value = [_check("ar1", "id")]
+        _dispatch(sql, {f"FROM {_TABLES}": [["0"]]})
+        service.freeze_new_version("b1", "alice@x")
+        frozen_state = json.loads(sql.json_literal_expr.call_args_list[0].args[0])
+
+        _dispatch(
+            sql,
+            {
+                f"FROM {_VERSIONS}": [[json.dumps(frozen_state)]],
+                f"FROM {_TABLES}": [["cat.schema.customers"]],
+            },
+        )
+        materializer.render_applied_checks.return_value = []
+        service.get_checks("b1", 1)
+
+        applied = materializer.render_applied_checks.call_args.args[1]
+        assert applied[0].row_filter == "order_ts < dateadd(YEAR, -3, current_date())"
+
+    @pytest.mark.parametrize("stored", [None, "", "   "])
+    def test_no_row_filter_in_ref_is_none(self, service, sql, materializer, stored):
+        # A legacy snapshot (no key) or a blank filter reconstructs as None, so the rule's
+        # default filter applies.
+        ref = {"applied_rule_id": "ar1", "rule_id": "r1", "registry_version": 2, "column_mapping": [{"column": "id"}]}
+        if stored is not None:
+            ref["row_filter"] = stored
+        _dispatch(
+            sql,
+            {
+                f"FROM {_VERSIONS}": [[json.dumps({"rule_refs": [ref]})]],
+                f"FROM {_TABLES}": [["cat.schema.customers"]],
+            },
+        )
+        materializer.render_applied_checks.return_value = []
+
+        service.get_checks("b1", 1)
+
+        assert materializer.render_applied_checks.call_args.args[1][0].row_filter is None
+
     def test_missing_pass_threshold_in_legacy_ref_is_none(self, service, sql, materializer):
         # Snapshots frozen before pass_threshold was recorded carry no such key;
         # reconstruct as None so the resolver falls back to registry/admin default.
@@ -440,6 +502,36 @@ class TestListVersions:
         assert versions[1].refrozen_at is None
 
 
+class TestBindingsRunningRule:
+    """Which tables' served approved versions (current, or pinned by a collection) still run a rule."""
+
+    def test_current_and_pinned_versions_that_reference_the_rule(self, service, sql):
+        sql.query.side_effect = [
+            # Each table's current version; b3 was never approved.
+            [["b1", "2"], ["b2", "1"], ["b3", "0"]],
+            # The served versions' snapshots.
+            [
+                ["b1", "2", json.dumps({"rule_refs": [{"rule_id": "r1"}, {"rule_id": "r2"}]})],
+                ["b2", "1", json.dumps({"rule_refs": [{"rule_id": "r2"}]})],
+                ["b4", "1", json.dumps({"rule_refs": [{"rule_id": "r1"}]})],  # pinned by a collection
+            ],
+        ]
+
+        assert service.bindings_running_rule("r1", {("b4", 1)}) == ["b1", "b4"]
+
+        tables_stmt, states_stmt = (c.args[0] for c in sql.query.call_args_list)
+        assert f"FROM {_TABLES}" in tables_stmt
+        assert "(binding_id = 'b1' AND version = 2)" in states_stmt
+        assert "(binding_id = 'b4' AND version = 1)" in states_stmt
+        # Only served versions are read: never-approved b3 isn't.
+        assert "binding_id = 'b3'" not in states_stmt
+
+    def test_no_served_versions_reads_no_snapshots(self, service, sql):
+        sql.query.side_effect = [[]]
+        assert service.bindings_running_rule("r1", set()) == []
+        assert sql.query.call_count == 1
+
+
 class TestSnapshotCountsMany:
     def test_resolves_all_pins_in_one_query(self, service, sql):
         sql.query.return_value = [
@@ -489,7 +581,7 @@ def _applied(aid: str, **overrides: object) -> AppliedRule:
 
 
 def _frozen_state(applied: list[AppliedRule], *, legacy: bool = False) -> dict:
-    """The state_json a freeze writes for *applied* (legacy: no pass_threshold / pins recorded)."""
+    """The state_json a freeze writes for *applied* (legacy: no pass_threshold / row_filter / pins recorded)."""
     refs, display = [], []
     for a in applied:
         ref = {
@@ -498,12 +590,14 @@ def _frozen_state(applied: list[AppliedRule], *, legacy: bool = False) -> dict:
             "registry_version": 1,
             "severity_override": a.severity_override,
             "pass_threshold": a.pass_threshold,
+            "row_filter": a.row_filter,
             "column_mapping": a.column_mapping,
             "user_metadata": a.user_metadata,
         }
         entry = {"applied_rule_id": a.id, "rule_id": a.rule_id, "pinned_version": a.pinned_version}
         if legacy:
             ref.pop("pass_threshold")
+            ref.pop("row_filter")
             entry.pop("pinned_version")
         refs.append(ref)
         display.append(entry)
@@ -547,6 +641,7 @@ class TestChangedSinceVersion:
             {"column_mapping": [{"column": "other"}]},
             {"severity_override": "Low"},
             {"pass_threshold": None},  # 0 ("never warn") -> admin default is a real change
+            {"row_filter": "region = 'EU'"},
             {"user_metadata": {"monitor_only": "true"}},
             {"pinned_version": None},
             {"rule_id": "r2"},
@@ -559,6 +654,21 @@ class TestChangedSinceVersion:
     def test_fields_a_legacy_snapshot_did_not_record_are_not_compared(self, service, sql, monitored_tables):
         edited = self.FROZEN[1].model_copy(update={"pass_threshold": 50, "pinned_version": None})
         assert not self._compare(service, sql, monitored_tables, [self.FROZEN[0], edited], legacy=True)
+
+    def test_clearing_a_row_filter_is_a_change(self, service, sql, monitored_tables):
+        frozen = [_applied("ar1", row_filter="region = 'EU'")]
+        _dispatch(sql, {f"FROM {_VERSIONS}": [[json.dumps(_frozen_state(frozen))]]})
+        _live(monitored_tables, [_applied("ar1")])
+        assert service.changed_since_version("b1", 3)
+
+    def test_a_row_filter_on_a_legacy_snapshot_that_ran_without_one_is_a_change(self, service, sql, monitored_tables):
+        # Approved before row_filter was recorded: those runs used no table-level filter, so a
+        # filter on the live rule differs from what runs, and the owner must be able to resubmit.
+        edited = self.FROZEN[0].model_copy(update={"row_filter": "region = 'EU'"})
+        assert self._compare(service, sql, monitored_tables, [edited, self.FROZEN[1]], legacy=True)
+
+    def test_no_row_filter_matches_a_legacy_snapshot(self, service, sql, monitored_tables):
+        assert not self._compare(service, sql, monitored_tables, list(self.FROZEN), legacy=True)
 
     def test_empty_tags_match_missing_tags(self, service, sql, monitored_tables):
         _dispatch(sql, {f"FROM {_VERSIONS}": [[json.dumps(_frozen_state([_applied("ar1", user_metadata={})]))]]})

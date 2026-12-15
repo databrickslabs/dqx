@@ -84,7 +84,9 @@ test.describe("Comparison checks", () => {
 
         // limit is bound from the parameter default (0). allow_nulls has no stored value,
         // and every parameter must be bound before a test runs; DQX core's default is true.
-        await page.locator('[aria-label="allow_nulls"] select').selectOption("true");
+        // Boolean parameters use the app's dropdown (not a native select): open it, pick "true".
+        await page.locator('[aria-label="allow_nulls"] [role="combobox"]').click();
+        await page.getByRole("option", { name: "true", exact: true }).click();
         await page.getByRole("button", { name: "Run test" }).click();
 
         // A verdict grid renders once the run returns; a rejected run shows an error toast.
