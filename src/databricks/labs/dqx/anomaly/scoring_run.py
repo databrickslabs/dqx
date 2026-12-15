@@ -177,9 +177,15 @@ def score_global_model(
     global_quantile_points = extract_quantile_points(record)
     parsed_metadata = trained_metadata
     group_quantile_points = _group_quantile_points(parsed_metadata)
-    # Admit any row that a real comparison curve would flag. Public severity and the final
-    # contribution mask still use the row's own calibration, not this permissive gate.
-    gate = AttributionGate.from_calibrations(group_quantile_points, global_quantile_points)
+    # Attribute each row only if its own calibration flags it: the curve public severity uses below, and so
+    # the contribution mask. Rows of unseen groups are skipped, since their contributions are nulled below.
+    gate = (
+        AttributionGate.from_calibrations(
+            group_quantile_points, global_quantile_points, known_keys=_known_group_keys(parsed_metadata)
+        )
+        if parsed_metadata.baseline_by and global_quantile_points
+        else None
+    )
     if config.driver_only:
         scored_df = (
             score_ensemble_models_local(
