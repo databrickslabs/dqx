@@ -5,6 +5,7 @@ sidebar_position: 501
 import Admonition from '@theme/Admonition';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
+import { FeatureLifecycleStage, AvailableSinceVersion, FeatureTags } from '@site/src/components/FeatureTags';
 
 # Quality Checks
 
@@ -1989,6 +1990,22 @@ Below are examples of how to apply checks for complex types declaratively in YAM
       column: array_max(col4)
       limit: 10
 
+# is_not_null check applied to every element of an array column (array path)
+- criticality: error
+  check:
+    function: is_not_null
+    arguments:
+      column: col4[*]
+
+# is_in_range check applied to every element of an array column (array path)
+- criticality: error
+  check:
+    function: is_in_range
+    arguments:
+      column: col4[*]
+      min_limit: 1
+      max_limit: 10
+
 # sql_expression check applied to a map column element
 - criticality: error
   check:
@@ -2074,6 +2091,21 @@ checks = [
       check_func_kwargs={"limit": 10}, # or as expr: F.lit(10)
     ),
 
+    # is_not_null check applied to every element of an array column (array path)
+    DQRowRule(
+      criticality="error",
+      check_func=check_funcs.is_not_null,
+      column="col4[*]",
+    ),
+
+    # is_in_range check applied to every element of an array column (array path)
+    DQRowRule(
+      criticality="error",
+      check_func=check_funcs.is_in_range,
+      column="col4[*]",
+      check_func_kwargs={"min_limit": 1, "max_limit": 10},
+    ),
+
     # is_not_less_than check applied to an array column
     DQRowRule(
       criticality="error",
@@ -2121,6 +2153,84 @@ checks = [
 ```
 </details>
 
+### Applying row checks to array elements
+
+<FeatureTags>
+  <FeatureLifecycleStage stage="beta" heading={false} />
+  <AvailableSinceVersion version="0.18.0" heading={false} />
+</FeatureTags>
+
+Row-level checks that take a single `column` argument can be applied to every element of an array, including arrays nested inside structs and other arrays, without flattening the data.
+Add `[*]` to the `column` path to step into every element of an array. The check is applied to each value the path reaches, and the row fails if **any** value fails.
+
+```yaml
+- name: event_date_is_valid
+  criticality: error
+  check:
+    function: is_valid_date
+    arguments:
+      column: users[*].events[*].payload.event_date
+      date_format: yyyy-MM-dd
+```
+
+```python
+from databricks.labs.dqx import check_funcs
+from databricks.labs.dqx.rule import DQRowRule
+
+DQRowRule(
+    name="event_date_is_valid",
+    criticality="error",
+    check_func=check_funcs.is_valid_date,
+    column="users[*].events[*].payload.event_date",
+    check_func_kwargs={"date_format": "yyyy-MM-dd"},
+)
+```
+
+**Path syntax**
+
+* A path is a list of names joined by `.`. Each name can be followed by one or more `[*]`, for example `tags[*]`, `users[*].email`, `payload.items[*].sku` or `matrix[*][*]` (array of arrays).
+* Names that need escaping are back-quoted, for example ``orders[*].`line items`[*].sku``.
+* `[*]` is only recognized outside back-quoted names and quoted SQL strings, so a column named `` `my_col[*]` `` or an expression such as `regexp_replace(name, '[*]', '')` behaves as before. A `'` or `"` starts a quoted SQL string only when it does not follow a letter, digit or underscore; inside a name, as in `root.o'brien[*]`, it is part of the name.
+* Up to 20 array levels (`[*]`) are supported. Struct fields do not count towards the limit.
+* Malformed paths raise `InvalidCheckError` when the rule is built, and are reported by `validate_checks`: an empty segment (`users[*]..date`), a path starting with `[*]`, brackets other than `[*]` inside a path that has `[*]` (for example `arr[0].x[*]`), or an unclosed `[` (for example `arr[*`). On its own, `arr[0]` is plain Spark element access, as before.
+* Paths are checked against the DataFrame schema when the checks are applied. Every `[*]` must reach an array and every field must reach a struct; maps are not traversed. If the path does not match (for example a missing field, `[*]` on a non-array column, or a left-out `[*]` such as `users.events[*].date` on an array of structs), the check is skipped with the message `Check evaluation skipped due to invalid check columns: [...]`.
+
+**Nulls and empty arrays**
+
+* A null or empty array that a `[*]` steps into produces no values to check, so the row passes, even for checks like `is_not_null`. A null array at the end of the path is the value being checked: with `users = [{name: 'a', events: null}]`, `is_not_null` on `users[*].events` fails. To require arrays to be present and non-empty, add a separate `is_not_null_and_not_empty_array` rule, which also accepts paths (for example `users[*].events`).
+* Null values, including the value of a null struct element inside an array, are passed to the check as usual. For example, `is_valid_date` lets them pass, while `is_not_null` fails them.
+* A null struct element followed by another `[*]` produces no values, in the same way as a null or empty array: a null user has no events to check. For example, with `users = [null]`, `is_not_null` fails on `users[*].name` but passes on `users[*].events[*].date`.
+
+**Results**
+
+The row count does not change, and the result schema is the same as for other checks. Each failing rule adds one entry to `_errors` or `_warnings`. The `columns` field holds the path, and the message shows the number of failing values (duplicates included), the number of distinct failing values, and the first 10 distinct failing values in the order they appear:
+
+```text
+Array elements in Column 'users[*].events[*].payload.event_date' failed check 'is_valid_date'. 2 failing values, 2 distinct (showing first 2): '15/01/2024', 'not-a-date'
+```
+
+Values are cast to string, so values of any type (including maps and variants) can be shown, and distinct values are counted on their string form. Each shown value is truncated to 100 characters (marked with `…`), and backslashes, single quotes and control characters are escaped (for example `\'`, `\n` or `\u0001`), so each value is unambiguous and the message stays on one line. A null value is shown as `null`. Rule-level `filter` and `message_expr` apply to the whole row, as for other checks.
+
+If no name is given, it is generated from the path and the check in the usual way, so `tags[*]` and `tags` get the same default name for the same check. Name the rules when you use both.
+
+<Admonition type="warning" title="Checks that cannot be applied to array elements">
+The check is evaluated inside Spark higher-order functions (`transform` and `filter`), which only support built-in Spark column functions.
+The geospatial checks, `does_not_contain_pii`, `is_valid_ipv6_address`, `is_ipv6_address_in_cidr`, `is_valid_json`, `has_json_keys` and `has_valid_json_schema` raise `InvalidCheckError` when used with a `[*]` path.
+Custom checks built from Spark column functions are supported. A check used with `[*]` receives each element as a `Column`, not a column name, so custom checks must accept a `Column`, for example by using `get_normalized_column_and_expr` as in the [custom check example](#using-python-function); otherwise `InvalidCheckError` is raised when the rule is built.
+Custom checks that use Python or pandas UDFs may fail on some runtimes with `UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF`; use Spark column functions for checks applied to array elements. To make such a check raise `InvalidCheckError` for `[*]` paths on every runtime, mark it with the `not_for_array_paths` decorator from `databricks.labs.dqx.rule`, as the built-in checks above are:
+
+```python
+from databricks.labs.dqx.rule import not_for_array_paths, register_rule
+
+@not_for_array_paths
+@register_rule("row")
+def my_udf_check(column: str | Column) -> Column:
+    ...
+```
+
+Array paths are only supported for row-level checks that take a single `column`; dataset-level checks, checks that take `columns`, and `sql_expression` are not affected.
+</Admonition>
+
 ## Dataset-level checks reference
 
 Dataset-level checks are applied to group of rows in a PySpark DataFrame.
@@ -2144,7 +2254,7 @@ You can also define your own custom dataset-level checks (see [Creating custom c
 | `has_no_aggr_outliers`            | Rolling-window sigma outlier check for a time-series aggregate. Fires when the current bucket's aggregate deviates by more than N standard deviations from the rolling mean of the preceding `lookback_num_intervals` buckets. All logic is pure PySpark. Passes silently during warmup (fewer than `warmup_num_intervals` historical buckets), when the series is constant (stddev == 0), or when the current bucket is missing. Complements `is_aggr_not_less_than` / `is_aggr_not_greater_than` for dynamic, data-driven outlier detection on daily/hourly metrics. | `column`: column name (str) or Column expression to aggregate, e.g. `"revenue"` or `F.col("a") - F.col("b")`; `time_column`: name of the timestamp/date column used to bucket rows into time grains; `aggr_type`: aggregation type applied per bucket (default: `"avg"`); `sigma`: number of standard deviations defining the outlier band (default: `3.0`, must be > 0); `lookback_num_intervals`: number of preceding buckets used to build the rolling baseline (default: `14`, must be >= 2); `warmup_num_intervals`: minimum historical buckets required before the check fires (default: `7`, must satisfy `1 <= warmup_num_intervals <= lookback_num_intervals`); `time_interval`: granularity for bucketing the `time_column` — one of `"minute"`, `"hour"`, `"day"`, `"week"`, `"month"` (default: `"day"`); `group_by`: (optional) list of columns or column expressions to segment the outlier band per group; `aggr_params`: (optional) dict of extra parameters for aggregate functions that require them |
 | `aggr_matches_dataset`          | Checks whether an aggregated metric (e.g. row count, sum) on the checked DataFrame matches the same aggregated metric computed on a reference (upstream) DataFrame or Table. Useful for validating that a downstream table's row count or other metric matches its upstream source, catching data loss or duplication introduced during ingestion. | `column`: column to aggregate in the checked DataFrame (can be a string column name or a column expression), pass `'*'` for `count(*)` over all rows; `ref_table`: (optional) fully qualified reference table name; `ref_df_name`: (optional) name of the reference DataFrame (dictionary of DataFrames can be passed when applying checks); either `ref_df_name` or `ref_table` must be provided but never both; `ref_column`: (optional) column to aggregate in the reference DataFrame or Table, defaults to `column` when not provided; `aggr_type`: aggregation function (default: "count"), supports 20 curated functions (count, sum, avg, stddev, percentile, etc.) plus any Databricks built-in aggregate; `aggr_params`: (optional) dict of parameters for aggregates requiring them; `group_by`: (optional) list of columns or column expressions in the checked DataFrame to compare the aggregate per group instead of dataset-wide; groups missing on the reference side are flagged, groups present only on the reference side are not surfaced; `ref_group_by`: (optional) list of group-by columns on the reference side, matched to `group_by` by position, defaults to `group_by` when not provided, requires `group_by` to be set; `row_filter`: (optional) SQL expression to filter rows in the checked DataFrame before aggregation; `ref_row_filter`: (optional) SQL expression to filter rows in the reference DataFrame or Table before aggregation; `abs_tolerance`: (optional) absolute tolerance for equality comparison of numeric aggregations (formula: `abs(a - b) <= tolerance`); `rel_tolerance`: (optional) relative tolerance for equality comparison of numeric aggregations (formula: `abs(a - b) <= rel_tolerance * max(abs(a), abs(b))`) |
 | `foreign_key` (aka is_in_list)     | Checks whether input column or columns can be found in the reference DataFrame or Table (foreign key check). It supports foreign key check on single and composite keys. This check can be used to validate whether values in the input column(s) exist in a predefined list of allowed values (stored in the reference DataFrame or Table). It serves as a scalable alternative to `is_in_list` row-level checks, when working with large lists.                                                                                                                                                                                                                                                   | `columns`: columns to check (can be a list of string column names or column expressions); `ref_columns`: columns to check for existence in the reference DataFrame or Table (can be a list string column name or a column expression); `ref_df_name`: (optional) name of the reference DataFrame (dictionary of DataFrames can be passed when applying checks); `ref_table`: (optional) fully qualified reference table name; either `ref_df_name` or `ref_table` must be provided but never both; the number of passed `columns` and `ref_columns` must match and keys are checked in the given order; `negate`: if True the check fails when the foreign key values exist in the reference DataFrame/Table, otherwise it fails when they do not exist; `null_safe`: whether NULL foreign-key values can match NULL reference values (default: false); `broadcast_ref`: adds a broadcast hint to the distinct reference keys when true (default: false) |
-| `sql_query`                        | Checks whether the condition column produced by a SQL query is satisfied. The check supports two modes: **Row-level validation** (when `merge_columns` is provided) - query results are joined back to the input DataFrame to mark specific rows; **Dataset-level validation** (when `merge_columns` is None or empty) - the check result applies to all rows (or filtered rows if `filter` is used), making it ideal for aggregate validations with custom metrics. The query must return a boolean condition column (True = fail, False = pass). For row-level checks: if merge columns aren't unique, multiple query rows can attach to a single input row, potentially causing false positives. Performance tip: for complex queries, writing a custom dataset-level rule is usually more performant than `sql_query` check.  | `query`: query string, must return condition column (and merge columns if provided); `input_placeholder`: name to be used in the sql query as `{{ input_placeholder }}` to refer to the input DataFrame, optional reference DataFrames are referred by the name provided in the dictionary of reference DataFrames (e.g. `{{ ref_df_key }}`, dictionary of DataFrames can be passed when applying checks); `merge_columns`: (optional) list of columns used for merging with the input DataFrame which must exist in the input DataFrame and be present in output of the sql query; when not provided (None or empty list), the check result applies to all rows in the dataset (dataset-level validation); `condition_column`: name of the column indicating a violation (False = pass, True = fail); `msg`: (optional) message to output; `name`: (optional) name of the resulting check (it can be overwritten by `name` specified at the check level); `negate`: if the condition should be negated |
+| `sql_query`                        | Checks whether the condition column produced by a SQL query is satisfied. The check supports two modes: **Row-level validation** (when `merge_columns` is provided) - query results are joined back to the input DataFrame to mark specific rows; **Dataset-level validation** (when `merge_columns` is None or empty) - the check result applies to all rows (or filtered rows if `filter` is used), making it ideal for aggregate validations with custom metrics. The query must return a boolean condition column (True = fail, False = pass). For row-level checks: if merge columns aren't unique, multiple query rows can attach to a single input row, potentially causing false positives. Performance tip: for complex queries, writing a custom dataset-level rule is usually more performant than `sql_query` check.  | `query`: query string, must return condition column (and merge columns if provided); `input_placeholder`: name to be used in the sql query as `{{ input_placeholder }}` to refer to the input DataFrame (the untouched input, or the result of the previous checks if the query refers to a column they added, such as `_errors` in a warning check), optional reference DataFrames are referred by the name provided in the dictionary of reference DataFrames (e.g. `{{ ref_df_key }}`, dictionary of DataFrames can be passed when applying checks); `merge_columns`: (optional) list of columns used for merging with the input DataFrame which must exist in the input DataFrame and be present in output of the sql query; when not provided (None or empty list), the check result applies to all rows in the dataset (dataset-level validation); `condition_column`: name of the column indicating a violation (False = pass, True = fail); `msg`: (optional) message to output; `name`: (optional) name of the resulting check (it can be overwritten by `name` specified at the check level); `negate`: if the condition should be negated |
 | `compare_datasets`                 | Compares two batch DataFrames at both row and column levels, providing detailed information about differences, including new or missing rows and column-level changes. Only columns present in both the source and reference DataFrames are compared. Use with caution if `check_missing_records` is enabled, as this may increase the number of rows in the output beyond the original input DataFrame. The comparison does not support Map types (any column comparison on map type is skipped automatically). Comparing datasets is valuable for validating data during migrations, detecting drift, performing regression testing, or verifying synchronization between source and target systems.    | `columns`: columns to use for row matching with the reference DataFrame (can be a list of string column names or column expressions, but only simple column expressions are allowed such as 'F.col("col1")'), if not having primary keys or wanting to match against all columns you can pass 'df.columns'; `ref_columns`: list of columns in the reference DataFrame or Table to row match against the source DataFrame (can be a list of string column names or column expressions, but only simple column expressions are allowed such as 'F.col("col1")'), if not having primary keys or wanting to match against all columns you can pass 'ref_df.columns'; note that `columns` are matched with `ref_columns` by position, so the order of the provided columns in both lists must be exactly aligned; `exclude_columns`: (optional) list of columns to exclude from the value comparison but not from row matching (can be a list of string column names or column expressions, but only simple column expressions are allowed such as 'F.col("col1")'); the `exclude_columns` field does not alter the list of columns used to determine row matches (columns), it only controls which columns are skipped during the column value comparison; `ref_df_name`: (optional) name of the reference DataFrame (dictionary of DataFrames can be passed when applying checks); `ref_table`: (optional) fully qualified reference table name; either `ref_df_name` or `ref_table` must be provided but never both; the number of passed `columns` and `ref_columns` must match and keys are checked in the given order; `check_missing_records`: perform a FULL OUTER JOIN to identify records that are missing from source or reference DataFrames, default is False; use with caution as this may increase the number of rows in the output, as unmatched rows from both sides are included; `null_safe_row_matching`: (optional) treat NULLs as equal when matching rows using `columns` and `ref_columns` (default: True); `null_safe_column_value_matching`: (optional) treat NULLs as equal when comparing column values (default: True); `abs_tolerance`: (optional) numeric values are considered equal if the absolute difference is less than or equal to the tolerance (formula: `abs(a - b) <= tolerance`); `rel_tolerance`: differences in numeric values within this relative tolerance are ignored (formula: `abs(a - b) <= rel_tolerance * max(abs(a), abs(b))`); `raise_on_duplicate_keys`: (optional) require unique matching keys in both datasets and eagerly raise `InvalidParameterError` on duplicates (default: False); by default, duplicate-key groups are paired lazily by compared values without Cartesian fan-out |
 | `is_data_fresh_per_time_window`    | Freshness check that validates whether at least X records arrive within every Y-minute time window.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | `column`: timestamp column (can be a string column name or a column expression); `window_minutes`: time window in minutes to check for data arrival; `min_records_per_window`: minimum number of records expected per time window; `lookback_windows`: (optional) number of time windows to look back from `curr_timestamp`, it filters records to include only those within the specified number of time windows from `curr_timestamp` (if no lookback is provided, the check is applied to the entire dataset); `curr_timestamp`: (optional) current timestamp column (if not provided, current_timestamp() function is used)                                                                                                                                                                                                                                                                              |
 | `has_no_gaps_per_time_window`      | Dataset check that flags gaps in a time series, i.e. time windows of a given size that contain no rows between windows that do. The violation is reported on the boundary row before each interior gap.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `column`: timestamp or date column (can be a string column name or a column expression); `window_minutes`: size of the time window in minutes that defines the expected data grain (for example 1440 for daily); `group_by`: optional list of columns or column expressions to detect gaps independently within each group; `trailing_gap`: (optional) if `true`, also flags the last present window (per group) when it ends more than one window before `curr_timestamp`, so missing recent data is caught at the tail of the series (defaults to `false`); `curr_timestamp`: (optional) current timestamp column used to anchor trailing-gap detection, only used when `trailing_gap` is `true` (if not provided, current_timestamp() function is used)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -2177,6 +2287,13 @@ raise `InvalidParameterError` as in earlier versions. Instead, the first action 
 a write or `collect()`, fails with a Spark error (`PySparkException`). `count()` alone does not compute the result
 columns, so it does not fail. Only reference DataFrames whose `{{ name }}` placeholders occur in the query are registered
 as temporary views.
+</Admonition>
+
+<Admonition type="note" title="SQL query input view">
+The `{{ input_placeholder }}` view holds the untouched input DataFrame, so for queries that don't refer to columns
+added by the previous checks, the Spark plan grows linearly with the number of `sql_query` checks. If the query refers
+to such a column (for example `_errors` in a warning check), the view holds the result of the previous checks instead,
+and the plan still doubles with each such check, as before. Column names are matched as whole words, ignoring case.
 </Admonition>
 
 **Compare datasets check**
@@ -4174,13 +4291,16 @@ You should make sure to handle edge cases as part of your custom check (e.g. pro
     ```python
     import pyspark.sql.functions as F
     from pyspark.sql import Column
-    from databricks.labs.dqx.check_funcs import make_condition
+    from databricks.labs.dqx.check_funcs import get_normalized_column_and_expr, make_condition
     from databricks.labs.dqx.rule import register_rule
 
     @register_rule("row")
-    def not_ends_with(column: str, suffix: str) -> Column:
-      col_expr = F.col(column)
-      return make_condition(col_expr.endswith(suffix), f"Column {column} ends with {suffix}", f"{column}_ends_with_{suffix}")
+    def not_ends_with(column: str | Column, suffix: str) -> Column:
+      # accepts a column name or a Column, so the check also works with array paths such as "tags[*]"
+      col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
+      return make_condition(
+        col_expr.endswith(suffix), f"Column {col_expr_str} ends with {suffix}", f"{col_str_norm}_ends_with_{suffix}"
+      )
     ```
   </TabItem>
 </Tabs>
