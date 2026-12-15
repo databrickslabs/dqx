@@ -174,7 +174,7 @@ def load_tools(mcp_server):
         # Some SQL warehouses answer DESCRIBE TABLE successfully but with no rows. Returning
         # an empty column list would let the caller carry on with a wrong schema, so fail loudly.
         if not columns:
-            raise ValueError(f"Could not read the schema of table {table_name}: DESCRIBE TABLE returned no columns.")
+            raise RuntimeError(f"Could not read the schema of table {table_name}: DESCRIBE TABLE returned no columns.")
 
         return {"table_name": table_name, "columns": columns}
 
