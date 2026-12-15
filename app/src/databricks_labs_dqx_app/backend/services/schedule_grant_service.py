@@ -863,24 +863,29 @@ class ScheduleGrantService:
         """Return whether the OBO caller belongs, directly or through nested groups, to any group in *candidates*.
 
         Uses *is_account_group_member*, which Unity Catalog evaluates for the session user
-        including indirect membership; Unity Catalog grants only go to account groups. Users
-        and service principals, groups already matched directly, and names that can't be a
-        safe SQL literal are skipped. Raises :class:`PrivilegeInspectionError` when the check
-        is rejected, so an unknown answer never reads as a denial.
+        including indirect membership; Unity Catalog grants only go to account groups. Grant
+        listings don't say whether a principal is a user or a group, and account groups can
+        have email-shaped names, so only UUID-shaped service principals are skipped; checking
+        a user's name is harmless (it is never a group the caller belongs to). Email-shaped
+        names are checked after the rest so they can't push plain group names past the cap.
+        Names already matched directly and names that can't be a safe SQL literal are skipped.
+        Raises :class:`PrivilegeInspectionError` when the check is rejected, so an unknown
+        answer never reads as a denial.
         """
         # Keep each name's original case for the check (the first spelling wins); match on lowercase.
         spellings: dict[str, str] = {}
         for candidate in candidates:
             spellings.setdefault(candidate.strip().lower(), candidate.strip())
-        groups = [
+        eligible = [
             (key, name)
             for key, name in spellings.items()
             if key
             and key not in principals
             and key not in self._group_membership_cache
-            and self._classify_principal(name) == "group"
+            and not _UUID_RE.fullmatch(name)
             and _is_safe_literal(name)
-        ][:_MAX_MEMBERSHIP_CHECKS]
+        ]
+        groups = sorted(eligible, key=lambda item: "@" in item[1])[:_MAX_MEMBERSHIP_CHECKS]
         if groups and self._warehouse_id:
             if self._warehouse_unavailable is not None:
                 raise self._warehouse_unavailable

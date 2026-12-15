@@ -506,14 +506,21 @@ class TestScopeConfigScheduleGate:
             return SimpleNamespace(owner="alice@example.com" if fqn == "cat.sch.t1" else None)
 
         obo.tables.get.side_effect = _tables_get
-        # A different principal holds MANAGE on the blocked tables (surfaced to UI).
-        obo.statement_execution.execute_statement.return_value = StatementResponse(
-            status=StatementStatus(state=StatementState.SUCCEEDED),
-            manifest=ResultManifest(
-                schema=ResultSchema(columns=[ColumnInfo(name="principal"), ColumnInfo(name="actionType")])
-            ),
-            result=ResultData(data_array=[["bob@example.com", "MANAGE"]]),
-        )
+
+        # A different principal holds MANAGE on the blocked tables (surfaced to UI); the caller isn't in it.
+        def _sql(*, statement: str, **_kwargs: object) -> StatementResponse:
+            if "is_account_group_member" in statement:
+                columns, rows = [ColumnInfo(name="m0")], [["false"]]
+            else:
+                columns = [ColumnInfo(name="principal"), ColumnInfo(name="actionType")]
+                rows = [["bob@example.com", "MANAGE"]]
+            return StatementResponse(
+                status=StatementStatus(state=StatementState.SUCCEEDED),
+                manifest=ResultManifest(schema=ResultSchema(columns=columns)),
+                result=ResultData(data_array=rows),
+            )
+
+        obo.statement_execution.execute_statement.side_effect = _sql
         svc = self._config_svc(fqns)
         body = ScheduleConfigIn(schedule_name="nightly", config={"scope_mode": "all"})
 

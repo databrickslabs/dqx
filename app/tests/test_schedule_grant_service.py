@@ -152,7 +152,7 @@ def test_other_principal_or_all_privileges_never_confers_manage(
     service: ScheduleGrantService, obo: WorkspaceClient, action: str
 ) -> None:
     principal = "bob@example.com" if action == "MANAGE" else "alice@example.com"
-    obo.statement_execution.execute_statement.return_value = sql_response(rows=[[principal, action, "TABLE", FQN]])
+    obo.statement_execution.execute_statement.side_effect = _caller_sql({"TABLE": [[principal, action, "TABLE", FQN]]})
     assert not service.user_can_manage(FQN)
 
 
@@ -1319,18 +1319,38 @@ class TestNestedGroupMembership:
 
         assert not service.user_can_manage(FQN)
 
-    def test_users_and_service_principals_are_never_checked_as_groups(self, service, obo) -> None:
+    def test_service_principals_are_never_checked_as_groups(self, service, obo) -> None:
         obo.statement_execution.execute_statement.side_effect = _caller_sql(
-            {
-                "TABLE": [
-                    ["bob@example.com", "MANAGE", "TABLE", FQN],
-                    ["01234567-89ab-cdef-0123-456789abcdef", "MANAGE", "TABLE", FQN],
-                ]
-            }
+            {"TABLE": [["01234567-89ab-cdef-0123-456789abcdef", "MANAGE", "TABLE", FQN]]}
         )
 
         assert not service.user_can_manage(FQN)
         assert not any("is_account_group_member" in s for s in _statements(obo))
+
+    def test_manage_through_an_email_shaped_group_counts(self, service, obo) -> None:
+        # Account groups can have email-shaped names; the grant listing can't tell them from users.
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["data-team@example.com", "MANAGE", "TABLE", FQN]]},
+            member_of=frozenset({"data-team@example.com"}),
+        )
+
+        assert service.user_can_manage(FQN)
+
+    def test_another_users_manage_does_not_count(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["bob@example.com", "MANAGE", "TABLE", FQN]]}
+        )
+
+        assert not service.user_can_manage(FQN)
+
+    def test_email_shaped_names_never_crowd_plain_groups_out_of_the_check(self, service, obo) -> None:
+        holders = [[f"user{i}@example.com", "MANAGE", "TABLE", FQN] for i in range(150)]
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [*holders, ["platform-admins", "MANAGE", "TABLE", FQN]]},
+            member_of=frozenset({"platform-admins"}),
+        )
+
+        assert service.user_can_manage(FQN)
 
 
 class TestPreGrantedSchedulers:
