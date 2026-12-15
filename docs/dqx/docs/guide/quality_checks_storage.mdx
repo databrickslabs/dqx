@@ -226,12 +226,16 @@ When checks with custom functions are saved to a table, DQX stores only the func
 
 ### Upgrading an existing checks table
 
-Checks tables now have an `expanded_rule_fingerprints` column. `DQEngine.save_checks` adds it to an existing table the first time it saves to that table, so the identity that saves checks must be allowed to alter the table:
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+Since DQX 0.18.0, checks tables have an `expanded_rule_fingerprints` column. When a checks table created by an earlier version is first saved to with DQX 0.18.0 or later, `DQEngine.save_checks` adds the column, so the identity that saves checks must be allowed to alter the table:
 
 - **Delta table:** `MODIFY` on the table (plus `USE CATALOG` and `USE SCHEMA`), which an identity that writes checks usually has already.
 - **Lakebase table:** ownership of the table. Postgres requires it for `ALTER TABLE`, and `INSERT` and `SELECT` are not enough.
 
-If the identity that saves checks can't alter the table, for example a pipeline service principal with only `INSERT` and `SELECT` on a Lakebase table, `save_checks` fails until the column exists. Add it once as the table owner before you upgrade DQX for that identity. After that, saving needs no extra privileges.
+If the identity that saves checks can't alter the table, for example a pipeline service principal with only `INSERT` and `SELECT` on a Lakebase table, `save_checks` fails until the column exists. Add it once as the table owner before you upgrade that identity to DQX 0.18.0. After that, saving needs no extra privileges.
 
 <Tabs>
   <TabItem value="Delta" label="Delta" default>
