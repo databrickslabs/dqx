@@ -2885,7 +2885,9 @@ def sql_query(
         name: Optional name for the result.
         negate: If True, the condition is negated (i.e., the check fails when the condition is False).
         input_placeholder: Name to be used in the sql query as `{{ input_placeholder }}` to refer to the
-            input DataFrame on which the checks are applied.
+            input DataFrame on which the checks are applied. The view holds the untouched input DataFrame, unless
+            the query refers to a column added by the previous checks (e.g. *_errors* in a warning check), in
+            which case it holds the result of the previous checks.
         row_filter: Optional SQL expression used to filter input rows before running the SQL validation. Auto-injected from the check filter.
 
     Returns:
@@ -2914,12 +2916,19 @@ def sql_query(
     unique_condition_column = f"{alias_name}_{condition_column}_{unique_str}"
     unique_input_view = f"{alias_name}_{input_placeholder}_{unique_str}"
 
-    def apply(df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame]) -> DataFrame:
-        # The query runs on df, the result of the previous checks, because it may refer to columns they added
-        # (e.g. the error results of a warning check's query).
-        filtered_df = df
+    def apply(
+        df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame], input_df: DataFrame | None = None
+    ) -> DataFrame:
+        # The query runs on the untouched input unless it refers to columns added by the previous checks
+        # (e.g. the error results of a warning check's query); results are always joined onto df.
+        # Reading df.columns costs a schema analysis of df (an RPC on Spark Connect), as the engine has usually not
+        # read the schema of the result of the previous check; it is skipped when df is the input (e.g. the first check).
+        source_df = df
+        if input_df is not None and input_df is not df and not _refers_to_added_columns(query, df, input_df):
+            source_df = input_df
+        filtered_df = source_df
         if row_filter:
-            filtered_df = df.filter(safe_filter_expr(row_filter))
+            filtered_df = source_df.filter(safe_filter_expr(row_filter))
 
         # since the check could be applied multiple times, the views created here must be unique
         filtered_df.createOrReplaceTempView(unique_input_view)
@@ -2953,9 +2962,7 @@ def sql_query(
         )
 
         # To retain the original records we need to join back to the input DataFrame.
-        # Therefore, applying this check multiple times at once can potentially lead to long spark plans.
-        # When applying large number of sql query checks, it may be beneficial to split it into separate runs.
-        return _join_results_on_null_safe_columns(df, user_query_df_unique, merge_columns, [unique_condition_column])
+        return join_results_on_null_safe_columns(df, user_query_df_unique, merge_columns, [unique_condition_column])
 
     if negate:
         message_expr = F.lit(msg) if msg else F.lit(f"Value is matching query: '{query}'")
@@ -3348,7 +3355,7 @@ def has_no_aggr_outliers(
         # Step 5: join current bucket + stats (left-join so current bucket always survives)
         if group_by:
             join_keys = [c if isinstance(c, str) else get_column_name_or_alias(c) for c in group_by]
-            joined = _join_results_on_null_safe_columns(
+            joined = join_results_on_null_safe_columns(
                 current,
                 stats,
                 join_keys,
@@ -3402,7 +3409,7 @@ def has_no_aggr_outliers(
         select_cols = [condition_col, msg_col]
         if group_by:
             join_keys = [c if isinstance(c, str) else get_column_name_or_alias(c) for c in group_by]
-            return _join_results_on_null_safe_columns(df, result, join_keys, select_cols)
+            return join_results_on_null_safe_columns(df, result, join_keys, select_cols)
         return df.crossJoin(result.select(*select_cols))
 
     # Build alias
@@ -4141,7 +4148,7 @@ def has_no_gaps_per_time_window(
         )
 
         # Attach the per-window gap flag back to every row of the boundary window, keeping column order.
-        joined = _join_results_on_null_safe_columns(
+        joined = join_results_on_null_safe_columns(
             df,
             gaps,
             [*group_by_names, window_start_col],
@@ -5060,7 +5067,7 @@ def _match_rows(
     return results
 
 
-def _join_results_on_null_safe_columns(
+def join_results_on_null_safe_columns(
     df: DataFrame, result_df: DataFrame, join_columns: list[str], result_columns: list[str]
 ) -> DataFrame:
     """
@@ -5687,7 +5694,7 @@ def _is_aggr_compare(
             # Note: Aliased Column expressions in group_by are not supported for window-incompatible
             # aggregates (e.g., count_distinct). Use string column names or simple F.col() expressions.
             join_cols = [col if isinstance(col, str) else get_column_name_or_alias(col) for col in group_by]
-            df = _join_results_on_null_safe_columns(df, agg_df, join_cols, [metric_col])
+            df = join_results_on_null_safe_columns(df, agg_df, join_cols, [metric_col])
         else:
             # Use standard window function approach for window-compatible aggregates
             window_spec = Window.partitionBy(*group_cols)
@@ -6314,6 +6321,29 @@ def _is_valid_ipv6_cidr_block(cidr: str) -> bool:
         return True
     except (ipaddress.AddressValueError, ipaddress.NetmaskValueError):
         return False
+
+
+def _refers_to_added_columns(query: str, df: DataFrame, input_df: DataFrame) -> bool:
+    """
+    Check whether a SQL query refers to a column that exists on *df* but not on *input_df*.
+
+    Column names are matched as whole identifiers, case-insensitively. This is a text match: a name in a string
+    literal or a comment also counts, which only costs performance. A query that does refer to an added column reads
+    the full result of the previous checks, so many such queries (e.g. warning checks on *_errors*) still double the
+    Spark plan with each check. *input_df* is the result of the last check that may have changed the rows, so a run
+    with such checks grows the plan with each of them as well.
+
+    Args:
+        query: The SQL query to inspect.
+        df: The DataFrame with the columns added by the previous checks.
+        input_df: The untouched input DataFrame.
+
+    Returns:
+        True if the query refers to any added column, False otherwise.
+    """
+    input_columns = {column.lower() for column in input_df.columns}
+    added_columns = [column for column in df.columns if column.lower() not in input_columns]
+    return any(re.search(rf"(?<!\w){re.escape(column)}(?!\w)", query, re.IGNORECASE) for column in added_columns)
 
 
 def _apply_dataset_level_sql_check(
