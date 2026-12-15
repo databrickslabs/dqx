@@ -837,6 +837,7 @@ def test_mad_bounds_are_built_without_driver_action():
 def test_dataset_sql_query_builds_lazy_single_row_validation():
     current_df = create_autospec(DataFrame)
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
     spark = create_autospec(SparkSession)
     rule = DQDatasetRule(
         check_func=check_funcs.sql_query,
@@ -855,6 +856,7 @@ def test_sql_query_runs_on_result_of_previous_checks():
     current_df = create_autospec(DataFrame)
     current_df.columns = ["id", "_errors"]
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
     original_df.columns = ["id"]
     spark = create_autospec(SparkSession)
     rule = DQDatasetRule(
@@ -873,6 +875,7 @@ def test_sql_query_runs_on_input_when_not_referring_to_added_columns(merge_colum
     current_df = create_autospec(DataFrame)
     current_df.columns = ["id", "_errors"]
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
     original_df.columns = ["id"]
     spark = create_autospec(SparkSession)
     rule = DQDatasetRule(
@@ -892,6 +895,7 @@ def test_sql_query_runs_on_input_when_not_referring_to_added_columns(merge_colum
 def test_sql_query_registers_only_referenced_dataframes():
     current_df = create_autospec(DataFrame)
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
     used_ref = create_autospec(DataFrame)
     unused_ref = create_autospec(DataFrame)
     spark = create_autospec(SparkSession)
