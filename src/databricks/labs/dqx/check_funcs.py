@@ -150,7 +150,7 @@ _IS_IN_DISTRIBUTION_SPARK_TO_PYTHON_TYPE: dict[type, type] = {
     types.LongType: int,
     types.DateType: datetime.date,
 }
-_IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES: tuple[type, ...] = tuple(_IS_IN_DISTRIBUTION_SPARK_TO_PYTHON_TYPE.keys())
+IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES: tuple[type, ...] = tuple(_IS_IN_DISTRIBUTION_SPARK_TO_PYTHON_TYPE.keys())
 
 
 class _AggregateColumn(NamedTuple):
@@ -770,7 +770,7 @@ def is_in_distribution(
     def apply(df: DataFrame, input_df: DataFrame | None = None) -> DataFrame:
         source_df = df if input_df is None else input_df
         column_type = _is_in_distribution_get_data_type(source_df, col_expr, col_expr_str)
-        _is_in_distribution_validate_column_key_compatibility(column_type, distribution, col_expr_str)
+        is_in_distribution_validate_column_key_compatibility(column_type, distribution, col_expr_str)
 
         filtered = source_df.filter(safe_filter_expr(row_filter)) if row_filter else source_df
 
@@ -898,7 +898,7 @@ def is_in_distribution_verdict(
 
 def _is_in_distribution_get_data_type(df: DataFrame, column: Column, column_expression: str) -> types.DataType:
     column_type = df.select(column).schema[0].dataType
-    if not isinstance(column_type, _IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES):
+    if not isinstance(column_type, IS_IN_DISTRIBUTION_SUPPORTED_SPARK_TYPES):
         raise InvalidParameterError(
             f"Column '{column_expression}' has unsupported type '{column_type.simpleString()}' for "
             f"'is_in_distribution'; expected one of: boolean, string, char, byte, short, integer, "
@@ -907,7 +907,7 @@ def _is_in_distribution_get_data_type(df: DataFrame, column: Column, column_expr
     return column_type
 
 
-def _is_in_distribution_validate_column_key_compatibility(
+def is_in_distribution_validate_column_key_compatibility(
     column_type: types.DataType,
     distribution: _VALUES_DISTRIBUTION,
     column_expression: str,
@@ -4526,7 +4526,7 @@ def has_valid_schema(
             - When the check is built, if more than one of *expected_schema*, *ref_df_name*, or *ref_table*
               are specified
             - When the check is built, if none of *expected_schema*, *ref_df_name*, or *ref_table* are specified
-            - When the check is applied, if the *expected_schema* string is invalid or cannot be parsed
+            - Invalid DDL raises InvalidParameterError when the check is applied, not when it is built.
 
     Note:
         Exactly one of *expected_schema*, *ref_df_name*, or *ref_table* must be specified.
@@ -4550,7 +4550,9 @@ def has_valid_schema(
         ]
 
     if expected_schema is not None and not isinstance(expected_schema, (str, types.StructType)):
-        raise InvalidParameterError(f"'input_schema' must be str or StructType, got {type(expected_schema).__name__}")
+        raise InvalidParameterError(
+            f"'expected_schema' must be str or StructType, got {type(expected_schema).__name__}"
+        )
 
     unique_str = uuid.uuid4().hex  # make sure any column added to the dataframe is unique
     condition_col = f"__schema_condition_{unique_str}"
@@ -6049,7 +6051,7 @@ def _build_aggregate_check_metadata(
     return name, group_by_list_str
 
 
-def _build_aggr_condition_result(
+def build_aggr_condition_result(
     metric_col: Column,
     limit_expr: Column,
     compare_op: Callable[[Column, Column], Column],
@@ -6238,7 +6240,7 @@ def _is_aggr_compare(
         return _build_aggregate_expression(aggr_type, filtered_expr, aggr_params)
 
     def add_condition(df: DataFrame) -> DataFrame:
-        condition_result = _build_aggr_condition_result(
+        condition_result = build_aggr_condition_result(
             F.col(metric_col),
             limit_expr,
             compare_op,
