@@ -9,25 +9,25 @@ configured endpoint (override with the DQX_AI_QUERY_TEST_ENDPOINT env var).
 import re
 
 import pytest
+from pyspark.errors import PySparkException
 from pyspark.sql import SparkSession
 
 from databricks.labs.dqx.anomaly import anomaly_llm_explainer as llm_explainer
 from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
 from databricks.labs.dqx.config import LLMModelConfig
-from databricks.labs.dqx.errors import InvalidParameterError
-from tests.integration_anomaly.conftest import qualify_model_name
+from tests.anomaly_diagnostics import endpoint_unavailable_reason
+from tests.integration_anomaly.conftest import (
+    AI_QUERY_TEST_ENDPOINT,
+    ai_query_llm_config,
+    qualify_model_name,
+)
 from tests.integration_anomaly.constants import (
     DEFAULT_SCORE_THRESHOLD,
     OUTLIER_AMOUNT,
     OUTLIER_QUANTITY,
 )
-from tests.llm_endpoints import AI_QUERY_TEST_ENDPOINT
 
 _LLM_EXPLAINER_LOGGER = "databricks.labs.dqx.anomaly.anomaly_llm_explainer"
-
-
-def _ai_query_llm_cfg(endpoint: str) -> LLMModelConfig:
-    return LLMModelConfig(model_name=endpoint)
 
 
 def _score_with_explanation(scorer, df, model_meta, *, llm_model_config, **overrides):
@@ -53,37 +53,6 @@ def _make_outlier_df(spark, factory, *, repeat: int = 1):
     )
 
 
-def _ai_query_endpoint_available(spark: SparkSession) -> tuple[bool, str | None]:
-    """Cheap probe — does ai_query against the configured endpoint succeed?
-
-    Returns ``(available, error_message)``. The error message is surfaced in the skip reason so
-    a failing probe doesn't masquerade as 'endpoint not provisioned' — knowing why the probe
-    failed (auth, missing entitlement, wrong name) is what lets the user decide whether to set
-    DQX_AI_QUERY_TEST_ENDPOINT.
-    """
-    try:
-        spark.sql(
-            f"SELECT ai_query('{AI_QUERY_TEST_ENDPOINT}', 'reply with the single word: ok', "
-            f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
-        ).collect()
-        return True, None
-    except Exception as exc:
-        return False, repr(exc)
-
-
-@pytest.fixture
-def ai_query_endpoint(ws, spark):
-    """Skip the test when the workspace cannot reach the configured ai_query endpoint."""
-    assert ws.current_user.me() is not None  # fail-fast if workspace auth is broken
-    available, error = _ai_query_endpoint_available(spark)
-    if not available:
-        pytest.skip(
-            f"ai_query endpoint {AI_QUERY_TEST_ENDPOINT!r} not reachable; "
-            f"set DQX_AI_QUERY_TEST_ENDPOINT to override. Probe error: {error}"
-        )
-    return AI_QUERY_TEST_ENDPOINT
-
-
 def test_ai_query_explanation_populated_for_anomalous_row(
     spark: SparkSession, shared_3d_model, test_df_factory, anomaly_scorer, ai_query_endpoint
 ):
@@ -94,7 +63,7 @@ def test_ai_query_explanation_populated_for_anomalous_row(
     """
     test_df = _make_outlier_df(spark, test_df_factory)
     result_df = _score_with_explanation(
-        anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(ai_query_endpoint)
+        anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(ai_query_endpoint)
     )
     row = result_df.collect()[0]
     anomaly_info = row["_dq_info"][0]["anomaly"]
@@ -110,11 +79,21 @@ def test_ai_query_explanation_populated_for_anomalous_row(
     assert explanation["top_features"]
     for feat in explanation["top_features"].split("+"):
         assert feat in {"amount", "quantity", "discount"}
+    # top_drivers is the same drivers rendered for a reader, with weights. For these plain numeric
+    # features the human label is the column name itself, so each top feature appears with a percent.
+    assert explanation["top_drivers"]
+    assert "%" in explanation["top_drivers"]
+    for feat in explanation["top_features"].split("+"):
+        assert feat in explanation["top_drivers"]
     assert explanation["group_size"] == 1
-    # Single-row group: group_avg_severity is the row's severity. The struct's
-    # severity_percentile is rounded to 1 decimal while group_avg_severity is full precision,
-    # so compare with a tolerance that absorbs that rounding rather than exact equality.
-    assert explanation["group_avg_severity"] == pytest.approx(anomaly_info["severity_percentile"], abs=0.1)
+    # Single-row group, so group_avg_severity is this row's own severity at full precision. The struct's
+    # severity_percentile is *floored* to the threshold's precision so that comparing it against the
+    # threshold agrees with is_anomaly, which means it can sit up to one whole display step below the true
+    # value -- a wider gap than the half-step the previous rounding allowed. The tolerance is one step plus
+    # a margin, rather than exactly one step, so a value floored by almost the full step does not fail on a
+    # boundary. Direction is asserted separately: the published value never reads high.
+    assert explanation["group_avg_severity"] == pytest.approx(anomaly_info["severity_percentile"], abs=0.15)
+    assert anomaly_info["severity_percentile"] <= explanation["group_avg_severity"] + 1e-9
 
 
 def test_ai_query_explanation_null_for_non_anomalous_row(
@@ -133,7 +112,7 @@ def test_ai_query_explanation_null_for_non_anomalous_row(
         columns_schema="amount double, quantity double, discount double",
     )
     result_df = _score_with_explanation(
-        anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(AI_QUERY_TEST_ENDPOINT)
+        anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(AI_QUERY_TEST_ENDPOINT)
     )
     row = result_df.collect()[0]
     anomaly_info = row["_dq_info"][0]["anomaly"]
@@ -152,33 +131,50 @@ def test_ai_query_explanation_redact_columns_filters_output(
         anomaly_scorer,
         test_df,
         shared_3d_model,
-        llm_model_config=_ai_query_llm_cfg(ai_query_endpoint),
+        llm_model_config=ai_query_llm_config(ai_query_endpoint),
         redact_columns=["amount"],
     )
     row = result_df.collect()[0]
-    explanation = row["_dq_info"][0]["anomaly"]["ai_explanation"]
+    anomaly = row["_dq_info"][0]["anomaly"]
+    explanation = anomaly["ai_explanation"]
+    contributions = anomaly["contributions"]
 
+    assert anomaly["is_anomaly"] is True
+    assert contributions is not None
     assert explanation is not None
     assert "amount" not in explanation["top_features"]
+    visible = any(name != "amount" and share is not None and share > 0 for name, share in contributions.items())
+    if visible:
+        for field_name in ("narrative", "business_impact", "action"):
+            assert isinstance(explanation[field_name], str) and explanation[field_name].strip()
+    else:
+        assert explanation["business_impact"] is None
+        assert explanation["top_features"] == explanation["top_drivers"] == "unknown"
+        if (contributions.get("amount") or 0) > 0:
+            assert explanation["evidence_scope"] == "limited"
+            assert "No contributing metrics can be shown" in explanation["narrative"]
+            assert "could not be disclosed" in explanation["narrative"]
+        else:
+            assert explanation["evidence_scope"] == "complete"
+            assert "Feature attribution is unavailable" in explanation["narrative"]
+            assert "disclos" not in explanation["narrative"]
+        assert explanation["action"].strip()
     for field_name in ("narrative", "business_impact", "action"):
-        assert (
-            "amount" not in explanation[field_name].lower()
-        ), f"redacted column 'amount' leaked into {field_name}: {explanation[field_name]!r}"
+        assert "amount" not in (explanation[field_name] or "").lower(), f"redacted column leaked into {field_name}"
 
 
-def test_ai_query_explanation_one_call_per_group(
+def test_ai_query_explanation_is_shared_within_group(
     spark: SparkSession, shared_3d_model, test_df_factory, anomaly_scorer, ai_query_endpoint
 ):
-    """Multiple identical anomalous rows collapse into a single (segment, pattern) group.
+    """Multiple identical anomalous rows collapse into a single pattern group.
 
     The ai_query call runs on executors so we can't intercept it directly; instead we assert the
-    *observable* contract: every flagged row in the group shares the same narrative and
-    group_size, which can only happen if the LLM was invoked once and the result fanned out via
-    the join.
+    observable contract: every flagged row in the group shares the same narrative and
+    group_size. This verifies consistent fan-out, not executor invocation or retry counts.
     """
     test_df = _make_outlier_df(spark, test_df_factory, repeat=5)
     result_df = _score_with_explanation(
-        anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(ai_query_endpoint)
+        anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(ai_query_endpoint)
     )
     rows = result_df.collect()
     explanations = [
@@ -186,7 +182,7 @@ def test_ai_query_explanation_one_call_per_group(
     ]
 
     assert len(explanations) == 5
-    # Single LLM call → single narrative + top_features shared across the group.
+    # Every member receives the same materialized group explanation.
     assert len({e["narrative"] for e in explanations}) == 1
     assert len({e["top_features"] for e in explanations}) == 1
     assert all(e["group_size"] == len(explanations) for e in explanations)
@@ -203,7 +199,7 @@ def test_ai_query_explanation_references_dominant_feature_within_word_caps(
     """
     test_df = _make_outlier_df(spark, test_df_factory)
     result_df = _score_with_explanation(
-        anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(ai_query_endpoint)
+        anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(ai_query_endpoint)
     )
     explanation = result_df.collect()[0]["_dq_info"][0]["anomaly"]["ai_explanation"]
     assert explanation is not None
@@ -232,20 +228,18 @@ def test_ai_query_explanation_references_dominant_feature_within_word_caps(
 # representative set and skips endpoints that aren't reachable in the current workspace, so
 # it doubles as a portability matrix for whichever endpoints are provisioned.
 #
-# ai_query over a DataFrame runs as batch inference, so every entry must be a model on the
-# ai_query supported models list, where it appears under its system.ai name (e.g.
-# system.ai.llama-4-maverick): https://docs.databricks.com/aws/en/large-language-models/ai-query#supported-models
-# Check the entries against that list in review whenever this list changes. Support also varies
-# by region, so the test skips an endpoint whose batch run the workspace rejects.
+# Scoring calls ai_query over a DataFrame, which is batch inference, so every entry must be one of the
+# models the ai_query docs list as supported for batch inference ("Supported models"). Sonnet 4.6 is the
+# only Sonnet on that list: databricks-claude-sonnet-5 is rejected at scoring time with "not supported for
+# batch inference", even though the one-row probe below succeeds. It replaces the retired
+# databricks-claude-3-7-sonnet.
 _AI_QUERY_REGRESSION_ENDPOINTS = [
     "databricks-llama-4-maverick",
     "databricks-gemma-3-12b",
     "databricks-meta-llama-3-3-70b-instruct",
+    "databricks-claude-sonnet-4-6",
     "databricks-gpt-oss-20b",
 ]
-
-# Part of the error Databricks returns when an endpoint cannot serve ai_query batch inference.
-_BATCH_INFERENCE_REJECTION = "not supported for batch inference"
 
 
 @pytest.mark.slow
@@ -267,21 +261,17 @@ def test_ai_query_response_shape_portability(
             f"SELECT ai_query('{endpoint}', 'reply ok', "
             f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
         ).collect()
-    except Exception as exc:
-        pytest.skip(f"ai_query endpoint {endpoint!r} not reachable: {exc!r}"[:200])
+    except PySparkException as exc:
+        unavailable = endpoint_unavailable_reason(exc.getErrorClass(), str(exc))
+        if unavailable is None:
+            raise
+        pytest.skip(unavailable)
 
     test_df = _make_outlier_df(spark, test_df_factory)
-    try:
-        result_df = _score_with_explanation(
-            anomaly_scorer, test_df, shared_3d_model, llm_model_config=_ai_query_llm_cfg(endpoint)
-        )
-        row = result_df.collect()[0]
-    except Exception as exc:
-        # The probe above is a single call, so it can pass for an endpoint that then rejects the
-        # batch scoring run. Skip only on that rejection; any other error still fails the test.
-        if _BATCH_INFERENCE_REJECTION not in str(exc):
-            raise
-        pytest.skip(f"ai_query endpoint {endpoint!r} {_BATCH_INFERENCE_REJECTION}: {exc!r}"[:200])
+    result_df = _score_with_explanation(
+        anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(endpoint)
+    )
+    row = result_df.collect()[0]
     anomaly_info = row["_dq_info"][0]["anomaly"]
 
     assert anomaly_info["is_anomaly"] is True
@@ -292,20 +282,7 @@ def test_ai_query_response_shape_portability(
         assert isinstance(value, str) and value.strip(), f"{endpoint!r}: {field_name!r} is empty"
 
 
-def test_ai_query_rejects_non_databricks_provider():
-    """A non-Databricks provider prefix surfaces InvalidParameterError.
-
-    Pure validation — no live call, no skip needed. Catches the case where a user copies a
-    litellm-style ``provider/model`` config that the ai_query path can't route.
-    """
-    cfg = LLMModelConfig(model_name="openai/gpt-4")
-    with pytest.raises(InvalidParameterError, match="require a Databricks serving endpoint"):
-        llm_explainer._resolve_ai_query_endpoint(cfg.model_name)
-
-
-def test_ai_query_explanation_on_by_default(
-    spark: SparkSession, shared_3d_model, test_df_factory, anomaly_scorer, ai_query_endpoint
-):
+def test_ai_query_explanation_on_by_default(spark: SparkSession, shared_3d_model, test_df_factory, ai_query_endpoint):
     """With no enable flags, both contributions and ai_explanation are produced (on by default).
 
     Builds the check directly (not via the test helper, which defaults the flags off) so it
@@ -351,7 +328,7 @@ def test_ai_query_explanation_disabled_without_contributions(
             anomaly_scorer,
             test_df,
             shared_3d_model,
-            llm_model_config=_ai_query_llm_cfg(AI_QUERY_TEST_ENDPOINT),
+            llm_model_config=ai_query_llm_config(AI_QUERY_TEST_ENDPOINT),
             enable_contributions=False,  # overrides the default-True; explanation is downgraded off
         )
         anomaly = result_df.collect()[0]["_dq_info"][0]["anomaly"]

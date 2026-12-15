@@ -21,6 +21,7 @@ from databricks_labs_dqx_app.backend.dependencies import (
     CurrentUserRole,
     get_app_settings_service,
     get_apply_rules_service,
+    get_data_product_service,
     get_materializer,
     get_monitored_table_service,
     get_monitored_table_version_service,
@@ -64,6 +65,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
 from databricks_labs_dqx_app.backend.routes.v1.check_functions import imported_native_params_error
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.apply_rules_service import ApplyRulesService
+from databricks_labs_dqx_app.backend.services.data_product_service import DataProductService
 from databricks_labs_dqx_app.backend.services.materializer import Materializer
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService
 from databricks_labs_dqx_app.backend.services.monitored_table_versions import MonitoredTableVersionService
@@ -691,6 +693,8 @@ def delete_registry_rule(
     rule_id: str,
     svc: Annotated[RegistryService, Depends(get_registry_service)],
     apply_rules: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
+    version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
+    collections: Annotated[DataProductService, Depends(get_data_product_service)],
     user_email: CurrentUser,
     role: CurrentUserRole,
     principal_ids: CurrentPrincipalIds,
@@ -700,7 +704,10 @@ def delete_registry_rule(
 
     Blocked (409) when the rule is currently applied to one or more
     monitored tables — remove every application first via the Apply Rules
-    flow, then delete.
+    flow, then delete. Also blocked while an approved table version that's
+    still served (a table's current approved version, or one a collection
+    member pins) runs the rule: removing it in an unapproved draft doesn't
+    change what that version runs until the change is approved.
 
     Object-permission enforcement: requires ``MODIFY`` on the rule unless the
     caller is an admin/approver.
@@ -721,6 +728,15 @@ def delete_registry_rule(
                 detail=(
                     f"Cannot delete: this rule is applied to {applied_count} monitored table(s). "
                     "Remove it from those tables before deleting."
+                ),
+            )
+        running = version_svc.bindings_running_rule(rule_id, collections.pinned_member_versions())
+        if running:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot delete: the approved checks of {len(running)} monitored table(s) still run this rule. "
+                    "Get their changes approved before deleting."
                 ),
             )
         svc.delete(rule_id, user_email)
