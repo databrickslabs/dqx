@@ -8181,6 +8181,41 @@
     },
     {
       "group": null,
+      "name": "test_benchmark_many_independent_sql_queries",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_many_independent_sql_queries",
+      "params": null,
+      "param": null,
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 15.860322120999626,
+        "max": 31.699388775999978,
+        "mean": 21.8885775509998,
+        "stddev": 8.570286131868768,
+        "rounds": 3,
+        "median": 18.10602175599979,
+        "iqr": 11.879299991250264,
+        "q1": 16.421747029749667,
+        "q3": 28.30104702099993,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 15.860322120999626,
+        "hd15iqr": 31.699388775999978,
+        "ops": 0.04568592900429582,
+        "total": 65.6657326529994,
+        "iterations": 1
+      }
+    },
+    {
+      "group": null,
       "name": "test_benchmark_regex_match",
       "fullname": "tests/perf/test_apply_checks.py::test_benchmark_regex_match",
       "params": null,
