@@ -71,7 +71,7 @@ EXPECTED_PARAMETER_ORDER = {
         "null_safe",
         "broadcast_ref",
     ),
-    "is_similar_to_reference": (
+    "has_fuzzy_match": (
         "columns",
         "ref_columns",
         "fuzzy_matching_options",

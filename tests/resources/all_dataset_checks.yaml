@@ -164,10 +164,10 @@
       - ref_col2
       ref_df_name: ref_df_key
 
-# is_similar_to_reference check using levenshtein distance
+# has_fuzzy_match check using levenshtein distance
 - criticality: error
   check:
-    function: is_similar_to_reference
+    function: has_fuzzy_match
     arguments:
       columns:
       - col1
@@ -178,10 +178,10 @@
         max_distance: 1
       broadcast_ref: true
 
-# is_similar_to_reference check using normalized levenshtein similarity
+# has_fuzzy_match check using normalized levenshtein similarity
 - criticality: warn
   check:
-    function: is_similar_to_reference
+    function: has_fuzzy_match
     arguments:
       columns:
       - col1

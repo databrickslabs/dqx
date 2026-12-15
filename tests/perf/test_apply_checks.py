@@ -2615,12 +2615,12 @@ def test_benchmark_is_similar_to(benchmark, ws, generated_df):
     [{"max_distance": 1}, {"min_similarity": 0.8}],
     ids=["max_distance", "min_similarity"],
 )
-def test_benchmark_is_similar_to_reference(benchmark, ws, generated_df, make_ref_df, fuzzy_matching_options):
+def test_benchmark_has_fuzzy_match(benchmark, ws, generated_df, make_ref_df, fuzzy_matching_options):
     dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
     checks = [
         DQDatasetRule(
             criticality="warn",
-            check_func=check_funcs.is_similar_to_reference,
+            check_func=check_funcs.has_fuzzy_match,
             columns=["col1"],
             check_func_kwargs={
                 "ref_columns": ["ref_col1"],

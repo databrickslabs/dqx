@@ -2929,7 +2929,7 @@ def foreign_key(
 @requires_dbr_version(VECTOR_MATCH_MIN_DBR_VERSION, when=uses_vector_matching)
 @row_preserving
 @register_rule("dataset")
-def is_similar_to_reference(
+def has_fuzzy_match(
     columns: list[str | Column],
     ref_columns: list[str | Column],
     fuzzy_matching_options: FuzzyMatchOptions,
@@ -2995,9 +2995,7 @@ def is_similar_to_reference(
     matcher = build_fuzzy_matcher(fuzzy_matching_options, len(columns))
     if matcher is None:
         raise MissingParameterError("'fuzzy_matching_options' is required; use 'foreign_key' for exact matching.")
-    return _similar_reference_check(
-        columns, ref_columns, ref_df_name, ref_table, matcher, negate, row_filter, broadcast_ref
-    )
+    return _fuzzy_match_check(columns, ref_columns, ref_df_name, ref_table, matcher, negate, row_filter, broadcast_ref)
 
 
 @row_preserving
@@ -3830,7 +3828,7 @@ def compare_datasets(
     matching columns, and then compared as usual. Several source rows can pair with the same reference row,
     a source row with no reference row within the threshold is reported as *row_extra*, and NULL keys never
     match. Fuzzy matching cannot be combined with *check_missing_records* or *raise_on_duplicate_keys*. See
-    *is_similar_to_reference* for the match methods, their quadratic cost and runtime requirements.
+    *has_fuzzy_match* for the match methods, their quadratic cost and runtime requirements.
 
     The log containing detailed differences is written to the message field of the check result as a JSON string.
 
@@ -3985,7 +3983,7 @@ def compare_datasets(
             )
         else:
             results, join_columns, ref_join_columns = _pair_rows_fuzzily(
-                df, ref_df, pk_column_names, ref_pk_column_names, matcher, unique_id, spark
+                df, ref_df, pk_column_names, ref_pk_column_names, matcher, filter_col, unique_id, spark
             )
 
         results = _add_row_diffs(results, join_columns, ref_join_columns, row_missing_col, row_extra_col)
@@ -4889,7 +4887,7 @@ def _similarity_value_expr(value: int | float | str | list[float] | Column, matc
     return get_limit_expr(value)
 
 
-def _similar_reference_check(
+def _fuzzy_match_check(
     columns: list[str | Column],
     ref_columns: list[str | Column],
     ref_df_name: str | None,
@@ -4900,7 +4898,7 @@ def _similar_reference_check(
     broadcast_ref: bool,
 ) -> tuple[Column, Callable]:
     """
-    Builds the condition and closure of the *is_similar_to_reference* check.
+    Builds the condition and closure of the *has_fuzzy_match* check.
 
     Args:
         columns: Source key columns (names or expressions).
@@ -4949,7 +4947,7 @@ def _similar_reference_check(
         has_match = F.col(distance_col).isNotNull()
         return matched.withColumn(condition_col, in_scope & (has_match if negate else ~has_match))
 
-    alias = f"{key.source_name}_{'similar_to' if negate else 'not_similar_to'}_ref_{key.reference_name}"
+    alias = f"{key.source_name}_{'has_fuzzy_match' if negate else 'has_no_fuzzy_match'}_in_ref_{key.reference_name}"
 
     condition = make_condition(
         condition=F.col(condition_col),
@@ -5074,11 +5072,13 @@ def _pair_rows_fuzzily(
     pk_column_names: list[str],
     ref_pk_column_names: list[str],
     matcher: FuzzyMatcher,
+    filter_col: str,
     unique_id: str,
     spark: SparkSession,
 ) -> tuple[DataFrame, list[str], list[str]]:
     """
-    Joins every source row to its best fuzzy-matching reference row.
+    Joins every in-scope source row to its best fuzzy-matching reference row. Rows outside the row filter are
+    not compared with the reference.
 
     A constant source column and the match distance serve as the non-null join sentinels used by
     *_add_row_diffs*, so unmatched source rows are reported as extra and no row is reported as missing.
@@ -5089,6 +5089,7 @@ def _pair_rows_fuzzily(
         pk_column_names: Source matching-key columns.
         ref_pk_column_names: Reference matching-key columns, matched to *pk_column_names* by position.
         matcher: The matcher configuration.
+        filter_col: Boolean column of *df* marking in-scope source rows.
         unique_id: Run-unique suffix for helper column names.
         spark: The active SparkSession.
 
@@ -5105,6 +5106,7 @@ def _pair_rows_fuzzily(
         matcher,
         distance_col,
         spark,
+        source_filter=F.coalesce(F.col(filter_col), F.lit(False)),
     )
     return results, [*pk_column_names, present_col], [*ref_pk_column_names, distance_col]
 

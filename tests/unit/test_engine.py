@@ -750,7 +750,7 @@ def _df_failing_after_dbr_validation() -> Mock:
         ),
         DQRowRule(check_func=check_funcs.is_similar_to, column="a", check_func_args=[[0.1, 0.2], _VECTOR_MATCH]),
         DQDatasetRule(
-            check_func=check_funcs.is_similar_to_reference,
+            check_func=check_funcs.has_fuzzy_match,
             columns=["a"],
             check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref", "fuzzy_matching_options": _VECTOR_MATCH},
         ),
@@ -791,7 +791,7 @@ def test_validate_dbr_version_accepts_vector_fuzzy_matching_on_dbr_18_1_and_abov
             check_func_kwargs={"value": "'x'", "fuzzy_matching_options": {"max_distance": 1}},
         ),
         DQDatasetRule(
-            check_func=check_funcs.is_similar_to_reference,
+            check_func=check_funcs.has_fuzzy_match,
             columns=["a"],
             check_func_kwargs={
                 "ref_columns": ["a"],

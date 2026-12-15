@@ -1027,17 +1027,17 @@ def test_compare_datasets_fuzzy_match_rejects_empty_key_columns():
         check_funcs.compare_datasets([], [], "ref_df", fuzzy_matching_options={"max_distance": 1})
 
 
-def test_is_similar_to_reference_rejects_empty_key_columns():
+def test_has_fuzzy_match_rejects_empty_key_columns():
     with pytest.raises(InvalidParameterError, match="requires at least one key column"):
-        check_funcs.is_similar_to_reference([], [], {"max_distance": 1}, "ref_df")
+        check_funcs.has_fuzzy_match([], [], {"max_distance": 1}, "ref_df")
 
 
 @pytest.mark.parametrize(
-    "negate, expected_name", [(False, "a_not_similar_to_ref_ref_a"), (True, "a_similar_to_ref_ref_a")]
+    "negate, expected_name", [(False, "a_has_no_fuzzy_match_in_ref_ref_a"), (True, "a_has_fuzzy_match_in_ref_ref_a")]
 )
-def test_is_similar_to_reference_result_name(negate, expected_name):
+def test_has_fuzzy_match_result_name(negate, expected_name):
     rule = DQDatasetRule(
-        check_func=check_funcs.is_similar_to_reference,
+        check_func=check_funcs.has_fuzzy_match,
         columns=["a"],
         check_func_kwargs={
             "ref_columns": ["ref_a"],
@@ -1049,10 +1049,10 @@ def test_is_similar_to_reference_result_name(negate, expected_name):
     assert rule.name == expected_name
 
 
-def test_is_similar_to_reference_requires_fuzzy_match():
+def test_has_fuzzy_match_requires_fuzzy_match():
     with pytest.raises(MissingParameterError, match="'fuzzy_matching_options' is required"):
         DQDatasetRule(
-            check_func=check_funcs.is_similar_to_reference,
+            check_func=check_funcs.has_fuzzy_match,
             columns=["a"],
             check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref_df", "fuzzy_matching_options": None},
         )
@@ -1066,15 +1066,15 @@ def test_is_similar_to_reference_requires_fuzzy_match():
         (None, "table", ["a", "b"], InvalidParameterError, "'columns' has 1 entries but 'ref_columns' has 2"),
     ],
 )
-def test_is_similar_to_reference_reference_exceptions(
+def test_has_fuzzy_match_reference_exceptions(
     ref_df_name, ref_table, ref_columns, expected_exception, expected_message
 ):
     with pytest.raises(expected_exception, match=expected_message):
-        check_funcs.is_similar_to_reference(["a"], ref_columns, {"max_distance": 1}, ref_df_name, ref_table)
+        check_funcs.has_fuzzy_match(["a"], ref_columns, {"max_distance": 1}, ref_df_name, ref_table)
 
 
-def test_is_similar_to_reference_rejects_streaming_dataframes():
-    _, apply = check_funcs.is_similar_to_reference(["a"], ["a"], {"max_distance": 1}, "ref_df")
+def test_has_fuzzy_match_rejects_streaming_dataframes():
+    _, apply = check_funcs.has_fuzzy_match(["a"], ["a"], {"max_distance": 1}, "ref_df")
     df = create_autospec(DataFrame, instance=True)
     df.isStreaming = True
     ref_df = create_autospec(DataFrame, instance=True)

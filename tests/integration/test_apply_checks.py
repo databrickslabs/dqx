@@ -7050,10 +7050,10 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
             check_func_kwargs={"nulls_distinct": False},
             user_metadata={"tag1": "value4"},
         ),
-        # is_similar_to_reference check using levenshtein distance
+        # has_fuzzy_match check using levenshtein distance
         DQDatasetRule(
             criticality="error",
-            check_func=check_funcs.is_similar_to_reference,
+            check_func=check_funcs.has_fuzzy_match,
             columns=["col1"],
             check_func_kwargs={
                 "ref_columns": ["ref_col1"],
@@ -7062,10 +7062,10 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
                 "broadcast_ref": True,
             },
         ),
-        # is_similar_to_reference check using normalized levenshtein similarity
+        # has_fuzzy_match check using normalized levenshtein similarity
         DQDatasetRule(
             criticality="warn",
-            check_func=check_funcs.is_similar_to_reference,
+            check_func=check_funcs.has_fuzzy_match,
             columns=["col1"],
             check_func_kwargs={
                 "ref_columns": ["ref_col1"],
