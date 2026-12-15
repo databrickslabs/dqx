@@ -82,20 +82,19 @@ def _compute_column_drift_score(
         baseline_std: Standard deviation from training data
         current_mean: Mean from current data
         current_std: Standard deviation from current data
-        threshold: Drift score threshold
+        threshold: Drift score threshold. Also the minimum score for a column that was constant in the
+            training data (*baseline_std* of 0) and has changed: it now varies or has a different value.
 
     Returns:
-        Drift score (weighted average of z-score and std change)
+        Drift score: the weighted average of z-score and std change, raised to at least *threshold* when a
+        column that was constant in the training data has changed. The model cannot learn anything from a
+        feature that never varied in training, so any change in it is reported as drift.
     """
     # Handle None values (can occur with single row or all identical values)
     if current_mean is None:
         current_mean = baseline_mean
     if current_std is None:
         current_std = 0.0
-
-    # A constant baseline must not remain undetected when current variability appears.
-    if baseline_std == 0 and current_std > 0:
-        return threshold
 
     # Z-score for mean shift
     if baseline_std == 0:
@@ -111,11 +110,15 @@ def _compute_column_drift_score(
         # Current std is 0 but baseline is not - this is drift
         std_change = 1.0
     else:
-        # Both baseline and current standard deviations are zero
+        # Baseline std is 0, so there is no spread to compare against; a change is handled below
         std_change = 0.0
 
     # Combined drift score (weighted average)
-    return (z_score * 0.7) + (std_change * 0.3)
+    score = (z_score * 0.7) + (std_change * 0.3)
+    # A feature that was constant in training is invisible to the model, so any change in it is drift
+    if baseline_std == 0 and (current_std > 0 or current_mean != baseline_mean):
+        return max(score, threshold)
+    return score
 
 
 def compute_drift_score(
