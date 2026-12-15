@@ -195,6 +195,8 @@ This avoids the schema analysis that validation needs. On Spark Connect (e.g. se
 
 <Admonition type="warning" title="One invalid check fails the whole run">
 With `eagerly_validate_checks=False`, a single invalid check (e.g. a typo in a column name or a column removed from the input) fails the query, and none of the check results are produced. Use the default when checks may not match the input, for example when the same checks are applied to tables with different schemas.
+
+Array paths (`column` values with `[*]`) are not caught this way. Spark accepts some paths that don't match the schema, such as one that leaves out a `[*]` on an array of structs, so the check runs on the wrong values instead of failing. Run array-path checks with the default setting first to confirm their paths match the input.
 </Admonition>
 
 <Tabs>
