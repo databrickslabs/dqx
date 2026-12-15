@@ -82,7 +82,7 @@ def check_ledger(directory: Path, warn_only: bool = False, summary: Path | None 
     (the GitHub step summary).
     """
     collected_file, finished_file = directory / COLLECTED, directory / FINISHED
-    collected = collected_file.read_text(encoding="utf-8").split() if collected_file.exists() else []
+    collected = collected_file.read_text(encoding="utf-8").splitlines() if collected_file.exists() else []
     durations: dict[str, float] = {}
     if finished_file.exists():
         for line in finished_file.read_text(encoding="utf-8").splitlines():

@@ -19,11 +19,12 @@ def pytest_configure(config):
     register_ledger(config)
 """
 
+# One node id contains spaces, as some parametrised ids do: the ledger keeps one node id per line.
 PASSING = """
 import pytest
 
 
-@pytest.mark.parametrize("value", range(6))
+@pytest.mark.parametrize("value", ["id int, value string", *range(5)])
 def test_passes(value):
     pass
 """

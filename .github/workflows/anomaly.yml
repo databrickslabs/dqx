@@ -1,7 +1,8 @@
 name: anomaly
 
 on:
-  # Workspace suites run on pull requests only (and in full nightly, see nightly.yml), like acceptance.yml.
+  # Workspace suites run on pull requests (and in full nightly, see nightly.yml), not in the merge queue: no
+  # anomaly check is required there. acceptance.yml keeps a merge_group trigger, but its gate skips every suite.
   # labeled: adding run-anomaly-extended starts AnomalyDetection-Extended without a new push. Any other label
   # stops at not-a-fork, so triage labels do not re-run the suites.
   pull_request:

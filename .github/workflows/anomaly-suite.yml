@@ -78,6 +78,7 @@ jobs:
         with:
           vault_uri: ${{ secrets.VAULT_URI }}
           timeout: 3h
+          create_issues: false  # the action's default, made explicit: failures don't open issues (PRs or nightly)
           codegen_path: tests/integration_anomaly/.codegen.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
