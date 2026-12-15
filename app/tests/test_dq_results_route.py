@@ -38,6 +38,8 @@ from databricks_labs_dqx_app.backend.dependencies import (
     get_scheduler_wake_marker,
     get_score_cache_service,
     get_sp_sql_executor,
+    get_table_uc_tags,
+    get_table_uc_tags_for_tag_filter,
     get_user_catalog_names,
     get_user_role,
 )
@@ -217,6 +219,10 @@ def client(
     app.dependency_overrides[get_run_set_service] = lambda: run_sets_mock
     app.dependency_overrides[get_scheduler_wake_marker] = lambda: wake_mock
     app.dependency_overrides[get_monitored_table_uc_tags] = lambda: uc_tags
+    app.dependency_overrides[get_table_uc_tags] = lambda table_fqn: uc_tags.get(table_fqn, CurrentTableTags())
+    app.dependency_overrides[get_table_uc_tags_for_tag_filter] = lambda table_fqn: uc_tags.get(
+        table_fqn, CurrentTableTags()
+    )
     return TestClient(app)
 
 
@@ -1724,6 +1730,18 @@ class TestFailedRowsShapeAndFilters:
         assert "NOT coalesce(arrays_overlap(coalesce(cast(variant_get(f, '$.columns') as array<string>)" in stmt
         assert "array('email')), false)" in stmt
         assert "NOT arrays_overlap(" not in stmt
+
+    def test_studio_metadata_keys_are_not_rule_tags_in_the_pushdown(self, client, sql_mock):
+        # Studio's own keys (here severity) never count as rule tags, matching the aggregates.
+        client.get(FAILED_ROWS_URL, params={"tag": ["rule:severity=High", "rule:severity"]})
+        stmt = _quarantine_stmt(sql_mock)
+        assert "'severity')" not in stmt
+        assert "(false OR false)" in stmt
+
+    def test_an_untagged_pick_of_a_studio_metadata_key_matches_every_failed_row(self, client, sql_mock):
+        client.get(FAILED_ROWS_URL, params={"tag": ["!rule:severity"]})
+        stmt = _quarantine_stmt(sql_mock)
+        assert "f -> (true)" in stmt
 
     def test_tag_key_and_value_are_sql_escaped(self, client, sql_mock):
         client.get(FAILED_ROWS_URL, params={"tag": ["rule:owner's=a'b"]})

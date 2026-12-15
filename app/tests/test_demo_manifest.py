@@ -72,8 +72,9 @@ def test_no_email_validation_rule_is_seeded():
         assert ct.tag != "class.email_address", f"{ct.column}: email tag must not be seeded"
 
 
-def test_object_tags_cover_every_level_and_target_real_tables_and_columns():
-    assert {tag.level for tag in m.OBJECT_TAGS} == {"catalog", "schema", "table", "column"}
+def test_object_tags_cover_every_demo_level_and_target_real_tables_and_columns():
+    # Never the catalog: it is the deployer's, and removing the demo would not undo the tag.
+    assert {tag.level for tag in m.OBJECT_TAGS} == {"schema", "table", "column"}
     tables = {table.name: table for table in m.TABLES}
     table_tags = [tag for tag in m.OBJECT_TAGS if tag.level == "table"]
     assert {tag.table for tag in table_tags} == set(tables)
@@ -259,7 +260,6 @@ def test_demo_tables_carry_the_certification_tag_and_a_domain():
 
 def test_plain_object_tags_are_kept_alongside_the_governed_system_tags():
     plain = {(tag.level, tag.table, tag.column, tag.key) for tag in m.OBJECT_TAGS if not tag.key.startswith("system.")}
-    assert ("catalog", "", "", "environment") in plain
     assert ("schema", "", "", "owner_team") in plain
     assert ("table", "customers", "", "layer") in plain
     assert ("column", "customers", "phone", "personal_data") in plain

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -110,7 +111,7 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, Cur
     copied onto a table the identity cannot see, and a table in a catalog it
     cannot read is left out entirely.
 
-    Best-effort per catalog: invalid FQNs are skipped, and a catalog whose query
+    Best-effort per catalog: invalid FQNs and cross-table SQL-check keys are skipped, and a catalog whose query
     is unsafe or fails contributes no tables, so a tag-read failure never aborts
     the caller. Never raises. Every visible table gets an entry, empty when it
     has no tags.
@@ -126,7 +127,10 @@ def read_object_tags(sql: "SqlExecutor", table_fqns: list[str]) -> dict[str, Cur
             validate_fqn(fqn)
         except ValueError:
             continue
-        catalog, schema, table = fqn.split(".")
+        parts = fqn.split(".")
+        if len(parts) != 3:
+            continue  # validate_fqn also accepts cross-table SQL-check keys, which have no table
+        catalog, schema, table = parts
         tables_by_catalog.setdefault(catalog, set()).add((schema, table))
 
     object_tags: dict[str, dict[str, str]] = {}
@@ -400,8 +404,14 @@ class DiscoveryService:
     async def get_table_schema_ddl_async(self, table_fqn: str) -> str:
         return await asyncio.to_thread(self.get_table_schema_ddl, table_fqn)
 
-    @app_cache.cached("discovery:{_user}:object_tags:{table_fqns}", ttl=_TAGS_TTL)
     async def list_object_tags_async(self, table_fqns: tuple[str, ...]) -> dict[str, CurrentTableTags]:
+        """Cached :meth:`list_object_tags`, keyed by a digest of *table_fqns* so the key stays short."""
+        digest = hashlib.sha256("\n".join(table_fqns).encode("utf-8")).hexdigest()
+        return await self._cached_object_tags(digest, table_fqns)
+
+    @app_cache.cached("discovery:{_user}:object_tags:{fqns_digest}", ttl=_TAGS_TTL)
+    async def _cached_object_tags(self, fqns_digest: str, table_fqns: tuple[str, ...]) -> dict[str, CurrentTableTags]:
+        del fqns_digest  # only names the cache entry
         return await asyncio.to_thread(self.list_object_tags, table_fqns)
 
     @app_cache.cached("discovery:{_user}:governed_tags", ttl=_TAGS_TTL)

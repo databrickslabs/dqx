@@ -543,15 +543,20 @@ function ResultsBody({
   );
   const baseTable = baseTableQuery.data?.data;
 
+  // Tag options come from the trend query, which covers the table's whole run
+  // history, not from the breakdown of the selected run: otherwise picking an
+  // older run would drop saved picks whose value only later runs have.
+  const tagOptionsByKey = trend?.tag_options;
+
   // Saved views (Edit View): the elements to show and the tag filter bubble.
   // The tag filter lives in the view; the other facets are set by clicking
   // breakdown rows and stay local.
   const viewDefs = useMemo(
     () =>
       buildScopedResultsViewDefs(TABLE_RESULTS_FILTER_KEYS, TABLE_RESULTS_ELEMENT_ORDER, {
-        tag: baseTable ? tokensOfOptions(tagOptionsFromHistory(baseTable.tag_options)) : null,
+        tag: tagOptionsByKey ? tokensOfOptions(tagOptionsFromHistory(tagOptionsByKey)) : null,
       }),
-    [baseTable],
+    [tagOptionsByKey],
   );
   const { views, visibleElements, editViewSlot } = useResultsView(SavedViewPage.table_results, viewDefs);
   const shows = (element: ResultsElementKey) => (visibleElements ?? ALL_RESULTS_ELEMENTS).has(element);
@@ -560,7 +565,7 @@ function ResultsBody({
   const tagLabels = useTagLabels();
   const setTagTokens = (tokens: string[]) => views.setValue("tag", tokens);
   const tagParam = tagTokens.length ? { tag: tagTokens } : {};
-  const hasTags = Object.keys(baseTable?.tag_options ?? {}).length > 0;
+  const hasTags = Object.keys(tagOptionsByKey ?? {}).length > 0;
   const shortTagSources = useShortTagSourceNames();
 
   // The FILTERED breakdown: run-scoped AND cross-filtered by the active facet
@@ -983,7 +988,7 @@ function ResultsBody({
           key === "tag" ? (
             <TagFilter
               key={key}
-              options={tagOptionsFromHistory(baseTable?.tag_options)}
+              options={tagOptionsFromHistory(tagOptionsByKey)}
               selected={tagSelection}
               onChange={(next) => setTagTokens(selectionToTokens(next))}
             />
@@ -1071,7 +1076,7 @@ function ResultsBody({
           {/* Score by tag: one series per picked tag value, or per value of
               the default tag (a domain tag) when none is picked. */}
           {shows("scoreByTag") && hasTags && (() => {
-            const tagTrend = shownTagTrend(trend?.trend_by_tag, tagSelection, baseTable?.tag_options);
+            const tagTrend = shownTagTrend(trend?.trend_by_tag, tagSelection, tagOptionsByKey);
             const tagChart = tagChartLabels(
               [...new Set(tagTrend.map((p) => p.series ?? ""))],
               tagLabels,

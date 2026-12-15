@@ -1036,7 +1036,7 @@ class AppSettingsService:
         updated = existing + [json.loads(json.dumps(definition)) for definition in missing]
         self.save_setting(self._LABEL_DEFINITIONS_KEY, json.dumps(updated), user_email=user_email)
         added = [str(definition["key"]) for definition in missing]
-        logger.info("Added label definition(s): %s", added)
+        logger.info(f"Added label definition(s): {[replace_control_characters(key) for key in added]}")
         return added
 
     def seed_reserved_label_definitions_if_absent(self, *, user_email: str | None = None) -> bool:

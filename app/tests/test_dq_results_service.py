@@ -107,7 +107,7 @@ def expand_asof(rows: list[CheckResultRow]) -> list[CheckResultRow]:
 
 
 class TestParseCheckRows:
-    def test_parses_tags_json_into_rule_tag_ids_keeping_only_non_empty_strings(self):
+    def test_parses_tags_json_into_rule_tag_ids_keeping_only_string_values(self):
         base = {"input_location": FQN, "run_id": "r1", "run_date": "d", "input_row_count": "10"}
         rows = parse_check_rows(
             [
@@ -116,7 +116,22 @@ class TestParseCheckRows:
                 {**base, "check_name": "c3", "tags_json": None},
             ]
         )
-        assert [r.tags for r in rows] == [{"rule:domain": ("finance",)}, {}, {}]
+        # A key-only tag keeps its empty value, as Unity Catalog key-only tags do.
+        assert [r.tags for r in rows] == [{"rule:domain": ("finance",), "rule:empty": ("",)}, {}, {}]
+
+    def test_a_key_only_rule_tag_is_an_option_and_does_not_count_as_untagged(self):
+        base = {"input_location": FQN, "run_id": "r1", "run_date": "d", "input_row_count": "10"}
+        rows = parse_check_rows(
+            [
+                {**base, "check_name": "flagged", "tags_json": json.dumps({"critical": ""})},
+                {**base, "check_name": "plain", "tags_json": None},
+            ]
+        )
+        assert compute_entity_results(rows, ResultFacets()).tag_options == {"rule:critical": ["", None]}
+        untagged = compute_entity_results(rows, ResultFacets(tags=(("rule:critical", None),)))
+        assert [g.label for g in untagged.by_rule] == ["plain"]
+        key_only = compute_entity_results(rows, ResultFacets(tags=(("rule:critical", ""),)))
+        assert [g.label for g in key_only.by_rule] == ["flagged"]
 
     def test_with_current_tags_adds_table_and_checked_column_tags_and_keeps_rule_tags(self):
         rows = [

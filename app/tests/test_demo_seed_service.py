@@ -148,21 +148,19 @@ def _object_tag_ddls(sql_mock) -> list[str]:
 def test_run_tags_every_demo_object_as_the_sp_without_a_caller():
     ddls = _object_tag_ddls(_run_minimal_seed()["demo_sql"])
     assert len(ddls) == len(manifest.OBJECT_TAGS)
-    assert "ALTER CATALOG `dqx` SET TAGS ('environment' = 'dev')" in ddls
     assert any(d.startswith("ALTER SCHEMA `dqx`.`dqx_studio_demo` SET TAGS ('owner_team'") for d in ddls)
     assert any(d.endswith(".customers SET TAGS ('layer' = 'gold')") for d in ddls)
     assert any(".customers ALTER COLUMN `phone` SET TAGS ('personal_data' = 'phone')" in d for d in ddls)
 
 
-def test_run_tags_the_catalog_as_the_caller_when_set():
+def test_run_never_tags_the_catalog():
     from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
 
     obo_sql = create_autospec(SqlExecutor, instance=True)
     deps = _run_minimal_seed(lambda deps: deps["svc"].set_tagging_sql(obo_sql))
-    assert [d for d in _object_tag_ddls(obo_sql) if d.startswith("ALTER CATALOG")] == [
-        "ALTER CATALOG `dqx` SET TAGS ('environment' = 'dev')"
-    ]
-    assert not any(d.startswith("ALTER CATALOG") for d in _object_tag_ddls(deps["demo_sql"]))
+    ddls = _object_tag_ddls(obo_sql) + _object_tag_ddls(deps["demo_sql"])
+    assert ddls
+    assert not any(d.startswith("ALTER CATALOG") for d in ddls)
 
 
 def test_run_retries_a_table_tag_as_the_caller_when_the_sp_cannot_set_it():

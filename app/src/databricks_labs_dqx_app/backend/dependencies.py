@@ -648,6 +648,17 @@ async def get_discovery_service(
     return DiscoveryService(ws=obo_ws, user_id=user_id, sql=obo_sql)
 
 
+_MONITORED_TABLE_FQNS_TTL = 60
+"""Seconds the list of monitored table FQNs is cached: a table added since appears within a minute."""
+
+
+@app_cache.cached("monitored_tables:fqns", ttl=_MONITORED_TABLE_FQNS_TTL)
+async def _monitored_table_fqns(monitored_tables: MonitoredTableService) -> tuple[str, ...]:
+    """Sorted FQNs of every monitored table, shared by all users (the list is read as the app SP)."""
+    universe = await asyncio.to_thread(monitored_tables.list_table_universe)
+    return tuple(sorted({row.table_fqn for row in universe}))
+
+
 async def get_monitored_table_uc_tags(
     discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
     monitored_tables: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
@@ -657,16 +668,49 @@ async def get_monitored_table_uc_tags(
     Tag ids are ``catalog:<key>``, ``schema:<key>``, ``table:<key>`` and
     ``column:<key>`` (see :class:`.tag_ids.CurrentTableTags`). Read on-behalf-of the
     caller, so only objects they can see have tags, and cached per user for a
-    few minutes. Best-effort: a failure yields an empty map, so the tag filters
-    show no Unity Catalog tags rather than breaking the page.
+    few minutes. The list of monitored tables is cached for a minute. Best-effort:
+    a failure yields an empty map, so the tag filters show no Unity Catalog tags
+    rather than breaking the page.
     """
     try:
-        universe = await asyncio.to_thread(monitored_tables.list_table_universe)
-        fqns = tuple(sorted({row.table_fqn for row in universe}))
+        fqns = await _monitored_table_fqns(monitored_tables)
         return await discovery.list_object_tags_async(fqns)
     except Exception:
         logger.warning("Failed to read Unity Catalog tags for monitored tables", exc_info=True)
         return {}
+
+
+async def get_table_uc_tags(
+    table_fqn: str,
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
+) -> CurrentTableTags:
+    """Unity Catalog tags of the one table in the route's *table_fqn* path parameter.
+
+    For the single-table Results endpoints, so they read one table's tags rather
+    than every monitored table's. Read on-behalf-of the caller and cached like
+    :func:`get_monitored_table_uc_tags`. Best-effort: a failure, or a table the
+    caller can't see, yields no tags.
+    """
+    try:
+        return (await discovery.list_object_tags_async((table_fqn,))).get(table_fqn, CurrentTableTags())
+    except Exception:
+        logger.warning("Failed to read Unity Catalog tags for one table", exc_info=True)
+        return CurrentTableTags()
+
+
+async def get_table_uc_tags_for_tag_filter(
+    table_fqn: str,
+    request: Request,
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
+) -> CurrentTableTags:
+    """Like :func:`get_table_uc_tags`, but reads nothing when the request sends no ``tag`` filter.
+
+    For endpoints that use the tags only to apply a tag filter, such as the
+    failed-rows listing.
+    """
+    if not request.query_params.getlist("tag"):
+        return CurrentTableTags()
+    return await get_table_uc_tags(table_fqn, discovery)
 
 
 async def get_catalog_discovery_service(

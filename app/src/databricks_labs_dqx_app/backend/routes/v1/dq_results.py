@@ -50,6 +50,8 @@ from databricks_labs_dqx_app.backend.dependencies import (
     get_score_cache_service,
     get_scheduler_wake_marker,
     get_sp_sql_executor,
+    get_table_uc_tags,
+    get_table_uc_tags_for_tag_filter,
     get_user_catalog_names,
     require_role,
 )
@@ -102,6 +104,7 @@ from databricks_labs_dqx_app.backend.services.score_view_service import (
     ASOF_VIEW_NAME,
     RUN_MODE_PUBLISHED,
     SHAPING_VIEW_NAME,
+    STUDIO_CHECK_METADATA_KEYS,
     metric_view_fqn,
 )
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
@@ -359,9 +362,9 @@ def _tag_pushdown(col: str, facets: ResultFacets, table_tags: CurrentTableTags) 
     The picks are ORed (see :class:`ResultFacets`). A Unity Catalog catalog,
     schema or table pick is about the table itself, so when the table meets one
     every failing row matches and None is returned. Otherwise a failing row
-    matches when its check carries a picked rule tag (a plain user_metadata
-    key), or checks a column with a picked column tag; ``"false"`` when no pick
-    can match.
+    matches when its check carries a picked rule tag (a user_metadata key other
+    than Studio's own, see ``STUDIO_CHECK_METADATA_KEYS``), or checks a column
+    with a picked column tag; ``"false"`` when no pick can match.
     """
     if not facets.tags and not facets.tags_any:
         return None
@@ -387,6 +390,12 @@ def _tag_pushdown(col: str, facets: ResultFacets, table_tags: CurrentTableTags) 
     conditions: list[str] = []
     for source, key, value, any_value in picks:
         if source == RULE_TAG_SOURCE:
+            if key in STUDIO_CHECK_METADATA_KEYS:
+                # Studio's own keys are not rule tags (the results views drop them), so
+                # no check carries one: only "untagged" matches.
+                if value is None and not any_value:
+                    conditions.append("true")
+                continue
             actual = f"element_at({metadata}, '{escape_sql_string_strict(key)}')"
             if any_value:
                 conditions.append(f"{actual} IS NOT NULL")
@@ -1454,7 +1463,7 @@ def get_dq_results_failed_rows(
     app_conf: Annotated[AppConfig, Depends(get_conf)],
     email: Annotated[str, Depends(get_user_email)],
     entitlements: Annotated[EntitlementService, Depends(get_entitlement_service)],
-    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
+    table_tags: Annotated[CurrentTableTags, Depends(get_table_uc_tags_for_tag_filter)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1513,7 +1522,6 @@ def get_dq_results_failed_rows(
     if offset == 0:
         entitlements.record_entitlement(email, table_fqn)
 
-    table_tags = uc_tags.get(table_fqn, CurrentTableTags())
     facets = _facets(dimension, severity, rule, column, tag=tag)
     active = facets.any_active()
 
@@ -1688,7 +1696,7 @@ def get_table_results(
     apply_rules: Annotated[ApplyRulesService, Depends(get_apply_rules_service)],
     app_settings: Annotated[AppSettingsService, Depends(get_app_settings_service)],
     registry: Annotated[RegistryService, Depends(get_registry_service)],
-    uc_tags: Annotated[dict[str, CurrentTableTags], Depends(get_monitored_table_uc_tags)],
+    table_tags: Annotated[CurrentTableTags, Depends(get_table_uc_tags)],
     dimension: Annotated[list[str] | None, Query()] = None,
     severity: Annotated[list[str] | None, Query()] = None,
     rule: Annotated[list[str] | None, Query()] = None,
@@ -1741,7 +1749,7 @@ def get_table_results(
         else None
     )
     result = compute_entity_results(
-        with_current_tags(rows, uc_tags),
+        with_current_tags(rows, {table_fqn: table_tags}),
         _facets(dimension, severity, rule, column, tag=tag),
         axes=axes,
         table_axis="tables",

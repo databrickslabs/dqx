@@ -218,15 +218,16 @@ class ObjectTagSpec:
     """A plain (non-governed) Unity Catalog tag applied to a demo object.
 
     Args:
-        level: what the tag is on: the demo catalog, the demo schema, a demo
-            table, or a column of one.
+        level: what the tag is on: the demo schema, a demo table, or a column
+            of one. The demo never tags the catalog: it belongs to the deployer
+            and may be shared, and removing the demo would not undo the tag.
         key: the tag key.
         value: the tag value.
         table: the tagged table (table and column levels only).
         column: the tagged column (column level only).
     """
 
-    level: Literal["catalog", "schema", "table", "column"]
+    level: Literal["schema", "table", "column"]
     key: str
     value: str
     table: str = ""
@@ -767,15 +768,14 @@ COLUMN_TAGS: tuple[ColumnTagSpec, ...] = (
 )
 
 # --------------------------------------------------------------------------- #
-# Plain Unity Catalog tags on the demo catalog, schema, tables and columns, so
-# the Tables, Collections and Results tag filters have every level to show.
+# Plain Unity Catalog tags on the demo schema, tables and columns, so the
+# Tables, Collections and Results tag filters have each of those levels to show.
 # Every demo table gets a `layer` value, and the values split the tables into
 # groups. The column tags sit next to the governed column tags above. Keys and
 # values are ones common tag policies allow (a workspace may restrict a key to a
 # value list); a tag a workspace rejects is skipped and logged by the seeder.
 # --------------------------------------------------------------------------- #
 OBJECT_TAGS: tuple[ObjectTagSpec, ...] = (
-    ObjectTagSpec(level="catalog", key="environment", value="dev"),
     ObjectTagSpec(level="schema", key="owner_team", value="analytics"),
     ObjectTagSpec(level="table", table="customers", key="layer", value="gold"),
     ObjectTagSpec(level="table", table="orders", key="layer", value="gold"),

@@ -231,7 +231,9 @@ def _parse_columns_json(raw: str | None) -> tuple[str, ...]:
 def _parse_tags_json(raw: str | None) -> dict[str, tuple[str, ...]]:
     """Parse the view's ``to_json(tags)`` rule-tag object into ``rule:<key>`` ids.
 
-    Empty on absent or corrupt JSON; non-string or empty entries are dropped.
+    Empty on absent or corrupt JSON; entries with an empty key or a non-string
+    value are dropped. A key-only tag keeps its empty value, as Unity Catalog
+    key-only tags do.
     """
     if not raw or raw == "null":
         return {}
@@ -242,9 +244,7 @@ def _parse_tags_json(raw: str | None) -> dict[str, tuple[str, ...]]:
     if not isinstance(parsed, dict):
         return {}
     return {
-        tag_id(RULE_TAG_SOURCE, k): (v,)
-        for k, v in parsed.items()
-        if isinstance(k, str) and k and isinstance(v, str) and v
+        tag_id(RULE_TAG_SOURCE, k): (v,) for k, v in parsed.items() if isinstance(k, str) and k and isinstance(v, str)
     }
 
 

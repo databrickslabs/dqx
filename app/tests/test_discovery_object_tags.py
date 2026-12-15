@@ -1,8 +1,16 @@
 """Unit tests for the Unity Catalog object-tag reader and the monitored-table tags dependency."""
 
+import asyncio
 from unittest.mock import create_autospec
 
-from databricks_labs_dqx_app.backend.dependencies import get_monitored_table_uc_tags
+from databricks.sdk import WorkspaceClient
+from starlette.requests import Request
+
+from databricks_labs_dqx_app.backend.dependencies import (
+    get_monitored_table_uc_tags,
+    get_table_uc_tags,
+    get_table_uc_tags_for_tag_filter,
+)
 from databricks_labs_dqx_app.backend.services.discovery import DiscoveryService, read_object_tags
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService, TableUniverseRow
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
@@ -94,12 +102,85 @@ def test_skips_invalid_fqns_and_escapes_names() -> None:
     assert "'o''brien'" in statement
 
 
+def test_skips_cross_table_sql_check_keys_and_still_reads_the_real_tables() -> None:
+    sql = _sql({"main": [_visible("sales", "orders"), ["table", "sales", "orders", None, "tier", "gold"]]})
+    tags = read_object_tags(sql, ["__sql_check__/orders_vs_payments", "main.sales.orders"])
+    assert tags == {"main.sales.orders": CurrentTableTags(object_tags={"table:tier": "gold"})}
+
+
+async def test_object_tag_reads_are_cached_per_user_and_table_set() -> None:
+    sql = _sql({"main": [_visible("sales", "orders")]})
+    ws = create_autospec(WorkspaceClient, instance=True)
+    alice = DiscoveryService(ws=ws, user_id="alice", sql=sql)
+    fqns = ("main.sales.orders",)
+    first = await alice.list_object_tags_async(fqns)
+    await asyncio.sleep(0)  # let the background cache write finish
+    assert await alice.list_object_tags_async(fqns) == first
+    assert sql.query.call_count == 1
+    await DiscoveryService(ws=ws, user_id="bob", sql=sql).list_object_tags_async(fqns)
+    assert sql.query.call_count == 2
+
+
+def _universe(*fqns: str) -> list[TableUniverseRow]:
+    return [
+        TableUniverseRow(
+            binding_id=f"b{i}", table_fqn=fqn, owner=None, owner_display_name=None, created_by=None, score=None
+        )
+        for i, fqn in enumerate(fqns)
+    ]
+
+
+async def test_monitored_table_uc_tags_caches_the_list_of_monitored_tables() -> None:
+    monitored = create_autospec(MonitoredTableService, instance=True)
+    monitored.list_table_universe.return_value = _universe("main.sales.orders")
+    discovery = create_autospec(DiscoveryService, instance=True)
+    discovery.list_object_tags_async.return_value = {}
+    await get_monitored_table_uc_tags(discovery, monitored)
+    await asyncio.sleep(0)  # let the background cache write finish
+    await get_monitored_table_uc_tags(discovery, monitored)
+    assert monitored.list_table_universe.call_count == 1
+    assert discovery.list_object_tags_async.await_count == 2
+
+
+async def test_table_uc_tags_read_only_the_one_table() -> None:
+    discovery = create_autospec(DiscoveryService, instance=True)
+    gold = CurrentTableTags(object_tags={"table:tier": "gold"})
+    discovery.list_object_tags_async.return_value = {"main.sales.orders": gold}
+    assert await get_table_uc_tags("main.sales.orders", discovery) == gold
+    discovery.list_object_tags_async.assert_awaited_once_with(("main.sales.orders",))
+
+
+async def test_table_uc_tags_are_empty_for_a_table_the_caller_cannot_see_or_on_failure() -> None:
+    discovery = create_autospec(DiscoveryService, instance=True)
+    discovery.list_object_tags_async.return_value = {}
+    assert await get_table_uc_tags("main.sales.secret", discovery) == CurrentTableTags()
+    discovery.list_object_tags_async.side_effect = RuntimeError("warehouse down")
+    assert await get_table_uc_tags("main.sales.orders", discovery) == CurrentTableTags()
+
+
+def _request(query: bytes) -> Request:
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": [], "query_string": query})
+
+
+async def test_table_uc_tags_for_tag_filter_read_nothing_without_a_tag_filter() -> None:
+    discovery = create_autospec(DiscoveryService, instance=True)
+    assert await get_table_uc_tags_for_tag_filter("main.sales.orders", _request(b"rule=c1"), discovery) == (
+        CurrentTableTags()
+    )
+    discovery.list_object_tags_async.assert_not_awaited()
+
+
+async def test_table_uc_tags_for_tag_filter_read_the_table_with_a_tag_filter() -> None:
+    discovery = create_autospec(DiscoveryService, instance=True)
+    gold = CurrentTableTags(object_tags={"table:tier": "gold"})
+    discovery.list_object_tags_async.return_value = {"main.sales.orders": gold}
+    request = _request(b"tag=table%3Atier%3Dgold")
+    assert await get_table_uc_tags_for_tag_filter("main.sales.orders", request, discovery) == gold
+
+
 async def test_monitored_table_uc_tags_reads_every_monitored_table_once() -> None:
     monitored = create_autospec(MonitoredTableService, instance=True)
-    monitored.list_table_universe.return_value = [
-        TableUniverseRow(binding_id=b, table_fqn=fqn, owner=None, owner_display_name=None, created_by=None, score=None)
-        for b, fqn in (("b1", "main.sales.orders"), ("b2", "main.sales.items"), ("b3", "main.sales.orders"))
-    ]
+    monitored.list_table_universe.return_value = _universe("main.sales.orders", "main.sales.items", "main.sales.orders")
     discovery = create_autospec(DiscoveryService, instance=True)
     gold = CurrentTableTags(object_tags={"table:tier": "gold"})
     discovery.list_object_tags_async.return_value = {"main.sales.orders": gold}
