@@ -22,8 +22,9 @@ from pyspark.sql.window import Window
 from databricks.labs.dqx.profiling_utils import median_absolute_deviation_bounds_df
 from databricks.labs.dqx.rule import (
     not_for_array_paths,
-    register_rule,
+    not_supported_in_streaming,
     register_for_original_columns_preselection,
+    register_rule,
     row_preserving,
 )
 from databricks.labs.dqx.utils import (
@@ -38,6 +39,7 @@ from databricks.labs.dqx.utils import (
     to_lowercase,
 )
 from databricks.labs.dqx.errors import (
+    InvalidCheckError,
     MissingParameterError,
     MissingResourceError,
     InvalidParameterError,
@@ -645,6 +647,7 @@ def is_in_list(column: str | Column, allowed: list, case_sensitive: bool = True)
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_in_distribution(
     column: str | Column,
@@ -2532,6 +2535,7 @@ def is_data_fresh(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def has_no_outliers(column: str | Column, row_filter: str | None = None) -> tuple[Column, Callable]:
     """
@@ -2609,6 +2613,7 @@ def has_no_outliers(column: str | Column, row_filter: str | None = None) -> tupl
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_unique(
     columns: list[str | Column],
@@ -2624,7 +2629,8 @@ def is_unique(
     is True (default), rows with NULLs are treated as distinct (SQL ANSI behavior); otherwise,
     NULLs are treated as equal when checking for duplicates.
 
-    In streaming, uniqueness is validated within individual micro-batches only.
+    Not supported on streaming DataFrames. Apply it to each micro-batch inside foreachBatch instead,
+    where uniqueness is validated within that micro-batch only.
 
     Args:
         columns: List of column names (str) or Spark Column expressions to validate for uniqueness.
@@ -2950,6 +2956,18 @@ def sql_query(
                 "Resolved SQL query is not safe for execution. Please ensure it does not contain any unsafe operations."
             )
 
+        # A query that reads the streaming input returns a streaming result, which the aggregation and join below
+        # cannot run on in Structured Streaming. A query over static reference data only is a supported stream-static
+        # plan. Building the query plan reads no data, so this fails before the streaming query starts. The untouched
+        # input is tested rather than df, whose plan grows with every previous check and costs more to analyze on
+        # Spark Connect; df is streaming exactly when the input is.
+        if (input_df if input_df is not None else df).isStreaming and spark.sql(query_resolved).isStreaming:
+            raise InvalidCheckError(
+                "sql_query reads the streaming input DataFrame, which Structured Streaming cannot aggregate or join "
+                "back to the input. Apply it to a batch DataFrame, or to each micro-batch inside foreachBatch. "
+                "A query that reads only static reference data runs on streaming input."
+            )
+
         # When merge_columns is None, the check applies to all rows (dataset-level check)
         if merge_columns is None:
             return _apply_dataset_level_sql_check(
@@ -2984,6 +3002,7 @@ def sql_query(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_not_greater_than(
     column: str | Column,
@@ -3034,6 +3053,7 @@ def is_aggr_not_greater_than(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_not_less_than(
     column: str | Column,
@@ -3084,6 +3104,7 @@ def is_aggr_not_less_than(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_equal(
     column: str | Column,
@@ -3140,6 +3161,7 @@ def is_aggr_equal(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_not_equal(
     column: str | Column,
@@ -3199,6 +3221,7 @@ _VALID_TIME_TRUNCATIONS: frozenset[str] = frozenset({"minute", "hour", "day", "w
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def has_no_aggr_outliers(
     column: str | Column,
@@ -3441,6 +3464,7 @@ def has_no_aggr_outliers(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def aggr_matches_dataset(
     column: str | Column,
@@ -3908,6 +3932,7 @@ def compare_datasets(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_data_fresh_per_time_window(
     column: str | Column,
@@ -4023,6 +4048,7 @@ def is_data_fresh_per_time_window(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def has_no_gaps_per_time_window(
     column: str | Column,
@@ -4053,7 +4079,8 @@ def has_no_gaps_per_time_window(
     is caught even at the tail of the series. Null values are ignored and pass with no violation
     reported.
 
-    In streaming, gaps are detected within individual micro-batches only.
+    Not supported on streaming DataFrames. Apply it to each micro-batch inside foreachBatch instead,
+    where gaps are detected within that micro-batch only.
 
     Args:
         column: timestamp or date column to check; can be a string column name or a column expression
