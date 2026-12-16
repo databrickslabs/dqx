@@ -5324,16 +5324,18 @@ def _add_exact_value_pairing_columns(
     ref_count_col = f"__ref_value_count_{unique_id}"
     opposite_count_col = f"__opposite_value_count_{unique_id}"
 
-    source_count_input = df.where(F.col(pairing_scope_col))
-    ref_count_input = ref_df
-    if not null_safe_row_matching:
-        source_count_input = source_count_input.dropna(subset=pk_column_names)
-        ref_count_input = ref_count_input.dropna(subset=ref_pk_column_names)
-
-    source_counts = source_count_input.groupBy(*dict.fromkeys(source_value_columns)).agg(
-        F.count("*").alias(source_count_col)
+    # Rows with a null key are only counted when null keys are allowed to match.
+    source_in_scope = df.where(F.col(pairing_scope_col))
+    source_counts = (
+        (source_in_scope if null_safe_row_matching else source_in_scope.dropna(subset=pk_column_names))
+        .groupBy(*dict.fromkeys(source_value_columns))
+        .agg(F.count("*").alias(source_count_col))
     )
-    ref_counts = ref_count_input.groupBy(*dict.fromkeys(ref_value_columns)).agg(F.count("*").alias(ref_count_col))
+    ref_counts = (
+        (ref_df if null_safe_row_matching else ref_df.dropna(subset=ref_pk_column_names))
+        .groupBy(*dict.fromkeys(ref_value_columns))
+        .agg(F.count("*").alias(ref_count_col))
+    )
     df = (
         df.alias("df")
         .join(
