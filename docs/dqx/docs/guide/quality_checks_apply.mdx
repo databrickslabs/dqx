@@ -44,6 +44,8 @@ The end-to-end `apply_checks_and_save_in_table` and `apply_checks_by_metadata_an
 
 The engine ensures that the specified `column`, `columns`, `filter`, or sql 'expression' fields can be resolved in the input DataFrame. A `row_filter` passed in the check function arguments (for example to dataset-level checks such as `is_unique`) is validated the same way as `filter`. If any of these fields are invalid, the check evaluation is skipped, and the results include the check failure with a message identifying the invalid fields and `skipped=True` in the result struct. You can suppress these entries entirely or identify them downstream — see [Suppressing skipped check entries](/docs/guide/additional_configuration#suppressing-skipped-check-entries).
 
+This validation is on by default. If you set `eagerly_validate_checks=False` in `ExtraParams`, checks are applied without validation and are never skipped: an invalid check makes the query fail instead. See [Failing instead of skipping invalid checks](/docs/guide/additional_configuration#failing-instead-of-skipping-invalid-checks).
+
 Rows that don't match a valid `filter` are not skipped checks: the check is simply not applied to them, and they get no entry in the results. See [Conditional checks with filters](/docs/guide/quality_checks_definition#conditional-checks-with-filters).
 
 <Admonition type="note" title="Unresolvable row_filter now skips the check (since 0.17.0)">

@@ -511,6 +511,7 @@ class ExtraParams:
     run_time_overwrite: str | None = None
     run_id_overwrite: str | None = None
     suppress_skipped: bool = False
+    eagerly_validate_checks: bool = True
     variables: dict[str, VariableValue] = field(default_factory=dict)
     # When True, a check's *ref_table* is read from the DataFrame supplied in *ref_dfs* under that
     # table name, if there is one, instead of from the catalog. The check is unchanged, so its
