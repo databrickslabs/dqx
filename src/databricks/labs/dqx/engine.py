@@ -55,7 +55,10 @@ from databricks.labs.dqx.reporting_columns import ColumnArguments, DefaultColumn
 from databricks.labs.dqx.rule import (
     Criticality,
     CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE,
+    CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE,
     CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE,
+    CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE,
     DQDatasetRule,
     DQRule,
     DQRowRule,
@@ -74,7 +77,13 @@ from databricks.labs.dqx.errors import (
     InvalidParameterError,
     TerminalActionError,
 )
-from databricks.labs.dqx.utils import list_tables, safe_strip_file_from_path, resolve_variables, VariableValue
+from databricks.labs.dqx.utils import (
+    list_tables,
+    safe_strip_file_from_path,
+    resolve_variables,
+    sanitize_for_logging,
+    VariableValue,
+)
 from databricks.labs.dqx.io import is_one_time_trigger
 from databricks.labs.dqx.actions.base import ActionContext, ActionResult, ActionServices
 from databricks.labs.dqx.actions.dq_action import DQAction
@@ -190,6 +199,7 @@ class DQEngineCore(DQEngineCoreBase):
             )
 
         self._validate_dbr_version_requirements(checks)
+        self._validate_streaming_support(df, checks)
 
         warning_checks = self._get_check_columns(checks, Criticality.WARN.value)
         error_checks = self._get_check_columns(checks, Criticality.ERROR.value)
@@ -505,10 +515,39 @@ class DQEngineCore(DQEngineCoreBase):
         """Check if all elements in the checks list are instances of DQRule."""
         return all(isinstance(check, DQRule) for check in checks)
 
+    @staticmethod
+    def _validate_streaming_support(df: DataFrame, checks: list[DQRule]) -> None:
+        """Raise InvalidCheckError if *df* is streaming and any check cannot run on a streaming DataFrame.
+
+        A check function declares this by being decorated with *not_supported_in_streaming*. Failing here names
+        the checks up front, instead of the streaming query failing later with a Spark error that does not
+        mention them.
+
+        Args:
+            df: Input DataFrame the checks are applied to.
+            checks: List of DQRule instances to validate.
+
+        Raises:
+            InvalidCheckError: If *df* is streaming and any check function is marked as not supported in streaming.
+        """
+        flagged = [
+            check for check in checks if getattr(check.check_func, CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE, False)
+        ]
+        # Reading df.isStreaming is an RPC on Spark Connect, so it is skipped when no check needs it.
+        if flagged and df.isStreaming:
+            unsupported = sorted({f"{check.name} ({check.check_func.__name__})" for check in flagged})
+            raise InvalidCheckError(
+                "These dataset-level checks are not supported on streaming DataFrames, because Structured "
+                "Streaming cannot run the window functions or aggregations they use: "
+                f"{sanitize_for_logging(', '.join(unsupported))}. Apply them to a batch DataFrame, or to each "
+                "micro-batch inside foreachBatch."
+            )
+
     def _validate_dbr_version_requirements(self, checks: list[DQRule]) -> None:
         """Raise InvalidCheckError if the current Databricks Runtime version is below the version required by any check.
 
-        The requirement is declared by decorating a check function with *requires_dbr_version("major.minor")*.
+        The requirement is declared by decorating a check function with *requires_dbr_version("major.minor")*,
+        optionally with a *when* condition that limits it to rules whose arguments satisfy the condition.
         The current DBR version is resolved via the *current_version().dbr_version* Spark SQL function and compared
         as a *(major, minor)* tuple. The version string may carry a suffix (for example *"18.2.x-photon-scala2.13"*
         on serverless or *"15.4 LTS"*), and in Lakeflow Spark Declarative Pipelines it carries a runtime prefix
@@ -529,9 +568,7 @@ class DQEngineCore(DQEngineCoreBase):
                 version string has no leading *major.minor* and cannot be parsed.
         """
         versioned = {
-            c.check_func.__name__: getattr(c.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE)
-            for c in checks
-            if getattr(c.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE, None) is not None
+            c.check_func.__name__: required for c in checks if (required := _required_dbr_version(c)) is not None
         }
 
         if not versioned:
@@ -841,9 +878,49 @@ def _keeps_input_rows(check: DQRule) -> bool:
     Return True if applying *check* keeps the rows of its input DataFrame (it may still add columns).
 
     Row-level checks always keep the rows. Dataset-level checks keep them only if their check function is marked
-    with the *row_preserving* decorator; unmarked (e.g. custom) checks are treated as possibly changing the rows.
+    with the *row_preserving* decorator, and its *when* condition, if any, holds for the check's arguments;
+    unmarked (e.g. custom) checks are treated as possibly changing the rows.
     """
-    return isinstance(check, DQRowRule) or getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False)
+    if isinstance(check, DQRowRule):
+        return True
+    if not getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False):
+        return False
+    condition = getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE, None)
+    return condition is None or bool(condition(_check_arguments(check)))
+
+
+def _check_arguments(check: DQRule) -> dict[str, object]:
+    """
+    Returns the check function arguments of *check*, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The arguments given to the check function, by parameter name; defaults are not included.
+    """
+    args, kwargs = check.prepare_check_func_args_and_kwargs()
+    return dict(inspect.signature(check.check_func).bind_partial(*args, **kwargs).arguments)
+
+
+def _required_dbr_version(check: DQRule) -> tuple[int, int] | None:
+    """
+    Returns the minimum Databricks Runtime version that *check* requires, or None if it has no requirement.
+
+    A requirement declared with a *when* condition applies only when the condition holds for the check's
+    arguments, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The required *(major, minor)* version, or None.
+    """
+    required = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE, None)
+    condition = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE, None)
+    if required is None or condition is None:
+        return required
+    return required if condition(_check_arguments(check)) else None
 
 
 def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:
