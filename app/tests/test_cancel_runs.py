@@ -42,17 +42,15 @@ def _app_conf() -> AppConfig:
 
 
 class TestCancelDryRun:
-    def test_owner_can_cancel_own_run_and_cleans_up_temp_view(self) -> None:
+    def test_owner_can_cancel_own_run(self) -> None:
         obo_ws = _mock_obo_ws("alice@example.com")
         job_svc = create_autospec(JobService, instance=True)
-        view_svc = create_autospec(ViewService, instance=True)
         sql = _mock_sql(requesting_user="alice@example.com", job_run_id="9876")
 
         result = cancel_dry_run(
             run_id="run-1",
             obo_ws=obo_ws,
             job_svc=job_svc,
-            view_svc=view_svc,
             app_conf=_app_conf(),
             sql=sql,
             user_role=UserRole.RULE_AUTHOR,
@@ -64,12 +62,10 @@ class TestCancelDryRun:
         stmt = sql.execute.call_args[0][0]
         assert "status = 'CANCELED'" in stmt
         assert "canceled_by = 'alice@example.com'" in stmt
-        view_svc.drop_view.assert_called_once_with("cat.dqx_studio_tmp.tmp_view_abc")
 
     def test_non_owner_author_gets_403(self) -> None:
         obo_ws = _mock_obo_ws("bob@example.com")
         job_svc = create_autospec(JobService, instance=True)
-        view_svc = create_autospec(ViewService, instance=True)
         sql = _mock_sql(requesting_user="alice@example.com", job_run_id="9876")
 
         with pytest.raises(HTTPException) as exc_info:
@@ -77,7 +73,6 @@ class TestCancelDryRun:
                 run_id="run-1",
                 obo_ws=obo_ws,
                 job_svc=job_svc,
-                view_svc=view_svc,
                 app_conf=_app_conf(),
                 sql=sql,
                 user_role=UserRole.RULE_AUTHOR,
@@ -85,19 +80,16 @@ class TestCancelDryRun:
 
         assert exc_info.value.status_code == 403
         job_svc.cancel_run.assert_not_called()
-        view_svc.drop_view.assert_not_called()
 
     def test_admin_can_cancel_another_users_run(self) -> None:
         obo_ws = _mock_obo_ws("admin@example.com")
         job_svc = create_autospec(JobService, instance=True)
-        view_svc = create_autospec(ViewService, instance=True)
         sql = _mock_sql(requesting_user="alice@example.com", job_run_id="5555", view_fqn=None)
 
         result = cancel_dry_run(
             run_id="run-2",
             obo_ws=obo_ws,
             job_svc=job_svc,
-            view_svc=view_svc,
             app_conf=_app_conf(),
             sql=sql,
             user_role=UserRole.ADMIN,
@@ -105,19 +97,16 @@ class TestCancelDryRun:
 
         assert result == {"status": "canceled", "run_id": "run-2"}
         job_svc.cancel_run.assert_called_once_with(5555)
-        view_svc.drop_view.assert_not_called()
 
     def test_missing_job_run_id_marks_failed(self) -> None:
         obo_ws = _mock_obo_ws("alice@example.com")
         job_svc = create_autospec(JobService, instance=True)
-        view_svc = create_autospec(ViewService, instance=True)
         sql = _mock_sql(requesting_user="alice@example.com", job_run_id=None)
 
         result = cancel_dry_run(
             run_id="run-3",
             obo_ws=obo_ws,
             job_svc=job_svc,
-            view_svc=view_svc,
             app_conf=_app_conf(),
             sql=sql,
             user_role=UserRole.RULE_AUTHOR,
