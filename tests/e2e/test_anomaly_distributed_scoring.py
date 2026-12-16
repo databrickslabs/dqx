@@ -22,13 +22,11 @@ logger = logging.getLogger(__name__)
 
 @pytest.mark.timeout(6600)
 def test_run_anomaly_distributed_scoring_notebook(
-    skip_if_classic_compute: None, ws: WorkspaceClient, packaged_anomaly_case: PackagedAnomalyCase
+    ws: WorkspaceClient, packaged_anomaly_case: PackagedAnomalyCase
 ) -> None:
     """Run normal scoring and the fresh-client missing-SHAP regression on persisted models.
 
-    Runs on serverless only (the e2e_serverless CI job). On the classic CI cluster, which the integration and
-    other e2e tests share, the score task ran for 35 minutes and then the driver went down (DRIVER_ERROR), which
-    also failed the tests that were using the cluster at the time.
+    Runs on serverless only; *packaged_anomaly_case* skips the test on classic compute.
     """
     waiter = ws.jobs.run_now(job_id=packaged_anomaly_case.job_id)
     assert waiter.run_id is not None
