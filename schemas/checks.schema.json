@@ -34,6 +34,10 @@
               "description": "Checks whether the geometries in the input column have a given dimension."
             },
             {
+              "const": "has_fuzzy_match",
+              "description": "Build a fuzzy reference check condition and closure for dataset-level validation. Flags rows whose key values have no sufficiently similar value (or, if negate=True, have a similar value) in the reference columns of another DataFrame or table. Each row is compared with its single best-matching reference value, and the row count is unchanged. NULL keys are skipped."
+            },
+            {
               "const": "has_json_keys",
               "description": "Checks whether the values in the input column contain specific keys in the outermost JSON object."
             },
@@ -308,6 +312,10 @@
             {
               "const": "is_polygon",
               "description": "Checks whether the values in the input column are polygon geometries."
+            },
+            {
+              "const": "is_similar_to",
+              "description": "Checks whether the values in the input column are similar to the given value. Each row is compared with the input value. Rows where the column or value is NULL pass the check. A distance that is undefined for non-NULL values, such as the cosine similarity of a zero vector, fails the check."
             },
             {
               "const": "is_unique",
@@ -721,7 +729,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "If True, treats nulls as equal when matching rows. If False, rows containing nulls in a matching column cannot match and are excluded from matching-key uniqueness validation."
+                    "description": "If True, treats nulls as equal when matching rows. If False, rows containing nulls in a matching column cannot match and are excluded from matching-key uniqueness validation. Ignored with fuzzy_matching_options, where rows with a NULL matching key never match and are reported as extra."
                   },
                   "null_safe_column_value_matching": {
                     "anyOf": [
@@ -770,6 +778,17 @@
                   "raise_on_duplicate_keys": {
                     "type": "boolean",
                     "description": "Controls duplicate-key handling, which is also a performance trade-off. If True, require unique matching keys among in-scope source rows and all reference rows: uniqueness is validated with a lightweight aggregation (an eager Spark job) and rows are then paired with a single join, avoiding the per-group row-number windows. This is the more efficient option when keys are known to be unique, but raises InvalidParameterError if duplicates are present. If False (default), pair duplicate-key rows lazily by compared values using per-group row-number windows; this is robust to duplicates but sorts both datasets on the compared columns."
+                  },
+                  "fuzzy_matching_options": {
+                    "anyOf": [
+                      {
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional fuzzy row matching options. When None (default), rows match on equal keys. Otherwise each source row is paired with its most similar reference row. Keys: method (levenshtein (default), vector_cosine or vector_l2), exactly one of max_distance or min_similarity, and for levenshtein the flags case_sensitive (default True) and trim_strings (default False)."
                   }
                 },
                 "additionalProperties": false,
@@ -972,6 +991,119 @@
                   "arguments": {
                     "required": [
                       "column"
+                    ]
+                  }
+                }
+              }
+            ],
+            "required": [
+              "arguments"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "function": {
+                "const": "has_fuzzy_match"
+              }
+            },
+            "required": [
+              "function"
+            ]
+          },
+          "then": {
+            "description": "Build a fuzzy reference check condition and closure for dataset-level validation. Flags rows whose key values have no sufficiently similar value (or, if negate=True, have a similar value) in the reference columns of another DataFrame or table. Each row is compared with its single best-matching reference value, and the row count is unchanged. NULL keys are skipped.",
+            "properties": {
+              "arguments": {
+                "type": "object",
+                "properties": {
+                  "columns": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "List of column names (str) or Column expressions in the dataset."
+                  },
+                  "ref_columns": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "List of column names (str) or Column expressions in the reference dataset."
+                  },
+                  "fuzzy_matching_options": {
+                    "type": "object",
+                    "description": "Fuzzy matching options: - method: levenshtein (default), vector_cosine or vector_l2. - max_distance: maximum distance of a match: total edit distance for levenshtein, 1 - cosine similarity for vector_cosine, L2 distance for vector_l2. - min_similarity: minimum similarity of a match, between 0 and 1. Not supported for vector_l2. Exactly one of max_distance and min_similarity is required. - case_sensitive: whether levenshtein matching is case-sensitive (default True). - trim_strings: whether levenshtein matching trims leading and trailing whitespace (default False)."
+                  },
+                  "ref_df_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Name of the reference DataFrame (used when passing DataFrames directly)."
+                  },
+                  "ref_table": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Name of the reference table (used when reading from catalog)."
+                  },
+                  "negate": {
+                    "type": "boolean",
+                    "description": "If True, the check fails when a similar value exists in the reference."
+                  },
+                  "row_filter": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional SQL expression for filtering rows before checking. Auto-injected from the check filter."
+                  },
+                  "broadcast_ref": {
+                    "type": "boolean",
+                    "description": "If True, adds a broadcast hint to the distinct reference values. False is a default."
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "ref_columns",
+                  "fuzzy_matching_options"
+                ]
+              },
+              "for_each_column": {
+                "items": {
+                  "type": "array"
+                }
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "for_each_column"
+                ]
+              },
+              {
+                "required": [
+                  "arguments"
+                ],
+                "properties": {
+                  "arguments": {
+                    "required": [
+                      "columns"
                     ]
                   }
                 }
@@ -5768,6 +5900,86 @@
                   }
                 }
               }
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "function": {
+                "const": "is_similar_to"
+              }
+            },
+            "required": [
+              "function"
+            ]
+          },
+          "then": {
+            "description": "Checks whether the values in the input column are similar to the given value. Each row is compared with the input value. Rows where the column or value is NULL pass the check. A distance that is undefined for non-NULL values, such as the cosine similarity of a zero vector, fails the check.",
+            "properties": {
+              "arguments": {
+                "type": "object",
+                "properties": {
+                  "column": {
+                    "type": "string",
+                    "description": "Column to check. Can be a string column name or a column expression."
+                  },
+                  "value": {
+                    "anyOf": [
+                      {
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "number"
+                        }
+                      }
+                    ],
+                    "description": "Value to compare with. Can be a number, a string literal in single quotes (e.g. \"'apple'\"), a column name or SQL expression, a Spark Column, or for vector methods a list of floats."
+                  },
+                  "fuzzy_matching_options": {
+                    "type": "object",
+                    "description": "Fuzzy matching options: - method: levenshtein (default), vector_cosine or vector_l2. - max_distance: maximum distance of a match: edit distance for levenshtein, 1 - cosine similarity for vector_cosine, L2 distance for vector_l2. - min_similarity: minimum similarity of a match, between 0 and 1. Not supported for vector_l2. Exactly one of max_distance and min_similarity is required. - case_sensitive: whether levenshtein matching is case-sensitive (default True). - trim_strings: whether levenshtein matching trims leading and trailing whitespace (default False)."
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "value",
+                  "fuzzy_matching_options"
+                ]
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "for_each_column"
+                ]
+              },
+              {
+                "required": [
+                  "arguments"
+                ],
+                "properties": {
+                  "arguments": {
+                    "required": [
+                      "column"
+                    ]
+                  }
+                }
+              }
+            ],
+            "required": [
+              "arguments"
             ]
           }
         },
