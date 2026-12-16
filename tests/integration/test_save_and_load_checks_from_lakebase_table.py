@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import re
@@ -538,12 +539,12 @@ def _create_pre_expanded_fingerprints_lakebase_table(
     spark: SparkSession,
     config: LakebaseChecksStorageConfig,
     checks: list[dict],
-    rule_fingerprint_prefix: str = "",
+    stale_rule_fingerprints: bool = False,
 ) -> tuple[Engine, list[dict]]:
     """Create a versioned table from before expanded_rule_fingerprints was added, holding *checks*.
 
-    A *rule_fingerprint_prefix* makes the stored rule fingerprints differ from the ones DQX computes, as for
-    rows written by an older DQX version.
+    With *stale_rule_fingerprints*, the stored rule fingerprints differ from the ones DQX computes, as for rows
+    written by an older DQX version. They stay 64-character digests, so they fit the fingerprint column.
     """
     engine = LakebaseChecksStorageHandler(ws=ws, spark=spark).get_engine(config)
     pre_column_table = LakebaseChecksStorageHandler.get_table_definition(
@@ -565,7 +566,11 @@ def _create_pre_expanded_fingerprints_lakebase_table(
                 "run_config_name": config.run_config_name,
                 "user_metadata": normalized.get("user_metadata"),
                 "created_at": datetime.now(timezone.utc),
-                "rule_fingerprint": f"{rule_fingerprint_prefix}{rule_fingerprint}",
+                "rule_fingerprint": (
+                    hashlib.sha256(f"stale:{rule_fingerprint}".encode()).hexdigest()
+                    if stale_rule_fingerprints
+                    else rule_fingerprint
+                ),
                 "rule_set_fingerprint": rule_set_fingerprint,
             }
         )
@@ -612,7 +617,7 @@ def test_save_does_not_backfill_lakebase_rows_whose_stored_fingerprint_is_stale(
     config = LakebaseChecksStorageConfig(location=location, client_id=lakebase_client_id, instance_name=instance.name)
     checks = [TEST_CHECKS[3]]
     engine, _ = _create_pre_expanded_fingerprints_lakebase_table(
-        ws, spark, config, checks, rule_fingerprint_prefix="stale-"
+        ws, spark, config, checks, stale_rule_fingerprints=True
     )
 
     with caplog.at_level(logging.INFO, logger="databricks.labs.dqx.checks_storage"):
