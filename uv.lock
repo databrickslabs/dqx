@@ -12,7 +12,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-01T20:12:55.511842Z"
+exclude-newer = "2026-12-06T05:48:13.950973Z"
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
@@ -1036,7 +1036,9 @@ dev = [
     { name = "dbldatagen" },
     { name = "dbt-core" },
     { name = "dbt-databricks" },
+    { name = "fastapi" },
     { name = "jmespath" },
+    { name = "jsonschema" },
     { name = "mypy" },
     { name = "pip" },
     { name = "psycopg2-binary" },
@@ -1053,6 +1055,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "pytest-xdist" },
     { name = "ruff" },
+    { name = "types-jsonschema" },
     { name = "types-pyyaml" },
     { name = "types-requests" },
 ]
@@ -1067,6 +1070,7 @@ lint = [
     { name = "pylint-per-file-ignores" },
     { name = "pylint-pytest" },
     { name = "ruff" },
+    { name = "types-jsonschema" },
     { name = "types-pyyaml" },
     { name = "types-requests" },
 ]
@@ -1078,7 +1082,9 @@ test = [
     { name = "dbldatagen" },
     { name = "dbt-core" },
     { name = "dbt-databricks" },
+    { name = "fastapi" },
     { name = "jmespath" },
+    { name = "jsonschema" },
     { name = "pip" },
     { name = "psycopg2-binary" },
     { name = "pycountry" },
@@ -1135,6 +1141,7 @@ dev = [
     { name = "dbt-databricks", specifier = "~=1.12.4" },
     { name = "fastapi", specifier = ">=0.119.0,<1.0" },
     { name = "jmespath", specifier = "~=1.0.1" },
+    { name = "jsonschema", specifier = "~=4.26" },
     { name = "mypy", specifier = "~=1.9.0" },
     { name = "pip", specifier = "~=26.0" },
     { name = "psycopg2-binary", specifier = "~=2.9.10" },
@@ -1151,6 +1158,7 @@ dev = [
     { name = "pytest-timeout", specifier = "~=2.3.1" },
     { name = "pytest-xdist", specifier = "~=3.5.0" },
     { name = "ruff", specifier = "~=0.12.0" },
+    { name = "types-jsonschema", specifier = "~=4.25" },
     { name = "types-pyyaml", specifier = "~=6.0.3" },
     { name = "types-requests", specifier = "~=2.31.0" },
 ]
@@ -1163,6 +1171,7 @@ lint = [
     { name = "pylint-per-file-ignores", specifier = "~=1.3" },
     { name = "pylint-pytest", specifier = "==2.0.0a1" },
     { name = "ruff", specifier = "~=0.12.0" },
+    { name = "types-jsonschema", specifier = "~=4.25" },
     { name = "types-pyyaml", specifier = "~=6.0.3" },
     { name = "types-requests", specifier = "~=2.31.0" },
 ]
@@ -1176,6 +1185,7 @@ test = [
     { name = "dbt-databricks", specifier = "~=1.12.4" },
     { name = "fastapi", specifier = ">=0.119.0,<1.0" },
     { name = "jmespath", specifier = "~=1.0.1" },
+    { name = "jsonschema", specifier = "~=4.26" },
     { name = "pip", specifier = "~=26.0" },
     { name = "psycopg2-binary", specifier = "~=2.9.10" },
     { name = "pycountry", specifier = "~=26.2.16" },
@@ -5457,6 +5467,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/f5/24/cb09efec5cc954f7f9b930bf8279447d24618bb6758d4f6adf2574c41780/typer-0.24.1.tar.gz", hash = "sha256:e39b4732d65fbdcde189ae76cf7cd48aeae72919dea1fdfc16593be016256b45", upload-time = "2026-02-21T16:54:40.609Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4a/91/48db081e7a63bb37284f9fbcefda7c44c277b18b0e13fbc36ea2335b71e6/typer-0.24.1-py3-none-any.whl", hash = "sha256:112c1f0ce578bfb4cab9ffdabc68f031416ebcc216536611ba21f04e9aa84c9e", upload-time = "2026-02-21T16:54:41.616Z" },
+]
+
+[[package]]
+name = "types-jsonschema"
+version = "4.26.0.20261006"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "referencing" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/29/d2/1f742605f5a6d39f993134885b8de41c98af606871d3ebddaf3e776bd1eb/types_jsonschema-4.26.0.20261006.tar.gz", hash = "sha256:3eb7db61b6819d40addfdaac7173e749071a7d4a9a4394f0c844598ec84b2500", upload-time = "2026-10-06T08:16:07.318Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8b/a0/4f2e3c0dc3d5cad958006f2e0307065cc8fe4fbf0393ff0b69d55ee9bbe5/types_jsonschema-4.26.0.20261006-py3-none-any.whl", hash = "sha256:29301f4e65e3928540cdf5e23ad716e38bb0c0b416a48dada213edd3d70206ec", upload-time = "2026-10-06T08:16:06.355Z" },
 ]
 
 [[package]]
