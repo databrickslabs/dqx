@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
@@ -248,12 +249,13 @@ def skip_if_runtime_not_geo_compatible(ws, debug_env):
     if not runtime_version:
         raise ValueError(f"Unable to retrieve runtime version for cluster {cluster_id}")
 
-    # Extract major and minor version numbers
-    match = re.match(r"(\d+)\.(\d+)", runtime_version)
+    # Extract major and minor version numbers. A "19.x-scala2.13" runtime is the latest minor release of 19.
+    match = re.match(r"(\d+)\.(\d+|x)", runtime_version)
     if not match:
         raise ValueError(f"Invalid runtime version format: {runtime_version}")
 
-    major, minor = (int(x) for x in match.groups())
+    major = int(match.group(1))
+    minor = sys.maxsize if match.group(2) == "x" else int(match.group(2))
     valid = major > 17 or (major == 17 and minor >= 1)
 
     if not valid:

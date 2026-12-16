@@ -94,7 +94,9 @@ You can also store them directly in a Delta table using Spark DataFrame API.
 
 When using `DQEngine.save_checks`, you can pass checks with `for_each_column`; DQX stores them in compact format (one row per check). When creating a DataFrame manually (without DQX), you can use either compact format (one row with `for_each_column`) or expanded format (one row per column).
 
-The minimal schema for manual creation has no versioning columns. When you first use `DQEngine.save_checks`, DQX adds `created_at`, `rule_fingerprint`, and `rule_set_fingerprint` via `ALTER TABLE` if missing.
+The minimal schema for manual creation has no versioning columns. When you first use `DQEngine.save_checks`, DQX adds `created_at`, `rule_fingerprint`, `rule_set_fingerprint`, `message_expr` and `expanded_rule_fingerprints` via `ALTER TABLE` if missing.
+
+`expanded_rule_fingerprints` lists the `rule_fingerprint` of each rule a stored check expands into when applied (one per column for a `for_each_column` check), so results can be joined back to the compact row. When you save a rule set that is already stored for the same `run_config_name` but whose rows predate this column, DQX fills in `expanded_rule_fingerprints` for those rows without writing the rule set again. If that update fails (for example, without permission to modify the table), DQX logs a warning and leaves the rows unchanged. Rows of other rule sets, such as older versions kept in `append` mode, keep a NULL `expanded_rule_fingerprints`. Joins should therefore fall back to `rule_fingerprint` (as in the examples in [Applying Quality Checks](/docs/guide/quality_checks_apply)); `for_each_column` results from those rows will not match.
 
 <Tabs>
   <TabItem value="Python" label="Python" default>
@@ -103,7 +105,8 @@ The minimal schema for manual creation has no versioning columns. When you first
     from databricks.sdk import WorkspaceClient
     from databricks.labs.dqx.config import TableChecksStorageConfig
 
-    # Minimal schema (no versioning columns). DQX adds created_at, rule_fingerprint, rule_set_fingerprint when saving.
+    # Minimal schema (no versioning columns). DQX adds the versioning, message_expr and
+    # expanded_rule_fingerprints columns when saving.
     schema = (
       "name STRING, "
       "criticality STRING, "
@@ -220,6 +223,36 @@ When checks with custom functions are saved to a table, DQX stores only the func
     ```
   </TabItem>
 </Tabs>
+
+### Upgrading an existing checks table
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+Since DQX 0.18.0, checks tables have an `expanded_rule_fingerprints` column. When a checks table created by an earlier version is first saved to with DQX 0.18.0 or later, `DQEngine.save_checks` adds the column, so the identity that saves checks must be allowed to alter the table:
+
+- **Delta table:** `MODIFY` on the table (plus `USE CATALOG` and `USE SCHEMA`), which an identity that writes checks usually has already.
+- **Lakebase table:** ownership of the table. Postgres requires it for `ALTER TABLE`, and `INSERT` and `SELECT` are not enough.
+
+If the identity that saves checks can't alter the table, for example a pipeline service principal with only `INSERT` and `SELECT` on a Lakebase table, `save_checks` fails until the column exists. Add it once as the table owner before you upgrade that identity to DQX 0.18.0. After that, saving needs no extra privileges.
+
+<Tabs>
+  <TabItem value="Delta" label="Delta" default>
+    ```sql
+    ALTER TABLE main.default.dqx_checks_table ADD COLUMN expanded_rule_fingerprints ARRAY<STRING>;
+    ```
+  </TabItem>
+  <TabItem value="Lakebase" label="Lakebase">
+    Run in the database of the checks table (for `location="dqx.config.checks"`, the `dqx` database):
+
+    ```sql
+    ALTER TABLE config.checks ADD COLUMN IF NOT EXISTS expanded_rule_fingerprints JSONB;
+    ```
+  </TabItem>
+</Tabs>
+
+Rows that already exist keep a NULL `expanded_rule_fingerprints` until their rule set is saved again, as described in [Saving quality checks to a storage](#saving-quality-checks-to-a-storage). Results still join to them through the `rule_fingerprint` fallback.
 
 ## Loading quality checks from a storage
 

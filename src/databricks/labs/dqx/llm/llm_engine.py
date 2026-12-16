@@ -43,10 +43,16 @@ class DQLLMEngine:
         """
         self._available_check_functions = json.dumps(get_required_check_functions_definitions(custom_check_functions))
 
+        self._model_config = model_config
         # Store configurator for creating per-request LM instances with current token
         # We do NOT call configure() - each request uses context() with the current token
         self._configurator = LLMModelConfigurator(model_config)
         self._llm_rule_compiler = rule_compiler or LLMRuleCompiler(custom_check_functions=custom_check_functions)
+
+    @property
+    def model_config(self) -> LLMModelConfig:
+        """The model configuration this engine was created with."""
+        return self._model_config
 
     def detect_business_rules_with_llm(
         self, user_input: str = "", schema_info: str = "", summary_stats: dict[str, Any] | None = None

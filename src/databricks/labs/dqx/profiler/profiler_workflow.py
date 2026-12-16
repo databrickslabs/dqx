@@ -1,11 +1,14 @@
 import logging
 from concurrent import futures
+from dataclasses import replace
 
 from databricks.labs.dqx.checks_resolver import resolve_custom_check_functions_from_path
-from databricks.labs.dqx.config import RunConfig
+from databricks.labs.dqx.config import DQSecret, RunConfig
 from databricks.labs.dqx.contexts.workflow_context import WorkflowContext
+from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.installer.workflow_task import Workflow, workflow_task
 from databricks.labs.dqx.profiler.generator import DQGenerator
+from databricks.labs.dqx.secrets import SecretResolver
 
 logger = logging.getLogger(__name__)
 
@@ -83,25 +86,54 @@ class ProfilerWorkflow(Workflow):
         llm_model_config = ctx.config.llm_config.model if ctx.config.llm_config else None
 
         if llm_model_config:
-            if llm_model_config.api_base and "/" in llm_model_config.api_base:
-                logger.info("Retrieving LLM API base from secret store")
-                # if api api base stored as secret: secret_scope/secret_key
-                api_base = ProfilerWorkflow._get_secret_value(ctx, llm_model_config.api_base)
-                llm_model_config.api_base = api_base
-            if llm_model_config.api_key and "/" in llm_model_config.api_key:
-                # if api key stored as secret: secret_scope/secret_key
-                logger.info("Retrieving LLM API key from secret store")
-                api_key = ProfilerWorkflow._get_secret_value(ctx, llm_model_config.api_key)
-                llm_model_config.api_key = api_key
+            resolver = SecretResolver(ctx.workspace_client)
+            # A copy, so the secret references in the loaded config are never replaced by their values.
+            llm_model_config = replace(
+                llm_model_config,
+                api_key=ProfilerWorkflow._resolve_legacy_secret_reference(
+                    "api_key", llm_model_config.api_key, resolver
+                ),
+                api_base=ProfilerWorkflow._resolve_legacy_secret_reference(
+                    "api_base", llm_model_config.api_base, resolver
+                ),
+            )
 
         custom_check_functions = resolve_custom_check_functions_from_path(run_config.custom_check_functions)
+        # DQGenerator resolves the remaining (DQSecret) references.
         return DQGenerator(ctx.workspace_client, ctx.spark, llm_model_config, custom_check_functions)
 
     @staticmethod
-    def _get_secret_value(ctx, scope_key):
-        scope_key_data = scope_key.split("/")
+    def _resolve_legacy_secret_reference(
+        field_name: str, value: str | DQSecret, resolver: SecretResolver
+    ) -> str | DQSecret:
+        """Resolve a legacy plain *scope/key* string from the configuration file as a secret reference.
 
-        scope = scope_key_data[0]
-        key = scope_key_data[1]
+        Earlier releases treated any *api_key* / *api_base* string containing a slash as a
+        *scope/key* reference. That form is still accepted here so existing installations keep
+        working, except for URLs, which are now used as given.
 
-        return ctx.workspace_client.secrets.get_secret(scope, key).value
+        Args:
+            field_name: Name of the configuration field, for the deprecation warning and errors.
+            value: The configured value.
+            resolver: Resolver used to fetch the secret value.
+
+        Returns:
+            The secret value for a legacy *scope/key* string, otherwise *value* unchanged.
+
+        Raises:
+            InvalidParameterError: If a legacy reference cannot be parsed or resolved. The message
+                names only the field, because the string may be a literal key that contains a slash.
+        """
+        if isinstance(value, str) and "/" in value and "://" not in value:
+            logger.warning(
+                f"llm_config.model.{field_name} is set to a 'scope/key' string. This form is deprecated: "
+                f"set it to a secret reference with 'scope' and 'key' fields instead."
+            )
+            try:
+                return resolver.resolve(DQSecret.from_reference(value))
+            except InvalidParameterError:
+                raise InvalidParameterError(
+                    f"llm_config.model.{field_name} looks like a legacy 'scope/key' secret reference "
+                    f"but could not be parsed or resolved."
+                ) from None
+        return value
