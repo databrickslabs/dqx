@@ -13,6 +13,7 @@ from databricks.labs.dqx.check_funcs import DATASET_AGGREGATE_ATTRIBUTE, Dataset
 from databricks.labs.dqx.executor import DQCheckResult, DQRuleExecutorFactory
 from databricks.labs.dqx.rule import (
     DQDatasetRule,
+    DQRowRule,
     DQRule,
 )
 from databricks.labs.dqx.schema.dq_result_schema import dq_result_item_schema
@@ -29,6 +30,26 @@ from databricks.labs.dqx.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def is_case_sensitive_resolution(spark: SparkSession) -> bool:
+    """Returns True if Spark resolves column and field names case-sensitively (*spark.sql.caseSensitive*).
+
+    Some compute (e.g. serverless) does not allow reading *spark.sql.caseSensitive*. It then falls back to Spark's
+    default, case-insensitive resolution, which is the only mode such compute supports. Reading the setting can be
+    a round trip to the server, so read it once per run and pass it to the managers.
+
+    Args:
+        spark: The Spark session.
+
+    Returns:
+        True if names are resolved case-sensitively, otherwise False.
+    """
+    try:
+        return str(spark.conf.get("spark.sql.caseSensitive", "false")).lower() == "true"
+    except AnalysisException as e:
+        logger.debug("Could not read 'spark.sql.caseSensitive'; using case-insensitive resolution", exc_info=e)
+        return False
 
 
 @dataclass(frozen=True)
@@ -216,6 +237,8 @@ class DQRuleManager:
         input_df: Optional untouched input DataFrame (defaults to *df*). Check columns are validated against it,
             and dataset-level checks compute their aggregates from it.
         reference_cache: Optional per-run cache of compatible reference projections.
+        case_sensitive: Optional per-run case sensitivity of name resolution, used to match array paths against
+            the schema. If None, it is read from the Spark session when needed.
         known_input: Optional schema facts of the untouched input that still hold for *df* and *input_df*, i.e. no
             earlier check may have changed the rows. Plain check column names and SQL expressions found there are
             accepted without a schema analysis (an RPC on Spark Connect); everything else is still resolved by Spark.
@@ -233,6 +256,7 @@ class DQRuleManager:
     rule_set_fingerprint: str | None = None
     input_df: DataFrame | None = None
     reference_cache: dict[tuple[str, str], DataFrame] | None = None
+    case_sensitive: bool | None = None
     known_input: KnownInputSchema | None = None
 
     @cached_property
@@ -276,6 +300,15 @@ class DQRuleManager:
         """
         invalid_cols = []
 
+        array_path = self.check.array_path if isinstance(self.check, DQRowRule) else None
+        if array_path is not None:
+            # An array path is not a Spark expression, so it is followed through the schema instead. This also
+            # rejects a left-out [*], which Spark would otherwise accept on an array of structs.
+            input_df = self.df if self.input_df is None else self.input_df
+            if not array_path.matches_schema(input_df.schema, self._is_case_sensitive):
+                invalid_cols.append(array_path.path)
+            return invalid_cols
+
         if self.check.column is not None and self._is_invalid_check_column(self.check.column):
             invalid_cols.append(self._display_column_name(self.check.column))
         elif self.check.columns is not None:  # either column or columns can be provided, but not both
@@ -284,6 +317,16 @@ class DQRuleManager:
                     invalid_cols.append(self._display_column_name(column))
 
         return invalid_cols
+
+    @cached_property
+    def _is_case_sensitive(self) -> bool:
+        """Returns True if Spark resolves column and field names case-sensitively.
+
+        Uses *case_sensitive* if given, so the setting is read once per run rather than once per rule.
+        """
+        if self.case_sensitive is not None:
+            return self.case_sensitive
+        return is_case_sensitive_resolution(self.spark)
 
     @staticmethod
     def _display_column_name(column: str | Column) -> str:
