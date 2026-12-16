@@ -1,7 +1,8 @@
 import logging
 import re
 from abc import ABC
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from pydantic import (
@@ -374,12 +375,16 @@ class LLMModelConfig:
     # The model to use. For AI explanations this resolves to a Databricks Model Serving endpoint
     # name (the ``databricks/`` provider prefix, if present, is stripped before the ai_query call).
     model_name: str = "databricks/databricks-claude-sonnet-4-5"
-    # Optional API key for the model as text or secret scope/key. Not required by foundational models.
-    api_key: str = ""  # when used with Profiler Workflow, this should be a secret: secret_scope/secret_key
-    # Optional API base URL for the model. Not required by foundational models. Used by the LLM
-    # rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
-    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does
-    # not use *api_base*. When used with Profiler Workflow, this can be a secret scope/key reference.
+    # Optional API key for the model, as plain text or as a *DQSecret* reference (recommended). A
+    # reference is resolved by *DQGenerator* / *DQProfiler* when they are created with the *llm*
+    # extra installed. Not required by foundational models. Left out of the repr (as is *api_base*), so
+    # a resolved value is never printed.
+    api_key: str | DQSecret = field(default="", repr=False)
+    # Optional API base URL for the model, as plain text or as a *DQSecret* reference. Not required
+    # by foundational models. Left out of the repr, as the resolved URL may come from a secret. Used by
+    # the LLM rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
+    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does not
+    # use *api_base*.
     #
     # This URL is passed to the outbound LLM client (litellm via DSPy) on
     # the rule-generation path, so it must be a trusted, admin-controlled endpoint — a Databricks
@@ -387,7 +392,7 @@ class LLMModelConfig:
     # config or a secret reference. Do NOT populate it from untrusted or end-user input, and do not
     # point it at arbitrary internal hosts; doing so lets the profiler job issue requests to that
     # target. Prefer HTTPS endpoints.
-    api_base: str = ""
+    api_base: str | DQSecret = field(default="", repr=False)
     # Per-call output token cap. Bounds cost and latency for pathological prompts (OWASP LLM04).
     max_tokens: int = 1000
     # Sampling temperature. 0.0 is deterministic; raise for more creative narratives.
@@ -406,6 +411,18 @@ class LLMModelConfig:
             raise InvalidParameterError(f"max_tokens must be a positive integer, got {self.max_tokens!r}")
         if not isinstance(self.temperature, (int, float)) or isinstance(self.temperature, bool) or self.temperature < 0:
             raise InvalidParameterError(f"temperature must be a non-negative number, got {self.temperature!r}")
+
+    def with_resolved_secrets(self, resolve: Callable[[str | DQSecret], str]) -> "LLMModelConfig":
+        """Return a copy with *api_key* and *api_base* resolved to plain text.
+
+        Args:
+            resolve: Maps a plain string or a *DQSecret* reference to its plain-text value,
+                e.g. *SecretResolver.resolve*.
+
+        Returns:
+            A new *LLMModelConfig*; this instance is left unchanged.
+        """
+        return replace(self, api_key=resolve(self.api_key), api_base=resolve(self.api_base))
 
 
 @dataclass(frozen=True)
@@ -511,6 +528,7 @@ class ExtraParams:
     run_time_overwrite: str | None = None
     run_id_overwrite: str | None = None
     suppress_skipped: bool = False
+    eagerly_validate_checks: bool = True
     variables: dict[str, VariableValue] = field(default_factory=dict)
     # When True, a check's *ref_table* is read from the DataFrame supplied in *ref_dfs* under that
     # table name, if there is one, instead of from the catalog. The check is unchanged, so its

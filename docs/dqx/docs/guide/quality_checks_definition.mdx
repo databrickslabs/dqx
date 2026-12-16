@@ -690,6 +690,36 @@ Checks defined in JSON files are supported by the DQX workflows.
 ]
 ```
 
+## Validating YAML and JSON checks in your IDE
+
+<FeatureTags>
+  <AvailableSinceVersion version="0.18.0" heading={false} />
+</FeatureTags>
+
+DQX publishes a JSON schema for check files in its repository. Use the copy from the release tag that matches your installed version,
+`https://raw.githubusercontent.com/databrickslabs/dqx/v<version>/schemas/checks.schema.json` (for example `v0.18.0`), so the
+suggested arguments match the check functions you have. The copy on `main`,
+https://raw.githubusercontent.com/databrickslabs/dqx/main/schemas/checks.schema.json, follows the latest check functions.
+Editors that support JSON schemas (VS Code, IntelliJ and others) use it to autocomplete check function names and their arguments,
+show each function's description, and flag unknown or missing arguments, wrong value types and invalid `criticality` values while you type.
+Custom check functions are accepted with free-form arguments. Anomaly and PII checks come from optional extras and are not part of
+the schema, so they are accepted with free-form arguments too.
+
+To use it in a YAML file in VS Code (with the YAML extension), add this comment at the top of the file:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/databrickslabs/dqx/main/schemas/checks.schema.json
+- criticality: error
+  check:
+    function: is_not_null
+    arguments:
+      column: col1
+```
+
+For JSON files, map the schema to your check files in the VS Code settings (`json.schemas`) or, in IntelliJ, under
+*Languages & Frameworks > Schemas and DTDs > JSON Schema Mappings*. You can also build the schema for your installed version
+with `build_checks_json_schema()` from `databricks.labs.dqx.checks_schema`.
+
 ## Delta and Lakebase table format (declarative approach)
 
 Checks can be defined in a Delta table or Lakebase table where each row represents a check with columns: `name`, `check`, `criticality`, `filter`, and `run_config_name` fields. Both backends use the same logical structure and compact format for `for_each_column`.
