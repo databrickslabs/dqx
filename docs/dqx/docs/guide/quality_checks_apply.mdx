@@ -44,6 +44,8 @@ The end-to-end `apply_checks_and_save_in_table` and `apply_checks_by_metadata_an
 
 The engine ensures that the specified `column`, `columns`, `filter`, or sql 'expression' fields can be resolved in the input DataFrame. A `row_filter` passed in the check function arguments (for example to dataset-level checks such as `is_unique`) is validated the same way as `filter`. If any of these fields are invalid, the check evaluation is skipped, and the results include the check failure with a message identifying the invalid fields and `skipped=True` in the result struct. You can suppress these entries entirely or identify them downstream — see [Suppressing skipped check entries](/docs/guide/additional_configuration#suppressing-skipped-check-entries).
 
+This validation is on by default. If you set `eagerly_validate_checks=False` in `ExtraParams`, checks are applied without validation and are never skipped: an invalid check makes the query fail instead. See [Failing instead of skipping invalid checks](/docs/guide/additional_configuration#failing-instead-of-skipping-invalid-checks).
+
 Rows that don't match a valid `filter` are not skipped checks: the check is simply not applied to them, and they get no entry in the results. See [Conditional checks with filters](/docs/guide/quality_checks_definition#conditional-checks-with-filters).
 
 <Admonition type="note" title="Unresolvable row_filter now skips the check (since 0.17.0)">
@@ -55,6 +57,8 @@ In addition, you can also perform standalone validation of the checks as describ
 
 You can apply quality checks to streaming pipelines using the same methods as for batch processing.
 You can either use the end-to-end methods or manage the input stream and output directly with native Spark APIs (e.g. `spark.readStream` and `writeStream`).
+Most dataset-level checks are the exception: they can't run on a streaming DataFrame, and applying them to one raises an error that names them.
+Apply those checks to each micro-batch instead, as shown in [Applying checks using Spark Structured Streaming foreachBatch](#applying-checks-using-spark-structured-streaming-foreachbatch).
 
 You can find ready-to-use examples of applying checks with different methods in the [demo](/docs/demos) section.
 
@@ -922,8 +926,10 @@ Example of the configuration file (relevant fields only):
   llm_config:                        # configuration for the llm-assisted features
     model:
       model_name: "databricks/databricks-claude-sonnet-4-5"
-      api_key: xxx                  # optional API key for the model as secret in the format: secret_scope/secret_key. Not required by foundational models
-      api_base: xxx                 # optional API base for the model as secret in the format: secret_scope/secret_key. Not required by foundational models
+      api_key:                      # optional API key for the model as a reference to a Databricks secret. Not required by foundational models
+        scope: secret_scope
+        key: secret_key
+      api_base: xxx                 # optional API base URL for the model, as plain text or as a secret reference like api_key. Not required by foundational models
   run_configs:
   - name: default
     checks_location: catalog.table.checks  # can be a table or file
@@ -1233,7 +1239,7 @@ The `results_df` will contain the following columns:
 DQX provides full traceability across all layers:
 1. **Summary table → checks table**: Use `checks_location` and `rule_set_fingerprint` from the summary table to load the exact rule set from the checks table and see which rules were applied for that run.
 2. **Summary table → row-level results**: Use `run_id` from the summary table to filter the output or quarantine table and drill down to which rows failed which checks.
-3. **Row-level results → checks table**: Use `rule_fingerprint` and `rule_set_fingerprint` from each result row to join with the checks table and retrieve the exact check definition (function, arguments, filter, etc.) for that failure.
+3. **Row-level results → checks table**: Use `rule_fingerprint` and `rule_set_fingerprint` from each result row to join with the checks table and retrieve the exact check definition (function, arguments, filter, etc.) for that failure. A `for_each_column` check is stored as one row but produces one result per column; join on the exploded `expanded_rule_fingerprints` column so those results match too, falling back to `rule_fingerprint` for rows saved before that column existed.
 
 The example below shows how to get rule definitions for failed checks using detailed results and the checks table.
 DQX automatically generates rule and rule set fingerprints to make this possible. The fingerprints in the detailed results match those stored in the summary metrics table and the checks table.
@@ -1247,6 +1253,12 @@ from pyspark.sql import functions as F
 checks_table = "main.default.dqx_checks_table"
 run_config_name = "main.default.input_table"
 
+# A for_each_column check is stored as one row that expands into one rule per column when applied;
+# expanded_rule_fingerprints holds the fingerprint of each expanded rule (one element for other checks).
+# It is NULL for rows saved before the column existed, so fall back to rule_fingerprint.
+# A table created by an older DQX version does not have this column at all: migrate it first with
+# DQEngine.save_checks (which adds the missing column), or with
+# ALTER TABLE <checks_table> ADD COLUMN expanded_rule_fingerprints ARRAY<STRING>.
 checks_df = spark.table(checks_table).filter(
     F.col("run_config_name") == run_config_name
 ).select(
@@ -1254,7 +1266,7 @@ checks_df = spark.table(checks_table).filter(
     F.col("criticality").alias("check_criticality"),
     F.col("check").alias("check_definition"),
     F.col("filter").alias("check_filter"),
-    F.col("rule_fingerprint"),
+    F.explode(F.coalesce("expanded_rule_fingerprints", F.array("rule_fingerprint"))).alias("rule_fingerprint"),
     F.col("rule_set_fingerprint"),
   )
 
