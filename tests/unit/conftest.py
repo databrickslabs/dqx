@@ -137,6 +137,19 @@ def profiler(mock_workspace_client, mock_spark):
 
 
 @pytest.fixture
+def make_streaming_df():
+    """Factory for an autospec streaming DataFrame with the given columns."""
+
+    def create(columns: list[str]) -> DataFrame:
+        df = create_autospec(DataFrame)
+        df.columns = columns
+        df.isStreaming = True
+        return df
+
+    return create
+
+
+@pytest.fixture
 def anomaly_workflow_context() -> WorkflowContext:
     """Isolated workflow input with strict Spark and workspace boundaries."""
     context = create_autospec(WorkflowContext, instance=True)
