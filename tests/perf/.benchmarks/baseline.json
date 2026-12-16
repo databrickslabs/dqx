@@ -335,6 +335,80 @@
       }
     },
     {
+      "group": "test_benchmark_array_path_is_valid_date event_date",
+      "name": "test_benchmark_array_path_is_valid_date[event_date]",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_array_path_is_valid_date[event_date]",
+      "params": {
+        "column": "event_date"
+      },
+      "param": "event_date",
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 9.40835749300004,
+        "max": 10.225904339999943,
+        "mean": 9.90122339799988,
+        "stddev": 0.43394740245137836,
+        "rounds": 3,
+        "median": 10.06940836099966,
+        "iqr": 0.6131601352499274,
+        "q1": 9.573620209999945,
+        "q3": 10.186780345249872,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 9.40835749300004,
+        "hd15iqr": 10.225904339999943,
+        "ops": 0.10099762017307955,
+        "total": 29.703670193999642,
+        "iterations": 1
+      }
+    },
+    {
+      "group": "test_benchmark_array_path_is_valid_date users[*].events[*].event_date",
+      "name": "test_benchmark_array_path_is_valid_date[users[*].events[*].event_date]",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_array_path_is_valid_date[users[*].events[*].event_date]",
+      "params": {
+        "column": "users[*].events[*].event_date"
+      },
+      "param": "users[*].events[*].event_date",
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 68.08041743600006,
+        "max": 68.74883059999956,
+        "mean": 68.44436973366646,
+        "stddev": 0.3381544946522523,
+        "rounds": 3,
+        "median": 68.50386116499976,
+        "iqr": 0.5013098729996273,
+        "q1": 68.18627836824999,
+        "q3": 68.68758824124961,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 68.08041743600006,
+        "hd15iqr": 68.74883059999956,
+        "ops": 0.014610405558430021,
+        "total": 205.3331092009994,
+        "iterations": 1
+      }
+    },
+    {
       "group": null,
       "name": "test_benchmark_compare_datasets[lazy_pairing]",
       "fullname": "tests/perf/test_apply_checks.py::test_benchmark_compare_datasets[lazy_pairing]",
