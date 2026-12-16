@@ -49,6 +49,10 @@ from databricks.labs.dqx.rule import (
     DQDatasetRule,
     requires_dbr_version,
     CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE,
+    CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE,
+    row_preserving,
     not_supported_in_streaming,
     CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE,
 )
@@ -2165,6 +2169,47 @@ def test_requires_register_rule_stacked_with_dbr_version_stacked():
     assert CHECK_FUNC_REGISTRY.get("my_versioned_check") == "row"
 
 
+def test_requires_dbr_version_sets_condition():
+    def applies(arguments: dict[str, object]) -> bool:
+        return bool(arguments.get("strict"))
+
+    @requires_dbr_version("15.0", when=applies)
+    def my_check():
+        pass
+
+    assert getattr(my_check, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE) == (15, 0)
+    assert getattr(my_check, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE) is applies
+
+
+def test_row_preserving_sets_condition():
+    def keeps_rows(arguments: dict[str, object]) -> bool:
+        return not arguments.get("add_rows")
+
+    @row_preserving(when=keeps_rows)
+    def my_check():
+        pass
+
+    assert getattr(my_check, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE) is True
+    assert getattr(my_check, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE) is keeps_rows
+
+
+def test_row_preserving_without_condition_sets_no_condition():
+    @row_preserving
+    def my_check():
+        pass
+
+    assert getattr(my_check, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE) is True
+    assert not hasattr(my_check, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE)
+
+
+def test_requires_dbr_version_without_condition_sets_no_condition():
+    @requires_dbr_version("15.0")
+    def my_check():
+        pass
+
+    assert not hasattr(my_check, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE)
+
+
 def test_requires_dbr_version_returns_same_function():
     def my_check():
         pass
@@ -2209,6 +2254,8 @@ STREAMING_UNSUPPORTED_DATASET_CHECKS = {
     "is_data_fresh_per_time_window": True,
     "has_no_gaps_per_time_window": True,
     "are_polygons_mutually_disjoint": True,
+    # Matches distinct keys of the whole input, which a stream doesn't have.
+    "has_fuzzy_match": True,
     # Run on streaming DataFrames: foreign_key is a stream-static join, has_valid_schema reads the schema only.
     "foreign_key": False,
     "has_valid_schema": False,
