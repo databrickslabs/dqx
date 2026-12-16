@@ -3141,6 +3141,17 @@ def test_compare_datasets_is_lazy_by_default(spark: SparkSession):
     assert actual.columns[0] == "id"
 
 
+def test_compare_datasets_preserves_input_column_order(spark: SparkSession):
+    schema = "name string, id int, tags map<string, string>, value string"
+    df = spark.createDataFrame([("a", 1, {"k": "v"}, "x")], schema)
+    ref_df = df.withColumnRenamed("name", "ref_name")
+    _, apply = compare_datasets(columns=["id"], ref_columns=["id"], ref_df_name="ref_df")
+
+    actual = apply(df, spark, {"ref_df": ref_df})
+
+    assert actual.columns[: len(df.columns)] == df.columns
+
+
 def test_compare_datasets_pairs_duplicate_keys_by_compared_values(spark: SparkSession):
     df = spark.createDataFrame([(1, "A"), (1, "B")], "id int, value string")
     ref_df = spark.createDataFrame([(1, "A"), (1, "C")], "id int, value string")

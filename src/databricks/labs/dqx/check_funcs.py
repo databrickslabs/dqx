@@ -4006,8 +4006,7 @@ def compare_datasets(
             )
         ]
 
-        # determine skipped columns: present in df, not compared, and not PK
-        skipped_columns = [col for col in df.columns if col not in compare_columns and col not in pk_column_names]
+        output_columns = df.columns
 
         row_missing_col = f"__row_missing_{unique_id}"
         row_extra_col = f"__row_extra_{unique_id}"
@@ -4049,16 +4048,13 @@ def compare_datasets(
         )
 
         # in a full outer join, rows may be missing from either side, we take the first non-null value
-        coalesced_pk_columns = [
-            F.coalesce(F.col(f"df.{col}"), F.col(f"ref_df.{ref_col}")).alias(col)
+        coalesced_pk_columns = {
+            col: F.coalesce(F.col(f"df.{col}"), F.col(f"ref_df.{ref_col}")).alias(col)
             for col, ref_col in zip(pk_column_names, ref_pk_column_names)
-        ]
+        }
 
-        # make sure original columns + condition column are present in the output
         return results.select(
-            *coalesced_pk_columns,
-            *[F.col(f"df.{col}").alias(col) for col in compare_columns],
-            *[F.col(f"df.{col}").alias(col) for col in skipped_columns],
+            *[coalesced_pk_columns.get(col, F.col(f"df.{col}").alias(col)) for col in output_columns],
             F.col(condition_col),
         )
 
