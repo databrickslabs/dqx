@@ -21,6 +21,9 @@ from databricks.labs.dqx.utils import quote_column_name
 # Minimum sample size for reliable drift detection
 # Small batches have high variance and lead to false positives
 MIN_SAMPLE_SIZE_FOR_DRIFT = 1000
+# Relative tolerance for treating the current mean of a feature that was constant in training as unchanged. Both
+# means are Spark averages over different row counts, so the same constant can differ in its last bits.
+CONSTANT_MEAN_TOLERANCE = 1e-9
 
 
 @dataclass
@@ -96,10 +99,13 @@ def _compute_column_drift_score(
     if current_std is None:
         current_std = 0.0
 
+    # A rounding difference between the two averages of the same constant is not a change
+    mean_changed = abs(current_mean - baseline_mean) > CONSTANT_MEAN_TOLERANCE * max(1.0, abs(baseline_mean))
+
     # Z-score for mean shift
     if baseline_std == 0:
         # Avoid division by zero; if baseline std is 0, any change is drift
-        z_score = abs(current_mean - baseline_mean) if current_mean != baseline_mean else 0.0
+        z_score = abs(current_mean - baseline_mean) if mean_changed else 0.0
     else:
         z_score = abs(current_mean - baseline_mean) / baseline_std
 
@@ -116,7 +122,7 @@ def _compute_column_drift_score(
     # Combined drift score (weighted average)
     score = (z_score * 0.7) + (std_change * 0.3)
     # A feature that was constant in training is invisible to the model, so any change in it is drift
-    if baseline_std == 0 and (current_std > 0 or current_mean != baseline_mean):
+    if baseline_std == 0 and (current_std > 0 or mean_changed):
         return max(score, threshold)
     return score
 

@@ -1,3 +1,4 @@
+import math
 from unittest.mock import create_autospec
 
 from pyspark.sql import DataFrame
@@ -113,6 +114,19 @@ def test_compute_drift_score_detects_constant_baseline_moving_to_another_constan
 
 def test_compute_drift_score_keeps_constant_baseline_without_variability():
     result = _drift_against_constant_baseline(current_mean=100.0, current_std=0.0)
+
+    assert result.column_scores["value"] == 0.0
+    assert not result.drift_detected
+    assert not result.drifted_columns
+
+
+def test_compute_drift_score_ignores_rounding_difference_in_constant_baseline_mean():
+    # The same constant averaged over different row counts can differ in its last bit
+    baseline_mean = 0.1
+    current_mean = math.nextafter(baseline_mean, 1.0)
+    assert current_mean != baseline_mean
+
+    result = _drift_against_constant_baseline(current_mean=current_mean, current_std=0.0, baseline_mean=baseline_mean)
 
     assert result.column_scores["value"] == 0.0
     assert not result.drift_detected
