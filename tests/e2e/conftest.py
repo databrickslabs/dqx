@@ -299,6 +299,11 @@ def packaged_anomaly_case(
     make_job: Callable[..., Job],
 ) -> PackagedAnomalyCase:
     """Upload one immutable wheel and register every resource before the run."""
+    # Serverless only (the e2e_serverless CI job). On the classic CI cluster, which the integration and other e2e
+    # tests share, the score task ran for 35 minutes and then the driver went down (DRIVER_ERROR), which also
+    # failed the tests that were using the cluster at the time.
+    if not debug_env.get("DATABRICKS_SERVERLESS_COMPUTE_ID"):
+        pytest.skip("The packaged anomaly test runs on serverless compute only")
     wheel, manifest = anomaly_wheel
     volume = make_volume(catalog_name=packaged_anomaly_schema.catalog_name, schema_name=packaged_anomaly_schema.name)
     assert volume.catalog_name and volume.schema_name and volume.name

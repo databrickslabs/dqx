@@ -732,7 +732,7 @@ def test_apply_checks_all_row_checks_through_array_path_gives_same_results_as_pl
         for index, check in enumerate(check for check in checks_on_plain_columns if supports_array_paths(check))
     ]
     array_path_checks = [as_array_path_check(check) for check in plain_checks]
-    assert len(array_path_checks) == 58
+    assert len(array_path_checks) == 60
 
     dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
     assert not dq_engine.validate_checks(array_path_checks).has_errors
@@ -754,6 +754,6 @@ def test_apply_checks_all_row_checks_through_array_path_gives_same_results_as_pl
     plain_results = failing_rule_names(plain_checked)
     assert failing_rule_names(array_path_checked) == plain_results
     # Every check fails on at least one row, except those that cannot fail on this data.
-    failing = {name for errors, _ in plain_results for name in errors}
+    failing = {name for errors, warnings in plain_results for name in (*errors, *warnings)}
     never_failing = {check["name"] for check in plain_checks if check["check"]["function"] in NEVER_FAILING_CHECKS}
     assert {check["name"] for check in plain_checks} - failing == never_failing
