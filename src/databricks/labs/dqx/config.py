@@ -1,13 +1,27 @@
+import logging
 import re
 from abc import ABC
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import core_schema
 
 from databricks.labs.dqx.checks_serializer import SerializerFactory
 from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
+from databricks.labs.dqx.sql_utils import TABLE_NAME_PART
 from databricks.labs.dqx.utils import VariableValue
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "WorkspaceConfig",
@@ -25,7 +39,6 @@ __all__ = [
     "AnomalyParams",
     "IsolationForestConfig",
     "FeatureEngineeringConfig",
-    "TemporalAnomalyConfig",
     "BaseChecksStorageConfig",
     "FileChecksStorageConfig",
     "WorkspaceFileChecksStorageConfig",
@@ -165,19 +178,14 @@ class ProfilerConfig:
 class IsolationForestConfig:
     """Algorithm parameters for Spark ML IsolationForest."""
 
-    contamination: float | None = None
+    # 0.02 is the value `AnomalyEngine.train`'s removed `expected_anomaly_rate` used to fill in, so the
+    # effective default is unchanged. It places only the estimator's own `predict`/`offset_` boundary,
+    # which DQX's scoring path does not read -- what DQX flags is decided by the check's `threshold`.
+    contamination: float | None = 0.02
     num_trees: int = 200
     max_depth: int | None = None
     subsampling_rate: float | None = None
     random_seed: int = 42
-
-
-@dataclass
-class TemporalAnomalyConfig:
-    """Configuration for temporal feature extraction."""
-
-    timestamp_column: str
-    temporal_features: list[str] = field(default_factory=lambda: ["hour", "day_of_week", "month"])
 
 
 @dataclass
@@ -212,6 +220,16 @@ class AnomalyParams:
             Performance: Optimized ensemble scoring makes this negligible overhead.
         algorithm_config: Isolation Forest parameters (contamination, num_trees, seed).
         feature_engineering: Feature engineering parameters (temporal features, scaling, etc.).
+        baseline_by: Columns identifying the group a row belongs to, so a metric is judged against
+            its own group's baseline rather than against the whole table. Each numeric metric gains
+            its deviation from that baseline as an extra feature, on one pooled model, so cost does
+            not grow with the group count. Normally set by passing *baseline_by* to
+            ``AnomalyEngine.train()``, which populates this.
+        baseline_over_time: The time column each metric is judged along, so a value is compared with
+            what its own history says to expect at that point in time rather than only with the whole
+            table or its own group. Composes with *baseline_by*: with both set the expectation is
+            fitted on the group-relative value, which keeps one pooled model. Normally set by passing
+            *baseline_over_time* to ``AnomalyEngine.train()``, which populates this.
     """
 
     sample_fraction: float = 0.3
@@ -220,6 +238,8 @@ class AnomalyParams:
     ensemble_size: int | None = 3  # Default 3-model ensemble for robustness, tie-breaking, and confidence scores
     algorithm_config: IsolationForestConfig = field(default_factory=IsolationForestConfig)
     feature_engineering: FeatureEngineeringConfig = field(default_factory=FeatureEngineeringConfig)
+    baseline_by: list[str] | None = None
+    baseline_over_time: str | None = None
 
 
 @dataclass
@@ -227,9 +247,87 @@ class AnomalyConfig:
     """Configuration for row anomaly detection."""
 
     columns: list[str] | None = None  # Auto-discovered if omitted
-    segment_by: list[str] | None = None  # Auto-discovered if omitted (when columns also omitted)
     model_name: str | None = None  # Optional in workflows; defaults to dqx_anomaly_<run_config.name>
     registry_table: str | None = None
+    # Declares the basis each metric is judged against, on one pooled model. Optional, so installed
+    # run-config YAML written before it existed still loads.
+    baseline_by: list[str] | None = None
+    # Which detector to train. None means the distribution default, so YAML written before this existed
+    # loads and trains exactly as it did. Scheduled retraining has to be able to pick the detector:
+    # without this the choice was reachable only from the Python API, and a run config could not
+    # reproduce a model a user had trained by hand.
+    profile: str | None = None
+    # The time column each metric's expected level is fitted along. Optional for the same reason as
+    # the two above: a run config written before it existed keeps training a model with no temporal
+    # notion, which is byte-identical to what it produced before.
+    baseline_over_time: str | None = None
+    # The removed setting, kept so that an installed config written before it was removed still loads.
+    # Every job task loads the whole WorkspaceConfig, so rejecting it here would stop jobs that never
+    # train an anomaly model. Only the anomaly trainer refuses it (*ensure_no_legacy_segment_by*), and
+    # it is written back on save so a re-saved config cannot silently start training a pooled model.
+    # A non-dataclass marker so blueprint calls its custom from_dict before collection coercion.
+    segment_by: "_LegacySegmentBy | None" = field(default=None, repr=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        self.segment_by = _LegacySegmentBy.coerce(self.segment_by)
+        if self.segment_by is not None:
+            logger.warning(_LEGACY_SEGMENT_BY_MESSAGE)
+
+    def ensure_no_legacy_segment_by(self) -> None:
+        """Refuse to train a run config that still sets the removed *segment_by*.
+
+        Raises:
+            InvalidConfigError: When *segment_by* is set, naming *baseline_by* as the replacement.
+        """
+        if self.segment_by is not None:
+            raise InvalidConfigError(_LEGACY_SEGMENT_BY_MESSAGE)
+
+
+_LEGACY_SEGMENT_BY_MESSAGE = (
+    "anomaly_config.segment_by is no longer supported because it trained a separate model per segment. "
+    "Use anomaly_config.baseline_by for one pooled model with group-relative features, then retrain."
+)
+
+
+class _LegacySegmentBy:
+    """The removed *segment_by* setting, held exactly as written so that saving the config keeps it."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _LegacySegmentBy) and self.value == other.value
+
+    def __hash__(self) -> int:
+        return hash(repr(self.value))
+
+    @classmethod
+    def coerce(cls, value: object) -> "_LegacySegmentBy | None":
+        """Wrap a written value; an empty list grouped nothing, so it is treated as unset like *None*."""
+        if value is None or value == []:
+            return None
+        return value if isinstance(value, _LegacySegmentBy) else cls(value)
+
+    @staticmethod
+    def _serialize(value: object) -> object:
+        return value.value if isinstance(value, _LegacySegmentBy) else None
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, _source_type: object, _handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        """Accept and round-trip the legacy value in Pydantic dataclass adapters, so loading never fails."""
+        return core_schema.no_info_plain_validator_function(
+            cls.coerce,
+            json_schema_input_schema=core_schema.nullable_schema(core_schema.list_schema(core_schema.str_schema())),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                cls._serialize, return_schema=core_schema.any_schema()
+            ),
+        )
+
+    @classmethod
+    def from_dict(cls, value: object) -> "_LegacySegmentBy | None":
+        return cls.coerce(value)
 
 
 @dataclass
@@ -277,12 +375,16 @@ class LLMModelConfig:
     # The model to use. For AI explanations this resolves to a Databricks Model Serving endpoint
     # name (the ``databricks/`` provider prefix, if present, is stripped before the ai_query call).
     model_name: str = "databricks/databricks-claude-sonnet-4-5"
-    # Optional API key for the model as text or secret scope/key. Not required by foundational models.
-    api_key: str = ""  # when used with Profiler Workflow, this should be a secret: secret_scope/secret_key
-    # Optional API base URL for the model. Not required by foundational models. Used by the LLM
-    # rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
-    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does
-    # not use *api_base*. When used with Profiler Workflow, this can be a secret scope/key reference.
+    # Optional API key for the model, as plain text or as a *DQSecret* reference (recommended). A
+    # reference is resolved by *DQGenerator* / *DQProfiler* when they are created with the *llm*
+    # extra installed. Not required by foundational models. Left out of the repr (as is *api_base*), so
+    # a resolved value is never printed.
+    api_key: str | DQSecret = field(default="", repr=False)
+    # Optional API base URL for the model, as plain text or as a *DQSecret* reference. Not required
+    # by foundational models. Left out of the repr, as the resolved URL may come from a secret. Used by
+    # the LLM rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
+    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does not
+    # use *api_base*.
     #
     # This URL is passed to the outbound LLM client (litellm via DSPy) on
     # the rule-generation path, so it must be a trusted, admin-controlled endpoint — a Databricks
@@ -290,7 +392,7 @@ class LLMModelConfig:
     # config or a secret reference. Do NOT populate it from untrusted or end-user input, and do not
     # point it at arbitrary internal hosts; doing so lets the profiler job issue requests to that
     # target. Prefer HTTPS endpoints.
-    api_base: str = ""
+    api_base: str | DQSecret = field(default="", repr=False)
     # Per-call output token cap. Bounds cost and latency for pathological prompts (OWASP LLM04).
     max_tokens: int = 1000
     # Sampling temperature. 0.0 is deterministic; raise for more creative narratives.
@@ -309,6 +411,18 @@ class LLMModelConfig:
             raise InvalidParameterError(f"max_tokens must be a positive integer, got {self.max_tokens!r}")
         if not isinstance(self.temperature, (int, float)) or isinstance(self.temperature, bool) or self.temperature < 0:
             raise InvalidParameterError(f"temperature must be a non-negative number, got {self.temperature!r}")
+
+    def with_resolved_secrets(self, resolve: Callable[[str | DQSecret], str]) -> "LLMModelConfig":
+        """Return a copy with *api_key* and *api_base* resolved to plain text.
+
+        Args:
+            resolve: Maps a plain string or a *DQSecret* reference to its plain-text value,
+                e.g. *SecretResolver.resolve*.
+
+        Returns:
+            A new *LLMModelConfig*; this instance is left unchanged.
+        """
+        return replace(self, api_key=resolve(self.api_key), api_base=resolve(self.api_base))
 
 
 @dataclass(frozen=True)
@@ -414,6 +528,7 @@ class ExtraParams:
     run_time_overwrite: str | None = None
     run_id_overwrite: str | None = None
     suppress_skipped: bool = False
+    eagerly_validate_checks: bool = True
     variables: dict[str, VariableValue] = field(default_factory=dict)
     # When True, a check's *ref_table* is read from the DataFrame supplied in *ref_dfs* under that
     # table name, if there is one, instead of from the catalog. The check is unchanged, so its
@@ -466,7 +581,15 @@ class WorkspaceConfig:
         Returns:
             A dictionary representation of the WorkspaceConfig.
         """
-        return asdict(self)
+        serialized = asdict(self)
+        for run_config in serialized["run_configs"]:
+            anomaly_config = run_config.get("anomaly_config")
+            if anomaly_config is not None:
+                legacy_segment_by = anomaly_config.pop("segment_by", None)
+                if legacy_segment_by is not None:
+                    # Written back as found, so the trainer keeps refusing it until it is migrated.
+                    anomaly_config["segment_by"] = legacy_segment_by.value
+        return serialized
 
     def get_run_config(self, run_config_name: str | None = "default") -> RunConfig:
         """Get the run configuration for a given run name, or the default configuration if no run name is provided.
@@ -496,14 +619,14 @@ class WorkspaceConfig:
 
 # Matches a two- or three-part table identifier (optional catalog), each part a bare or
 # backtick-quoted name: e.g. catalog.schema.table, schema.table, cat.sch.`weird.name`.
-# Databricks permits leading digits in unquoted identifiers (e.g. `1abc` is a valid table name;
-# verified against a live workspace), so a bare part is [a-zA-Z0-9_]+; special characters must be
-# backtick-quoted.
-_IDENT = r"(?:`[^`]+`|[a-zA-Z0-9_]+)"
-TABLE_PATTERN = re.compile(rf"^(?:{_IDENT}\.)?{_IDENT}\.{_IDENT}$")
+# The part grammar is shared with *quote_table_name* (see *TABLE_NAME_PART*). The patterns end with \Z, not $:
+# re.match with $ also accepts a trailing newline, which quote_table_name rejects, so a location could be
+# routed as a table and then fail when its name is quoted.
+_IDENT = TABLE_NAME_PART
+TABLE_PATTERN = re.compile(rf"^(?:{_IDENT}\.)?{_IDENT}\.{_IDENT}\Z")
 # A three-part table identifier only (catalog.schema.table), i.e. a namespace resolvable through the
 # Unity Catalog tables API. Unlike TABLE_PATTERN, the catalog part is required.
-UC_TABLE_PATTERN = re.compile(rf"^{_IDENT}\.{_IDENT}\.{_IDENT}$")
+UC_TABLE_PATTERN = re.compile(rf"^{_IDENT}\.{_IDENT}\.{_IDENT}\Z")
 
 
 def is_table_location(location: str) -> bool:

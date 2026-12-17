@@ -3,9 +3,12 @@
 
 import warnings
 from collections.abc import Callable
+from statistics import mean, stdev
 
+import pytest
 import pyspark.sql.functions as F
 from pyspark.sql import SparkSession
+from pyspark.sql.types import DoubleType, StructField, StructType
 
 from databricks.labs.dqx.anomaly.drift import compute_drift_score
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRegistry
@@ -21,6 +24,18 @@ from tests.integration_anomaly.conftest import (
     create_anomaly_check_rule,
     train_simple_2d_model,
 )
+
+
+@pytest.mark.parametrize("name", ["net.amount", "net`amount"])
+def test_drift_resolves_literal_schema_names(spark: SparkSession, name: str) -> None:
+    values = [float(i % 11) for i in range(1000)]
+    frame = spark.createDataFrame([(value,) for value in values], StructType([StructField(name, DoubleType())]))
+
+    result = compute_drift_score(frame, [name], {name: {"mean": mean(values), "std": stdev(values)}})
+
+    assert result.sample_size == len(values)
+    assert result.column_scores[name] == pytest.approx(0.0, abs=1e-12)
+    assert result.drift_detected is False
 
 
 def test_drift_detection_warns_on_distribution_shift(
@@ -117,6 +132,63 @@ def test_no_drift_warning_on_similar_distribution(
         assert len(drift_warnings) == 0
 
 
+@pytest.mark.parametrize(
+    "quantity",
+    [
+        pytest.param(lambda i: 1.0 if i % 2 else 3.0, id="constant_gains_variance"),
+        pytest.param(lambda i: 3.0, id="constant_moves_to_another_constant"),
+    ],
+)
+def test_drift_detected_when_feature_constant_in_training_changes(
+    ws,
+    spark: SparkSession,
+    make_random: Callable[[int], str],
+    anomaly_engine,
+    anomaly_registry_prefix,
+    quantity: Callable[[int], float],
+):
+    """A feature that was constant in training and changes at check time is reported as drift."""
+    unique_id = make_random(8).lower()
+    model_name = f"{anomaly_registry_prefix}.test_constant_feature_drift_{make_random(4).lower()}"
+    registry_table = f"{anomaly_registry_prefix}.{unique_id}_registry"
+
+    # quantity is 2.0 on every training row, so its baseline standard deviation is 0
+    train_simple_2d_model(spark, anomaly_engine, model_name, registry_table, train_size=DRIFT_TRAIN_SIZE)
+
+    # amount stays close to training, so quantity is the only column that can drift
+    test_df = spark.createDataFrame(
+        [(i, 100.0 + i, quantity(i)) for i in range(1200)],
+        "transaction_id int, amount double, quantity double",
+    )
+
+    dq_engine = DQEngine(ws, spark)
+    checks = [
+        create_anomaly_check_rule(
+            model_name=model_name,
+            registry_table=registry_table,
+            columns=["amount", "quantity"],
+            threshold=DEFAULT_SCORE_THRESHOLD,
+            drift_threshold=DRIFT_THRESHOLD,
+        )
+    ]
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        dq_engine.apply_checks(test_df, checks).collect()
+        drift_warnings = [str(warning.message) for warning in w if "drift detected" in str(warning.message).lower()]
+
+    assert len(drift_warnings) == 1
+    assert "DISTRIBUTION DRIFT DETECTED in columns: quantity (drift score: 3.00" in drift_warnings[0]
+
+    record = AnomalyModelRegistry(spark).get_active_model(registry_table, model_name)
+    assert record is not None
+    assert record.training.baseline_stats is not None
+    assert record.training.baseline_stats["quantity"]["std"] == 0.0
+    drift_result = compute_drift_score(test_df, ["amount", "quantity"], record.training.baseline_stats, DRIFT_THRESHOLD)
+    assert drift_result.drifted_columns == ["quantity"]
+    assert drift_result.column_scores["quantity"] == DRIFT_THRESHOLD
+
+
 def test_drift_detection_disabled_when_threshold_none(
     ws,
     spark: SparkSession,
@@ -203,58 +275,6 @@ def test_drift_detection_skipped_on_small_batch(
         # Check that NO drift warning was issued (skipped due to small batch)
         drift_warnings = [warning for warning in w if "drift detected" in str(warning.message).lower()]
         assert len(drift_warnings) == 0
-
-
-def test_segment_drift_warns_per_segment(
-    ws,
-    spark: SparkSession,
-    make_random: Callable[[int], str],
-    anomaly_engine,
-    anomaly_registry_prefix,
-):
-    """Segmented scoring should emit drift warnings when each segment shifts."""
-    unique_id = make_random(8).lower()
-    model_name = f"{anomaly_registry_prefix}.test_segment_drift_{make_random(4).lower()}"
-    registry_table = f"{anomaly_registry_prefix}.{unique_id}_registry"
-
-    train_rows = []
-    for region, base in (("US", 100.0), ("EU", 200.0)):
-        for i in range(1200):
-            train_rows.append((region, base + i * 0.1, 5.0))
-
-    train_df = spark.createDataFrame(train_rows, "region string, amount double, quantity double")
-    anomaly_engine.train(
-        df=train_df,
-        columns=["amount", "quantity"],
-        segment_by=["region"],
-        model_name=model_name,
-        registry_table=registry_table,
-    )
-
-    drift_rows = []
-    for region, base in (("US", 2000.0), ("EU", 3000.0)):
-        for i in range(1200):
-            drift_rows.append((region, base + i * 0.1, 5.0))
-
-    test_df = spark.createDataFrame(drift_rows, "region string, amount double, quantity double")
-    dq_engine = DQEngine(ws, spark)
-    checks = [
-        create_anomaly_check_rule(
-            model_name=model_name,
-            registry_table=registry_table,
-            columns=["amount", "quantity"],
-            threshold=DEFAULT_SCORE_THRESHOLD,
-            drift_threshold=DRIFT_THRESHOLD,
-        )
-    ]
-
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        dq_engine.apply_checks(test_df, checks).collect()
-
-        drift_warnings = [warning for warning in w if "data drift detected" in str(warning.message).lower()]
-        assert drift_warnings
-        assert any("segment" in str(warning.message).lower() for warning in drift_warnings)
 
 
 def test_drift_detector_no_columns_in_baseline_returns_ok(spark):

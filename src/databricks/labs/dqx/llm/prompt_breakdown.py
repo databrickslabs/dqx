@@ -2,11 +2,11 @@
 
 Two concerns live here:
 
-- :class:`PromptSource` / :class:`PromptBreakdown` — the per-source size
+- *PromptSource* / *PromptBreakdown* — the per-source size
   breakdown callers log at INFO on every rule-generation call for
   budget-tracking. Observability only; no cap enforcement.
 
-- :func:`measure_schema_prompt` — stateless function that parses the schema
+- *measure_schema_prompt* — stateless function that parses the schema
   JSON (typically from
   ``serialize_unity_catalog_metadata()``) and produces a *PromptBreakdown*.
 
@@ -64,15 +64,15 @@ class PromptSource:
 class PromptBreakdown:
     """Per-source breakdown of the final LLM prompt.
 
-    Instances are immutable; use :meth:`merge` to combine two breakdowns (the engine
-    merges schema-side sources produced by :func:`measure_schema_prompt` with its own
+    Instances are immutable; use *merge* to combine two breakdowns (the engine
+    merges schema-side sources produced by *measure_schema_prompt* with its own
     engine-side entries for *user_input*, *available_functions*, and *summary_stats*).
 
     Attributes:
         total_chars: Sum of ``chars`` across all *sources*. Maintained as a separate
             attribute so callers do not re-scan the tuple.
-        sources: Ordered tuple of :class:`PromptSource` entries describing the
-            prompt. Order is informational only; :meth:`render` sorts by *chars*
+        sources: Ordered tuple of *PromptSource* entries describing the
+            prompt. Order is informational only; *render* sorts by *chars*
             before emitting.
     """
 
@@ -88,10 +88,10 @@ class PromptBreakdown:
             )
 
     def merge(self, other: "PromptBreakdown") -> "PromptBreakdown":
-        """Return a new :class:`PromptBreakdown` with concatenated sources and summed totals.
+        """Return a new *PromptBreakdown* with concatenated sources and summed totals.
 
         Preserves order (*self* entries first, then *other*); callers that want
-        determinism should impose their own ordering before calling :meth:`render`.
+        determinism should impose their own ordering before calling *render*.
         """
         return PromptBreakdown(
             total_chars=self.total_chars + other.total_chars,
@@ -109,7 +109,7 @@ class PromptBreakdown:
 
         Sources: *user_input* (when non-empty), *available_functions* always, *summary_stats*
         (when supplied), merged with the schema-side sources produced by
-        :func:`measure_schema_prompt`.
+        *measure_schema_prompt*.
         """
         engine_sources: list[PromptSource] = []
         if user_input:
@@ -203,7 +203,7 @@ def _build_seed_detail(payload: dict) -> dict[str, int]:
 
 
 def measure_schema_prompt(schema_json: str) -> PromptBreakdown:
-    """Parse *schema_json* and emit one :class:`PromptBreakdown` describing its size shape.
+    """Parse *schema_json* and emit one *PromptBreakdown* describing its size shape.
 
     Produces one *source_table* entry for the seed (name = parsed ``"table"`` when
     present), one *upstream_table* entry per ``upstream_tables[]`` item (with
@@ -211,7 +211,7 @@ def measure_schema_prompt(schema_json: str) -> PromptBreakdown:
     ``external_lineage[]`` item, and an aggregate *column_lineage_edges* entry when
     ``column_upstream_lineage[]`` is non-empty. The seed *source_table* entry absorbs the
     remaining bytes (``len(schema_json) - sum(other sources)``) so the
-    :class:`PromptBreakdown` invariant ``sum(chars) == total_chars`` holds trivially.
+    *PromptBreakdown* invariant ``sum(chars) == total_chars`` holds trivially.
 
     Robust to malformed input: returns a single opaque *source_table* entry covering the
     whole string if *schema_json* is not valid JSON or not an object. The engine must

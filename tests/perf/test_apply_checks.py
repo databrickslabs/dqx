@@ -1160,6 +1160,27 @@ def test_benchmark_sql_query(benchmark, ws, generated_df):
     assert actual_count == EXPECTED_ROWS
 
 
+def test_benchmark_many_independent_sql_queries(benchmark, ws, generated_df):
+    # Independent queries read the untouched input, so the plan grows linearly rather than doubling with each check.
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQDatasetRule(
+            name=f"sql_query_{index}",
+            criticality="error",
+            check_func=check_funcs.sql_query,
+            check_func_kwargs={
+                "query": f"SELECT col2, SUM(col1) > {index} AS condition FROM {{{{input_view}}}} GROUP BY col2",
+                "merge_columns": ["col2"],
+                "condition_column": "condition",
+                "negate": True,
+            },
+        )
+        for index in range(10)
+    ]
+    actual_count = benchmark(lambda: dq_engine.apply_checks(generated_df, checks).count())
+    assert actual_count == EXPECTED_ROWS
+
+
 @pytest.mark.parametrize(
     "generated_integer_df",
     [{"n_rows": DEFAULT_ROWS, "n_columns": 5}],
@@ -2560,3 +2581,108 @@ def test_benchmark_is_in_distribution(benchmark, ws, generated_distribution_df):
     checked = dq_engine.apply_checks(generated_distribution_df, checks)
     actual_count = benchmark(lambda: checked.count())
     assert actual_count == EXPECTED_ROWS
+
+
+# Levenshtein fuzzy matching compares every distinct source key with every distinct reference key, so the
+# dataset-level fuzzy benchmarks run on bounded inputs to keep the candidate join tractable.
+FUZZY_ROWS = 100_000
+FUZZY_REF_ROWS = 1_000
+
+
+def _count_rows_and_warnings(checked):
+    """Counts rows and non-NULL *_warnings*, so the check results are computed rather than pruned."""
+    totals = checked.agg(F.count(F.lit(1)).alias("rows"), F.count("_warnings").alias("warnings")).first()
+    return totals["rows"]
+
+
+def test_benchmark_is_similar_to(benchmark, ws, generated_df):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQRowRule(
+            criticality="warn",
+            check_func=check_funcs.is_similar_to,
+            column="col11",
+            check_func_kwargs={"value": "'12345'", "fuzzy_matching_options": {"max_distance": 1}},
+        ),
+    ]
+    checked = dq_engine.apply_checks(generated_df, checks)
+    actual_count = benchmark(lambda: _count_rows_and_warnings(checked))
+    assert actual_count == EXPECTED_ROWS
+
+
+@pytest.mark.parametrize(
+    "fuzzy_matching_options",
+    [{"max_distance": 1}, {"min_similarity": 0.8}],
+    ids=["max_distance", "min_similarity"],
+)
+def test_benchmark_has_fuzzy_match(benchmark, ws, generated_df, make_ref_df, fuzzy_matching_options):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.has_fuzzy_match,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df",
+                "fuzzy_matching_options": fuzzy_matching_options,
+                "broadcast_ref": True,
+            },
+        ),
+    ]
+    ref_dfs = {"ref_df": make_ref_df.limit(FUZZY_REF_ROWS)}
+    checked = dq_engine.apply_checks(generated_df.limit(FUZZY_ROWS), checks, ref_dfs=ref_dfs)
+    actual_count = benchmark(lambda: _count_rows_and_warnings(checked))
+    assert actual_count == FUZZY_ROWS
+
+
+def test_benchmark_compare_datasets_fuzzy(benchmark, ws, generated_df, make_ref_df):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    checks = [
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.compare_datasets,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df",
+                "fuzzy_matching_options": {"max_distance": 1},
+            },
+        ),
+    ]
+    ref_dfs = {"ref_df": make_ref_df.limit(FUZZY_REF_ROWS)}
+    checked = dq_engine.apply_checks(generated_df.limit(FUZZY_ROWS), checks, ref_dfs=ref_dfs)
+    actual_count = benchmark(lambda: _count_rows_and_warnings(checked))
+    assert actual_count == FUZZY_ROWS
+
+
+@pytest.mark.parametrize("column", ["event_date", "users[*].events[*].event_date"])
+@pytest.mark.benchmark(group="test_benchmark_array_path_is_valid_date")
+def test_benchmark_array_path_is_valid_date(benchmark, ws, generated_df, column):
+    """Compares a plain-column check with the same check on 10 array elements per row (2 users x 5 events).
+
+    The array path variant checks 10x as many values, across two array levels, so it exercises the nested
+    transform, the null-array filter and flatten.
+    """
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    event_date = F.date_format("col5", "yyyy-MM-dd")
+    events = F.array_repeat(F.struct(event_date.alias("event_date")), 5)
+    nested_df = generated_df.select(
+        event_date.alias("event_date"),
+        F.array_repeat(F.struct(events.alias("events")), 2).alias("users"),
+    )
+    checks = [
+        DQRowRule(
+            criticality="warn",
+            check_func=check_funcs.is_valid_date,
+            column=column,
+            check_func_kwargs={"date_format": "yyyy-MM-dd"},
+        ),
+    ]
+    benchmark.group += f" {column}"
+    checked = dq_engine.apply_checks(nested_df, checks)
+    # Filter on the result column so the check is evaluated; a plain count() lets Spark prune it from the plan.
+    # All generated dates are valid, so no row has warnings.
+    rows_with_warnings = checked.where(F.col("_warnings").isNotNull())
+    actual_count = benchmark(lambda: rows_with_warnings.count())
+    assert actual_count == 0
