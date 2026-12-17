@@ -14,8 +14,9 @@ Security notes:
 - Host checks match the webhook client (see *disallowed_host_reasons*); private addresses are allowed
   only on explicit opt-in. Unlike the webhook client, a host name is also resolved before each attempt,
   every resolved address is checked, and the connection goes to an address that was checked.
-- A dropped connection while the message is being sent is not retried, since the server may already
-  have accepted it: delivery is at most once.
+- Delivery is at least once: a dropped connection is retried even while the message is being sent,
+  because a missed alert costs more than a duplicate. A retry resends the same message, with the same
+  *Message-ID*, so a mail client can recognise the copy.
 - Passwords, recipients and message contents are never included in log messages or raised exceptions.
 """
 
@@ -296,8 +297,9 @@ class EmailClient:
     """Sends an *EmailMessage* to an SMTP server over TLS, retrying temporary failures.
 
     The server settings are validated, and the host resolved and every address checked, before any
-    connection is made. Delivery is at most once: a connection lost while the message is being sent is
-    not retried, because the server may already have accepted it. Error messages name the host but
+    connection is made. Delivery is at least once: a connection lost while the message is being sent is
+    retried, so in that rare case the server may get the message twice; every attempt sends the same
+    message with the same *Message-ID*. Error messages name the host but
     never include the password, recipients, or message contents.
 
     Args:
@@ -350,8 +352,7 @@ class EmailClient:
         Raises:
             InvalidParameterError: When the server settings or *ca_certificate* are not allowed, or the
                 host resolves to an address that is not allowed.
-            AlertDeliveryError: When the message cannot be sent, the connection is lost while it is being
-                sent, or the server refuses some recipients.
+            AlertDeliveryError: When the message cannot be sent, or the server refuses some recipients.
         """
         validate_smtp_server(server.host, server.port, allow_private_hosts=server.allow_private_hosts)
         context = build_tls_context(server.ca_certificate)
@@ -386,9 +387,8 @@ class EmailClient:
 
         Raises:
             InvalidParameterError: When the host resolves to an address that is not allowed.
-            AlertDeliveryError: When the server does not support STARTTLS, does not support login while
-                *credentials* are given, or the connection is lost while the message is being sent. None
-                of these is retried.
+            AlertDeliveryError: When the server does not support STARTTLS, or does not support login while
+                *credentials* are given. Neither is retried.
             OSError: When connecting, STARTTLS, login or sending fails otherwise (including
                 *SMTPException*); *send* decides whether to retry.
         """
@@ -397,7 +397,7 @@ class EmailClient:
         connection = self._connector(server, addresses, context, self._timeout)
         try:
             _secure_and_login(connection, server, credentials, context, host)
-            return _send_message(connection, message, host)
+            return connection.send_message(message)
         finally:
             _close_quietly(connection)
 
@@ -428,26 +428,6 @@ def _secure_and_login(
             connection.login(credentials.username, credentials.password)
         except smtplib.SMTPNotSupportedError:
             raise AlertDeliveryError(f"SMTP server '{host}' does not support login (AUTH)") from None
-
-
-def _send_message(connection: SmtpConnection, message: EmailMessage, host: str) -> dict[str, tuple[int, bytes]]:
-    """Send *message* and return any refused recipients.
-
-    Raises:
-        AlertDeliveryError: When the connection is lost before the server replies, since the server may
-            already have accepted the message and a retry could send it twice.
-        OSError: An *SMTPException* other than a disconnect, when the server replies with an error
-            or the message can't be sent; the server did not accept the message.
-    """
-    try:
-        return connection.send_message(message)
-    except OSError as exc:
-        if isinstance(exc, smtplib.SMTPException) and not isinstance(exc, smtplib.SMTPServerDisconnected):
-            raise
-        raise AlertDeliveryError(
-            f"Connection to SMTP server '{host}' was lost while sending ({type(exc).__name__}); "
-            "not retried, since the message may already have been accepted"
-        ) from None
 
 
 def _close_quietly(connection: SmtpConnection) -> None:

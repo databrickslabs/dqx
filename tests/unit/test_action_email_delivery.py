@@ -189,14 +189,17 @@ def test_temporary_failure_is_retried(step: str, error: Exception) -> None:
 @pytest.mark.parametrize(
     "error", [smtplib.SMTPServerDisconnected("dropped"), TimeoutError("timed out"), ConnectionResetError("reset")]
 )
-def test_connection_lost_while_sending_is_not_retried(error: Exception) -> None:
+def test_connection_lost_while_sending_is_retried_with_same_message_id(error: Exception) -> None:
     sleeps: list[float] = []
-    conn = FakeSmtpConnection(errors={"send_message": error})
-    with pytest.raises(AlertDeliveryError, match="may already have been accepted"):
-        _client([conn], sleeps).send(_message(), _SERVER)
+    failing = FakeSmtpConnection(errors={"send_message": error})
+    healthy = FakeSmtpConnection()
+    message = _message()
+    message["Message-ID"] = "<alert-1@example.com>"
+    _client([failing, healthy], sleeps).send(message, _SERVER)
 
-    assert conn.calls.count("send_message") == 1
-    assert not sleeps
+    assert failing.calls.count("send_message") == 1
+    assert [sent["Message-ID"] for sent in healthy.sent] == ["<alert-1@example.com>"]
+    assert sleeps == [1.0]
 
 
 def test_smtp_exception_without_reply_is_not_retried() -> None:
