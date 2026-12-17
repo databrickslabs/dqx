@@ -518,6 +518,41 @@
       }
     },
     {
+      "group": null,
+      "name": "test_benchmark_compare_datasets_fuzzy",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_compare_datasets_fuzzy",
+      "params": null,
+      "param": null,
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 3.0320829330003107,
+        "max": 3.48265266899989,
+        "mean": 3.200933860333407,
+        "stddev": 0.24557614038663889,
+        "rounds": 3,
+        "median": 3.088065979000021,
+        "iqr": 0.33792730199968446,
+        "q1": 3.0460786945002383,
+        "q3": 3.3840059964999227,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 3.0320829330003107,
+        "hd15iqr": 3.48265266899989,
+        "ops": 0.3124088293082821,
+        "total": 9.602801581000222,
+        "iterations": 1
+      }
+    },
+    {
       "group": "test_benchmark_foreach_compare_datasets_100000000_rows_5_columns",
       "name": "test_benchmark_foreach_compare_datasets[n_rows_100000000_n_columns_5]",
       "fullname": "tests/perf/test_apply_checks.py::test_benchmark_foreach_compare_datasets[n_rows_100000000_n_columns_5]",
@@ -2027,6 +2062,84 @@
         "hd15iqr": 0.2231306680000671,
         "ops": 4.64386146115652,
         "total": 1.0766901729998608,
+        "iterations": 1
+      }
+    },
+    {
+      "group": null,
+      "name": "test_benchmark_has_fuzzy_match[max_distance]",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_has_fuzzy_match[max_distance]",
+      "params": {
+        "fuzzy_matching_options": {
+          "max_distance": 1
+        }
+      },
+      "param": "max_distance",
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 3.0570958980001706,
+        "max": 28.2697523060001,
+        "mean": 11.48838899433349,
+        "stddev": 14.53314368048813,
+        "rounds": 3,
+        "median": 3.138318779000201,
+        "iqr": 18.909492305999947,
+        "q1": 3.077401618250178,
+        "q3": 21.986893924250126,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 3.0570958980001706,
+        "hd15iqr": 28.2697523060001,
+        "ops": 0.08704440635612512,
+        "total": 34.46516698300047,
+        "iterations": 1
+      }
+    },
+    {
+      "group": null,
+      "name": "test_benchmark_has_fuzzy_match[min_similarity]",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_has_fuzzy_match[min_similarity]",
+      "params": {
+        "fuzzy_matching_options": {
+          "min_similarity": 0.8
+        }
+      },
+      "param": "min_similarity",
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 21.1534444050003,
+        "max": 28.31334679099973,
+        "mean": 24.65103409033342,
+        "stddev": 3.5827923185827317,
+        "rounds": 3,
+        "median": 24.48631107500023,
+        "iqr": 5.369926789499573,
+        "q1": 21.986661072500283,
+        "q3": 27.356587861999856,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 21.1534444050003,
+        "hd15iqr": 28.31334679099973,
+        "ops": 0.040566249526714046,
+        "total": 73.95310227100026,
         "iterations": 1
       }
     },
@@ -6778,6 +6891,41 @@
         "hd15iqr": 0.21754917500038573,
         "ops": 4.741267784283163,
         "total": 1.054570259999764,
+        "iterations": 1
+      }
+    },
+    {
+      "group": null,
+      "name": "test_benchmark_is_similar_to",
+      "fullname": "tests/perf/test_apply_checks.py::test_benchmark_is_similar_to",
+      "params": null,
+      "param": null,
+      "extra_info": {},
+      "options": {
+        "disable_gc": false,
+        "timer": "perf_counter",
+        "min_rounds": 3,
+        "max_time": 1.0,
+        "min_time": 0.000005,
+        "warmup": false
+      },
+      "stats": {
+        "min": 20.753186468999957,
+        "max": 20.85952633399984,
+        "mean": 20.79070504300004,
+        "stddev": 0.05968196369692764,
+        "rounds": 3,
+        "median": 20.759402326000327,
+        "iqr": 0.07975489874991126,
+        "q1": 20.75474043325005,
+        "q3": 20.83449533199996,
+        "iqr_outliers": 0,
+        "stddev_outliers": 1,
+        "outliers": "1;0",
+        "ld15iqr": 20.753186468999957,
+        "hd15iqr": 20.85952633399984,
+        "ops": 0.04809841695756667,
+        "total": 62.37211512900012,
         "iterations": 1
       }
     },
