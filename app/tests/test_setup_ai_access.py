@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, create_autospec
 
 import pytest
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.errors import NotFound
+from databricks.sdk.errors import BadRequest, NotFound
 
 from databricks_labs_dqx_app.backend.services.app_settings_service import AiEnabledSource
 from databricks_labs_dqx_app.backend.setup.ai_access import AiAccess
@@ -91,11 +91,18 @@ class FakeGrants:
         )
 
 
-def _client(grants: FakeGrants, existing: set[str] | None = None) -> MagicMock:
+def _client(grants: FakeGrants, existing: set[str] | None = None, *, deprecated: set[str] | None = None) -> MagicMock:
+    """A workspace client that sees *existing* model services; calls to a *deprecated* one get a 400."""
     client = create_autospec(WorkspaceClient, instance=True)
     known = existing if existing is not None else {"system.ai.chat-model", "system.ai.embed-model"}
+    retired = deprecated or set()
 
-    def _do(method: str, path: str, **_: object) -> dict:
+    def _do(method: str, path: str, body: dict | None = None, **_: object) -> dict:
+        if method == "POST":
+            model = str((body or {}).get("model"))
+            if model in retired:
+                raise BadRequest(f"This endpoint {model.replace('system.ai.', 'databricks-')} is deprecated.")
+            return {"choices": [{"message": {"content": "pong"}}]}
         name = path.rsplit("/", 1)[-1]
         if name not in known:
             raise NotFound("Resource not found")
@@ -252,6 +259,81 @@ def test_missing_model_warns_and_turns_default_ai_off(resources, grants) -> None
     assert settings.source == "setup"
     assert "turned off" in step.summary
     assert any("Settings > AI" in instruction for instruction in step.instructions)
+
+
+def test_deprecated_chat_model_warns_and_turns_default_ai_off(resources, workspace, grants) -> None:
+    reader = _client(grants, deprecated={"system.ai.chat-model"})
+    settings = FakeAiSettings()
+
+    step = _check(resources, workspace, settings, reader)
+
+    assert step.state == StepState.WARNING
+    assert step.code == "ai_endpoint_missing"
+    assert settings.enabled is False
+    assert any(
+        "system.ai.chat-model is deprecated" in instruction and "Settings > AI" in instruction
+        for instruction in step.instructions
+    )
+
+
+def test_deprecated_embedding_model_is_reported(resources, workspace, grants) -> None:
+    reader = _client(grants, deprecated={"system.ai.embed-model"})
+
+    step = _check(resources, workspace, FakeAiSettings(), reader)
+
+    assert step.code == "ai_endpoint_missing"
+    assert any("system.ai.embed-model is deprecated" in instruction for instruction in step.instructions)
+
+
+def test_test_call_goes_to_each_model_as_the_administrator(resources, workspace, grants) -> None:
+    reader = _client(grants)
+
+    assert _check(resources, workspace, FakeAiSettings(), reader).state == StepState.PASSED
+
+    posts = {
+        (call.args[1], call.kwargs["body"]["model"])
+        for call in reader.api_client.do.call_args_list
+        if call.args[0] == "POST"
+    }
+    assert posts == {
+        ("/ai-gateway/mlflow/v1/chat/completions", "system.ai.chat-model"),
+        ("/ai-gateway/mlflow/v1/embeddings", "system.ai.embed-model"),
+    }
+    assert not any(call.args[0] == "POST" for call in workspace.api_client.do.call_args_list)
+
+
+def test_unattended_check_never_calls_the_models(resources, grants) -> None:
+    """At startup there is no administrator, and the app SP may not be allowed to call the chat model."""
+    workspace = _client(grants, deprecated={"system.ai.chat-model"})
+
+    step = _check(resources, workspace, FakeAiSettings())
+
+    assert step.state == StepState.PASSED
+    assert not any(call.args[0] == "POST" for call in workspace.api_client.do.call_args_list)
+
+
+def test_inspect_only_never_calls_the_models(resources, workspace, grants) -> None:
+    reader = _client(grants, deprecated={"system.ai.chat-model"})
+    access = AiAccess(resources=resources, workspace=workspace, settings=FakeAiSettings())
+
+    access.check_ai_access(reader, inspect_only=True)
+
+    assert not any(call.args[0] == "POST" for call in reader.api_client.do.call_args_list)
+
+
+def test_failed_test_call_for_another_reason_is_not_a_problem(resources, workspace, grants) -> None:
+    """A rejected test call (here a missing OAuth scope) isn't proof Studio users can't use the model."""
+    reader = _client(grants)
+    lookups = reader.api_client.do.side_effect
+
+    def _do(method: str, path: str, **kwargs: object) -> dict:
+        if method == "POST":
+            raise PermissionError("Provided OAuth token does not have required scopes: ai-gateway")
+        return lookups(method, path, **kwargs)
+
+    reader.api_client.do.side_effect = _do
+
+    assert _check(resources, workspace, FakeAiSettings(), reader).state == StepState.PASSED
 
 
 def test_model_hidden_from_the_app_is_looked_up_as_the_administrator(resources, grants) -> None:

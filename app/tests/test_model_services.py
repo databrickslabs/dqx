@@ -4,11 +4,12 @@ from unittest.mock import create_autospec
 
 import pytest
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.errors import NotFound, PermissionDenied
+from databricks.sdk.errors import BadRequest, NotFound, PermissionDenied
 
 from databricks_labs_dqx_app.backend.services.model_services import (
     CHAT_COMPLETIONS_API,
     EMBEDDINGS_API,
+    ModelServiceRetiredError,
     ModelServices,
     ModelServiceUnavailableError,
     model_service_name,
@@ -65,6 +66,44 @@ class TestChat:
         ModelServices(ws).chat(model="system.ai.x", messages=[], max_tokens=5)
 
         assert "temperature" not in ws.api_client.do.call_args.kwargs["body"]
+
+
+class TestRetiredModel:
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "This endpoint databricks-claude-sonnet-4-5 is deprecated. For a list of supported models, refer to "
+            "Databricks docs at https://docs.databricks.com.",
+            "The model databricks-dbrx-instruct has been retired.",
+        ],
+    )
+    def test_deprecated_or_retired_model_names_the_settings_fix(self, ws, message):
+        ws.api_client.do.side_effect = BadRequest(message)
+
+        with pytest.raises(ModelServiceRetiredError, match="Settings > AI") as excinfo:
+            ModelServices(ws).chat(model="system.ai.old-model", messages=[], max_tokens=1)
+
+        assert excinfo.value.reason.startswith("AI model system.ai.old-model is deprecated")
+        assert isinstance(excinfo.value, ModelServiceUnavailableError)
+
+    def test_deprecated_embedding_model_is_reported_too(self, ws):
+        ws.api_client.do.side_effect = BadRequest("This endpoint databricks-old-embed is deprecated.")
+
+        with pytest.raises(ModelServiceRetiredError):
+            ModelServices(ws).embed(model="system.ai.old-embed", inputs=["a"])
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Model us.anthropic.claude-sonnet-5-5 does not support the temperature parameter.",
+            "Input is too long for requested model.",
+        ],
+    )
+    def test_other_bad_requests_propagate(self, ws, message):
+        ws.api_client.do.side_effect = BadRequest(message)
+
+        with pytest.raises(BadRequest):
+            ModelServices(ws).chat(model="system.ai.x", messages=[], max_tokens=1, temperature=0)
 
 
 class TestEmbed:
