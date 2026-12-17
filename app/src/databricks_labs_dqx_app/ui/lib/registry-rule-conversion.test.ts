@@ -293,6 +293,49 @@ describe("parseDqxCheckJson — reusable slot names survive the round-trip (item
     );
     expect(result.definition.filter).toBe("region = 'EU'");
   });
+
+  test("declares a slot for a {{token}} used only in the filter", () => {
+    const result = parse(
+      {
+        filter: "{{region}} = 'EU'",
+        check: { function: "is_not_null", arguments: { column: "{{customer_email}}" } },
+      },
+      [isNotNull],
+    );
+    expect(result.definition.filter).toBe("{{region}} = 'EU'");
+    expect(result.definition.slots).toEqual([
+      {
+        name: "customer_email",
+        family: "any",
+        position: 0,
+        cardinality: "one",
+        arg_key: "column",
+      },
+      { name: "region", family: "any", position: 1, cardinality: "one", arg_key: null },
+    ]);
+  });
+
+  test("does not duplicate a slot the filter reuses from the arguments", () => {
+    const result = parse(
+      {
+        filter: "{{region}} = 'EU'",
+        check: { function: "is_not_null", arguments: { column: "{{region}}" } },
+      },
+      [isNotNull],
+    );
+    expect(result.definition.slots?.map((s) => s.name)).toEqual(["region"]);
+  });
+
+  test("skips reserved {{input_view}} when deriving filter slots", () => {
+    const result = parse(
+      {
+        filter: "x IN (SELECT x FROM {{input_view}})",
+        check: { function: "is_not_null", arguments: { column: "{{customer_email}}" } },
+      },
+      [isNotNull],
+    );
+    expect(result.definition.slots?.map((s) => s.name)).toEqual(["customer_email"]);
+  });
 });
 
 describe("buildDqxCheckJson — the rule filter survives the JSON round-trip", () => {
@@ -451,6 +494,38 @@ describe("parseDqxCheckJson — imported SQL rules recover their templated colum
     );
     expect(result.definition.slots?.map((s) => s.name)).toEqual(["amount", "credit_limit"]);
     expect(result.definition.slots?.map((s) => s.position)).toEqual([0, 1]);
+  });
+
+  test("declares a slot for a {{token}} used only in the filter", () => {
+    const result = parse(
+      {
+        filter: "{{region}} = 'EU'",
+        check: {
+          function: "sql_expression",
+          arguments: { expression: "{{amount}} > 0" },
+        },
+      },
+      [],
+    );
+    expect(result.definition.filter).toBe("{{region}} = 'EU'");
+    expect(result.definition.slots).toEqual([
+      { name: "amount", family: "any", position: 0, cardinality: "one", arg_key: null },
+      { name: "region", family: "any", position: 1, cardinality: "one", arg_key: null },
+    ]);
+  });
+
+  test("skips {{input_view}} in the filter as well as in the body", () => {
+    const result = parse(
+      {
+        filter: "{{region}} IN (SELECT region FROM {{input_view}})",
+        check: {
+          function: "sql_expression",
+          arguments: { expression: "{{amount}} > 0" },
+        },
+      },
+      [],
+    );
+    expect(result.definition.slots?.map((s) => s.name)).toEqual(["amount", "region"]);
   });
 
   test("skips {{input_view}}, which DQX resolves itself", () => {
