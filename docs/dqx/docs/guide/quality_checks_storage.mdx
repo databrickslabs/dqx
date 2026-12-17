@@ -96,7 +96,7 @@ When using `DQEngine.save_checks`, you can pass checks with `for_each_column`; D
 
 The minimal schema for manual creation has no versioning columns. When you first use `DQEngine.save_checks`, DQX adds `created_at`, `rule_fingerprint`, `rule_set_fingerprint`, `message_expr` and `expanded_rule_fingerprints` via `ALTER TABLE` if missing.
 
-`expanded_rule_fingerprints` lists the `rule_fingerprint` of each rule a stored check expands into when applied (one per column for a `for_each_column` check), so results can be joined back to the compact row. When you save a rule set that is already stored for the same `run_config_name` but whose rows predate this column, DQX fills in `expanded_rule_fingerprints` for those rows without writing the rule set again. If that update fails (for example, without permission to modify the table), DQX logs a warning and leaves the rows unchanged. Rows of other rule sets, such as older versions kept in `append` mode, keep a NULL `expanded_rule_fingerprints`. Joins should therefore fall back to `rule_fingerprint` (as in the examples in [Applying Quality Checks](/docs/guide/quality_checks_apply)); `for_each_column` results from those rows will not match.
+`expanded_rule_fingerprints` lists the `rule_fingerprint` of each rule a stored check expands into when applied (one per column for a `for_each_column` check), so results can be joined back to the compact row. When you save a rule set that is already stored for the same `run_config_name` but whose rows predate this column, DQX fills in `expanded_rule_fingerprints` for those rows without writing the rule set again. If that update fails (for example, without permission to modify the table), DQX logs a warning and leaves the rows unchanged. This doesn't apply to a rule set saved with DQX 0.17.2 or earlier whose rules carry `user_metadata`: its fingerprint changes in 0.18.0 (see [Calculating fingerprints manually](#calculating-fingerprints-manually)), so the first save writes it as a new version with `expanded_rule_fingerprints` filled in. Rows of other rule sets, such as older versions kept in `append` mode, keep a NULL `expanded_rule_fingerprints`. Joins should therefore fall back to `rule_fingerprint` (as in the examples in [Applying Quality Checks](/docs/guide/quality_checks_apply)); `for_each_column` results from those rows will not match.
 
 <Tabs>
   <TabItem value="Python" label="Python" default>
@@ -376,7 +376,7 @@ You can find details on how to define checks [here](/docs/guide/quality_checks_d
 ## Calculating fingerprints manually
 
 <FeatureTags>
-  <AvailableSinceVersion productName="DQX" version="0.14.0" heading={false} />
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
 </FeatureTags>
 
 When loading from Delta or Lakebase tables, you typically pass a `run_config_name` for filtering.
@@ -446,6 +446,14 @@ fingerprint = compute_rule_set_fingerprint(rules)
 
 The fingerprint is a deterministic SHA-256 hash of the rule set. The order of checks does not matter. `for_each_column` is included in the fingerprint (sorted for determinism).
 
+A rule's own `user_metadata` is included in the fingerprint, so changing only `user_metadata` produces a new fingerprint and `save_checks` writes a new version. Key order does not matter. A rule without `user_metadata` (absent, `null`, or empty) keeps the same fingerprint it had in earlier releases. Engine-level metadata set with `ExtraParams.user_metadata` is added to every result entry but does not change any fingerprint, so running the same checks with `env: dev` and `env: prod` engine metadata gives the same fingerprints.
+
+<Admonition type="info" title="Change from DQX 0.17.2 and earlier">
+In DQX 0.17.2 and earlier, `user_metadata` was not included in the fingerprint, so saving checks that differed from a stored version only in `user_metadata` was a no-op. After upgrading, rules that carry `user_metadata` get new fingerprints, so the first `save_checks` call writes a new version even if nothing changed.
+
+Results written before the upgrade keep the old fingerprints for these rules, so they no longer join to the newly stored checks on `rule_fingerprint` or `rule_set_fingerprint`, as in the [Query Results Cookbook](/docs/reference/query_results_cookbook#to-checks-table) joins. To match those older results to their rules, join on the rule `name` instead.
+</Admonition>
+
 <Admonition type="info" title="What is not included in the fingerprint">
-`user_metadata` is intentionally **not** included in the fingerprint. Two rule sets that differ only in `user_metadata` values will produce the same fingerprint. As a result, calling `save_checks` with a checks payload that is identical to an already-saved version — except for `user_metadata` — will be treated as a no-op and **no new version will be written**. If you need to record a new version, change the rule logic (function, arguments, filter, name, or criticality).
+`message_expr` is not included in the fingerprint. Saving checks that differ from a stored version only in `message_expr` is a no-op.
 </Admonition>

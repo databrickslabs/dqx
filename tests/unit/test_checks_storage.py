@@ -32,6 +32,7 @@ from databricks.labs.dqx.config import (
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidCheckError, InvalidConfigError, InvalidParameterError, UnsafeSqlQueryError
 from databricks.labs.dqx.rule import DQDatasetRule, register_rule
+from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 
 _SIMPLE_CHECK = [{"criticality": "error", "check": {"function": "is_not_null", "arguments": {"column": "id"}}}]
 _VERSIONING_COLUMNS = ("created_at", "rule_fingerprint", "rule_set_fingerprint")
@@ -316,36 +317,33 @@ def test_save_in_append_mode_proceeds_when_computed_fingerprint_differs_from_exi
     spark.createDataFrame.return_value.write.saveAsTable.assert_called_once()
 
 
-def test_save_skips_write_when_only_user_metadata_differs():
-    """save() is idempotent when only user_metadata changes.
+def test_save_writes_metadata_only_edit_with_new_rule_set_fingerprint():
+    """A save that changes only user_metadata writes the rules with a new rule set fingerprint (#1476).
 
-    user_metadata is intentionally excluded from the rule fingerprint so that
-    metadata-only updates (e.g. changing an owner tag) do not produce a new version.
-    When the table already contains the computed fingerprint, saveAsTable must NOT
-    be called regardless of user_metadata differences.
+    Whether the table already holds a fingerprint is decided by a Spark filter, so the skip itself is covered by
+    the Delta and Lakebase integration tests. This test checks what each save writes.
     """
+    stored_checks = [{**_SIMPLE_CHECK[0], "user_metadata": {"threshold_pct": "50"}}]
+    edited_checks = [{**_SIMPLE_CHECK[0], "user_metadata": {"threshold_pct": "10"}}]
+    stored_fingerprint = compute_rule_set_fingerprint_by_metadata(stored_checks)
+    edited_fingerprint = compute_rule_set_fingerprint_by_metadata(edited_checks)
+
     spark = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
     spark.read.table.return_value.schema.fields = [_MockField(c) for c in _VERSIONING_COLUMNS]
-    # isEmpty() → computed fingerprint already exists in the table;
-    # no saved row has a NULL expanded_rule_fingerprints → no backfill
-    spark.read.table.return_value.filter.return_value.isEmpty.return_value = False
-    spark.read.table.return_value.filter.return_value.join.return_value.isEmpty.return_value = True
+    # isEmpty() returns True: the table has no version with the computed fingerprint, so each save writes.
+    spark.read.table.return_value.filter.return_value.isEmpty.return_value = True
 
     handler = TableChecksStorageHandler(ws, spark)
-    config = TableChecksStorageConfig(location="catalog.schema.table", run_config_name="default", mode="append")
+    config = TableChecksStorageConfig(location="catalog.schema.table", run_config_name="default", mode="overwrite")
+    handler.save(stored_checks, config)
+    handler.save(edited_checks, config)
 
-    # Same logical check as _SIMPLE_CHECK but with user_metadata added
-    check_with_metadata = [
-        {
-            "criticality": "error",
-            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
-            "user_metadata": {"owner": "alice", "team": "data-eng"},
-        }
-    ]
-    handler.save(check_with_metadata, config)
-
-    spark.createDataFrame.return_value.write.saveAsTable.assert_not_called()
+    stored_rows, edited_rows = (call.args[0] for call in spark.createDataFrame.call_args_list)
+    assert stored_fingerprint != edited_fingerprint
+    assert stored_fingerprint in stored_rows[0]
+    assert edited_fingerprint in edited_rows[0]
+    assert stored_fingerprint not in edited_rows[0]
 
 
 def _make_handler_with_stored_rule_set(
