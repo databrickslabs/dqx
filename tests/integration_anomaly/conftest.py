@@ -32,8 +32,8 @@ from tests.anomaly_diagnostics import endpoint_unavailable_reason
 from tests import anomaly_resources
 from tests.anomaly_resources import drop_registered_models_in_schemas
 from tests.constants import TEST_CATALOG
+from tests.llm_endpoints import AI_QUERY_TEST_ENDPOINT
 from tests.integration_anomaly.constants import (
-    DEFAULT_AI_QUERY_ENDPOINT,
     DEFAULT_SCORE_THRESHOLD,
     OUTLIER_AMOUNT,
     OUTLIER_QUANTITY,
@@ -142,8 +142,6 @@ def grouped_categorical_model(spark):
 # -----------------------------------------------------------------------------
 # ai_query (LLM) endpoint probing — shared by every test that needs a live endpoint
 # -----------------------------------------------------------------------------
-
-AI_QUERY_TEST_ENDPOINT = os.environ.get("DQX_AI_QUERY_TEST_ENDPOINT", DEFAULT_AI_QUERY_ENDPOINT)
 
 
 def ai_query_llm_config(endpoint: str) -> LLMModelConfig:

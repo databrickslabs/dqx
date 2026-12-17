@@ -55,7 +55,9 @@ from databricks.labs.dqx.reporting_columns import ColumnArguments, DefaultColumn
 from databricks.labs.dqx.rule import (
     Criticality,
     CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE,
+    CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE,
     CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE,
     CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE,
     DQDatasetRule,
     DQRule,
@@ -90,7 +92,7 @@ from databricks.labs.dqx.actions.evaluator import ActionEvaluator
 from databricks.labs.dqx.actions.serializer import ActionSerializer
 from databricks.labs.dqx.actions.state import ActionStateStore
 from databricks.labs.dqx.actions.event_storage import ActionEventStoreFactory
-from databricks.labs.dqx.actions.secrets import SecretResolver
+from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidator, ChecksSemanticValidationMode
@@ -139,6 +141,7 @@ class DQEngineCore(DQEngineCoreBase):
         )
         self.engine_user_metadata = extra_params.user_metadata
         self.suppress_skipped = extra_params.suppress_skipped
+        self.eagerly_validate_checks = extra_params.eagerly_validate_checks
         self.resolve_ref_tables_from_ref_dfs = extra_params.resolve_ref_tables_from_ref_dfs
 
         self.observer = observer
@@ -206,7 +209,12 @@ class DQEngineCore(DQEngineCoreBase):
         reference_cache: dict[tuple[str, str], DataFrame] = {}
         case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, checks)
         # One schema analysis validates the SQL expressions of every check that sees the input's rows and columns.
-        known_input = build_known_input_schema(df, _checks_validated_before_row_changes(error_checks + warning_checks))
+        # Without eager validation, checks are not validated at all, so there is nothing to resolve up front.
+        known_input = (
+            build_known_input_schema(df, _checks_validated_before_row_changes(error_checks + warning_checks))
+            if self.eagerly_validate_checks
+            else None
+        )
         checks_before_row_changes = itertools.takewhile(_keeps_input_rows, error_checks + warning_checks)
         input_managers = {
             id(check): DQRuleManager(
@@ -218,6 +226,7 @@ class DQEngineCore(DQEngineCoreBase):
                 run_time_overwrite=self.run_time_overwrite,
                 ref_dfs=ref_dfs,
                 suppress_skipped=self.suppress_skipped,
+                eagerly_validate_checks=self.eagerly_validate_checks,
                 rule_fingerprint=check.rule_fingerprint,
                 rule_set_fingerprint=rule_set_fingerprint,
                 input_df=df,
@@ -544,7 +553,8 @@ class DQEngineCore(DQEngineCoreBase):
     def _validate_dbr_version_requirements(self, checks: list[DQRule]) -> None:
         """Raise InvalidCheckError if the current Databricks Runtime version is below the version required by any check.
 
-        The requirement is declared by decorating a check function with *requires_dbr_version("major.minor")*.
+        The requirement is declared by decorating a check function with *requires_dbr_version("major.minor")*,
+        optionally with a *when* condition that limits it to rules whose arguments satisfy the condition.
         The current DBR version is resolved via the *current_version().dbr_version* Spark SQL function and compared
         as a *(major, minor)* tuple. The version string may carry a suffix (for example *"18.2.x-photon-scala2.13"*
         on serverless or *"15.4 LTS"*), and in Lakeflow Spark Declarative Pipelines it carries a runtime prefix
@@ -565,9 +575,7 @@ class DQEngineCore(DQEngineCoreBase):
                 version string has no leading *major.minor* and cannot be parsed.
         """
         versioned = {
-            c.check_func.__name__: getattr(c.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE)
-            for c in checks
-            if getattr(c.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE, None) is not None
+            c.check_func.__name__: required for c in checks if (required := _required_dbr_version(c)) is not None
         }
 
         if not versioned:
@@ -721,6 +729,7 @@ class DQEngineCore(DQEngineCoreBase):
                 run_time_overwrite=self.run_time_overwrite,
                 ref_dfs=ref_dfs,
                 suppress_skipped=self.suppress_skipped,
+                eagerly_validate_checks=self.eagerly_validate_checks,
                 rule_fingerprint=check.rule_fingerprint,
                 rule_set_fingerprint=rule_set_fingerprint,
                 input_df=check_input_df,
@@ -877,9 +886,49 @@ def _keeps_input_rows(check: DQRule) -> bool:
     Return True if applying *check* keeps the rows of its input DataFrame (it may still add columns).
 
     Row-level checks always keep the rows. Dataset-level checks keep them only if their check function is marked
-    with the *row_preserving* decorator; unmarked (e.g. custom) checks are treated as possibly changing the rows.
+    with the *row_preserving* decorator, and its *when* condition, if any, holds for the check's arguments;
+    unmarked (e.g. custom) checks are treated as possibly changing the rows.
     """
-    return isinstance(check, DQRowRule) or getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False)
+    if isinstance(check, DQRowRule):
+        return True
+    if not getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False):
+        return False
+    condition = getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE, None)
+    return condition is None or bool(condition(_check_arguments(check)))
+
+
+def _check_arguments(check: DQRule) -> dict[str, object]:
+    """
+    Returns the check function arguments of *check*, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The arguments given to the check function, by parameter name; defaults are not included.
+    """
+    args, kwargs = check.prepare_check_func_args_and_kwargs()
+    return dict(inspect.signature(check.check_func).bind_partial(*args, **kwargs).arguments)
+
+
+def _required_dbr_version(check: DQRule) -> tuple[int, int] | None:
+    """
+    Returns the minimum Databricks Runtime version that *check* requires, or None if it has no requirement.
+
+    A requirement declared with a *when* condition applies only when the condition holds for the check's
+    arguments, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The required *(major, minor)* version, or None.
+    """
+    required = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE, None)
+    condition = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE, None)
+    if required is None or condition is None:
+        return required
+    return required if condition(_check_arguments(check)) else None
 
 
 def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:
@@ -2199,6 +2248,7 @@ class DQEngine(DQEngineBase):
                 engine_user_metadata=self._engine.engine_user_metadata,
                 run_time_overwrite=self._engine.run_time_overwrite,
                 run_id=self._engine.run_id,
+                eagerly_validate_checks=self._engine.eagerly_validate_checks,
                 case_sensitive=case_sensitive,
             ).is_skipped
         }

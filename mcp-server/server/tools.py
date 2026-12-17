@@ -148,6 +148,9 @@ def load_tools(mcp_server):
         Returns a dict with:
             - 'table_name': the input table name
             - 'columns': list of {name, type, comment} for each column
+
+        Raises:
+            RuntimeError: If DESCRIBE TABLE succeeds but returns no columns.
         """
         logger.info(f"Getting schema for table: {utils.sanitize_for_log(table_name)}")
         obo_ws = utils.get_obo_client()
@@ -161,15 +164,25 @@ def load_tools(mcp_server):
         )
 
         # DESCRIBE TABLE lists the real columns first. For a partitioned table it then
-        # emits a blank separator row followed by a "# Partition Information" section that
-        # re-lists each partition column WITHOUT a "#" prefix. Stop at the first blank or
-        # "#"-prefixed row so partition columns aren't duplicated.
+        # emits a section such as "# Partition Information" (possibly after a blank row) that
+        # re-lists each partition column WITHOUT a "#" prefix. Stop at the first blank row or
+        # section header so partition columns aren't duplicated. A section header has no data
+        # type, while every column has one, so a column whose name starts with "#" (e.g. `#id`)
+        # is still read as a column.
         columns = []
         for row in rows:
             col_name = row.get("col_name")
-            if not col_name or col_name.startswith("#"):
+            if not col_name or (col_name.startswith("#") and not row.get("data_type")):
                 break
             columns.append({"name": col_name, "type": row["data_type"], "comment": row.get("comment", "")})
+
+        # Some SQL warehouses answer DESCRIBE TABLE successfully but with no rows. Returning
+        # an empty column list would let the caller carry on with a wrong schema, so fail loudly.
+        if not columns:
+            raise RuntimeError(
+                f"Could not read the schema of table {utils.sanitize_for_log(table_name)}: "
+                "DESCRIBE TABLE returned no columns."
+            )
 
         return {"table_name": table_name, "columns": columns}
 
