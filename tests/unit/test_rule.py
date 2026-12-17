@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from enum import Enum
+import json
 import re
 
 import pytest
@@ -200,6 +201,14 @@ def test_compute_rule_fingerprint_user_metadata_key_order_independent():
     # A change inside the nested non-ASCII value still produces a new fingerprint.
     changed = {**nested, "owner": {"name": "José Müller", "team": "数据工程"}}
     assert fp_nested != compute_rule_fingerprint(_id_not_null_check(user_metadata=changed))
+
+
+def test_compute_rule_fingerprint_user_metadata_non_string_keys():
+    """Nested user_metadata with mixed key types hashes, and matches its JSON round trip as stored in Delta or Lakebase."""
+    metadata = {"owner": {1: "a", "b": "c"}, "levels": [{2: "x", 10: "y"}], "flags": {True: "on", None: "unset"}}
+    fingerprint = compute_rule_fingerprint(_id_not_null_check(user_metadata=metadata))
+    round_tripped = json.loads(json.dumps(metadata))
+    assert fingerprint == compute_rule_fingerprint(_id_not_null_check(user_metadata=round_tripped))
 
 
 def test_compute_rule_fingerprint_empty_user_metadata_same_as_none():
