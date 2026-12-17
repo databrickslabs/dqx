@@ -78,7 +78,7 @@ class SeverityCriticalityResolver:
         for key, value in mapping.items():
             if not isinstance(key, str) or not key.strip():
                 raise ParameterError(f"severity_to_criticality keys must be non-empty strings, got {key!r}")
-            if value not in _CRITICALITIES:
+            if not isinstance(value, str) or value not in _CRITICALITIES:
                 raise ParameterError(
                     f"severity_to_criticality value for '{key}' must be 'error' or 'warn', got {value!r}"
                 )

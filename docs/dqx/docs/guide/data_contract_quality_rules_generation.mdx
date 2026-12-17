@@ -377,6 +377,8 @@ DQX picks the criticality of each rule in this order:
 2. The entry's `severity`, mapped with `severity_to_criticality`.
 3. `default_criticality`.
 
+`implementation.criticality` exists only on explicit entries, so a library entry gets its criticality from `severity` or `default_criticality`. The mapping does not apply to text-based (`type: text`) entries: the LLM chooses the criticality of those rules, and their `severity` is ignored.
+
 ODCS has no fixed list of severity values, so you can replace the mapping with `severity_to_criticality`:
 
 <Tabs>

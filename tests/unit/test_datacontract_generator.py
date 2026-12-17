@@ -7229,6 +7229,9 @@ class TestDataContractGeneratorSeverityToCriticality(LibraryMetricTestBase):
         "mapping, message",
         [
             ({"warning": "warning"}, "must be 'error' or 'warn'"),
+            ({"warning": []}, "must be 'error' or 'warn'"),
+            ({"warning": {}}, "must be 'error' or 'warn'"),
+            ({"warning": None}, "must be 'error' or 'warn'"),
             ({"": "warn"}, "non-empty strings"),
             ({"High": "error", "high": "warn"}, "maps 'high' to both"),
         ],
