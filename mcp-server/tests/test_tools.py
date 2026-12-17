@@ -71,6 +71,66 @@ class TestGetTableSchema:
         assert len(result["columns"]) == 1
         assert result["columns"][0]["name"] == "id"
 
+    def test_raises_when_describe_returns_no_rows(self):
+        tools = _register_tools()
+
+        # Some SQL warehouses answer DESCRIBE TABLE successfully but with no rows.
+        with (
+            patch("server.tools.utils.get_obo_client"),
+            patch("server.tools.utils.get_warehouse_id", return_value="wh123"),
+            patch("server.tools.utils.execute_sql", return_value=[]),
+            patch.dict("os.environ", _ENV),
+            pytest.raises(RuntimeError, match=r"catalog\.schema\.table.*no columns"),
+        ):
+            tools["get_table_schema"]("catalog.schema.table")
+
+    def test_raises_when_describe_returns_only_metadata_rows(self):
+        tools = _register_tools()
+
+        describe_rows = [
+            {"col_name": "", "data_type": "", "comment": ""},
+            {"col_name": "# Partition Information", "data_type": "", "comment": ""},
+        ]
+
+        with (
+            patch("server.tools.utils.get_obo_client"),
+            patch("server.tools.utils.get_warehouse_id", return_value="wh123"),
+            patch("server.tools.utils.execute_sql", return_value=describe_rows),
+            patch.dict("os.environ", _ENV),
+            pytest.raises(RuntimeError, match="no columns"),
+        ):
+            tools["get_table_schema"]("catalog.schema.table")
+
+    @pytest.mark.parametrize(
+        "describe_rows",
+        [
+            # First column named "#id": previously the whole list came back empty.
+            [
+                {"col_name": "#id", "data_type": "int", "comment": ""},
+                {"col_name": "name", "data_type": "string", "comment": ""},
+            ],
+            # "#tag" after the first column: previously the list was cut off at it.
+            [
+                {"col_name": "id", "data_type": "int", "comment": ""},
+                {"col_name": "#tag", "data_type": "string", "comment": ""},
+                {"col_name": "val", "data_type": "int", "comment": ""},
+            ],
+        ],
+        ids=["first", "middle"],
+    )
+    def test_reads_columns_whose_name_starts_with_hash(self, describe_rows):
+        tools = _register_tools()
+
+        with (
+            patch("server.tools.utils.get_obo_client"),
+            patch("server.tools.utils.get_warehouse_id", return_value="wh123"),
+            patch("server.tools.utils.execute_sql", return_value=describe_rows),
+            patch.dict("os.environ", _ENV),
+        ):
+            result = tools["get_table_schema"]("catalog.schema.table")
+
+        assert [column["name"] for column in result["columns"]] == [row["col_name"] for row in describe_rows]
+
     def test_partition_columns_not_duplicated(self):
         tools = _register_tools()
 
