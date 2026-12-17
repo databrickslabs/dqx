@@ -17,6 +17,7 @@ from databricks.sdk.errors import NotFound
 import databricks.labs.dqx.profiler.generator as generator_module
 from databricks.labs.dqx.check_funcs import make_condition, register_rule
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidationMode
+from databricks.labs.dqx.datacontract import DEFAULT_SEVERITY_TO_CRITICALITY
 import databricks.labs.dqx.datacontract.contract_rules_generator as contract_rules_generator_module
 from databricks.labs.dqx.datacontract.contract_rules_generator import DataContractRulesGenerator
 from databricks.labs.dqx.engine import DQEngine
@@ -7107,3 +7108,144 @@ class TestDataContractGeneratorLibraryRulesRegressions(LibraryMetricTestBase):
         rule = self._single_rule(generator, self._schema_contract([{"metric": "rowCount", "mustBe": raw}]))
 
         assert rule["check"]["arguments"]["limit"] == expected
+
+
+class TestDataContractGeneratorSeverityToCriticality(LibraryMetricTestBase):
+    """ODCS severity on explicit and library quality entries maps to the rule criticality."""
+
+    @staticmethod
+    def _explicit(severity: str | None = None, criticality: str | None = None, name: str = "email_not_null") -> dict:
+        implementation: dict = {
+            "name": name,
+            "check": {"function": "is_not_null", "arguments": {"column": "email"}},
+        }
+        if criticality is not None:
+            implementation["criticality"] = criticality
+        entry: dict = {"type": "custom", "engine": "dqx", "implementation": implementation}
+        if severity is not None:
+            entry["severity"] = severity
+        return entry
+
+    @staticmethod
+    def _library(severity: str | None = None) -> dict:
+        entry: dict = {"metric": "nullValues", "mustBe": 0}
+        if severity is not None:
+            entry["severity"] = severity
+        return entry
+
+    @pytest.mark.parametrize(
+        "severity, expected",
+        [
+            ("error", "error"),
+            ("critical", "error"),
+            ("warn", "warn"),
+            ("warning", "warn"),
+            ("info", "warn"),
+            (" Warning ", "warn"),
+            ("ERROR", "error"),
+        ],
+    )
+    def test_default_mapping_applies_to_explicit_and_library_entries(self, generator, severity, expected):
+        entries = [self._explicit(severity=severity), self._library(severity=severity)]
+        rules = self._generate(generator, self._property_contract(entries))
+
+        assert len(rules) == 2
+        assert [rule["criticality"] for rule in rules] == [expected, expected]
+        assert [rule["user_metadata"]["severity"] for rule in rules] == [severity.strip()] * 2
+
+    def test_explicit_entry_keeps_severity_in_user_metadata(self, generator):
+        rule = self._single_rule(generator, self._property_contract([self._explicit(severity="warning")]))
+
+        assert rule["user_metadata"]["severity"] == "warning"
+
+    def test_implementation_criticality_wins_over_severity(self, generator):
+        entry = self._explicit(severity="warning", criticality="error")
+        rule = self._single_rule(generator, self._property_contract([entry]))
+
+        assert rule["criticality"] == "error"
+        assert rule["user_metadata"]["severity"] == "warning"
+
+    def test_implementation_criticality_skips_unknown_severity(self, generator):
+        """The severity is not used when implementation.criticality is set, so it is not checked either."""
+        entry = self._explicit(severity="sev-2", criticality="warn")
+        rule = self._single_rule(generator, self._property_contract([entry]))
+
+        assert rule["criticality"] == "warn"
+        assert rule["user_metadata"]["severity"] == "sev-2"
+
+    def test_entries_without_severity_use_default_criticality(self, generator):
+        rules = self._generate(
+            generator, self._property_contract([self._explicit(), self._library()]), default_criticality="warn"
+        )
+
+        assert [rule["criticality"] for rule in rules] == ["warn", "warn"]
+        assert all("severity" not in rule["user_metadata"] for rule in rules)
+
+    def test_custom_mapping_replaces_the_default(self, generator):
+        entries = [self._explicit(severity="High"), self._library(severity="low")]
+        rules = self._generate(
+            generator,
+            self._property_contract(entries),
+            severity_to_criticality={"high": "error", "LOW": "warn"},
+        )
+
+        assert [rule["criticality"] for rule in rules] == ["error", "warn"]
+
+    def test_custom_mapping_can_extend_the_default(self, generator):
+        entries = [self._explicit(severity="warning"), self._library(severity="minor")]
+        rules = self._generate(
+            generator,
+            self._property_contract(entries),
+            severity_to_criticality={**DEFAULT_SEVERITY_TO_CRITICALITY, "minor": "warn"},
+        )
+
+        assert [rule["criticality"] for rule in rules] == ["warn", "warn"]
+
+    def test_custom_mapping_drops_default_keys(self, generator):
+        """A custom mapping replaces the default, so 'warning' is no longer known."""
+        entry = self._explicit(severity="warning")
+        with pytest.raises(ODCSContractError, match="Allowed values: high"):
+            self._generate(generator, self._property_contract([entry]), severity_to_criticality={"high": "error"})
+
+    def test_empty_mapping_turns_the_mapping_off(self, generator):
+        entries = [self._explicit(severity="warning"), self._library(severity="sev-2")]
+        rules = self._generate(generator, self._property_contract(entries), severity_to_criticality={})
+
+        assert [rule["criticality"] for rule in rules] == ["error", "error"]
+        assert [rule["user_metadata"]["severity"] for rule in rules] == ["warning", "sev-2"]
+
+    @pytest.mark.parametrize("entry_type", ["explicit", "library"])
+    def test_unknown_severity_raises(self, generator, entry_type):
+        entry = self._explicit(severity="sev-2") if entry_type == "explicit" else self._library(severity="sev-2")
+        with pytest.raises(ODCSContractError, match="severity 'sev-2'.*Allowed values: critical, error, info"):
+            self._generate(generator, self._property_contract([entry]))
+
+    def test_unknown_severity_error_names_the_rule(self, generator):
+        entry = self._explicit(severity="sev-2", name="amount_not_negative")
+        with pytest.raises(ODCSContractError, match="Rule 'amount_not_negative'"):
+            self._generate(generator, self._property_contract([entry]))
+
+    @pytest.mark.parametrize(
+        "mapping, message",
+        [
+            ({"warning": "warning"}, "must be 'error' or 'warn'"),
+            ({"warning": []}, "must be 'error' or 'warn'"),
+            ({"warning": {}}, "must be 'error' or 'warn'"),
+            ({"warning": None}, "must be 'error' or 'warn'"),
+            ({"": "warn"}, "non-empty strings"),
+            ({"High": "error", "high": "warn"}, "maps 'high' to both"),
+        ],
+    )
+    def test_invalid_mapping_raises(self, generator, mapping, message):
+        with pytest.raises(ParameterError, match=message):
+            self._generate(generator, self._property_contract([self._explicit()]), severity_to_criticality=mapping)
+
+    def test_severity_does_not_affect_predefined_rules(self, generator):
+        """Predefined rules come from schema properties, which have no severity."""
+        contract = self._property_contract([self._library(severity="warning")])
+        contract["schema"][0]["properties"][0]["required"] = True
+        rules = self._generate(generator, contract, generate_predefined_rules=True)
+
+        criticality_by_type = {rule["user_metadata"].get("rule_type"): rule["criticality"] for rule in rules}
+        assert criticality_by_type["predefined"] == "error"
+        assert criticality_by_type["metric"] == "warn"
