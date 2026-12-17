@@ -383,7 +383,8 @@ def test_benchmark_anomaly_score_grouped_with_contributions(benchmark, request, 
     rows and the gate's cost should not grow with the group count; the recorded *flagged_frac* and
     *contributions_frac* show the first. Unlike the scoring benchmarks above, whose timed call only builds a
     lazy plan, this one aggregates the published contributions inside the timed call, so the time includes
-    scoring and attribution.
+    scoring and attribution. It scores on the driver (*driver_only*), so it measures the gate there rather than
+    in distributed scoring.
     """
     columns = ["amount", "quantity"]
     n_train = MAX_BASELINE_GROUPS * GROUPED_TRAIN_ROWS_PER_GROUP
@@ -410,6 +411,9 @@ def test_benchmark_anomaly_score_grouped_with_contributions(benchmark, request, 
         registry_table=registry_table,
         enable_contributions=True,
         enable_ai_explanation=False,
+        # The distributed scorer computes contributions on the workers, which need DQX installed; the perf
+        # cluster doesn't have it, so this scores on the driver.
+        driver_only=True,
     )
 
     def run_score():
