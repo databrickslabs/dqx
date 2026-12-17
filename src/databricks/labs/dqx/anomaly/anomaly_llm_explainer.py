@@ -992,6 +992,14 @@ def _mean_basis_contributions(
     )
 
 
+def ai_query_model_parameters(llm_cfg: LLMModelConfig) -> str:
+    """Render the *modelParameters* struct for ``ai_query``; *temperature* is included only when set."""
+    params = f"'max_tokens', {int(llm_cfg.max_tokens)}"
+    if llm_cfg.temperature is not None:
+        params += f", 'temperature', {float(llm_cfg.temperature)}"
+    return f"named_struct({params})"
+
+
 def _call_llm_for_groups_ai_query(
     kept_groups_sdf: DataFrame,
     ctx: ExplanationContext,
@@ -1001,7 +1009,7 @@ def _call_llm_for_groups_ai_query(
     """Submit each retained visible-attribution group to ``ai_query`` and return rows shaped for
     *_attach_explanation_struct* (pattern key + narrative/business_impact/action + group stats).
 
-    Budget caps (max_tokens, temperature) come from *LLMModelConfig* via *modelParameters*.
+    Budget caps (max_tokens, and temperature when set) come from *LLMModelConfig* via *modelParameters*.
     Sanitisation of the response (control-char strip + length cap) is applied as Spark
     expressions so a misbehaving model can't forge log entries or write multi-KB output.
     """
@@ -1029,7 +1037,8 @@ def _call_llm_for_groups_ai_query(
 
     # ai_query is parameterised through the SQL string. *endpoint* is matched against the strict
     # serving-endpoint pattern in *_resolve_ai_query_endpoint*; max_tokens/temperature come from
-    # validated config fields. responseFormat is built from *_PROMPT_OUTPUT_FIELDS* (no user
+    # validated config fields. temperature is left out when unset: a model that rejects it (e.g. Claude
+    # Sonnet 5.5) would otherwise fail every row, and failOnError => false would hide that as NULLs. responseFormat is built from *_PROMPT_OUTPUT_FIELDS* (no user
     # input). failOnError => false: per-row failures (after the platform's internal retries)
     # yield NULL instead of aborting the whole job, so one bad completion doesn't kill an
     # otherwise-successful scoring run. The platform's retry count is not exposed, so
@@ -1038,8 +1047,7 @@ def _call_llm_for_groups_ai_query(
         "__raw_response",
         F.expr(
             f"ai_query('{endpoint}', __prompt, "
-            f"modelParameters => named_struct('max_tokens', {int(llm_cfg.max_tokens)}, "
-            f"'temperature', {float(llm_cfg.temperature)}), "
+            f"modelParameters => {ai_query_model_parameters(llm_cfg)}, "
             f"responseFormat => '{escape_sql_string_literal(_AI_QUERY_RESPONSE_FORMAT)}', "
             f"failOnError => false)"
         ),

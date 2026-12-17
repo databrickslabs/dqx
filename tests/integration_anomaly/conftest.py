@@ -158,7 +158,7 @@ def ai_query_endpoint_available(session: SparkSession) -> tuple[bool, str | None
     try:
         session.sql(
             f"SELECT ai_query('{AI_QUERY_TEST_ENDPOINT}', 'reply with the single word: ok', "
-            f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
+            f"modelParameters => named_struct('max_tokens', 8)) AS r"
         ).collect()
         return True, None
     except PySparkException as exc:

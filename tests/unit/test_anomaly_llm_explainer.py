@@ -604,3 +604,13 @@ def test_grouping_context_does_not_claim_the_group_comparison_caused_the_flag():
 )
 def test_endpoint_request_failures_are_the_endpoints_own(error_class, message, expected):
     assert is_endpoint_request_failure(error_class, message) is expected
+
+
+def test_ai_query_model_parameters_leave_out_unset_temperature():
+    """The default config sends no temperature: Claude Sonnet 5.5 rejects it, which would null every row."""
+    assert llm_explainer.ai_query_model_parameters(LLMModelConfig()) == "named_struct('max_tokens', 1000)"
+
+
+def test_ai_query_model_parameters_include_explicit_temperature():
+    params = llm_explainer.ai_query_model_parameters(LLMModelConfig(max_tokens=200, temperature=0.0))
+    assert params == "named_struct('max_tokens', 200, 'temperature', 0.0)"

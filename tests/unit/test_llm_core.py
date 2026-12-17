@@ -2,10 +2,12 @@ import json
 import logging
 from unittest.mock import Mock
 
+from databricks.labs.dqx.config import LLMModelConfig
 from databricks.labs.dqx.llm.llm_core import (
     DspyRuleGeneration,
     DspyRuleGenerationWithSchemaInference,
     DspyRuleUsingDataStats,
+    LLMModelConfigurator,
 )
 
 
@@ -286,3 +288,18 @@ def test_dspy_rule_using_data_stats_forward_none_quality_rules_unchanged():
     result = module.forward(data_summary_stats="{}", available_functions="[]")
 
     assert result.quality_rules is None
+
+
+# --- LM construction from LLMModelConfig ---
+
+
+def test_create_lm_leaves_temperature_unset_by_default():
+    # None is dropped from the request by litellm, so models that reject temperature still work.
+    language_model = LLMModelConfigurator(LLMModelConfig()).create_lm()
+    assert language_model.kwargs["temperature"] is None
+    assert language_model.kwargs["max_tokens"] == 1000
+
+
+def test_create_lm_forwards_explicit_temperature():
+    language_model = LLMModelConfigurator(LLMModelConfig(temperature=0.0)).create_lm()
+    assert language_model.kwargs["temperature"] == 0.0

@@ -259,8 +259,7 @@ def test_ai_query_response_shape_portability(
     # the others' results — that's the whole point of the regression matrix.
     try:
         spark.sql(
-            f"SELECT ai_query('{endpoint}', 'reply ok', "
-            f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
+            f"SELECT ai_query('{endpoint}', 'reply ok', " f"modelParameters => named_struct('max_tokens', 8)) AS r"
         ).collect()
     except PySparkException as exc:
         unavailable = endpoint_unavailable_reason(exc.getErrorClass(), str(exc))

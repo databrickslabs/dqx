@@ -83,8 +83,9 @@ class LLMModelConfigurator:
         """
         Create an LM instance with current config for per-request override.
 
-        Budget caps (max_tokens, temperature, timeout) come from *LLMModelConfig* and are forwarded
-        to litellm via dspy.LM kwargs to bound cost and latency on pathological prompts (OWASP LLM04).
+        Budget caps (max_tokens, timeout) come from *LLMModelConfig* and are forwarded to litellm via
+        dspy.LM kwargs to bound cost and latency on pathological prompts (OWASP LLM04). An unset (None)
+        *temperature* is left out of the request, because some models reject the parameter.
 
         Returns:
             A new LM instance configured with the current model config.
