@@ -1435,6 +1435,16 @@ class TestDataContractGeneratorContractLoading(DataContractGeneratorTestBase):
         with pytest.raises(ODCSContractError, match=r"'2024-01-01 25:00:00' isn't a valid date or timestamp"):
             generator.generate_rules_from_contract(contract_file=str(contract_path), process_text_rules=False)
 
+    def test_invalid_yaml_scalar_in_contract_file_raises_odcs_error(self, generator, tmp_path):
+        """Test that a non-timestamp YAML value error is also reported as an ODCSContractError."""
+        contract_path = tmp_path / "contract.yaml"
+        contract_path.write_text(
+            self._CONTRACT_WITH_IMPOSSIBLE_DATE.replace("2024-13-01", '!!int "12x"'), encoding="utf-8"
+        )
+
+        with pytest.raises(ODCSContractError, match=r"invalid literal for int\(\) with base 10: '12x'"):
+            generator.generate_rules_from_contract(contract_file=str(contract_path), process_text_rules=False)
+
     @pytest.mark.parametrize(
         "earlier_text",
         [

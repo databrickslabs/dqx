@@ -75,18 +75,12 @@ class _InvalidTimestampError(ValueError):
         self.value = value
 
 
-class _ContractLoader(yaml.SafeLoader):
-    """SafeLoader that reports which timestamp scalar failed, instead of losing it in a bare ValueError."""
-
-
-def _construct_contract_timestamp(loader: _ContractLoader, node: yaml.Node) -> datetime.date | datetime.datetime:
+def _construct_contract_timestamp(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> datetime.date | datetime.datetime:
     try:
         return yaml.SafeLoader.construct_yaml_timestamp(loader, node)
     except ValueError as e:
         raise _InvalidTimestampError(str(node.value)) from e
 
-
-_ContractLoader.add_constructor("tag:yaml.org,2002:timestamp", _construct_contract_timestamp)
 
 _TEXT_PHYSICAL_TYPE = re.compile(r"^\s*(STRING|VARCHAR|CHAR)\b", re.IGNORECASE)
 # Numeric types, with their Databricks aliases (LONG, INTEGER, SHORT, BYTE, REAL, DEC, NUMERIC), and DECFLOAT.
@@ -950,13 +944,21 @@ class DataContractRulesGenerator(DQEngineBase):
         """Parse contract YAML, naming an impossible unquoted date instead of leaking a bare ValueError.
 
         PyYAML resolves an unquoted value such as 2024-13-01 as a timestamp and raises ValueError
-        while building the date, losing the offending value. _ContractLoader captures the failing
-        scalar itself, so dates mentioned earlier in comments or strings are never blamed instead.
-        The contract is not repaired: the bad value is reported so it can be corrected (or quoted,
-        as ODCS date bounds are strings).
+        while building the date, losing the offending value. Overriding the timestamp constructor
+        on this loader instance captures the failing scalar itself, so dates mentioned earlier in
+        comments or strings are never blamed instead. The contract is not repaired: the bad value
+        is reported so it can be corrected (or quoted, as ODCS date bounds are strings).
         """
+        loader = yaml.SafeLoader(contract_text)
+        loader.yaml_constructors = {
+            **yaml.SafeLoader.yaml_constructors,
+            "tag:yaml.org,2002:timestamp": _construct_contract_timestamp,
+        }
         try:
-            return yaml.load(contract_text, Loader=_ContractLoader)
+            try:
+                return loader.get_single_data()
+            finally:
+                loader.dispose()
         except _InvalidTimestampError as e:
             raise ODCSContractError(
                 f"Failed to parse ODCS contract{source}: '{e.value}' isn't a valid date or timestamp"
