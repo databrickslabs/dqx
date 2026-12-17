@@ -3,6 +3,8 @@
 Provides:
 - *SMTP_PORTS* — the standard mail submission ports an SMTP server may use.
 - *validate_smtp_server* — checks the host name and port before any connection is made.
+- *is_dns_name* — checks that a host name is ASCII and made of valid DNS labels.
+- *resolve_host* — resolves a host name to its IP addresses.
 - *SmtpServer* / *SmtpCredentials* — connection settings, with secrets already resolved.
 - *EmailClient* — sends an *EmailMessage* over TLS with exponential-backoff retry.
 
@@ -10,7 +12,10 @@ Security notes:
 - TLS is always used: implicit TLS (*use_ssl*) or STARTTLS, which fails if the server does not offer
   it. Certificates are always verified; a private certificate authority can be supplied instead.
 - Host checks match the webhook client (see *disallowed_host_reasons*); private addresses are allowed
-  only on explicit opt-in.
+  only on explicit opt-in. Unlike the webhook client, a host name is also resolved before each attempt,
+  every resolved address is checked, and the connection goes to an address that was checked.
+- A dropped connection while the message is being sent is not retried, since the server may already
+  have accepted it: delivery is at most once.
 - Passwords, recipients and message contents are never included in log messages or raised exceptions.
 """
 
@@ -66,7 +71,22 @@ def _is_host_name_or_ip(host: str) -> bool:
     """Return True if *host* is an IP literal or an ASCII host name made of valid DNS labels."""
     if ":" in host:  # only an IPv6 literal may contain a colon
         return _is_ipv6_literal(host)
-    if len(host) > _MAX_HOST_LENGTH:
+    return is_dns_name(host)
+
+
+def is_dns_name(host: str) -> bool:
+    """Return True if *host* is an ASCII host name made of valid DNS labels.
+
+    Each label is 1-63 ASCII letters, digits, or hyphens and does not start or end with a hyphen; the
+    whole name is at most 253 characters.
+
+    Args:
+        host: The host name to check, without a trailing dot.
+
+    Returns:
+        True if *host* is a valid ASCII host name.
+    """
+    if not host or len(host) > _MAX_HOST_LENGTH:
         return False
     return all(_is_dns_label(label) for label in host.split("."))
 
@@ -92,17 +112,24 @@ def build_tls_context(ca_certificate: str | None = None) -> ssl.SSLContext:
 
     Args:
         ca_certificate: PEM text of a private certificate authority. When given, only this authority
-            is trusted (for an internal relay with a company-issued certificate); otherwise the system
-            trust store is used.
+            is trusted (for an internal relay with a company-issued certificate). When *None*, the
+            system trust store is used. An empty value is rejected rather than treated as *None*, so a
+            blank setting or secret can't silently widen trust to every public authority.
 
     Returns:
         An *ssl.SSLContext* that verifies certificates and host names and requires TLS 1.2 or newer.
 
     Raises:
-        InvalidParameterError: When *ca_certificate* is not valid PEM certificate text.
+        InvalidParameterError: When *ca_certificate* is empty or not valid PEM certificate text.
     """
+    if ca_certificate is not None and not ca_certificate.strip():
+        raise InvalidParameterError("SMTP 'ca_certificate' is empty; leave it unset to use the system trust store.")
     try:
-        context = ssl.create_default_context(cadata=ca_certificate) if ca_certificate else ssl.create_default_context()
+        context = (
+            ssl.create_default_context()
+            if ca_certificate is None
+            else ssl.create_default_context(cadata=ca_certificate)
+        )
     except (ssl.SSLError, ValueError):
         raise InvalidParameterError("SMTP 'ca_certificate' is not a valid PEM certificate.") from None
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -156,23 +183,102 @@ class SmtpConnection(Protocol):
     def close(self) -> None: ...
 
 
-# Opens a connection: (server, tls_context, timeout_seconds) -> connection.
-SmtpConnector = Callable[[SmtpServer, ssl.SSLContext, float], SmtpConnection]
+# Opens a connection: (server, checked_addresses, tls_context, timeout_seconds) -> connection.
+SmtpConnector = Callable[[SmtpServer, list[str], ssl.SSLContext, float], SmtpConnection]
+
+# Resolves a host: (host, port) -> IP addresses.
+HostResolver = Callable[[str, int], list[str]]
 
 
-def _connect(server: SmtpServer, context: ssl.SSLContext, timeout: float) -> SmtpConnection:
-    """Open an *smtplib* connection: implicit TLS when *server.use_ssl*, otherwise plain until STARTTLS."""
+def resolve_host(host: str, port: int) -> list[str]:
+    """Resolve *host* to its IP addresses, in the order the system resolver returns them.
+
+    Args:
+        host: A host name or IP literal.
+        port: The port to resolve for.
+
+    Returns:
+        The distinct IP addresses of *host*.
+
+    Raises:
+        OSError: When *host* cannot be resolved (*socket.gaierror*).
+    """
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+
+def _open_socket(host: str, addresses: list[str], port: int, timeout: float) -> socket.socket:
+    """Connect to the first of *addresses* that accepts, trying each in order like *socket.create_connection*."""
+    last_error: OSError = OSError(f"No address to connect to for '{sanitize_for_log(host)}'")
+    for address in addresses:
+        try:
+            return socket.create_connection((address, port), timeout)
+        except OSError as exc:
+            last_error = exc
+    raise last_error
+
+
+class _CheckedAddressSMTP(smtplib.SMTP):
+    """*smtplib.SMTP* that connects only to already-checked addresses, keeping the host name for STARTTLS."""
+
+    def __init__(self, host: str, port: int, *, addresses: list[str], timeout: float) -> None:
+        self._checked_addresses = addresses
+        super().__init__(host, port, timeout=timeout)
+
+    def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
+        return _open_socket(host, self._checked_addresses, port, timeout)
+
+
+class _CheckedAddressSMTPSSL(smtplib.SMTP_SSL):
+    """*smtplib.SMTP_SSL* that connects only to already-checked addresses, verifying TLS against the host name."""
+
+    def __init__(self, host: str, port: int, *, addresses: list[str], timeout: float, context: ssl.SSLContext) -> None:
+        self._checked_addresses = addresses
+        super().__init__(host, port, timeout=timeout, context=context)
+
+    def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
+        raw_socket = _open_socket(host, self._checked_addresses, port, timeout)
+        return self.context.wrap_socket(raw_socket, server_hostname=host)
+
+
+def _connect(server: SmtpServer, addresses: list[str], context: ssl.SSLContext, timeout: float) -> SmtpConnection:
+    """Open an *smtplib* connection to one of *addresses*: implicit TLS when *server.use_ssl*, else plain until STARTTLS.
+
+    Connecting to an address that was checked, instead of resolving the name again, means a DNS answer
+    that changes between the check and the connection can't redirect it to a blocked address.
+    """
     if server.use_ssl:
-        return smtplib.SMTP_SSL(server.host, server.port, timeout=timeout, context=context)
-    return smtplib.SMTP(server.host, server.port, timeout=timeout)
+        return _CheckedAddressSMTPSSL(server.host, server.port, addresses=addresses, timeout=timeout, context=context)
+    return _CheckedAddressSMTP(server.host, server.port, addresses=addresses, timeout=timeout)
+
+
+def _checked_addresses(server: SmtpServer, resolver: HostResolver) -> list[str]:
+    """Resolve *server.host* and return its addresses if every one of them is allowed.
+
+    Raises:
+        InvalidParameterError: When any resolved address is not allowed. Not retried.
+        OSError: When the host cannot be resolved. Retried as a temporary failure.
+    """
+    addresses = resolver(server.host.rstrip("."), server.port)
+    reasons: list[str] = []
+    for address in addresses:
+        for reason in disallowed_host_reasons(address, allow_private=server.allow_private_hosts):
+            if reason not in reasons:
+                reasons.append(reason)
+    if reasons:
+        raise InvalidParameterError(
+            f"SMTP host '{sanitize_for_log(server.host)}' resolves to an address that is not allowed "
+            f"({', '.join(reasons)})."
+        )
+    return addresses
 
 
 def _is_transient(exc: Exception) -> bool:
     """Return True if a failed SMTP attempt is worth retrying.
 
     Temporary SMTP replies (4xx), dropped connections, and network errors are retried. Failed logins,
-    a server without a required extension (STARTTLS, AUTH, SMTPUTF8), TLS and certificate errors, and
-    permanent replies (5xx) are not.
+    a server without a required extension (STARTTLS, AUTH, SMTPUTF8), other *SMTPException* errors
+    such as no usable login method, TLS and certificate errors, and permanent replies (5xx) are not.
     """
     if isinstance(exc, (smtplib.SMTPAuthenticationError, smtplib.SMTPNotSupportedError, ssl.SSLError)):
         return False
@@ -180,14 +286,18 @@ def _is_transient(exc: Exception) -> bool:
         return all(400 <= code < 500 for code, _ in exc.recipients.values())
     if isinstance(exc, smtplib.SMTPResponseException):
         return 400 <= exc.smtp_code < 500
-    # SMTPServerDisconnected, timeouts, refused connections, and DNS failures.
+    if isinstance(exc, smtplib.SMTPException):
+        return isinstance(exc, smtplib.SMTPServerDisconnected)
+    # Timeouts, refused connections, and DNS failures.
     return isinstance(exc, OSError)
 
 
 class EmailClient:
     """Sends an *EmailMessage* to an SMTP server over TLS, retrying temporary failures.
 
-    The server settings are validated before any connection is made. Error messages name the host but
+    The server settings are validated, and the host resolved and every address checked, before any
+    connection is made. Delivery is at most once: a connection lost while the message is being sent is
+    not retried, because the server may already have accepted it. Error messages name the host but
     never include the password, recipients, or message contents.
 
     Args:
@@ -196,8 +306,14 @@ class EmailClient:
         max_delay: Maximum delay cap in seconds.
         timeout: Per-connection socket timeout in seconds.
         sleeper: Callable used to sleep between retries; injectable for testing.
-        connector: Callable that opens the SMTP connection; injectable for testing. Defaults to
-            *smtplib.SMTP_SSL* or *smtplib.SMTP* depending on *SmtpServer.use_ssl*.
+        connector: Callable that opens the SMTP connection to one of the checked addresses; injectable
+            for testing. Defaults to *smtplib.SMTP_SSL* or *smtplib.SMTP* depending on *SmtpServer.use_ssl*.
+        resolver: Callable that resolves the SMTP host to IP addresses; injectable for testing. Defaults
+            to *resolve_host*.
+
+    Raises:
+        InvalidParameterError: When *max_retries*, *base_delay* or *max_delay* is negative, or *timeout*
+            is not positive.
     """
 
     def __init__(
@@ -209,13 +325,19 @@ class EmailClient:
         timeout: float = 30.0,
         sleeper: Callable[[float], None] = time.sleep,
         connector: SmtpConnector | None = None,
+        resolver: HostResolver | None = None,
     ) -> None:
+        if max_retries < 0 or base_delay < 0 or max_delay < 0:
+            raise InvalidParameterError("EmailClient 'max_retries', 'base_delay' and 'max_delay' must not be negative.")
+        if timeout <= 0:
+            raise InvalidParameterError("EmailClient 'timeout' must be positive.")
         self._max_retries = max_retries
         self._base_delay = base_delay
         self._max_delay = max_delay
         self._timeout = timeout
         self._sleeper = sleeper
         self._connector: SmtpConnector = connector if connector is not None else _connect
+        self._resolver: HostResolver = resolver if resolver is not None else resolve_host
 
     def send(self, message: EmailMessage, server: SmtpServer, credentials: SmtpCredentials | None = None) -> None:
         """Send *message* through *server*, retrying temporary failures with exponential backoff.
@@ -226,8 +348,10 @@ class EmailClient:
             credentials: Login credentials, or *None* for a relay that does not require login.
 
         Raises:
-            InvalidParameterError: When the server settings or *ca_certificate* are not allowed.
-            AlertDeliveryError: When the message cannot be sent, or the server refuses some recipients.
+            InvalidParameterError: When the server settings or *ca_certificate* are not allowed, or the
+                host resolves to an address that is not allowed.
+            AlertDeliveryError: When the message cannot be sent, the connection is lost while it is being
+                sent, or the server refuses some recipients.
         """
         validate_smtp_server(server.host, server.port, allow_private_hosts=server.allow_private_hosts)
         context = build_tls_context(server.ca_certificate)
@@ -261,27 +385,69 @@ class EmailClient:
         """Connect, secure the connection, log in, and send *message* once; return any refused recipients.
 
         Raises:
-            AlertDeliveryError: When the server does not support STARTTLS, or does not support login
-                while *credentials* are given. Neither is retried.
+            InvalidParameterError: When the host resolves to an address that is not allowed.
+            AlertDeliveryError: When the server does not support STARTTLS, does not support login while
+                *credentials* are given, or the connection is lost while the message is being sent. None
+                of these is retried.
+            OSError: When connecting, STARTTLS, login or sending fails otherwise (including
+                *SMTPException*); *send* decides whether to retry.
         """
         host = sanitize_for_log(server.host)
-        connection = self._connector(server, context, self._timeout)
+        addresses = _checked_addresses(server, self._resolver)
+        connection = self._connector(server, addresses, context, self._timeout)
         try:
-            # smtplib raises SMTPNotSupportedError both for a missing STARTTLS and a missing AUTH
-            # extension, so each call reports its own cause.
-            if not server.use_ssl:
-                try:
-                    connection.starttls(context=context)
-                except smtplib.SMTPNotSupportedError:
-                    raise AlertDeliveryError(f"SMTP server '{host}' does not support STARTTLS") from None
-            if credentials is not None:
-                try:
-                    connection.login(credentials.username, credentials.password)
-                except smtplib.SMTPNotSupportedError:
-                    raise AlertDeliveryError(f"SMTP server '{host}' does not support login (AUTH)") from None
-            return connection.send_message(message)
+            _secure_and_login(connection, server, credentials, context, host)
+            return _send_message(connection, message, host)
         finally:
             _close_quietly(connection)
+
+
+def _secure_and_login(
+    connection: SmtpConnection,
+    server: SmtpServer,
+    credentials: SmtpCredentials | None,
+    context: ssl.SSLContext,
+    host: str,
+) -> None:
+    """Upgrade to TLS with STARTTLS unless *server.use_ssl*, then log in when *credentials* are given.
+
+    smtplib raises *SMTPNotSupportedError* both for a missing STARTTLS and a missing AUTH extension, so
+    each call reports its own cause.
+
+    Raises:
+        AlertDeliveryError: When the server does not support STARTTLS, or login while *credentials*
+            are given.
+    """
+    if not server.use_ssl:
+        try:
+            connection.starttls(context=context)
+        except smtplib.SMTPNotSupportedError:
+            raise AlertDeliveryError(f"SMTP server '{host}' does not support STARTTLS") from None
+    if credentials is not None:
+        try:
+            connection.login(credentials.username, credentials.password)
+        except smtplib.SMTPNotSupportedError:
+            raise AlertDeliveryError(f"SMTP server '{host}' does not support login (AUTH)") from None
+
+
+def _send_message(connection: SmtpConnection, message: EmailMessage, host: str) -> dict[str, tuple[int, bytes]]:
+    """Send *message* and return any refused recipients.
+
+    Raises:
+        AlertDeliveryError: When the connection is lost before the server replies, since the server may
+            already have accepted the message and a retry could send it twice.
+        OSError: An *SMTPException* other than a disconnect, when the server replies with an error
+            or the message can't be sent; the server did not accept the message.
+    """
+    try:
+        return connection.send_message(message)
+    except OSError as exc:
+        if isinstance(exc, smtplib.SMTPException) and not isinstance(exc, smtplib.SMTPServerDisconnected):
+            raise
+        raise AlertDeliveryError(
+            f"Connection to SMTP server '{host}' was lost while sending ({type(exc).__name__}); "
+            "not retried, since the message may already have been accepted"
+        ) from None
 
 
 def _close_quietly(connection: SmtpConnection) -> None:
@@ -299,6 +465,9 @@ __all__ = [
     "SmtpConnector",
     "SmtpCredentials",
     "SmtpServer",
+    "HostResolver",
     "build_tls_context",
+    "is_dns_name",
+    "resolve_host",
     "validate_smtp_server",
 ]

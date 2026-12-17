@@ -4,6 +4,7 @@ No network I/O: every test injects a fake connection through *EmailClient(connec
 """
 
 import smtplib
+import socket
 import ssl
 from email.message import EmailMessage
 
@@ -11,6 +12,7 @@ import pytest
 
 from databricks.labs.dqx.actions.email_delivery import (
     EmailClient,
+    is_dns_name,
     SmtpCredentials,
     SmtpServer,
     build_tls_context,
@@ -61,17 +63,36 @@ class FakeSmtpConnection:
 
 
 class FakeConnector:
-    """Hands out one connection per attempt and records the server settings it was called with."""
+    """Hands out one connection per attempt and records the server settings and addresses it was called with."""
 
     def __init__(self, connections: list[FakeSmtpConnection]) -> None:
         self._connections = list(connections)
         self.servers: list[SmtpServer] = []
+        self.addresses: list[list[str]] = []
 
-    def __call__(self, server: SmtpServer, context: ssl.SSLContext, timeout: float) -> FakeSmtpConnection:
+    def __call__(
+        self, server: SmtpServer, addresses: list[str], context: ssl.SSLContext, timeout: float
+    ) -> FakeSmtpConnection:
         assert context.minimum_version == ssl.TLSVersion.TLSv1_2
         assert timeout > 0
         self.servers.append(server)
+        self.addresses.append(addresses)
         return self._connections.pop(0)
+
+
+class FakeResolver:
+    """Resolves host names from a fixed table, or raises *socket.gaierror* for unknown names."""
+
+    def __init__(self, table: dict[str, list[str]] | None = None) -> None:
+        self._table = {"smtp.example.com": ["93.184.216.34"], **(table or {})}
+        self.calls: list[str] = []
+
+    def __call__(self, host: str, port: int) -> list[str]:
+        assert port > 0
+        self.calls.append(host)
+        if host not in self._table:
+            raise socket.gaierror("name not known")
+        return self._table[host]
 
 
 def _message() -> EmailMessage:
@@ -83,9 +104,18 @@ def _message() -> EmailMessage:
     return msg
 
 
-def _client(connections: list[FakeSmtpConnection], sleeps: list[float] | None = None) -> EmailClient:
+def _client(
+    connections: list[FakeSmtpConnection],
+    sleeps: list[float] | None = None,
+    resolver: FakeResolver | None = None,
+    connector: FakeConnector | None = None,
+) -> EmailClient:
     recorded = sleeps if sleeps is not None else []
-    return EmailClient(connector=FakeConnector(connections), sleeper=recorded.append)
+    return EmailClient(
+        connector=connector or FakeConnector(connections),
+        sleeper=recorded.append,
+        resolver=resolver or FakeResolver(),
+    )
 
 
 _SERVER = SmtpServer(host="smtp.example.com")
@@ -137,23 +167,45 @@ def test_credentials_repr_hides_password() -> None:
 
 
 @pytest.mark.parametrize(
-    "error",
+    "step, error",
     [
-        smtplib.SMTPServerDisconnected("dropped"),
-        smtplib.SMTPDataError(451, b"try again later"),
-        smtplib.SMTPSenderRefused(421, b"busy", "dq@example.com"),
-        TimeoutError("timed out"),
-        smtplib.SMTPRecipientsRefused({_RECIPIENT: (450, b"mailbox busy")}),
+        ("starttls", smtplib.SMTPServerDisconnected("dropped")),
+        ("login", TimeoutError("timed out")),
+        ("send_message", smtplib.SMTPDataError(451, b"try again later")),
+        ("send_message", smtplib.SMTPSenderRefused(421, b"busy", "dq@example.com")),
+        ("send_message", smtplib.SMTPRecipientsRefused({_RECIPIENT: (450, b"mailbox busy")})),
     ],
 )
-def test_temporary_failure_is_retried(error: Exception) -> None:
+def test_temporary_failure_is_retried(step: str, error: Exception) -> None:
     sleeps: list[float] = []
-    failing = FakeSmtpConnection(errors={"send_message": error})
+    failing = FakeSmtpConnection(errors={step: error})
     healthy = FakeSmtpConnection()
-    _client([failing, healthy], sleeps).send(_message(), _SERVER)
+    _client([failing, healthy], sleeps).send(_message(), _SERVER, _CREDENTIALS)
 
     assert len(healthy.sent) == 1
     assert sleeps == [1.0]
+
+
+@pytest.mark.parametrize(
+    "error", [smtplib.SMTPServerDisconnected("dropped"), TimeoutError("timed out"), ConnectionResetError("reset")]
+)
+def test_connection_lost_while_sending_is_not_retried(error: Exception) -> None:
+    sleeps: list[float] = []
+    conn = FakeSmtpConnection(errors={"send_message": error})
+    with pytest.raises(AlertDeliveryError, match="may already have been accepted"):
+        _client([conn], sleeps).send(_message(), _SERVER)
+
+    assert conn.calls.count("send_message") == 1
+    assert not sleeps
+
+
+def test_smtp_exception_without_reply_is_not_retried() -> None:
+    sleeps: list[float] = []
+    conn = FakeSmtpConnection(errors={"login": smtplib.SMTPException("No suitable authentication method found.")})
+    with pytest.raises(AlertDeliveryError, match="after 1 attempt"):
+        _client([conn], sleeps).send(_message(), _SERVER, _CREDENTIALS)
+
+    assert not sleeps
 
 
 def test_retries_back_off_then_give_up() -> None:
@@ -174,6 +226,7 @@ def test_retries_back_off_then_give_up() -> None:
         ("starttls", ssl.SSLCertVerificationError("certificate verify failed"), "SSLCertVerificationError"),
         ("send_message", smtplib.SMTPDataError(554, b"rejected"), "SMTPDataError"),
         ("send_message", smtplib.SMTPRecipientsRefused({_RECIPIENT: (550, b"no such user")}), "SMTPRecipients"),
+        ("send_message", smtplib.SMTPNotSupportedError("SMTPUTF8 not supported"), "SMTPNotSupportedError"),
     ],
 )
 def test_permanent_failure_is_not_retried(step: str, error: Exception, match: str) -> None:
@@ -308,6 +361,114 @@ def test_private_certificate_authority_is_trusted() -> None:
     assert len(context.get_ca_certs()) == 1
 
 
+@pytest.mark.parametrize("value", ["", "   ", "\n"])
+def test_empty_certificate_authority_is_rejected(value: str) -> None:
+    with pytest.raises(InvalidParameterError, match="empty"):
+        build_tls_context(value)
+
+
+def test_empty_certificate_authority_is_rejected_when_sending() -> None:
+    connector = FakeConnector([])
+    with pytest.raises(InvalidParameterError, match="empty"):
+        _client([], connector=connector).send(_message(), SmtpServer(host="smtp.example.com", ca_certificate=""))
+
+    assert not connector.addresses
+
+
 def test_invalid_certificate_authority_is_rejected() -> None:
     with pytest.raises(InvalidParameterError, match="PEM"):
         build_tls_context("not a certificate")
+
+
+# ---------------------------------------------------------------------------
+# Host resolution
+# ---------------------------------------------------------------------------
+
+
+def test_connects_only_to_the_checked_addresses() -> None:
+    connector = FakeConnector([FakeSmtpConnection()])
+    resolver = FakeResolver({"smtp.example.com": ["93.184.216.34", "2606:2800:220:1::1"]})
+    _client([], resolver=resolver, connector=connector).send(_message(), _SERVER)
+
+    assert resolver.calls == ["smtp.example.com"]
+    assert connector.addresses == [["93.184.216.34", "2606:2800:220:1::1"]]
+
+
+@pytest.mark.parametrize(
+    "addresses, match",
+    [
+        (["127.0.0.1"], "loopback"),
+        (["93.184.216.34", "10.0.0.5"], "private"),
+        (["100.64.0.10"], "shared address space"),
+        (["169.254.169.254"], "cloud metadata"),
+        (["::1"], "loopback"),
+    ],
+)
+def test_host_name_resolving_to_internal_address_is_rejected(addresses: list[str], match: str) -> None:
+    connector = FakeConnector([])
+    resolver = FakeResolver({"relay.example.com": addresses})
+    client = _client([], resolver=resolver, connector=connector)
+    with pytest.raises(InvalidParameterError, match=f"resolves to an address that is not allowed.*{match}"):
+        client.send(_message(), SmtpServer(host="relay.example.com"))
+
+    assert not connector.addresses
+
+
+def test_host_name_resolving_to_private_address_allowed_on_opt_in() -> None:
+    connector = FakeConnector([FakeSmtpConnection()])
+    resolver = FakeResolver({"relay.corp.example": ["10.0.0.25"]})
+    server = SmtpServer(host="relay.corp.example", port=25, allow_private_hosts=True)
+    _client([], resolver=resolver, connector=connector).send(_message(), server)
+
+    assert connector.addresses == [["10.0.0.25"]]
+
+
+def test_loopback_name_blocked_even_on_opt_in() -> None:
+    resolver = FakeResolver({"127.0.0.1.nip.io": ["127.0.0.1"]})
+    server = SmtpServer(host="127.0.0.1.nip.io", port=25, allow_private_hosts=True)
+    with pytest.raises(InvalidParameterError, match="loopback"):
+        _client([], resolver=resolver).send(_message(), server)
+
+
+def test_resolution_failure_is_retried() -> None:
+    sleeps: list[float] = []
+    connector = FakeConnector([FakeSmtpConnection()])
+    resolver = FakeResolver()
+    attempts = {"count": 0}
+
+    def flaky(host: str, port: int) -> list[str]:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise socket.gaierror("temporary failure in name resolution")
+        return resolver(host, port)
+
+    EmailClient(connector=connector, sleeper=sleeps.append, resolver=flaky).send(_message(), _SERVER)
+
+    assert attempts["count"] == 2
+    assert sleeps == [1.0]
+
+
+# ---------------------------------------------------------------------------
+# EmailClient settings
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "max_retries, base_delay, max_delay, timeout",
+    [(-1, 1.0, 30.0, 30.0), (3, -1.0, 30.0, 30.0), (3, 1.0, -0.5, 30.0), (3, 1.0, 30.0, 0.0), (3, 1.0, 30.0, -5.0)],
+)
+def test_invalid_client_settings_are_rejected(
+    max_retries: int, base_delay: float, max_delay: float, timeout: float
+) -> None:
+    with pytest.raises(InvalidParameterError):
+        EmailClient(max_retries=max_retries, base_delay=base_delay, max_delay=max_delay, timeout=timeout)
+
+
+@pytest.mark.parametrize("host", ["example.com", "smtp-relay.gmail.com", "localhost", "a" * 63 + ".com"])
+def test_is_dns_name_accepts_ascii_host_names(host: str) -> None:
+    assert is_dns_name(host)
+
+
+@pytest.mark.parametrize("host", ["", "-x", "x-", "exämple.com", "a..b", "a" * 64 + ".com", "a b.com", "[10.0.0.1]"])
+def test_is_dns_name_rejects_invalid_names(host: str) -> None:
+    assert not is_dns_name(host)

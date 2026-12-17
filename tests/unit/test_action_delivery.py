@@ -603,6 +603,9 @@ def test_disallowed_host_reasons_allows_public_hosts(host: str) -> None:
         ("10.0.0.1", "private"),
         ("169.254.169.254", "cloud metadata endpoint"),
         ("0.0.0.0", "unspecified"),
+        ("100.64.0.10", "shared address space"),
+        ("100.127.255.254", "shared address space"),
+        ("64:ff9b::7f00:1", "reserved"),
     ],
 )
 def test_disallowed_host_reasons_blocks_internal_addresses(host: str, reason: str) -> None:
@@ -613,3 +616,10 @@ def test_disallowed_host_reasons_allow_private_relaxes_only_private() -> None:
     assert not disallowed_host_reasons("10.0.0.1", allow_private=True)
     assert "loopback" in disallowed_host_reasons("::ffff:127.0.0.1", allow_private=True)
     assert "link-local" in disallowed_host_reasons("169.254.1.1", allow_private=True)
+    assert not disallowed_host_reasons("100.64.0.10", allow_private=True)
+    assert "loopback" in disallowed_host_reasons("2002:7f00:1::1", allow_private=True)
+
+
+def test_webhook_url_on_shared_address_space_is_rejected() -> None:
+    with pytest.raises(UnsafeWebhookUrlError, match="shared address space"):
+        validate_webhook_url("https://100.64.0.10/hook")

@@ -944,7 +944,7 @@ alert = DQAlert(
 
 <FeatureTags>
   <FeatureLifecycleStage stage="beta" heading={false} />
-  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+  <AvailableSinceVersion productName="DQX" version="0.19.0" heading={false} />
 </FeatureTags>
 
 `DQEmailAlertDestination` sends the alert as an email in plain text through an SMTP server. The subject is the alert title. The body lists the summary, condition, table, run, severity, observed metrics, user metadata and extras.
@@ -958,13 +958,14 @@ Any SMTP server works. These are the settings for common email services:
 | SendGrid | `smtp.sendgrid.net` | 587 | The literal user name `apikey`, and a SendGrid API key |
 | Google Workspace SMTP relay | `smtp-relay.gmail.com` | 587 | Depends on the relay settings: a Workspace login, or none if the relay allows your IP addresses |
 
-Google Cloud has no email service of its own, so on GCP use another email service or your company's mail relay. The `sender` must be an address the service lets you send from, such as a verified identity in SES or the MailFrom address of a connected domain in Azure.
+Google Cloud has no email service of its own, so on GCP use another email service or your company's mail relay. The `sender` must be an address the service lets you send from, such as a verified identity in SES or the MailFrom address of a connected domain in Azure. The `sender` and `recipients` must be plain addresses in ASCII, with no display names.
 
 The destination has these safety rules:
 
 - TLS is always used. With `use_ssl: false` (the default), DQX connects on port 25, 587 or 2525 and upgrades with STARTTLS; it fails if the server doesn't offer STARTTLS. With `use_ssl: true`, DQX uses TLS from the start, which port 465 requires. `smtp_port` must be 25, 465, 587 or 2525.
-- Certificates are always verified. If your relay uses a certificate issued by your company's own certificate authority, set `ca_certificate` to that authority's PEM text (plain or as a secret). DQX then trusts only that authority. Verification can't be turned off.
-- Internal addresses are blocked, as for webhooks: `smtp_host` can't be `localhost`, or a loopback, private, link-local, reserved or cloud metadata IP address. To send through an internal relay at a private IP address, set `allow_private_hosts: true`. Loopback, link-local and the metadata endpoint stay blocked. Host names aren't resolved, so a relay addressed by name doesn't need this option.
+- Certificates are always verified. If your relay uses a certificate issued by your company's own certificate authority, set `ca_certificate` to that authority's PEM text (plain or as a secret). DQX then trusts only that authority. An empty `ca_certificate` is an error. Verification can't be turned off.
+- Internal addresses are blocked, as for webhooks: `smtp_host` can't be `localhost`, or a loopback, private, shared (carrier-grade NAT), link-local, reserved or cloud metadata IP address. Before each attempt, DQX also resolves a host name, checks every address it resolves to, and connects only to an address it checked. To send through an internal relay at a private address, whether you give its IP address or a name that resolves to it, set `allow_private_hosts: true`. Loopback, link-local and the metadata endpoint stay blocked.
+- Each email is sent at most once. DQX retries temporary failures, such as a refused connection or a 4xx reply, with exponential backoff. If the connection drops while the message is being sent, DQX doesn't retry, because the server may already have accepted it; the failure shows in the alert's `destination_errors`.
 - Credentials are optional, but `username` and `password` must be set together. Store the password as a secret; a plaintext password logs a warning.
 
 <Admonition type="note" title="Allow outbound SMTP from your compute">

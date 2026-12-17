@@ -21,6 +21,7 @@ from databricks.labs.dqx.actions.email_delivery import (
     SmtpCredentials,
     SmtpServer,
     build_tls_context,
+    is_dns_name,
     validate_smtp_server,
 )
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
@@ -48,18 +49,22 @@ class DQEmailAlertDestination(AlertDestination):
         smtp_host: SMTP server host name, e.g. *email-smtp.us-east-1.amazonaws.com*.
         smtp_port: SMTP server port: 25, 465, 587 (default), or 2525.
         use_ssl: *True* for implicit TLS (port 465); *False* (default) for STARTTLS.
-        sender: The *From* address. Must be an address the SMTP server is allowed to send from.
-        recipients: One or more *To* addresses.
+        sender: The *From* address: plain ASCII, with no display name. Must be an address the SMTP
+            server is allowed to send from.
+        recipients: One or more *To* addresses, plain ASCII, with no display names.
         username: Optional SMTP user name (plain string or *DQSecret*). Set together with *password*.
             Not shown in the destination's repr.
         password: Optional SMTP password (plain string or *DQSecret*). Set together with *username*.
             Not shown in the destination's repr. Treat plaintext values as development-only; use
             *DQSecret* in production.
-        allow_private_hosts: Allow a private IP address as *smtp_host*, for an internal mail relay.
-            Defaults to *False*. Loopback, link-local, and the cloud metadata endpoint stay blocked.
+        allow_private_hosts: Allow a private address for *smtp_host*, for an internal mail relay. This
+            covers an IP literal and a host name that resolves to a private address (names are resolved
+            when sending, and every address is checked). Defaults to *False*. Loopback, link-local, and
+            the cloud metadata endpoint stay blocked.
         ca_certificate: Optional PEM text of a private certificate authority (plain string or
             *DQSecret*), for a relay whose certificate is issued by a company authority. When set, only
-            this authority is trusted. Certificate verification cannot be turned off.
+            this authority is trusted; an empty value is rejected. Certificate verification cannot be
+            turned off.
     """
 
     type: Literal["email"] = "email"
@@ -169,22 +174,25 @@ class DQEmailAlertDestination(AlertDestination):
 
 
 def _validate_address(value: str, field_name: str) -> str:
-    """Return *value* if it is a single bare email address, without a display name or domain literal.
+    """Return *value* if it is a single bare ASCII email address whose domain is a valid host name.
 
-    The address itself is not included in the error, since addresses are personal data.
+    Display names, domain literals, non-ASCII characters and invalid domain labels are rejected here,
+    so a destination that couldn't send (non-ASCII needs the SMTPUTF8 extension, which many servers
+    don't offer) fails when it is built instead of on every alert. The address itself is not included
+    in the error, since addresses are personal data.
 
     Raises:
         InvalidActionError: If *value* is not a valid address.
     """
     error = InvalidActionError(f"DQEmailAlertDestination '{field_name}' contains an invalid email address.")
     # Rejecting whitespace and control characters up front also stops header injection (CR/LF).
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+    if not value.isascii() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise error
     try:
         address = Address(addr_spec=value)
     except (ValueError, HeaderParseError):
         raise error from None
-    if address.addr_spec != value or not address.username or address.domain.startswith("["):
+    if address.addr_spec != value or not address.username or not is_dns_name(address.domain):
         raise error
     return value
 

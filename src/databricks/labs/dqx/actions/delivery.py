@@ -38,6 +38,10 @@ _USER_AGENT = f"databricks-labs-dqx/{__version__}"
 # Cloud-metadata endpoint — blocked explicitly regardless of is_link_local result.
 _CLOUD_METADATA_IP = ipaddress.IPv4Address("169.254.169.254")
 
+# Shared address space (carrier-grade NAT, RFC 6598). Python reports it as neither private nor
+# reserved, so it is checked explicitly.
+_SHARED_ADDRESS_SPACE = ipaddress.IPv4Network("100.64.0.0/10")
+
 
 def _sanitize_host(host: str) -> str:
     """Strip newlines and ASCII control characters from *host* (CWE-117)."""
@@ -141,16 +145,17 @@ def _host_matches_suffix(host_lower: str, suffix: str) -> bool:
 def disallowed_host_reasons(host: str, *, allow_private: bool = False) -> list[str]:
     """Return the reasons *host* is not a safe outbound destination, or an empty list if it is.
 
-    Rejects *localhost* and literal IP addresses that are loopback, private, link-local, reserved,
-    unspecified, or the cloud metadata endpoint. A domain name other than *localhost* is not resolved
-    (DNS-rebinding protection is out of scope), so it always passes. Shared by the webhook and email
-    delivery paths so both apply the same rules.
+    Rejects *localhost* and literal IP addresses that are loopback, private, shared (carrier-grade
+    NAT), link-local, reserved, unspecified, or the cloud metadata endpoint. An IPv4 address embedded in
+    an IPv4-mapped or 6to4 IPv6 address is checked too. A domain name other than *localhost* is not
+    resolved here, so it always passes; the email client resolves names and checks each address with
+    this function. Shared by the webhook and email delivery paths so both apply the same rules.
 
     Args:
         host: The host name or IP literal, already sanitized and without a trailing dot.
-        allow_private: When *True*, private addresses (e.g. an internal mail relay on 10.x) are
-            allowed. Loopback, link-local, reserved, unspecified, and the cloud metadata endpoint
-            stay blocked.
+        allow_private: When *True*, private and shared addresses (e.g. an internal mail relay on
+            10.x) are allowed. Loopback, link-local, reserved, unspecified, and the cloud metadata
+            endpoint stay blocked.
 
     Returns:
         The list of reasons (e.g. *["loopback"]*); empty when *host* is allowed.
@@ -160,11 +165,13 @@ def disallowed_host_reasons(host: str, *, allow_private: bool = False) -> list[s
     addr = _parse_ip_literal(host)
     if addr is None:
         return []
-    # Also judge an IPv4-mapped IPv6 address (::ffff:127.0.0.1) by its IPv4 form: older Pythons report
-    # it only as private, which allow_private would otherwise let through to loopback.
-    candidates = [addr]
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        candidates.append(addr.ipv4_mapped)
+    # Also judge an IPv4 address embedded in an IPv6 one by its IPv4 form: an IPv4-mapped address
+    # (::ffff:127.0.0.1) or a 6to4 address (2002:7f00:1::) is reported only as private, which
+    # allow_private would otherwise let through to loopback. NAT64 (64:ff9b::/96) is reserved, so it
+    # is always blocked.
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        candidates.extend(embedded for embedded in (addr.ipv4_mapped, addr.sixtofour) if embedded is not None)
     reasons: list[str] = []
     for candidate in candidates:
         for reason in _ip_reasons(candidate, allow_private=allow_private):
@@ -182,6 +189,8 @@ def _ip_reasons(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_pr
         reasons.append("loopback")
     if addr.is_private and not allow_private:
         reasons.append("private")
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _SHARED_ADDRESS_SPACE and not allow_private:
+        reasons.append("shared address space")
     if addr.is_link_local:
         reasons.append("link-local")
     if addr.is_reserved:
