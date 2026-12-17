@@ -130,6 +130,18 @@ EWKT input (`SRID=...;` prefix) is not parsed by `try_to_geometry` on every runt
 Binary (WKB/EWKB) values are shown as WKT in failure messages, or as hex when they cannot be parsed.
 </Admonition>
 
+### Timestamp limits and time zones
+
+Timestamp limits work like SQL `TIMESTAMP '...'` literals, so a check flags the same rows wherever it runs, including from a laptop over Databricks Connect:
+
+- **No offset** (`2024-01-01T12:00:00`, or a `datetime` without `tzinfo`): read in the Spark session time zone (`spark.sql.session.timeZone`), not the time zone of the machine running your code. Unquoted timestamps in YAML work the same way.
+- **With an offset** (`2024-01-01T12:00:00Z`, `2024-01-01T12:00:00+05:30`, or a `datetime` with `tzinfo`): an exact point in time.
+- **`TIMESTAMP_NTZ` columns:** use a limit without an offset; it is compared as wall-clock time. With an offset, the result depends on the session time zone.
+
+In DQX v0.17.2 and earlier, a limit without an offset was read in the time zone of the machine running your code, so the same check could flag different rows over Databricks Connect.
+
+If your code builds a limit from the local clock, for example `base_timestamp=datetime.now()` in `is_data_fresh`, make it timezone-aware with `datetime.now(timezone.utc)`. A `datetime` without `tzinfo` is now read in the session time zone, so where that differs from the machine's time zone, a naive `datetime.now()` limit is shifted by the difference.
+
 ### Usage examples
 
 Below are fully specified examples of how to define row-level checks declaratively in YAML format and programmatically with DQX classes. Both are equivalent and can be used interchangeably.
