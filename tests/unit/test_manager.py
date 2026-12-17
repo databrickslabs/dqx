@@ -1,9 +1,14 @@
 from unittest.mock import create_autospec, PropertyMock
 
+import pytest
+
 from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql.conf import RuntimeConfig
+from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 
 from databricks.labs.dqx import check_funcs
+from databricks.labs.dqx.errors import UnsafeSqlQueryError
 from databricks.labs.dqx.executor import DQCheckResult
 from databricks.labs.dqx.manager import (
     DQRuleManager,
@@ -333,6 +338,59 @@ def test_rule_manager_skips_check_with_destructive_row_filter_positional():
     assert "skipped" in str(result.condition).lower()
 
 
+def _make_spark_with_conf(conf: RuntimeConfig) -> SparkSession:
+    spark = create_autospec(SparkSession)
+    type(spark).conf = PropertyMock(return_value=conf)
+    return spark
+
+
+def _make_array_path_manager(column: str, spark: SparkSession, case_sensitive: bool | None = None) -> DQRuleManager:
+    df = create_autospec(DataFrame)
+    type(df).schema = PropertyMock(return_value=StructType([StructField("tags", ArrayType(StringType()))]))
+    return DQRuleManager(
+        check=DQRowRule(name="tags_check", check_func=check_funcs.is_not_null, column=column),
+        df=df,
+        spark=spark,
+        engine_user_metadata={},
+        run_time_overwrite=None,
+        run_id="test-run",
+        case_sensitive=case_sensitive,
+    )
+
+
+def test_rule_manager_matches_array_path_case_insensitively_when_case_sensitivity_config_is_not_available():
+    conf = create_autospec(RuntimeConfig)
+    conf.get.side_effect = AnalysisException(
+        "[CONFIG_NOT_AVAILABLE.WITHOUT_SUGGESTION] Configuration spark.sql.caseSensitive is not available."
+    )
+
+    manager = _make_array_path_manager("TAGS[*]", _make_spark_with_conf(conf))
+
+    assert not manager.invalid_columns
+
+
+def test_rule_manager_reports_raw_path_as_invalid_when_array_path_does_not_match_case_sensitive_schema():
+    conf = create_autospec(RuntimeConfig)
+    conf.get.return_value = "true"
+
+    manager = _make_array_path_manager("TAGS[*]", _make_spark_with_conf(conf))
+
+    assert manager.invalid_columns == ["TAGS[*]"]
+    assert manager.skip_message == "Check evaluation skipped due to invalid check columns: ['TAGS[*]']"
+
+
+@pytest.mark.parametrize("case_sensitive, expected_invalid_columns", [(False, []), (True, ["TAGS[*]"])])
+def test_rule_manager_uses_given_case_sensitivity_without_reading_spark_config_when_case_sensitive_is_provided(
+    case_sensitive: bool, expected_invalid_columns: list[str]
+):
+    conf = create_autospec(RuntimeConfig)
+
+    manager = _make_array_path_manager("TAGS[*]", _make_spark_with_conf(conf), case_sensitive=case_sensitive)
+
+    assert manager.invalid_columns == expected_invalid_columns
+    conf.get.assert_not_called()
+
+
 def _make_manager_for_column(df: DataFrame, column: str, check_filter: str | None = None) -> DQRuleManager:
     spark_mock = create_autospec(SparkSession)
     return DQRuleManager(
@@ -585,3 +643,44 @@ def test_known_input_cache_without_facts_never_returns_any():
     input_df = _df_with_dtypes(list(INPUT_DTYPES))
 
     assert KnownInputSchemaCache(None).get(input_df, input_df) is None
+
+
+def _make_manager_without_validation(df: DataFrame, check: DQRowRule) -> DQRuleManager:
+    spark_mock = create_autospec(SparkSession)
+    return DQRuleManager(
+        check=check,
+        df=df,
+        spark=spark_mock,
+        engine_user_metadata={},
+        run_time_overwrite=None,
+        run_id="test-run",
+        eagerly_validate_checks=False,
+    )
+
+
+def test_rule_manager_without_validation_does_not_validate_check():
+    """With eager validation disabled an unresolvable check is neither validated nor skipped; Spark rejects it later."""
+    df_mock = create_autospec(DataFrame)
+    columns = PropertyMock(return_value=["id"])
+    type(df_mock).columns = columns
+    type(df_mock.select.return_value).schema = PropertyMock(side_effect=AnalysisException("unresolved"))
+    check = DQRowRule(
+        check_func=check_funcs.is_not_null, column="missing_col", filter="other_missing > 0", message_expr="nope"
+    )
+
+    manager = _make_manager_without_validation(df_mock, check)
+
+    assert manager.is_skipped is False
+    assert manager.skip_message == ""
+    columns.assert_not_called()
+    df_mock.select.assert_not_called()
+
+
+def test_rule_manager_without_validation_raises_for_unsafe_filter():
+    df_mock = create_autospec(DataFrame)
+    check = DQRowRule(check_func=check_funcs.is_not_null, column="id", filter="1=1; DROP TABLE t")
+
+    manager = _make_manager_without_validation(df_mock, check)
+
+    with pytest.raises(UnsafeSqlQueryError):
+        manager.process()

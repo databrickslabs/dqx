@@ -23,7 +23,7 @@ from databricks.labs.dqx.actions import (
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.email_delivery import EmailClient, SmtpCredentials, SmtpServer
 from databricks.labs.dqx.actions.message import AlertMessage, StandardMessageBuilder
-from databricks.labs.dqx.actions.secrets import SecretResolver
+from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.config import DQSecret
 from databricks.labs.dqx.errors import AlertDeliveryError, InvalidActionError
 

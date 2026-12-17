@@ -27,7 +27,7 @@ from databricks.sdk import WorkspaceClient
 
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.email_delivery import EmailClient
-from databricks.labs.dqx.actions.secrets import SecretResolver
+from databricks.labs.dqx.secrets import SecretResolver
 
 
 # ---------------------------------------------------------------------------
