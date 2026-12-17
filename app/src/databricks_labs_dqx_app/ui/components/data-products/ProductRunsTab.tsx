@@ -12,10 +12,12 @@
  * validation runs against frozen/draft rule snapshots, fetched via
  * `useListRunSets`/`useGetRunSet` — never the Jobs API.
  */
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Link } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -26,9 +28,23 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { ChevronDown, ChevronLeft, ChevronRight, ExternalLink, Loader2 } from "lucide-react";
-import { useGetRunSet, type DataProductOut, type RunSetSummaryOut } from "@/lib/api";
+import { ChevronDown, ChevronLeft, ChevronRight, CircleStop, ExternalLink, Loader2 } from "lucide-react";
+import {
+  cancelDryRun,
+  getGetRunSetQueryKey,
+  getListRunSetsQueryKey,
+  useGetRunSet,
+  type DataProductOut,
+  type RunSetSummaryOut,
+  type User as UserType,
+} from "@/lib/api";
+import { getListValidationRunsQueryKey } from "@/lib/api-custom";
+import { useCurrentUserSuspense } from "@/hooks/use-suspense-queries";
+import { usePermissions } from "@/hooks/use-permissions";
 import { useProductRunSets } from "@/hooks/use-product-run-sets";
+import { extractApiError } from "@/lib/api-error";
+import { canCancelRun } from "@/lib/run-cancel";
+import selector from "@/lib/selector";
 import { formatDateTime } from "@/lib/format-utils";
 
 const PAGE_SIZE = 25;
@@ -227,6 +243,12 @@ export function ProductRunsTab({ product }: { product: DataProductOut }) {
  *  tick without the user re-opening the row. */
 function RunSetMembers({ runSetId, row }: { runSetId: string; row: RunSetSummaryOut }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const perms = usePermissions();
+  const { data: currentUser } = useCurrentUserSuspense(selector<UserType>());
+  const currentUserEmail = currentUser?.user_name ?? "";
+  const [cancellingRunIds, setCancellingRunIds] = useState<Set<string>>(() => new Set());
+
   const { data, isLoading, isError } = useGetRunSet(runSetId, {
     query: {
       select: (d) => d.data,
@@ -234,6 +256,36 @@ function RunSetMembers({ runSetId, row }: { runSetId: string; row: RunSetSummary
       refetchIntervalInBackground: false,
     },
   });
+
+  const handleCancelMember = useCallback(
+    async (runId: string) => {
+      setCancellingRunIds((prev) => new Set(prev).add(runId));
+      try {
+        await cancelDryRun(runId);
+        toast.info(t("runsHistory.runCanceled"));
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: getGetRunSetQueryKey(runSetId) }),
+          ...(row.product_id
+            ? [
+                queryClient.invalidateQueries({
+                  queryKey: getListRunSetsQueryKey({ product_id: row.product_id }),
+                }),
+              ]
+            : []),
+          queryClient.invalidateQueries({ queryKey: getListValidationRunsQueryKey() }),
+        ]);
+      } catch (err) {
+        toast.error(extractApiError(err, t("runsHistory.failedCancelRun")));
+      } finally {
+        setCancellingRunIds((prev) => {
+          const next = new Set(prev);
+          next.delete(runId);
+          return next;
+        });
+      }
+    },
+    [queryClient, row.product_id, runSetId, t],
+  );
 
   if (isLoading) {
     return (
@@ -285,14 +337,41 @@ function RunSetMembers({ runSetId, row }: { runSetId: string; row: RunSetSummary
           {/* Deep link to the filtered Runs History row, under the parent's
               members+status columns. */}
           <TableCell colSpan={2} className="py-1.5 text-right">
-            <Link
-              to="/runs-history"
-              search={{ runSetId }}
-              className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground hover:underline"
-            >
-              {t("dataProducts.runsViewInHistory")}
-              <ExternalLink className="h-3 w-3 opacity-60" />
-            </Link>
+            <div className="inline-flex items-center justify-end gap-2">
+              {canCancelRun({
+                status: m.status,
+                requestingUser: row.created_by,
+                currentUserEmail,
+                canRunRules: perms.canRunRules,
+                isAdmin: perms.isAdmin,
+              }) && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-1.5 text-xs text-destructive hover:text-destructive hover:bg-destructive/10 gap-1"
+                  disabled={cancellingRunIds.has(m.run_id)}
+                  onClick={() => void handleCancelMember(m.run_id)}
+                  title={t("runsHistory.cancelRun")}
+                  aria-label={t("runsHistory.cancelRun")}
+                >
+                  {cancellingRunIds.has(m.run_id) ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <CircleStop className="h-3 w-3" />
+                  )}
+                  {t("runsHistory.cancelRunButton")}
+                </Button>
+              )}
+              <Link
+                to="/runs-history"
+                search={{ runSetId }}
+                className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground hover:underline"
+              >
+                {t("dataProducts.runsViewInHistory")}
+                <ExternalLink className="h-3 w-3 opacity-60" />
+              </Link>
+            </div>
           </TableCell>
         </TableRow>
       ))}

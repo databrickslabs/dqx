@@ -1,6 +1,9 @@
 import { createFileRoute, Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { PageBreadcrumb } from "@/components/layout/PageBreadcrumb";
 import {
+  cancelDryRun,
+  cancelProfileRun,
+  getListProfileRunsQueryKey,
   useGetRunSet,
   useGetDataProduct,
   useListMonitoredTables,
@@ -8,6 +11,7 @@ import {
 } from "@/lib/api";
 import { isAxiosError } from "axios";
 import {
+  getListValidationRunsQueryKey,
   useListValidationRuns,
   useWorkspaceHost,
   type ValidationRunSummaryOut,
@@ -15,7 +19,11 @@ import {
 import { useListProfileRuns, type ProfileRunSummaryOut } from "@/lib/api";
 import { CommentThread } from "@/components/CommentThread";
 import { useCurrentUserSuspense } from "@/hooks/use-suspense-queries";
+import { usePermissions } from "@/hooks/use-permissions";
+import { extractApiError } from "@/lib/api-error";
+import { canCancelRun } from "@/lib/run-cancel";
 import selector from "@/lib/selector";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -110,6 +118,7 @@ interface HistoryRun {
    *  the true start can't be recovered (old runs). */
   duration_seconds: number | null;
   job_run_id: number | null;
+  canceled_by: string | null;
 }
 
 function validationToHistory(run: ValidationRunSummaryOut): HistoryRun {
@@ -125,6 +134,7 @@ function validationToHistory(run: ValidationRunSummaryOut): HistoryRun {
     error_message: run.error_message,
     duration_seconds: run.duration_seconds ?? null,
     job_run_id: run.job_run_id ?? null,
+    canceled_by: run.canceled_by ?? null,
   };
 }
 
@@ -141,6 +151,7 @@ function profileToHistory(run: ProfileRunSummaryOut): HistoryRun {
     error_message: null,
     duration_seconds: run.duration_seconds ?? null,
     job_run_id: run.job_run_id ?? null,
+    canceled_by: run.canceled_by ?? null,
   };
 }
 
@@ -302,6 +313,7 @@ function RunHistoryContent() {
   const { runSetId, tableFqn, productId } = useSearch({ from: "/_sidebar/runs-history" });
   const { data: currentUser } = useCurrentUserSuspense(selector<UserType>());
   const currentUserEmail = currentUser?.user_name ?? "";
+  const perms = usePermissions();
 
   // Deep link into the workspace: {host}/jobs/{job_id}/runs/{job_run_id}.
   // Both host and job_id are workspace-global; the per-row job_run_id
@@ -370,6 +382,7 @@ function RunHistoryContent() {
   const [kindFilter, setKindFilter] = useState("all");
   const [runByFilter, setRunByFilter] = useState("all");
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+  const [cancellingRunKeys, setCancellingRunKeys] = useState<Set<string>>(() => new Set());
 
   const {
     data: validationResp,
@@ -461,6 +474,45 @@ function RunHistoryContent() {
     runningFqnByIdRef.current = current;
     if (completedFqns.length > 0) invalidateResultsAfterRunCompletion(queryClient, completedFqns);
   }, [allRuns, queryClient]);
+
+  const handleCancelRun = useCallback(
+    async (run: HistoryRun) => {
+      const key = `${run.kind}:${run.run_id}`;
+      setCancellingRunKeys((prev) => new Set(prev).add(key));
+      try {
+        if (run.kind === "profiling") {
+          await cancelProfileRun(run.run_id);
+          toast.info(t("runsHistory.runCanceled"));
+          await Promise.all([
+            refetchProfile(),
+            queryClient.invalidateQueries({ queryKey: getListProfileRunsQueryKey() }),
+          ]);
+        } else {
+          await cancelDryRun(run.run_id);
+          toast.info(t("runsHistory.runCanceled"));
+          await Promise.all([
+            refetchValidation(),
+            queryClient.invalidateQueries({ queryKey: getListValidationRunsQueryKey() }),
+            queryClient.invalidateQueries({
+              predicate: (q) =>
+                Array.isArray(q.queryKey) &&
+                typeof q.queryKey[0] === "string" &&
+                q.queryKey[0].startsWith("/api/v1/run-sets"),
+            }),
+          ]);
+        }
+      } catch (err) {
+        toast.error(extractApiError(err, t("runsHistory.failedCancelRun")));
+      } finally {
+        setCancellingRunKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [queryClient, refetchProfile, refetchValidation, t],
+  );
 
   const { catalogs, schemasByCatalog, tablesByCatalogSchema } = useMemo(() => {
     const catalogSet = new Set<string>();
@@ -703,6 +755,7 @@ function RunHistoryContent() {
             <SelectItem value="FAILED">{t("runsHistory.failedOption")}</SelectItem>
             <SelectItem value="RUNNING">{t("runsHistory.runningOption")}</SelectItem>
             <SelectItem value="SUCCESS">{t("runsHistory.successOption")}</SelectItem>
+            <SelectItem value="CANCELED">{t("runsHistory.canceledOption")}</SelectItem>
           </SelectContent>
         </Select>
 
@@ -799,26 +852,37 @@ function RunHistoryContent() {
                   <TableHead className="text-xs font-medium">
                     <SortableHeader label={t("runsHistory.headerRunDate")} sortKey="run_date" active={rSortKey === "run_date"} direction={rSortDir} onSort={handleRunsSort} />
                   </TableHead>
-                  <TableHead className="text-xs font-medium text-right w-16">{t("runsHistory.headerRun")}</TableHead>
+                  <TableHead className="text-xs font-medium text-right whitespace-nowrap">{t("runsHistory.headerRun")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {pagedRuns.map((run) => (
-                  <RunHistoryRow
-                    key={`${run.kind}:${run.run_id}`}
-                    run={run}
-                    now={now}
-                    runUrlBase={runUrlBase}
-                    monitoredTableId={bindingIdByFqn.get(run.source_table_fqn) ?? null}
-                    frozenElapsedMs={lastElapsedRef.current.get(`${run.kind}:${run.run_id}`)}
-                    isExpanded={expandedRunId === `${run.kind}:${run.run_id}`}
-                    onToggle={() =>
-                      setExpandedRunId((prev) =>
-                        prev === `${run.kind}:${run.run_id}` ? null : `${run.kind}:${run.run_id}`,
-                      )
-                    }
-                  />
-                ))}
+                {pagedRuns.map((run) => {
+                  const runKey = `${run.kind}:${run.run_id}`;
+                  const allowCancel = canCancelRun({
+                    status: run.status,
+                    requestingUser: run.requesting_user,
+                    currentUserEmail,
+                    canRunRules: perms.canRunRules,
+                    isAdmin: perms.isAdmin,
+                  });
+                  return (
+                    <RunHistoryRow
+                      key={runKey}
+                      run={run}
+                      now={now}
+                      runUrlBase={runUrlBase}
+                      monitoredTableId={bindingIdByFqn.get(run.source_table_fqn) ?? null}
+                      frozenElapsedMs={lastElapsedRef.current.get(runKey)}
+                      isExpanded={expandedRunId === runKey}
+                      onToggle={() =>
+                        setExpandedRunId((prev) => (prev === runKey ? null : runKey))
+                      }
+                      canCancel={allowCancel}
+                      isCancelling={cancellingRunKeys.has(runKey)}
+                      onCancel={() => void handleCancelRun(run)}
+                    />
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
@@ -903,6 +967,9 @@ function RunHistoryRow({
   frozenElapsedMs,
   isExpanded,
   onToggle,
+  canCancel,
+  isCancelling,
+  onCancel,
 }: {
   run: HistoryRun;
   now: number;
@@ -911,6 +978,9 @@ function RunHistoryRow({
   frozenElapsedMs?: number;
   isExpanded: boolean;
   onToggle: () => void;
+  canCancel: boolean;
+  isCancelling: boolean;
+  onCancel: () => void;
 }) {
   const { t } = useTranslation();
   // Only FAILED runs are expandable — success/running rows carry no extra
@@ -966,7 +1036,17 @@ function RunHistoryRow({
           </div>
         </TableCell>
         <TableCell>
-          <StatusBadge status={run.status} />
+          <div className="flex flex-col gap-0.5">
+            <StatusBadge status={run.status} />
+            {run.status === "CANCELED" && run.canceled_by && (
+              <span
+                className="text-[10px] text-muted-foreground truncate max-w-[140px]"
+                title={run.canceled_by}
+              >
+                {t("runsHistory.canceledBy", { user: run.canceled_by.split("@")[0] })}
+              </span>
+            )}
+          </div>
         </TableCell>
         <TableCell className="text-xs text-muted-foreground truncate max-w-[180px]" title={run.requesting_user ?? ""}>
           {run.requesting_user ?? "—"}
@@ -978,18 +1058,44 @@ function RunHistoryRow({
           {formatDate(run.created_at)}
         </TableCell>
         <TableCell className="text-right">
-          {runUrl ? (
-            <a
-              href={runUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="inline-flex items-center justify-center text-muted-foreground hover:text-foreground"
-              title={t("runsHistory.openInDatabricks")}
-              aria-label={t("runsHistory.openInDatabricks")}
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+          {canCancel || runUrl ? (
+            <div className="inline-flex items-center justify-end gap-1.5">
+              {canCancel && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs text-destructive hover:text-destructive hover:bg-destructive/10 gap-1"
+                  disabled={isCancelling}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCancel();
+                  }}
+                  title={t("runsHistory.cancelRun")}
+                  aria-label={t("runsHistory.cancelRun")}
+                >
+                  {isCancelling ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CircleStop className="h-3.5 w-3.5" />
+                  )}
+                  {t("runsHistory.cancelRunButton")}
+                </Button>
+              )}
+              {runUrl && (
+                <a
+                  href={runUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center justify-center text-muted-foreground hover:text-foreground"
+                  title={t("runsHistory.openInDatabricks")}
+                  aria-label={t("runsHistory.openInDatabricks")}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+            </div>
           ) : (
             <span className="text-xs text-muted-foreground">—</span>
           )}
