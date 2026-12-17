@@ -38,6 +38,7 @@ from pyspark.sql.types import DataType
 
 from databricks.labs.dqx.profiler.common import TEXT_TYPES
 from databricks.labs.dqx.profiler.profile_options import PROFILE_OPTION_DISTINCT_RATIO, PROFILE_OPTION_MAX_IN_COUNT
+from databricks.labs.dqx.utils import quote_column_name
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +240,7 @@ def _detect_enum(ctx: DQProfileContext) -> DQSemanticType | None:
         return None
 
     col = ctx.df.columns[0]
-    distinct_rows = ctx.df.select(col).distinct().collect()
+    distinct_rows = ctx.df.select(F.col(quote_column_name(col))).distinct().collect()
     distinct_values = {row[0] for row in distinct_rows}
 
     return DQSemanticType(name="enum", properties=EnumProperties(values=distinct_values))
@@ -296,8 +297,8 @@ def _detect_numeric_key(ctx: DQProfileContext, cardinality: int) -> DQSemanticTy
 def _detect_text_key(ctx: DQProfileContext) -> DQSemanticType | None:
     col = ctx.df.columns[0]
     agg = ctx.df.select(
-        F.min(F.length(F.col(col))).alias("min_len"),
-        F.max(F.length(F.col(col))).alias("max_len"),
+        F.min(F.length(F.col(quote_column_name(col)))).alias("min_len"),
+        F.max(F.length(F.col(quote_column_name(col)))).alias("max_len"),
     ).first()
     if agg is None:
         return None

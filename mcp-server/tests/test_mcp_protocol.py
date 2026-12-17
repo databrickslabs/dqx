@@ -52,7 +52,7 @@ class TestToolDiscovery:
             tools = await client.list_tools()
         for t in tools:
             assert t.description, f"{t.name} has no description"
-            assert t.inputSchema and t.inputSchema.get("type") == "object", f"{t.name} has no input schema"
+            assert t.input_schema and t.input_schema.get("type") == "object", f"{t.name} has no input schema"
 
 
 class TestToolInvocation:

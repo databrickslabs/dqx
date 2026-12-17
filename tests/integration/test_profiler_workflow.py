@@ -5,6 +5,7 @@ import pytest
 from databricks.labs.blueprint.parallel import ManyError
 from databricks.sdk.errors import NotFound
 from databricks.labs.dqx.config import (
+    DQSecret,
     InstallationChecksStorageConfig,
     WorkspaceFileChecksStorageConfig,
     TableChecksStorageConfig,
@@ -12,6 +13,7 @@ from databricks.labs.dqx.config import (
 from databricks.labs.dqx.engine import DQEngine
 from tests.integration.conftest import setup_custom_check_func
 from tests.constants import TEST_CATALOG
+from tests.llm_endpoints import PROFILER_WORKFLOW_TEST_MODEL
 
 
 def _assert_ai_excludes_c_prefix_on_name(checks, require_column_reference=True):
@@ -406,20 +408,25 @@ def test_profiler_workflow_with_ai_rules_generation(ws, spark_keep_alive, setup_
     _assert_ai_excludes_c_prefix_on_name(checks)
 
 
+@pytest.mark.parametrize("legacy_reference", [False, True], ids=["secret_reference", "legacy_scope_key_string"])
 def test_profiler_workflow_with_ai_rules_generation_and_model_api_keys_as_secrets(
-    ws, spark_keep_alive, setup_serverless_workflows, make_secret_scope
+    ws, spark_keep_alive, setup_serverless_workflows, make_secret_scope, legacy_reference
 ):
     installation_ctx, run_config = setup_serverless_workflows()
     spark = spark_keep_alive.spark
 
     scope_name = make_secret_scope()
-    api_key = f"{scope_name}/api_key"
     ws.secrets.put_secret(scope=scope_name, key="api_key", string_value="")
-    api_base = f"{scope_name}/api_base"
     ws.secrets.put_secret(scope=scope_name, key="api_base", string_value="")
+    api_key: str | DQSecret = DQSecret(scope_name, "api_key")
+    api_base: str | DQSecret = DQSecret(scope_name, "api_base")
+    if legacy_reference:
+        # plain "scope/key" strings from earlier releases must keep working
+        api_key = f"{scope_name}/api_key"
+        api_base = f"{scope_name}/api_base"
 
     config = installation_ctx.config
-    config.llm_config.model.model_name = "databricks/databricks-meta-llama-3-1-8b-instruct"  # test different model
+    config.llm_config.model.model_name = PROFILER_WORKFLOW_TEST_MODEL  # test a non-default model
     config.llm_config.model.api_key = api_key  # test secret retrieval
     config.llm_config.model.api_base = api_base  # test secret retrieval
 

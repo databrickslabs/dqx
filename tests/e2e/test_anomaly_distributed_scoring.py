@@ -24,7 +24,10 @@ logger = logging.getLogger(__name__)
 def test_run_anomaly_distributed_scoring_notebook(
     ws: WorkspaceClient, packaged_anomaly_case: PackagedAnomalyCase
 ) -> None:
-    """Run normal scoring and the fresh-client missing-SHAP regression on persisted models."""
+    """Run normal scoring and the fresh-client missing-SHAP regression on persisted models.
+
+    Runs on serverless only; *packaged_anomaly_case* skips the test on classic compute.
+    """
     waiter = ws.jobs.run_now(job_id=packaged_anomaly_case.job_id)
     assert waiter.run_id is not None
     polling_completed = False
