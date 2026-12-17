@@ -112,6 +112,14 @@ def test_only_a_grouped_gate_asks_the_scorer_for_the_key_column():
         grouped_gate().key_column(None)
 
 
+def test_a_gates_curves_cannot_be_changed_in_place():
+    """Its curves must keep matching the Spark lookup built from the same calibrations."""
+    gate = grouped_gate("small")
+    for array in (gate.knots, gate.curve_rows, gate.seen):
+        with pytest.raises(ValueError):
+            array[0] = array[1]
+
+
 def test_the_global_curve_is_available_alongside_the_group_curves():
     np.testing.assert_array_equal(grouped_gate().global_severity(SCORES), severity_from_scores(SCORES, GLOBAL_POINTS))
 

@@ -629,6 +629,12 @@ def _linear_severity_from_knots(values: np.ndarray, percentiles: Sequence[float]
     return severity
 
 
+def _read_only(array: np.ndarray) -> np.ndarray:
+    """Mark *array* read-only, so a gate's curves cannot drift from the Spark lookup they must match."""
+    array.setflags(write=False)
+    return array
+
+
 @dataclass(frozen=True, eq=False)
 class AttributionGate:
     """Each row's own severity calibration, evaluated only to decide which rows are attributed.
@@ -643,6 +649,9 @@ class AttributionGate:
     because *null_out_unseen_baseline_scores* nulls such a row's contributions under every configuration;
     both use the same list of known groups. When no known groups were recorded, scoring treats no group as
     unseen, and neither does the gate.
+
+    *from_calibrations* builds the arrays read-only: the gate must keep matching the Spark lookup built from
+    the same calibrations, so its curves are not meant to change after construction.
 
     Attributes:
         percentiles: Percentiles shared by every curve, ascending.
@@ -683,12 +692,14 @@ class AttributionGate:
         curve_of = {key: row for row, key in enumerate(knots.groups, start=1)}
         return cls(
             percentiles=tuple(knots.percentiles),
-            knots=np.array([knots.fallback, *knots.groups.values()], dtype=float).reshape(
-                1 + len(knots.groups), len(knots.percentiles)
+            knots=_read_only(
+                np.array([knots.fallback, *knots.groups.values()], dtype=float).reshape(
+                    1 + len(knots.groups), len(knots.percentiles)
+                )
             ),
             group_index=pd.Index(keys, dtype=object),
-            curve_rows=np.array([curve_of.get(key, 0) for key in keys], dtype=np.intp),
-            seen=np.array([not known or key in known for key in keys], dtype=bool),
+            curve_rows=_read_only(np.array([curve_of.get(key, 0) for key in keys], dtype=np.intp)),
+            seen=_read_only(np.array([not known or key in known for key in keys], dtype=bool)),
             enforce_known=bool(known),
         )
 

@@ -36,6 +36,7 @@ from databricks.labs.dqx.anomaly.anomaly_engine import AnomalyEngine
 from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
 from databricks.labs.dqx.anomaly.group_config import MAX_BASELINE_GROUPS
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRegistry
+from databricks.labs.dqx.anomaly.transformers import SparkFeatureMetadata
 from databricks.labs.dqx.config import AnomalyParams
 from tests.constants import TEST_CATALOG
 from tests.integration_anomaly.synthetic_generators import (
@@ -397,7 +398,13 @@ def test_benchmark_anomaly_score_grouped_with_contributions(benchmark, request, 
         registry_table=registry_table,
         columns=columns,
         baseline_by=["store"],
+        # Every row trains and calibrates, so each group clears MIN_ROWS_PER_BASELINE_GROUP and gets its own
+        # curve; the default sampling would leave most groups on the global curve.
+        params=AnomalyParams(sample_fraction=1.0, train_ratio=1.0),
     )
+    record = AnomalyModelRegistry(spark).get_active_model(registry_table, model_name)
+    assert record is not None and record.features.feature_metadata is not None
+    calibrated_groups = len(SparkFeatureMetadata.from_json(record.features.feature_metadata).baseline_score_quantiles)
     _, apply_fn, info_col = has_no_row_anomalies(
         model_name=model_name,
         registry_table=registry_table,
@@ -422,6 +429,7 @@ def test_benchmark_anomaly_score_grouped_with_contributions(benchmark, request, 
     benchmark.extra_info["seed"] = SEED
     benchmark.extra_info["n_features"] = len(columns)
     benchmark.extra_info["n_groups"] = MAX_BASELINE_GROUPS
+    benchmark.extra_info["n_calibrated_groups"] = calibrated_groups
     benchmark.extra_info["n_train_rows"] = n_train
     benchmark.extra_info["n_test_rows"] = GROUPED_SCORE_ROWS
     benchmark.extra_info["flagged_frac"] = round(float(summary["flagged"]), 6)
