@@ -1065,7 +1065,7 @@ def test_keeps_input_rows_only_for_row_checks_and_row_preserving_dataset_checks(
         "databricks.labs.dqx.anomaly.check_funcs",  # needs the optional anomaly dependencies
     ],
 )
-def test_built_in_dataset_checks_are_row_preserving_unless_known_to_change_rows(module_name):
+def test_built_in_dataset_checks_are_row_preserving_unless_known_to_change_rows(module_name: str) -> None:
     """A new built-in dataset check must be marked with @row_preserving, or listed here if it can change rows."""
     module = pytest.importorskip(module_name)
     changes_rows: set[str] = set()  # compare_datasets is row-preserving unless check_missing_records is set

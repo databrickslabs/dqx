@@ -6,7 +6,9 @@ import pyspark.sql.functions as F
 import pytest
 import yaml
 from pyspark.errors import AnalysisException
-from pyspark.sql import Column, DataFrame
+from pyspark.sql import Column, DataFrame, SparkSession
+
+from databricks.sdk import WorkspaceClient
 
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.array_path import is_array_path_supported
@@ -267,7 +269,9 @@ def test_apply_checks_reports_failing_values_when_path_has_back_quoted_names(ws,
     assert apply_rule(ws, df, rule) == {1: [array_message(path, "regex_match", 1, ["'bad1'"])]}
 
 
-def test_apply_checks_reports_failing_values_when_path_has_20_array_levels(ws, spark):
+def test_apply_checks_reports_failing_values_when_path_has_20_array_levels(
+    ws: WorkspaceClient, spark: SparkSession
+) -> None:
     value: list = ["ok", "bad"]
     for _ in range(19):
         value = [value]
