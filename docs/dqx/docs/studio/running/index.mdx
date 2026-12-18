@@ -77,7 +77,7 @@ any time.
 ## Analyse in Lakehouse {#analyse-in-lakehouse}
 
 Studio stores every run's results in Unity Catalog, so you can query them outside the app from SQL, a
-notebook, an AI/BI dashboard, or an alerting job. For example, you can publish a simplified quality
+notebook, an AI/BI dashboard, or an alerting job. For example, you can publish a customized quality
 report to executives.
 
 ### What is stored where
@@ -90,6 +90,10 @@ Data quality has two different workloads, and Studio uses a different backend fo
 | Rules, schedules, roles, comments, and app settings | **Lakebase Postgres** | Fast point reads and writes, and transactions, for what the app itself reads on every click. |
 
 Everything you need for reporting is in Unity Catalog, so you do not need access to Lakebase.
+
+The rules themselves (the stored checks) live in Lakebase. To retrieve the approved checks, load them with
+DQX Core from the `dq_rules_core` view. See
+[Load and run checks in a pipeline](/docs/studio/monitoring/load-checks-in-a-pipeline).
 
 Object names have the form `<catalog>.<schema>.<object>`. Studio creates its schemas in the catalog you
 chose at setup. The schema names start with the **prefix** you chose at setup (default `dqx_studio`):
@@ -161,71 +165,8 @@ QUALIFY ROW_NUMBER() OVER (PARTITION BY input_location ORDER BY run_time DESC) =
 ORDER BY dq_score_pct;
 ```
 
-### Score trend over time
-
-Returns one row per published run of a table.
-
-```sql
-SELECT
-  run_time,
-  ROUND(MEASURE(score) * 100, 1) AS dq_score_pct,
-  MEASURE(failed_checks)         AS failed_checks,
-  MEASURE(total_checks)          AS total_checks
-FROM <catalog>.<prefix>_genie.mv_dq_scores
-WHERE input_location = 'main.sales.orders'
-  AND run_mode = 'published'
-GROUP BY run_time
-ORDER BY run_time;
-```
-
-### Score by dimension or severity
-
-Shows where quality is slipping, by quality dimension (for example Completeness or Validity) or by
-severity. Returns one row per dimension for the table's latest run. Checks that carry no dimension tag are
-grouped under `NULL`.
-
-```sql
-SELECT
-  dimension,
-  ROUND(MEASURE(score) * 100, 1) AS dq_score_pct,
-  MEASURE(failed_rule_count)     AS failing_rules,
-  MEASURE(rule_count)            AS rules
-FROM <catalog>.<prefix>_genie.mv_dq_scores
-WHERE input_location = 'main.sales.orders'
-  AND is_latest_run
-  AND run_mode = 'published'
-GROUP BY dimension
-ORDER BY dq_score_pct;
-```
-
-Replace `dimension` with `severity` to break the score down by severity instead. `is_latest_run` is true
-for a table's most recent run in any mode, so the query returns no rows if that run was a draft.
-
-### Tables below a score target
-
-A short list for an executive summary: the tables whose latest score is under a target. This one returns
-the tables under 90%, worst first. Change the target in the `WHERE` clause.
-
-```sql
-WITH runs AS (
-  SELECT
-    input_location,
-    run_time,
-    MEASURE(score) AS score
-  FROM <catalog>.<prefix>_genie.mv_dq_scores
-  WHERE run_mode = 'published'
-  GROUP BY input_location, run_id, run_time
-),
-latest AS (
-  SELECT *
-  FROM runs
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY input_location ORDER BY run_time DESC) = 1
-)
-SELECT input_location AS table_name, ROUND(score * 100, 1) AS dq_score_pct, run_time
-FROM latest
-WHERE score < 0.9
-ORDER BY score;
-```
+To trend the score or break it down, group by other dimensions of `mv_dq_scores` such as `run_time`,
+`dimension`, or `severity`.
 
 ### Which checks are failing
 
@@ -273,19 +214,6 @@ ORDER BY created_at DESC;
 Useful columns are `source_table_fqn`, `run_type` (`dryrun`, `scheduled`, or `preview`), `status`
 (`RUNNING`, `SUCCESS`, `FAILED`, or `CANCELED`), `total_rows`, `valid_rows`, `invalid_rows`,
 `error_rows`, `warning_rows`, and `created_at`.
-
-### Share results with executives
-
-To publish a simplified report, build an AI/BI dashboard or a scheduled query on `mv_dq_scores` and
-`v_dq_check_results`. Executives do not need access to the base tables or the quarantine table.
-
-Give each reader `USE CATALOG` on the Studio catalog and `USE SCHEMA` and `SELECT` on the
-`<prefix>_genie` schema or on the individual views. The views run with the rights of Studio's service
-principal, so a reader sees results for every table, not only the tables they can access in Unity
-Catalog. The views are not a permission boundary. Studio filters by catalog in the app, and a direct grant
-bypasses that filter. Grant access only to people who may see the quality results of all monitored tables.
-See [Permissions and entitlements](/docs/studio/governance/permissions-and-entitlements) for how Studio
-controls access in the app.
 
 ### Failing rows
 
