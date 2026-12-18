@@ -5,6 +5,7 @@ Provides:
 - *validate_smtp_server* — checks the host name and port before any connection is made.
 - *is_dns_name* — checks that a host name is ASCII and made of valid DNS labels.
 - *resolve_host* — resolves a host name to its IP addresses.
+- *SmtplibConnector* — opens an *smtplib* connection to one of the checked addresses.
 - *SmtpServer* / *SmtpCredentials* — connection settings, with secrets already resolved.
 - *EmailClient* — sends an *EmailMessage* over TLS with exponential-backoff retry.
 
@@ -208,49 +209,93 @@ def resolve_host(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
-def _open_socket(host: str, addresses: list[str], port: int, timeout: float) -> socket.socket:
-    """Connect to the first of *addresses* that accepts, trying each in order like *socket.create_connection*."""
-    last_error: OSError = OSError(f"No address to connect to for '{sanitize_for_log(host)}'")
-    for address in addresses:
-        try:
-            return socket.create_connection((address, port), timeout)
-        except OSError as exc:
-            last_error = exc
-    raise last_error
+# Opens a TCP connection: ((address, port), timeout_seconds) -> socket. Same shape as *socket.create_connection*.
+SocketOpener = Callable[[tuple[str, int], float], socket.socket]
 
 
 class _CheckedAddressSMTP(smtplib.SMTP):
-    """*smtplib.SMTP* that connects only to already-checked addresses, keeping the host name for STARTTLS."""
+    """*smtplib.SMTP* that opens its socket with *open_socket*, keeping the host name for STARTTLS."""
 
-    def __init__(self, host: str, port: int, *, addresses: list[str], timeout: float) -> None:
-        self._checked_addresses = addresses
+    def __init__(
+        self, host: str, port: int, *, open_socket: Callable[[str, int, float], socket.socket], timeout: float
+    ) -> None:
+        self._open_checked_socket = open_socket
         super().__init__(host, port, timeout=timeout)
 
     def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
-        return _open_socket(host, self._checked_addresses, port, timeout)
+        return self._open_checked_socket(host, port, timeout)
 
 
 class _CheckedAddressSMTPSSL(smtplib.SMTP_SSL):
-    """*smtplib.SMTP_SSL* that connects only to already-checked addresses, verifying TLS against the host name."""
+    """*smtplib.SMTP_SSL* that opens its socket with *open_socket*, verifying TLS against the host name."""
 
-    def __init__(self, host: str, port: int, *, addresses: list[str], timeout: float, context: ssl.SSLContext) -> None:
-        self._checked_addresses = addresses
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        open_socket: Callable[[str, int, float], socket.socket],
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        self._open_checked_socket = open_socket
         super().__init__(host, port, timeout=timeout, context=context)
 
     def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
-        raw_socket = _open_socket(host, self._checked_addresses, port, timeout)
-        return self.context.wrap_socket(raw_socket, server_hostname=host)
+        return self.context.wrap_socket(self._open_checked_socket(host, port, timeout), server_hostname=host)
 
 
-def _connect(server: SmtpServer, addresses: list[str], context: ssl.SSLContext, timeout: float) -> SmtpConnection:
-    """Open an *smtplib* connection to one of *addresses*: implicit TLS when *server.use_ssl*, else plain until STARTTLS.
+class SmtplibConnector:
+    """The default *SmtpConnector*: opens an *smtplib* connection to one of the checked addresses.
 
     Connecting to an address that was checked, instead of resolving the name again, means a DNS answer
-    that changes between the check and the connection can't redirect it to a blocked address.
+    that changes between the check and the connection can't redirect it to a blocked address. The
+    host name is still used for TLS, so the certificate is verified against it.
+
+    Args:
+        create_connection: Opens a TCP connection to one address; injectable for testing. Defaults to
+            *socket.create_connection*.
     """
-    if server.use_ssl:
-        return _CheckedAddressSMTPSSL(server.host, server.port, addresses=addresses, timeout=timeout, context=context)
-    return _CheckedAddressSMTP(server.host, server.port, addresses=addresses, timeout=timeout)
+
+    def __init__(self, *, create_connection: SocketOpener = socket.create_connection) -> None:
+        self._create_connection = create_connection
+
+    def __call__(
+        self, server: SmtpServer, addresses: list[str], context: ssl.SSLContext, timeout: float
+    ) -> SmtpConnection:
+        """Open the connection: implicit TLS when *server.use_ssl*, otherwise plain until STARTTLS.
+
+        Args:
+            server: The SMTP server settings.
+            addresses: The checked IP addresses of *server.host*, tried in order.
+            context: The TLS context.
+            timeout: Socket timeout in seconds.
+
+        Returns:
+            The open SMTP connection.
+
+        Raises:
+            OSError: When no address accepts the connection, or the TLS handshake fails.
+        """
+
+        def open_socket(host: str, port: int, socket_timeout: float) -> socket.socket:
+            return self._open_first(host, addresses, port, socket_timeout)
+
+        if server.use_ssl:
+            return _CheckedAddressSMTPSSL(
+                server.host, server.port, open_socket=open_socket, timeout=timeout, context=context
+            )
+        return _CheckedAddressSMTP(server.host, server.port, open_socket=open_socket, timeout=timeout)
+
+    def _open_first(self, host: str, addresses: list[str], port: int, timeout: float) -> socket.socket:
+        """Connect to the first of *addresses* that accepts, trying each in order like *socket.create_connection*."""
+        last_error: OSError = OSError(f"No address to connect to for '{sanitize_for_log(host)}'")
+        for address in addresses:
+            try:
+                return self._create_connection((address, port), timeout)
+            except OSError as exc:
+                last_error = exc
+        raise last_error
 
 
 def _checked_addresses(server: SmtpServer, resolver: HostResolver) -> list[str]:
@@ -309,7 +354,7 @@ class EmailClient:
         timeout: Per-connection socket timeout in seconds.
         sleeper: Callable used to sleep between retries; injectable for testing.
         connector: Callable that opens the SMTP connection to one of the checked addresses; injectable
-            for testing. Defaults to *smtplib.SMTP_SSL* or *smtplib.SMTP* depending on *SmtpServer.use_ssl*.
+            for testing. Defaults to *SmtplibConnector*.
         resolver: Callable that resolves the SMTP host to IP addresses; injectable for testing. Defaults
             to *resolve_host*.
 
@@ -338,7 +383,8 @@ class EmailClient:
         self._max_delay = max_delay
         self._timeout = timeout
         self._sleeper = sleeper
-        self._connector: SmtpConnector = connector if connector is not None else _connect
+        default_connector: SmtpConnector = SmtplibConnector()
+        self._connector = connector if connector is not None else default_connector
         self._resolver: HostResolver = resolver if resolver is not None else resolve_host
 
     def send(self, message: EmailMessage, server: SmtpServer, credentials: SmtpCredentials | None = None) -> None:
@@ -445,6 +491,8 @@ __all__ = [
     "SmtpConnector",
     "SmtpCredentials",
     "SmtpServer",
+    "SmtplibConnector",
+    "SocketOpener",
     "HostResolver",
     "build_tls_context",
     "is_dns_name",

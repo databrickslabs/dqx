@@ -643,6 +643,13 @@ def test_disallowed_host_reasons_allows_ipv4_mapped_public_address() -> None:
     assert not disallowed_host_reasons("::ffff:8.8.8.8")
 
 
+def test_disallowed_host_reasons_reports_each_reason_once_for_6to4() -> None:
+    reasons = disallowed_host_reasons("2002:7f00:1::1")
+
+    assert "loopback" in reasons
+    assert len(reasons) == len(set(reasons))
+
+
 def test_webhook_url_on_shared_address_space_is_rejected() -> None:
     with pytest.raises(UnsafeWebhookUrlError, match="shared address space"):
         validate_webhook_url("https://100.64.0.10/hook")

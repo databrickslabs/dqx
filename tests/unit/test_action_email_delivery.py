@@ -6,13 +6,16 @@ No network I/O: every test injects a fake connection through *EmailClient(connec
 import smtplib
 import socket
 import ssl
+from collections.abc import Iterator
 from email.message import EmailMessage
 
 import pytest
 
 from databricks.labs.dqx.actions.email_delivery import (
     EmailClient,
+    SmtplibConnector,
     is_dns_name,
+    resolve_host,
     SmtpCredentials,
     SmtpServer,
     build_tls_context,
@@ -475,3 +478,130 @@ def test_is_dns_name_accepts_ascii_host_names(host: str) -> None:
 @pytest.mark.parametrize("host", ["", "-x", "x-", "exämple.com", "a..b", "a" * 64 + ".com", "a b.com", "[10.0.0.1]"])
 def test_is_dns_name_rejects_invalid_names(host: str) -> None:
     assert not is_dns_name(host)
+
+
+# ---------------------------------------------------------------------------
+# SmtplibConnector (real smtplib over an in-memory socket pair; no network)
+# ---------------------------------------------------------------------------
+
+
+class ScriptedSockets:
+    """Hands out client ends of socket pairs whose server end has already sent a fixed SMTP script.
+
+    smtplib reads each reply from the buffered client end, so no server thread is needed. Addresses in
+    *refuse* raise *ConnectionRefusedError* instead, to test trying the next address.
+    """
+
+    def __init__(self, replies: list[bytes], refuse: frozenset[str] = frozenset()) -> None:
+        self._replies = replies
+        self._refuse = refuse
+        self.addresses: list[tuple[str, int]] = []
+        self.sockets: list[socket.socket] = []
+
+    def __call__(self, address: tuple[str, int], timeout: float) -> socket.socket:
+        assert timeout > 0
+        self.addresses.append(address)
+        if address[0] in self._refuse:
+            raise ConnectionRefusedError("connection refused")
+        client, server = socket.socketpair()
+        client.settimeout(5)  # fail instead of hanging if the script doesn't match
+        server.sendall(b"".join(self._replies))
+        self.sockets += [client, server]
+        return client
+
+    def close(self) -> None:
+        for sock in self.sockets:
+            sock.close()
+
+
+_GREETING = b"220 smtp.example.com ESMTP\r\n"
+_EHLO_WITHOUT_STARTTLS = b"250 smtp.example.com\r\n"
+_QUIT = b"221 bye\r\n"
+
+
+@pytest.fixture
+def scripted_sockets() -> Iterator[list[ScriptedSockets]]:
+    created: list[ScriptedSockets] = []
+    yield created
+    for sockets in created:
+        sockets.close()
+
+
+def _smtplib_client(
+    sockets: ScriptedSockets, resolver: FakeResolver | None = None, sleeps: list[float] | None = None
+) -> EmailClient:
+    recorded = sleeps if sleeps is not None else []
+    return EmailClient(
+        connector=SmtplibConnector(create_connection=sockets),
+        resolver=resolver or FakeResolver(),
+        sleeper=recorded.append,
+        max_retries=1,
+    )
+
+
+def test_smtplib_connector_connects_to_checked_address(scripted_sockets: list[ScriptedSockets]) -> None:
+    sockets = ScriptedSockets([_GREETING, _EHLO_WITHOUT_STARTTLS, _QUIT])
+    scripted_sockets.append(sockets)
+    sleeps: list[float] = []
+    with pytest.raises(AlertDeliveryError, match="does not support STARTTLS"):
+        _smtplib_client(sockets, sleeps=sleeps).send(_message(), _SERVER)
+
+    assert sockets.addresses == [("93.184.216.34", 587)]
+    assert not sleeps
+
+
+def test_smtplib_connector_tries_next_address(scripted_sockets: list[ScriptedSockets]) -> None:
+    sockets = ScriptedSockets([_GREETING, _EHLO_WITHOUT_STARTTLS, _QUIT], refuse=frozenset({"93.184.216.34"}))
+    scripted_sockets.append(sockets)
+    resolver = FakeResolver({"smtp.example.com": ["93.184.216.34", "93.184.216.35"]})
+    with pytest.raises(AlertDeliveryError, match="does not support STARTTLS"):
+        _smtplib_client(sockets, resolver=resolver).send(_message(), _SERVER)
+
+    assert sockets.addresses == [("93.184.216.34", 587), ("93.184.216.35", 587)]
+
+
+def test_smtplib_connector_retries_when_every_address_refuses(scripted_sockets: list[ScriptedSockets]) -> None:
+    sockets = ScriptedSockets([], refuse=frozenset({"93.184.216.34"}))
+    scripted_sockets.append(sockets)
+    sleeps: list[float] = []
+    with pytest.raises(AlertDeliveryError, match=r"after 2 attempt\(s\) \(ConnectionRefusedError\)"):
+        _smtplib_client(sockets, sleeps=sleeps).send(_message(), _SERVER)
+
+    assert len(sockets.addresses) == 2
+    assert sleeps == [1.0]
+
+
+def test_smtplib_connector_fails_when_host_has_no_address(scripted_sockets: list[ScriptedSockets]) -> None:
+    sockets = ScriptedSockets([])
+    scripted_sockets.append(sockets)
+    resolver = FakeResolver({"smtp.example.com": []})
+    with pytest.raises(AlertDeliveryError, match=r"after 2 attempt\(s\) \(OSError\)"):
+        _smtplib_client(sockets, resolver=resolver).send(_message(), _SERVER)
+
+    assert not sockets.addresses
+
+
+def test_smtplib_connector_implicit_tls_rejects_plain_server(scripted_sockets: list[ScriptedSockets]) -> None:
+    sockets = ScriptedSockets([_GREETING])
+    scripted_sockets.append(sockets)
+    sleeps: list[float] = []
+    server = SmtpServer(host="smtp.example.com", port=465, use_ssl=True)
+    with pytest.raises(AlertDeliveryError, match="SSLError"):
+        _smtplib_client(sockets, sleeps=sleeps).send(_message(), server)
+
+    assert sockets.addresses == [("93.184.216.34", 465)]
+    assert not sleeps
+
+
+def test_resolve_host_returns_ip_literal_unchanged() -> None:
+    assert resolve_host("192.0.2.10", 587) == ["192.0.2.10"]
+
+
+def test_every_disallowed_reason_is_reported_once() -> None:
+    resolver = FakeResolver({"relay.example.com": ["10.0.0.1", "10.0.0.2", "127.0.0.1"]})
+    with pytest.raises(InvalidParameterError) as exc_info:
+        _client([], resolver=resolver).send(_message(), SmtpServer(host="relay.example.com"))
+
+    message = str(exc_info.value)
+    assert message.count("private") == 1
+    assert "loopback" in message
