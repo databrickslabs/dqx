@@ -1281,8 +1281,8 @@ def is_not_in_near_future(column: str | Column, offset: int = 0, curr_timestamp:
 def is_equal_to(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None = None,
-    abs_tolerance: int | float | Decimal | str | Column | None = None,
-    rel_tolerance: int | float | Decimal | str | Column | None = None,
+    abs_tolerance: float | Decimal | str | Column | None = None,
+    rel_tolerance: float | Decimal | str | Column | None = None,
     allow_nulls: bool = True,
 ) -> Column:
     """Check whether the values in the input column are equal to the given value.
@@ -1323,8 +1323,8 @@ def is_equal_to(
 def is_not_equal_to(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None = None,
-    abs_tolerance: int | float | Decimal | str | Column | None = None,
-    rel_tolerance: int | float | Decimal | str | Column | None = None,
+    abs_tolerance: float | Decimal | str | Column | None = None,
+    rel_tolerance: float | Decimal | str | Column | None = None,
     allow_nulls: bool = True,
 ) -> Column:
     """Check whether the values in the input column are not equal to the given value.
@@ -1361,24 +1361,9 @@ def is_not_equal_to(
     return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=True)
 
 
-class _ResolvedTolerance(NamedTuple):
-    """A tolerance argument resolved to a Spark expression.
-
-    Attributes:
-        expr: tolerance expression, or None when the tolerance is disabled (not provided or a literal 0)
-        invalid_condition: for a per-row (dynamic) tolerance, a non-null condition that is True when the
-            row's tolerance is null, NaN, negative or infinite; None for literal tolerances
-        invalid_message: message reported for rows where *invalid_condition* is True
-    """
-
-    expr: Column | None = None
-    invalid_condition: Column | None = None
-    invalid_message: Column | None = None
-
-
 def _resolve_tolerance(
-    tolerance: int | float | Decimal | str | Column | None, name: str, col_expr_str: str
-) -> _ResolvedTolerance:
+    tolerance: float | Decimal | str | Column | None, name: str, col_expr_str: str
+) -> tuple[Column | None, tuple[Column, Column] | None]:
     """Resolve and validate a tolerance argument of *is_equal_to* / *is_not_equal_to*.
 
     Args:
@@ -1387,14 +1372,17 @@ def _resolve_tolerance(
         col_expr_str: the checked column, used in the per-row failure message
 
     Returns:
-        The resolved tolerance.
+        A pair *(expr, invalid)*. *expr* is the tolerance expression, or None when the tolerance is disabled
+        (not provided or a literal 0). For a per-row tolerance, *invalid* is the condition that is True when the
+        row's tolerance is null, NaN, negative or infinite, paired with the message reported for such rows; it
+        is None for a literal tolerance.
 
     Raises:
         InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
             is empty, or if the tolerance has an unsupported type.
     """
     if tolerance is None:
-        return _ResolvedTolerance()
+        return None, None
 
     # bool is a subclass of int, so reject it before the numeric branch
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float, Decimal, str, Column)):
@@ -1408,7 +1396,7 @@ def _resolve_tolerance(
                 f"Absolute and/or relative tolerances if provided must be non-negative and finite: "
                 f"'{name}' is {tolerance}"
             )
-        return _ResolvedTolerance(expr=F.lit(tolerance)) if tolerance > 0 else _ResolvedTolerance()
+        return (F.lit(tolerance) if tolerance > 0 else None), None
 
     if isinstance(tolerance, str) and not tolerance.strip():
         raise InvalidParameterError(f"'{name}' must not be an empty string")
@@ -1416,9 +1404,10 @@ def _resolve_tolerance(
     # a string tolerance is only ever a column name; SQL expressions are not supported for tolerances
     tol_expr = F.col(tolerance.strip()) if isinstance(tolerance, str) else tolerance
     tol_double = tol_expr.cast("double")
-    # Spark orders NaN above +Infinity, so NaN is excluded explicitly
-    is_valid = F.when(tol_expr.isNull(), F.lit(False)).otherwise(
-        ~F.isnan(tol_double) & (tol_double >= F.lit(0.0)) & (tol_double < F.lit(float("inf")))
+    # Never null, as TRUE OR NULL is TRUE. A value that does not cast to a number counts as null. NaN is checked
+    # explicitly because Spark orders NaN above +Infinity.
+    is_invalid = (
+        tol_double.isNull() | F.isnan(tol_double) | (tol_double < F.lit(0.0)) | (tol_double == F.lit(float("inf")))
     )
     invalid_message = F.concat_ws(
         "",
@@ -1426,7 +1415,7 @@ def _resolve_tolerance(
         F.coalesce(tol_expr.cast("string"), F.lit("null")),
         F.lit(f"' for Column '{col_expr_str}' is null, NaN, negative or infinite"),
     )
-    return _ResolvedTolerance(expr=tol_expr, invalid_condition=~is_valid, invalid_message=invalid_message)
+    return tol_expr, (is_invalid, invalid_message)
 
 
 def _is_non_numeric_literal(value: object) -> bool:
@@ -1443,20 +1432,14 @@ def _is_non_numeric_literal(value: object) -> bool:
     text = value.strip()
     if len(text) >= 2 and text.startswith("'") and text.endswith("'"):
         return True
-    if text.isdigit():
-        return False
-    try:
-        datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
-    except ValueError:
-        return False
-    return True
+    return not value.isdigit() and _parse_iso_limit(value) is not None
 
 
 def _equality_check(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None,
-    abs_tolerance: int | float | Decimal | str | Column | None,
-    rel_tolerance: int | float | Decimal | str | Column | None,
+    abs_tolerance: float | Decimal | str | Column | None,
+    rel_tolerance: float | Decimal | str | Column | None,
     allow_nulls: bool,
     negate: bool,
 ) -> Column:
@@ -1466,19 +1449,19 @@ def _equality_check(
     and of the compared values, so that bad tolerance data is reported rather than silently passing.
     """
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
-    abs_tol = _resolve_tolerance(abs_tolerance, "abs_tolerance", col_expr_str)
-    rel_tol = _resolve_tolerance(rel_tolerance, "rel_tolerance", col_expr_str)
+    abs_expr, abs_invalid = _resolve_tolerance(abs_tolerance, "abs_tolerance", col_expr_str)
+    rel_expr, rel_invalid = _resolve_tolerance(rel_tolerance, "rel_tolerance", col_expr_str)
     value_expr = get_limit_expr(value)
 
     tolerances_apply = not _is_non_numeric_literal(value)
-    dynamic_tols = [tol for tol in (abs_tol, rel_tol) if tol.invalid_condition is not None] if tolerances_apply else []
+    invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None] if tolerances_apply else []
 
-    if tolerances_apply and (abs_tol.expr is not None or rel_tol.expr is not None):
+    if tolerances_apply and (abs_expr is not None or rel_expr is not None):
         values_match = _match_values_with_tolerance(
             col_expr,
             value_expr,
-            abs_tol.expr if abs_tol.expr is not None else 0.0,
-            rel_tol.expr if rel_tol.expr is not None else 0.0,
+            abs_expr if abs_expr is not None else 0.0,
+            rel_expr if rel_expr is not None else 0.0,
         )
     else:
         values_match = col_expr == value_expr
@@ -1493,9 +1476,9 @@ def _equality_check(
         value_expr.cast("string"),
     )
     # abs_tolerance is reported first when both tolerances are invalid
-    for tol in reversed(dynamic_tols):
-        condition = cast(Column, tol.invalid_condition) | condition
-        message = F.when(cast(Column, tol.invalid_condition), cast(Column, tol.invalid_message)).otherwise(message)
+    for invalid_condition, invalid_message in reversed(invalid_checks):
+        condition = invalid_condition | condition
+        message = F.when(invalid_condition, invalid_message).otherwise(message)
 
     return _make_condition_handling_nulls(
         allow_nulls,
@@ -6490,26 +6473,37 @@ def get_limit_expr(
         if limit.isdigit():
             return F.expr(limit)
 
-        try:
-            clean_limit = limit[:-1] + "+00:00" if limit.endswith(("Z", "z")) else limit
-            parsed_dt = datetime.datetime.fromisoformat(clean_limit)
+        parsed = _parse_iso_limit(limit)
+        if parsed is None:
+            # not a date or timestamp, so treat as an expression
+            return F.expr(limit)
 
-            # Check if the string contains time component
-            has_time = any(sep in clean_limit for sep in (":", "T", "t", " "))
-
-            if has_time:
-                return _get_timestamp_limit_expr(parsed_dt)
-            return F.to_date(F.lit(parsed_dt.date()))
-        except ValueError:
-            # If parsing fails, treat as an expression
-            pass
-
-        return F.expr(limit)
+        parsed_dt, has_time = parsed
+        if has_time:
+            return _get_timestamp_limit_expr(parsed_dt)
+        return F.to_date(F.lit(parsed_dt.date()))
     if isinstance(limit, Column):
         return limit
     if isinstance(limit, datetime.datetime):
         return _get_timestamp_limit_expr(limit)
     return F.lit(limit)
+
+
+def _parse_iso_limit(limit: str) -> tuple[datetime.datetime, bool] | None:
+    """Parse a string limit as an ISO 8601 date or timestamp, reading a trailing *Z* as UTC.
+
+    Args:
+        limit: The string limit.
+
+    Returns:
+        The parsed value and whether the string has a time component, or None when it is not a date or timestamp.
+    """
+    clean_limit = limit[:-1] + "+00:00" if limit.endswith(("Z", "z")) else limit
+    try:
+        parsed_dt = datetime.datetime.fromisoformat(clean_limit)
+    except ValueError:
+        return None
+    return parsed_dt, any(sep in clean_limit for sep in (":", "T", "t", " "))
 
 
 def _get_timestamp_limit_expr(value: datetime.datetime) -> Column:

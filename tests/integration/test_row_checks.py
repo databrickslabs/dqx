@@ -5281,6 +5281,26 @@ def test_col_is_equal_to_fails_rows_with_invalid_column_tolerance(spark):
     assertDataFrameEqual(actual, expected)
 
 
+def test_col_is_equal_to_reports_abs_tolerance_first_when_both_tolerances_are_invalid(spark):
+    test_df = spark.createDataFrame(
+        [[1, 10.0, 10.0, None, -1.0], [2, 10.0, 10.0, 0.5, -1.0], [3, 10.0, 10.0, -2.0, None]],
+        "id: int, a: double, b: double, tol: double, rel: double",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("a", "b", abs_tolerance="tol", rel_tolerance="rel").alias("eq"),
+        is_not_equal_to("a", "b", abs_tolerance="tol", rel_tolerance="rel").alias("ne"),
+    )
+    abs_null = "Tolerance 'abs_tolerance' value 'null' for Column 'a' is null, NaN, negative or infinite"
+    rel_negative = "Tolerance 'rel_tolerance' value '-1.0' for Column 'a' is null, NaN, negative or infinite"
+    abs_negative = "Tolerance 'abs_tolerance' value '-2.0' for Column 'a' is null, NaN, negative or infinite"
+    expected = spark.createDataFrame(
+        [[1, abs_null, abs_null], [2, rel_negative, rel_negative], [3, abs_negative, abs_negative]],
+        "id: int, eq: string, ne: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
 def test_col_is_equal_to_reads_string_tolerance_as_column_name(spark):
     """A string tolerance is a column name, never a SQL expression."""
     test_df = spark.createDataFrame([[10.0, 10.4, 0.5]], "a: double, b: double, tol: double")

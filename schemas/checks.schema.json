@@ -2955,12 +2955,6 @@
                   "abs_tolerance": {
                     "anyOf": [
                       {
-                        "type": [
-                          "integer",
-                          "boolean"
-                        ]
-                      },
-                      {
                         "type": "number"
                       },
                       {
@@ -2974,12 +2968,6 @@
                   },
                   "rel_tolerance": {
                     "anyOf": [
-                      {
-                        "type": [
-                          "integer",
-                          "boolean"
-                        ]
-                      },
                       {
                         "type": "number"
                       },
@@ -4528,12 +4516,6 @@
                   "abs_tolerance": {
                     "anyOf": [
                       {
-                        "type": [
-                          "integer",
-                          "boolean"
-                        ]
-                      },
-                      {
                         "type": "number"
                       },
                       {
@@ -4547,12 +4529,6 @@
                   },
                   "rel_tolerance": {
                     "anyOf": [
-                      {
-                        "type": [
-                          "integer",
-                          "boolean"
-                        ]
-                      },
                       {
                         "type": "number"
                       },

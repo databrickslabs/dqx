@@ -550,11 +550,17 @@ def test_equality_check_rejects_invalid_tolerance(
 @pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
 @pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
 @pytest.mark.parametrize("tolerance", [0, 0.5, Decimal("0.01"), "tol", "tol col", F.col("tol"), F.col("tol") * 2])
-@pytest.mark.parametrize("value", [1, Decimal("1.0"), "b", "b + 1", F.col("b"), "2025-01-01", "'x'"])
-def test_equality_check_accepts_tolerance_and_value_types(
-    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object, value: object
+def test_equality_check_accepts_tolerance_types(
+    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object
 ):
-    actual = check_func(column="a", value=value, **{tolerance_arg: tolerance})
+    actual = check_func(column="a", value="b", **{tolerance_arg: tolerance})
+    assert isinstance(actual, Column)
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("value", [1, Decimal("1.0"), "b", "b + 1", F.col("b"), "2025-01-01", "'x'"])
+def test_equality_check_with_column_tolerance_accepts_value_types(check_func: Callable[..., Column], value: object):
+    actual = check_func(column="a", value=value, abs_tolerance="tol", rel_tolerance=0.1)
     assert isinstance(actual, Column)
 
 
