@@ -3,7 +3,7 @@
 This package provides an extensible *action* abstraction that runs when data
 checked by DQX violates a user-defined *condition* evaluated against the summary
 metrics produced by *DQMetricsObserver*. The first concrete actions are *DQAlert*
-(notifications to Slack, Microsoft Teams, generic webhooks, or in-process
+(notifications to Slack, Microsoft Teams, generic webhooks, email, or in-process
 callbacks) and *FailPipeline* (raises an exception to stop the current pipeline).
 
 Adding a custom action type requires only subclassing *Action* (declaring a literal *type* field
@@ -31,6 +31,7 @@ from databricks.labs.dqx.actions.lineage import (
 from databricks.labs.dqx.actions.destinations import (
     AlertDestination,
     DQCallbackAlertDestination,
+    DQEmailAlertDestination,
     DQLogAlertDestination,
     DQSlackAlertDestination,
     DQTeamsAlertDestination,
@@ -60,6 +61,7 @@ __all__ = [
     "DQAlert",
     "DQAlertFrequency",
     "DQCallbackAlertDestination",
+    "DQEmailAlertDestination",
     "DQLogAlertDestination",
     "DQSlackAlertDestination",
     "DQTeamsAlertDestination",
