@@ -89,9 +89,7 @@ Data quality has two different workloads, and Studio uses a different backend fo
 | Run results, metrics, profiling results, and failing rows | **Delta tables in Unity Catalog** | High-volume appends, time-series scans, joins for dashboards, and AI/BI integration. This is the data you query. |
 | Rules, schedules, roles, comments, and app settings | **Lakebase Postgres** | Fast point reads and writes, and transactions, for what the app itself reads on every click. |
 
-Everything you need for reporting is in Unity Catalog, so you do not need access to Lakebase. If your
-workspace does not use Lakebase, Studio keeps the app state in Delta tables instead. The results model
-below is the same either way.
+Everything you need for reporting is in Unity Catalog, so you do not need access to Lakebase.
 
 Object names have the form `<catalog>.<schema>.<object>`. Studio creates its schemas in the catalog you
 chose at setup. The schema names start with the **prefix** you chose at setup (default `dqx_studio`):
