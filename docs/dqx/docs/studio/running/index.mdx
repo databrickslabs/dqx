@@ -76,8 +76,223 @@ any time.
 
 ## Analyse in Lakehouse {#analyse-in-lakehouse}
 
+Studio stores every run's results in Unity Catalog, so you can query them outside the app from SQL, a
+notebook, an AI/BI dashboard, or an alerting job. For example, you can publish a simplified quality
+report to executives.
+
+### What is stored where
+
+Data quality has two different workloads, and Studio uses a different backend for each:
+
+| Workload | Backend | Why |
+|---|---|---|
+| Run results, metrics, profiling results, and failing rows | **Delta tables in Unity Catalog** | High-volume appends, time-series scans, joins for dashboards, and AI/BI integration. This is the data you query. |
+| Rules, schedules, roles, comments, and app settings | **Lakebase Postgres** | Fast point reads and writes, and transactions, for what the app itself reads on every click. |
+
+Everything you need for reporting is in Unity Catalog, so you do not need access to Lakebase. If your
+workspace does not use Lakebase, Studio keeps the app state in Delta tables instead. The results model
+below is the same either way.
+
+Object names have the form `<catalog>.<schema>.<object>`. Studio creates its schemas in the catalog you
+chose at setup. The schema names start with the **prefix** you chose at setup (default `dqx_studio`):
+
+| Schema | Holds |
+|---|---|
+| `<prefix>` | The base results tables |
+| `<prefix>_genie` | The views built on top of them (scores, per-check results) |
+
+To find your prefix, list the schemas in the Studio catalog. The one ending in `_genie` carries the
+prefix, and the main schema has the same name without the suffix.
+
+### Tables and views to query
+
+- **`mv_dq_scores`** (schema `<prefix>_genie`): the score metric view. Use it for scores and trends.
+  Query it with `MEASURE()`.
+- **`v_dq_check_results`** (schema `<prefix>_genie`): one row per run, table, and check. Use it to list
+  failing checks.
+- **`v_dq_check_results_asof`** (schema `<prefix>_genie`): the same check rows, repeated so that at each
+  run instant every table shows the results of its latest run up to that instant. Use it for trends
+  across tables that run on different schedules.
+- **`dq_validation_runs`** (schema `<prefix>`): run history and row counts.
+- **`dq_metrics`** (schema `<prefix>`): the raw metrics, one row per metric per run.
+- **`dq_quarantine_records`** (schema `<prefix>`): the failing rows.
+
+The queries below use `<catalog>` and `<prefix>` as placeholders. Replace them with your values.
+
+### Things to know before you query
+
+- **The score is a fraction between 0 and 1.** Multiply by 100 for a percentage. It is the
+  equal-weight average of rule scores, the same number the app shows as the DQ score.
+- **Use `run_mode = 'published'`.** Runs are either `published` (they ran an approved rule set) or
+  `draft` (a trial run of unapproved rules, often on a sample). Filter to `published` for reporting.
+- **`mv_dq_scores` is a metric view.** Select its measures with `MEASURE(<name>)` and group by its
+  dimensions. The measures are `score`, `failed_tests`, `error_tests`, `warning_tests`, `total_tests`,
+  `table_failed_tests`, `table_total_tests`, `failed_checks`, `total_checks`, `rule_count`, and
+  `failed_rule_count`.
+- **Tests are rows times checks.** `failed_tests` and `total_tests` count row-level tests. Table-level
+  checks count one test each in `table_failed_tests` and `table_total_tests`; do not add them to the row
+  tests.
+- **Retention.** Run results and metrics are kept for 90 days by default, and quarantined rows for 30
+  days. An administrator can change both in Studio settings.
+
+### Latest score for every table
+
+Returns one row per table with its latest published run.
+
+```sql
+WITH runs AS (
+  SELECT
+    input_location,
+    run_id,
+    run_time,
+    MEASURE(score)        AS score,
+    MEASURE(failed_tests) AS failed_tests,
+    MEASURE(total_tests)  AS total_tests
+  FROM <catalog>.<prefix>_genie.mv_dq_scores
+  WHERE run_mode = 'published'
+  GROUP BY input_location, run_id, run_time
+)
+SELECT
+  input_location AS table_name,
+  ROUND(score * 100, 1) AS dq_score_pct,
+  failed_tests,
+  total_tests,
+  run_time
+FROM runs
+QUALIFY ROW_NUMBER() OVER (PARTITION BY input_location ORDER BY run_time DESC) = 1
+ORDER BY dq_score_pct;
+```
+
+### Score trend over time
+
+Returns one row per published run of a table.
+
+```sql
+SELECT
+  run_time,
+  ROUND(MEASURE(score) * 100, 1) AS dq_score_pct,
+  MEASURE(failed_checks)         AS failed_checks,
+  MEASURE(total_checks)          AS total_checks
+FROM <catalog>.<prefix>_genie.mv_dq_scores
+WHERE input_location = 'main.sales.orders'
+  AND run_mode = 'published'
+GROUP BY run_time
+ORDER BY run_time;
+```
+
+### Score by dimension or severity
+
+Shows where quality is slipping, by quality dimension (for example Completeness or Validity) or by
+severity. Returns one row per dimension for the table's latest run. Checks that carry no dimension tag are
+grouped under `NULL`.
+
+```sql
+SELECT
+  dimension,
+  ROUND(MEASURE(score) * 100, 1) AS dq_score_pct,
+  MEASURE(failed_rule_count)     AS failing_rules,
+  MEASURE(rule_count)            AS rules
+FROM <catalog>.<prefix>_genie.mv_dq_scores
+WHERE input_location = 'main.sales.orders'
+  AND is_latest_run
+  AND run_mode = 'published'
+GROUP BY dimension
+ORDER BY dq_score_pct;
+```
+
+Replace `dimension` with `severity` to break the score down by severity instead. `is_latest_run` is true
+for a table's most recent run in any mode, so the query returns no rows if that run was a draft.
+
+### Tables below a score target
+
+A short list for an executive summary: the tables whose latest score is under a target. This one returns
+the tables under 90%, worst first. Change the target in the `WHERE` clause.
+
+```sql
+WITH runs AS (
+  SELECT
+    input_location,
+    run_time,
+    MEASURE(score) AS score
+  FROM <catalog>.<prefix>_genie.mv_dq_scores
+  WHERE run_mode = 'published'
+  GROUP BY input_location, run_id, run_time
+),
+latest AS (
+  SELECT *
+  FROM runs
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY input_location ORDER BY run_time DESC) = 1
+)
+SELECT input_location AS table_name, ROUND(score * 100, 1) AS dq_score_pct, run_time
+FROM latest
+WHERE score < 0.9
+ORDER BY score;
+```
+
+### Which checks are failing
+
+Returns one row per check that failed in each table's latest run, with its severity and dimension.
+
+```sql
+SELECT
+  input_location,
+  rule_name,
+  check_name,
+  severity,
+  dimension,
+  error_count,
+  warning_count,
+  evaluated_row_count,
+  ROUND(check_score * 100, 1) AS pass_rate_pct
+FROM <catalog>.<prefix>_genie.v_dq_check_results
+WHERE is_latest_run
+  AND run_mode = 'published'
+  AND error_count + warning_count > 0
+ORDER BY input_location, pass_rate_pct;
+```
+
+`is_latest_run` is true for a table's most recent run in any mode. If the latest run of a table was a
+draft, that table does not appear here. `severity`, `dimension`, and `rule_name` are the values the check
+ran with at that time, so editing a rule later does not change past results.
+
+### Run history
+
+Returns one row per run and table. Studio writes a `RUNNING` row when a run starts, and the task runner
+adds the result row for the same run. Keep the newest row per run and table:
+
+```sql
+SELECT * EXCEPT (rn)
+FROM (
+  SELECT
+    *,
+    ROW_NUMBER() OVER (PARTITION BY run_id, source_table_fqn ORDER BY created_at DESC) AS rn
+  FROM <catalog>.<prefix>.dq_validation_runs
+)
+WHERE rn = 1
+ORDER BY created_at DESC;
+```
+
+Useful columns are `source_table_fqn`, `run_type` (`dryrun`, `scheduled`, or `preview`), `status`
+(`RUNNING`, `SUCCESS`, `FAILED`, or `CANCELED`), `total_rows`, `valid_rows`, `invalid_rows`,
+`error_rows`, `warning_rows`, and `created_at`.
+
+### Share results with executives
+
+To publish a simplified report, build an AI/BI dashboard or a scheduled query on `mv_dq_scores` and
+`v_dq_check_results`. Executives do not need access to the base tables or the quarantine table.
+
+Give each reader `USE CATALOG` on the Studio catalog and `USE SCHEMA` and `SELECT` on the
+`<prefix>_genie` schema or on the individual views. The views run with the rights of Studio's service
+principal, so a reader sees results for every table, not only the tables they can access in Unity
+Catalog. The views are not a permission boundary. Studio filters by catalog in the app, and a direct grant
+bypasses that filter. Grant access only to people who may see the quality results of all monitored tables.
+See [Permissions and entitlements](/docs/studio/governance/permissions-and-entitlements) for how Studio
+controls access in the app.
+
+### Failing rows
+
 Failing rows captured by Studio's runs land in a Delta table in your Studio catalog, which
-you can query outside the app from SQL, a notebook, or an alerting job:
+you can query from SQL, a notebook, or an alerting job:
 
 ```sql
 SELECT quarantine_id, run_id, created_at, row_data, errors, warnings
@@ -97,6 +312,6 @@ source table, and cross-table SQL checks cap their quarantine at 100,000 rows. R
 checks on a full or scheduled run write the complete invalid set. Keep that in mind when
 building alerting or triage jobs on it.
 
-For more recipes — reading fields out of the source row, exploding failed checks into
+For more quarantine recipes — reading fields out of the source row, exploding failed checks into
 rows, counting failures by check, and joining to run details — see the
 [Query Results Cookbook](/docs/reference/query_results_cookbook#dqx-studio-quarantine-records).
