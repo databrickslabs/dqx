@@ -169,9 +169,14 @@ def disallowed_host_reasons(host: str, *, allow_private: bool = False) -> list[s
     # (::ffff:127.0.0.1) or a 6to4 address (2002:7f00:1::) is reported only as private, which
     # allow_private would otherwise let through to loopback. NAT64 (64:ff9b::/96) is reserved, so it
     # is always blocked.
+    # An IPv4-mapped address is judged only by its IPv4 form: its IPv6 form falls in the reserved ::/8
+    # block on some Python versions (e.g. 3.12.3), which would block ::ffff:10.0.0.5 even with allow_private.
     candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
     if isinstance(addr, ipaddress.IPv6Address):
-        candidates.extend(embedded for embedded in (addr.ipv4_mapped, addr.sixtofour) if embedded is not None)
+        if addr.ipv4_mapped is not None:
+            candidates = [addr.ipv4_mapped]
+        elif addr.sixtofour is not None:
+            candidates.append(addr.sixtofour)
     reasons: list[str] = []
     for candidate in candidates:
         for reason in _ip_reasons(candidate, allow_private=allow_private):
