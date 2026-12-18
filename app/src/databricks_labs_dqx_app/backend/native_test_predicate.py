@@ -11,6 +11,7 @@ checks that rely on UDFs / geospatial builtins are rejected with
 :class:`NativeTestNotSupportedError`.
 """
 
+import math
 import re
 from typing import Any
 
@@ -249,17 +250,61 @@ def _compile_is_less_than(args: dict[str, Any]) -> str:
     return f"({col} < {_sql_scalar(limit)})"
 
 
-def _tolerance_pass(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> str:
-    abs_tol = 0.0 if abs_tol is None else float(abs_tol)
-    rel_tol = 0.0 if rel_tol is None else float(rel_tol)
-    val_sql = _sql_scalar(value)
-    if abs_tol > 0 or rel_tol > 0:
-        abs_part = f"ABS({col} - {val_sql}) <= {abs_tol}"
-        rel_part = f"ABS({col} - {val_sql}) <= {rel_tol} * GREATEST(ABS({col}), ABS({val_sql}))"
-        if abs_tol > 0 and rel_tol > 0:
-            return f"(({abs_part}) OR ({rel_part}))"
-        return f"({abs_part if abs_tol > 0 else rel_part})"
-    return f"({col} = {val_sql})"
+def _is_slot(value: Any) -> bool:
+    return isinstance(value, str) and _SLOT_RE.match(value.strip()) is not None
+
+
+def _sql_operand(value: Any) -> str:
+    """Render a comparison operand: a ``{{slot}}`` placeholder verbatim, anything else as a SQL scalar."""
+    return value.strip() if _is_slot(value) else _sql_scalar(value)
+
+
+def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str | None]:
+    """Resolve a tolerance argument to ``(sql, validity_guard)``.
+
+    A ``{{slot}}`` tolerance is evaluated per row; its guard is FALSE when the row's tolerance is null, NaN,
+    negative or infinite, so such rows fail the rule as they do in DQX. A numeric tolerance has no guard and
+    returns no SQL when it is 0 (tolerance disabled).
+    """
+    if tolerance is None:
+        return None, None
+    if _is_slot(tolerance):
+        tol = tolerance.strip()
+        as_double = f"CAST({tol} AS DOUBLE)"
+        guard = (
+            f"({tol} IS NOT NULL AND NOT ISNAN({as_double}) AND {as_double} >= 0 AND {as_double} < DOUBLE('Infinity'))"
+        )
+        return tol, guard
+    if isinstance(tolerance, bool):
+        raise NativeTestCompileError(f"Expected a number or a {{{{slot}}}} placeholder for '{param}'.")
+    try:
+        value = float(tolerance)
+    except (TypeError, ValueError) as exc:
+        raise NativeTestCompileError(f"Expected a number or a {{{{slot}}}} placeholder for '{param}'.") from exc
+    if not math.isfinite(value) or value < 0:
+        raise NativeTestCompileError(f"'{param}' must be a non-negative, finite number.")
+    return (str(value) if value > 0 else None), None
+
+
+def _equality_parts(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> tuple[str, str | None]:
+    """Return ``(match, guard)``: *match* is TRUE when *col* equals *value* within tolerance, and *guard*
+    (when not None) is TRUE only for rows whose per-row tolerances are valid."""
+    val_sql = _sql_operand(value)
+    abs_sql, abs_guard = _tolerance_operand(abs_tol, param="abs_tolerance")
+    rel_sql, rel_guard = _tolerance_operand(rel_tol, param="rel_tolerance")
+    parts: list[str] = []
+    if abs_sql is not None:
+        parts.append(f"ABS({col} - {val_sql}) <= {abs_sql}")
+    if rel_sql is not None:
+        parts.append(f"ABS({col} - {val_sql}) <= {rel_sql} * GREATEST(ABS({col}), ABS({val_sql}))")
+    if not parts:
+        match = f"({col} = {val_sql})"
+    elif len(parts) == 1:
+        match = f"({parts[0]})"
+    else:
+        match = "(" + " OR ".join(f"({p})" for p in parts) + ")"
+    guards = [g for g in (abs_guard, rel_guard) if g is not None]
+    return match, (" AND ".join(guards) if guards else None)
 
 
 def _compile_is_equal_to(args: dict[str, Any]) -> str:
@@ -267,7 +312,8 @@ def _compile_is_equal_to(args: dict[str, Any]) -> str:
     value = args.get("value")
     if value is None:
         raise NativeTestCompileError("is_equal_to requires value.")
-    return _tolerance_pass(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
+    match, guard = _equality_parts(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
+    return match if guard is None else f"({guard} AND {match})"
 
 
 def _compile_is_not_equal_to(args: dict[str, Any]) -> str:
@@ -275,8 +321,9 @@ def _compile_is_not_equal_to(args: dict[str, Any]) -> str:
     value = args.get("value")
     if value is None:
         raise NativeTestCompileError("is_not_equal_to requires value.")
-    inner = _tolerance_pass(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
-    return f"(NOT {inner})"
+    match, guard = _equality_parts(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
+    # An invalid per-row tolerance fails the row for both checks, so the guard is not negated.
+    return f"(NOT {match})" if guard is None else f"({guard} AND NOT {match})"
 
 
 def _compile_is_in_list(args: dict[str, Any]) -> str:

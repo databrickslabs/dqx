@@ -3003,6 +3003,37 @@ def test_apply_checks_with_multiple_cols_and_common_name(ws, spark):
     assert_df_equality(checked, expected, ignore_nullable=True)
 
 
+def test_apply_checks_by_metadata_with_column_tolerances(ws, spark):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    schema = "id: int, a: double, b: double, tol: double, rel_tol: double"
+    test_df = spark.createDataFrame(
+        [
+            [1, 10.0, 10.4, 0.5, 0.0],  # within abs tolerance
+            [2, 10.0, 11.0, 0.5, 0.1],  # within rel tolerance
+            [3, 10.0, 12.0, 0.5, 0.1],  # outside both tolerances
+            [4, 10.0, 10.0, None, 0.1],  # invalid (null) abs tolerance
+        ],
+        schema,
+    )
+    checks = yaml.safe_load(
+        """
+        - criticality: error
+          check:
+            function: is_equal_to
+            arguments:
+              column: a
+              value: b
+              abs_tolerance: tol
+              rel_tolerance: rel_tol
+        """
+    )
+
+    good_df, bad_df = dq_engine.apply_checks_by_metadata_and_split(test_df, checks)
+
+    assert_df_equality(good_df, test_df.where("id IN (1, 2)"), ignore_nullable=True)
+    assert sorted(row.id for row in bad_df.select("id").collect()) == [3, 4]
+
+
 def test_apply_checks_by_metadata_with_filter(ws, spark):
     dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
     test_df = spark.createDataFrame(

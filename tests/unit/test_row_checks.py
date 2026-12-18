@@ -1,6 +1,7 @@
 import re
 from collections.abc import Callable
 from datetime import date, datetime, timezone, timedelta
+from decimal import Decimal
 from typing import cast
 
 import pytest
@@ -521,6 +522,47 @@ def test_row_check_rejects_invalid_arguments(
 ):
     with pytest.raises(expected_error, match=re.escape(expected_message)):
         check_func(**kwargs)
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
+@pytest.mark.parametrize(
+    "tolerance, expected_message",
+    [
+        (-1.0, "tolerances if provided must be non-negative and finite"),
+        (Decimal("-0.5"), "tolerances if provided must be non-negative and finite"),
+        (float("nan"), "tolerances if provided must be non-negative and finite"),
+        (float("inf"), "tolerances if provided must be non-negative and finite"),
+        (float("-inf"), "tolerances if provided must be non-negative and finite"),
+        (True, "must be a number, a column name, a SQL expression or a Column"),
+        ([0.1], "must be a number, a column name, a SQL expression or a Column"),
+        ("", "must not be an empty string"),
+        ("   ", "must not be an empty string"),
+    ],
+)
+def test_equality_check_rejects_invalid_tolerance(
+    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object, expected_message: str
+):
+    with pytest.raises(InvalidParameterError, match=re.escape(expected_message)):
+        check_func(column="a", value=1, **{tolerance_arg: tolerance})
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
+@pytest.mark.parametrize("tolerance", [0, 0.5, Decimal("0.01"), "tol", "tol * 2", "null", F.col("tol")])
+@pytest.mark.parametrize("value", [1, Decimal("1.0"), "b", "b + 1", F.col("b"), "2025-01-01", "'x'"])
+def test_equality_check_accepts_tolerance_and_value_types(
+    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object, value: object
+):
+    actual = check_func(column="a", value=value, **{tolerance_arg: tolerance})
+    assert isinstance(actual, Column)
+
+
+@pytest.mark.parametrize(
+    "check_func, expected_alias", [(is_equal_to, "a_not_equal_to_value"), (is_not_equal_to, "a_equal_to_value")]
+)
+def test_equality_check_with_column_tolerance_keeps_alias(check_func: Callable[..., Column], expected_alias: str):
+    assert get_column_name_or_alias(check_func("a", "b", abs_tolerance="tol", rel_tolerance=0.1)) == expected_alias
 
 
 @pytest.mark.parametrize(

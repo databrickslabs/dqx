@@ -62,6 +62,47 @@ class TestCompileNativeTestPredicate:
         with pytest.raises(NativeTestCompileError, match=f"{function} requires limit"):
             compile_native_test_predicate(function, {"column": "{{amount}}"})
 
+    def test_is_equal_to_exact(self):
+        pred = compile_native_test_predicate("is_equal_to", {"column": "{{amount}}", "value": 10})
+        assert pred == "({{amount}} = 10)"
+
+    def test_is_equal_to_scalar_tolerance(self):
+        pred = compile_native_test_predicate(
+            "is_equal_to", {"column": "{{amount}}", "value": 10, "abs_tolerance": 0.5, "rel_tolerance": 0}
+        )
+        assert pred == "(ABS({{amount}} - 10) <= 0.5)"
+
+    def test_is_equal_to_slot_value_and_tolerances(self):
+        pred = compile_native_test_predicate(
+            "is_equal_to",
+            {"column": "{{a}}", "value": "{{b}}", "abs_tolerance": "{{tol}}", "rel_tolerance": 0.01},
+        )
+        guard = (
+            "({{tol}} IS NOT NULL AND NOT ISNAN(CAST({{tol}} AS DOUBLE)) AND CAST({{tol}} AS DOUBLE) >= 0 "
+            "AND CAST({{tol}} AS DOUBLE) < DOUBLE('Infinity'))"
+        )
+        match = "((ABS({{a}} - {{b}}) <= {{tol}}) OR (ABS({{a}} - {{b}}) <= 0.01 * GREATEST(ABS({{a}}), ABS({{b}}))))"
+        assert pred == f"({guard} AND {match})"
+
+    def test_is_not_equal_to_slot_tolerance_keeps_guard_unnegated(self):
+        pred = compile_native_test_predicate(
+            "is_not_equal_to", {"column": "{{a}}", "value": "{{b}}", "rel_tolerance": "{{rel}}"}
+        )
+        assert pred.startswith("(({{rel}} IS NOT NULL AND ")
+        assert pred.endswith(" AND NOT (ABS({{a}} - {{b}}) <= {{rel}} * GREATEST(ABS({{a}}), ABS({{b}}))))")
+
+    def test_is_not_equal_to_scalar_tolerance(self):
+        pred = compile_native_test_predicate(
+            "is_not_equal_to", {"column": "{{amount}}", "value": 10, "abs_tolerance": 1}
+        )
+        assert pred == "(NOT (ABS({{amount}} - 10) <= 1.0))"
+
+    @pytest.mark.parametrize("tolerance", [-1, float("nan"), float("inf"), True, "tol", [0.1]])
+    @pytest.mark.parametrize("param", ["abs_tolerance", "rel_tolerance"])
+    def test_is_equal_to_rejects_invalid_tolerance(self, param, tolerance):
+        with pytest.raises(NativeTestCompileError, match=param):
+            compile_native_test_predicate("is_equal_to", {"column": "{{a}}", "value": 1, param: tolerance})
+
     def test_sql_expression(self):
         pred = compile_native_test_predicate(
             "sql_expression",
