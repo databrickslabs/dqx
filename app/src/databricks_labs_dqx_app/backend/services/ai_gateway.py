@@ -233,10 +233,11 @@ class AIGateway:
         except ModelServiceUnavailableError as e:
             raise AIUnavailableError(e.reason) from e
         except BadRequest as e:
-            # Databricks' own error text, never prompt content; the user gets a fixed reason.
+            # Only the model and the error code are logged: a 400's message can quote part of the prompt
+            # (for example "Input is too long ..."). The user gets a fixed reason.
             logger.warning(
                 f"ai_gateway_model_rejected_request model={replace_control_characters(endpoint)} "
-                f"error={replace_control_characters(str(e))[:300]}"
+                f"error_code={replace_control_characters(str(e.error_code or 'unknown'))}"
             )
             raise AIUnavailableError(
                 f"AI model {endpoint} rejected the request. If this keeps happening, an administrator can "

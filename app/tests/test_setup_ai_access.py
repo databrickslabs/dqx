@@ -290,16 +290,40 @@ def test_test_call_goes_to_each_model_as_the_administrator(resources, workspace,
 
     assert _check(resources, workspace, FakeAiSettings(), reader).state == StepState.PASSED
 
-    posts = {
-        (call.args[1], call.kwargs["body"]["model"])
-        for call in reader.api_client.do.call_args_list
-        if call.args[0] == "POST"
-    }
-    assert posts == {
-        ("/ai-gateway/mlflow/v1/chat/completions", "system.ai.chat-model"),
-        ("/ai-gateway/mlflow/v1/embeddings", "system.ai.embed-model"),
-    }
+    posts = sorted(
+        (call.args[1], call.kwargs["body"]) for call in reader.api_client.do.call_args_list if call.args[0] == "POST"
+    )
+    # Exactly one tiny request per model: a 1-token chat call and a one-word embedding.
+    assert posts == [
+        (
+            "/ai-gateway/mlflow/v1/chat/completions",
+            {"model": "system.ai.chat-model", "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1},
+        ),
+        ("/ai-gateway/mlflow/v1/embeddings", {"model": "system.ai.embed-model", "input": ["ping"]}),
+    ]
     assert not any(call.args[0] == "POST" for call in workspace.api_client.do.call_args_list)
+
+
+def test_deprecated_model_is_reported_even_when_grants_cant_be_read(resources, grants) -> None:
+    """The test call runs as the administrator, so unreadable grants don't hide a deprecated model."""
+    grants.unreadable = True
+    workspace = _client(grants, existing={"system.ai.embed-model"})
+    reader = _client(grants, deprecated={"system.ai.chat-model"})
+
+    step = _check(resources, workspace, FakeAiSettings(), reader)
+
+    assert step.code == "ai_endpoint_missing"
+    assert any("system.ai.chat-model is deprecated" in instruction for instruction in step.instructions)
+
+
+def test_missing_model_gets_no_test_call(resources, grants) -> None:
+    workspace = _client(grants, existing={"system.ai.embed-model"})
+    reader = _client(grants, existing={"system.ai.embed-model"})
+
+    _check(resources, workspace, FakeAiSettings(), reader)
+
+    posted = [call.kwargs["body"]["model"] for call in reader.api_client.do.call_args_list if call.args[0] == "POST"]
+    assert posted == ["system.ai.embed-model"]
 
 
 def test_unattended_check_never_calls_the_models(resources, grants) -> None:

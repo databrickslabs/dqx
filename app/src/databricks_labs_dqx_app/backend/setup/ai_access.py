@@ -125,8 +125,13 @@ class AiAccess:
             problem, missing = self._model_problem(
                 name, self._principals_for(name, embedding_model), reader_ws, grant_cache
             )
-            if problem is None and attended and reader_ws is not None:
-                problem = _retired_model_problem(name, ModelServices(reader_ws), embedding=name == embedding_model)
+            # The test call runs as the administrator, so it also runs when grants couldn't be read; a
+            # deprecated model then replaces the weaker "unverified" result. A model that's missing or not
+            # a model service needs no call.
+            unverified = problem is not None and problem[0] == "ai_access_unverified"
+            if (problem is None or unverified) and attended and reader_ws is not None:
+                retired = _retired_model_problem(name, ModelServices(reader_ws), embedding=name == embedding_model)
+                problem = retired or problem
             if problem:
                 problems.append(problem)
             statements.extend(statement for statement in missing if statement not in statements)

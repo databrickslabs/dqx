@@ -40,9 +40,11 @@ _MODEL_SERVICES_PATH = "/api/2.1/unity-catalog/model-services"
 # so the wording is the only signal; match the phrase, not any mention of "scope".
 _MISSING_SCOPE_RE = re.compile(r"required scopes?\b", re.IGNORECASE)
 # Databricks rejects a call to a deprecated model with a 400 like "This endpoint databricks-claude-sonnet-4-5
-# is deprecated." Match the endpoint or model being deprecated or retired, not any deprecated parameter.
+# is deprecated." Match "endpoint" or "model", then its name (which may be dotted or quoted, e.g.
+# system.ai.claude-sonnet-4-5), then "is/has been deprecated/retired", so a deprecated parameter never matches.
 _RETIRED_MODEL_RE = re.compile(
-    r"\b(?:endpoint|model)\b[^.]{0,200}?\b(?:is|has been) (?:deprecated|retired)\b", re.IGNORECASE
+    r"\b(?:endpoint|model)\s+[`'\"]?[\w./:-]{1,256}[`'\"]?\s+(?:is|has been)\s+(?:deprecated|retired)\b",
+    re.IGNORECASE,
 )
 
 logger = logging.getLogger(__name__)

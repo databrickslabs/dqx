@@ -332,6 +332,20 @@ class TestRejectedRequests:
         assert "rejected the request" in excinfo.value.reason
         assert "prompt excerpt" not in excinfo.value.reason
 
+    async def test_rejected_request_logs_the_error_code_not_the_message(self, caplog):
+        """A 400's message can quote part of the prompt, so it never reaches the log."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = BadRequest(
+            "Input is too long for this model: <prompt excerpt>", error_code="BAD_REQUEST"
+        )
+        gateway = AIGateway(user_ws=ws, app_settings=_settings())
+
+        with pytest.raises(AIUnavailableError):
+            await gateway.query(user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}])
+
+        assert "error_code=BAD_REQUEST" in caplog.text
+        assert "prompt excerpt" not in caplog.text
+
 
 class TestParseJsonObject:
     def test_parses_bare_json(self):

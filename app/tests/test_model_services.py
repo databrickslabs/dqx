@@ -75,6 +75,9 @@ class TestRetiredModel:
             "This endpoint databricks-claude-sonnet-4-5 is deprecated. For a list of supported models, refer to "
             "Databricks docs at https://docs.databricks.com.",
             "The model databricks-dbrx-instruct has been retired.",
+            # A fully qualified (dotted) or quoted name is matched too.
+            "This model system.ai.claude-sonnet-4-5 is deprecated.",
+            "Endpoint 'system.ai.claude-sonnet-4-5' is deprecated.",
         ],
     )
     def test_deprecated_or_retired_model_names_the_settings_fix(self, ws, message):
@@ -97,6 +100,8 @@ class TestRetiredModel:
         [
             "Model us.anthropic.claude-sonnet-5-5 does not support the temperature parameter.",
             "Input is too long for requested model.",
+            # A deprecated parameter isn't a deprecated model, even after the model is named.
+            "The model system.ai.x does not support this option. The option is deprecated.",
         ],
     )
     def test_other_bad_requests_propagate(self, ws, message):
