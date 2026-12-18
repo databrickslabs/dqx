@@ -6,7 +6,7 @@ Owns the *transport* and safety rails for every AI-assisted feature in the app:
   admin. A deploy with no AI infra configured behaves exactly like today — every caller
   gets a clean :class:`AIUnavailableError` (mapped to HTTP 503 by the routes), never a 500.
 - **Model configuration**: ``ai_endpoint_name`` names the Unity Gateway model service to
-  call (for example ``system.ai.claude-sonnet-4-5``) through
+  call (for example ``system.ai.claude-sonnet-5-5``) through
   :class:`~databricks_labs_dqx_app.backend.services.model_services.ModelServices`.
   Empty/unset also raises :class:`AIUnavailableError`.
 - **Per-user rate limiting**: ``ai_rate_limit_per_user_per_hour`` (default 30) caps calls per
@@ -65,7 +65,7 @@ class AIUnavailableError(Exception):
     """Raised when the AI Gateway cannot serve a request.
 
     Covers the kill-switch being off, no model being configured, the configured model service
-    not existing, and the caller lacking access to it.
+    not existing or being deprecated, the caller lacking access to it, and the model rejecting the request.
     Routes map this to a clean HTTP 503 with :attr:`reason` as the detail — never a 500.
     """
 
@@ -200,8 +200,8 @@ class AIGateway:
             The assistant message content from the first response choice.
 
         Raises:
-            AIUnavailableError: kill-switch is off, no model is configured, or the model
-                service is missing or not usable by the caller.
+            AIUnavailableError: kill-switch is off, no model is configured, the model
+                service is missing, deprecated or not usable by the caller, or it rejected the request.
             AIRateLimitExceededError: the caller exceeded their hourly quota.
             AIResponseParseError: the model returned no usable message content.
         """
@@ -232,6 +232,17 @@ class AIGateway:
             response = await self._query_endpoint(query_kwargs)
         except ModelServiceUnavailableError as e:
             raise AIUnavailableError(e.reason) from e
+        except BadRequest as e:
+            # Only the model and the error code are logged: a 400's message can quote part of the prompt
+            # (for example "Input is too long ..."). The user gets a fixed reason.
+            logger.warning(
+                f"ai_gateway_model_rejected_request model={replace_control_characters(endpoint)} "
+                f"error_code={replace_control_characters(str(e.error_code or 'unknown'))}"
+            )
+            raise AIUnavailableError(
+                f"AI model {endpoint} rejected the request. If this keeps happening, an administrator can "
+                "check the model or choose another one in Settings > AI."
+            ) from e
         content = self._extract_content(response)
         self._audit(user_email=user_email, endpoint=endpoint, purpose=purpose, output_size=len(content))
         return content
@@ -245,7 +256,8 @@ class AIGateway:
         which callers pass for determinism. Rather than couple every caller
         to each endpoint's capabilities, drop the optional ``temperature``
         and retry once when (and only when) the endpoint rejects that
-        specific parameter. Any other ``BadRequest`` propagates unchanged.
+        specific parameter. Any other ``BadRequest`` propagates to :meth:`query`, which reports it as
+        :class:`AIUnavailableError`.
         """
         try:
             return await asyncio.to_thread(lambda: self._models.chat(**query_kwargs))

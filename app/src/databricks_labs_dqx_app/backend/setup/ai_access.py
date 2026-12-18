@@ -1,6 +1,6 @@
 """Check that Studio users can use the AI models, and turn AI off when they cannot.
 
-AI calls go to Unity Gateway model services (for example ``system.ai.claude-sonnet-4-5``),
+AI calls go to Unity Gateway model services (for example ``system.ai.claude-sonnet-5-5``),
 which are Unity Catalog securables. AI features run as the signed-in user, so every audience
 group needs ``EXECUTE`` on each configured model service plus ``USE_CATALOG`` and
 ``USE_SCHEMA`` on its catalog and schema. The app service principal needs the same on the
@@ -9,7 +9,9 @@ this on ``system.ai`` to account users by default, but a metastore admin can rev
 
 Studio never grants these itself (only a metastore admin can grant on ``system.ai``); it reads
 the effective grants and lists the exact GRANT statements to run. The check never blocks
-readiness: it reports a warning when access is missing or cannot be confirmed. Only a check an
+readiness: it reports a warning when access is missing or cannot be confirmed. A check an administrator
+runs also sends each model one tiny request as that administrator, so a model Databricks has deprecated
+is reported here instead of on first use. Only a check an
 administrator runs changes the AI setting, so an unattended restart never flips it. Unless an
 administrator chose the AI setting themselves, an attended check turns AI features off when a
 model is missing or access is missing, and back on once access is confirmed. Access that only
@@ -23,7 +25,7 @@ from typing import Protocol
 from databricks.sdk import WorkspaceClient
 
 from databricks_labs_dqx_app.backend.services.app_settings_service import AiEnabledSource
-from databricks_labs_dqx_app.backend.services.model_services import ModelServices
+from databricks_labs_dqx_app.backend.services.model_services import ModelServiceRetiredError, ModelServices
 from databricks_labs_dqx_app.backend.setup.checks import (
     grant_statement,
     instruction_identifier,
@@ -117,10 +119,19 @@ class AiAccess:
         grant_cache: _GrantCache = {}
         problems: list[tuple[str, tuple[str, ...]]] = []
         statements: list[str] = []
+        # Only an administrator's own check may change the AI setting or call the models.
+        attended = reader_ws is not None and not inspect_only
         for name in self.model_names():
             problem, missing = self._model_problem(
                 name, self._principals_for(name, embedding_model), reader_ws, grant_cache
             )
+            # The test call runs as the administrator, so it also runs when grants couldn't be read; a
+            # deprecated model then replaces the weaker "unverified" result. A model that's missing or not
+            # a model service needs no call.
+            unverified = problem is not None and problem[0] == "ai_access_unverified"
+            if (problem is None or unverified) and attended and reader_ws is not None:
+                retired = _retired_model_problem(name, ModelServices(reader_ws), embedding=name == embedding_model)
+                problem = retired or problem
             if problem:
                 problems.append(problem)
             statements.extend(statement for statement in missing if statement not in statements)
@@ -128,8 +139,6 @@ class AiAccess:
             problems.append(("ai_access_missing", (_GRANT_GUIDANCE,)))
         if not chat_model:
             problems.append(("ai_endpoint_missing", ("No AI model is selected. Choose one in Settings > AI.",)))
-        # Only an administrator's own check may change the AI setting.
-        attended = reader_ws is not None and not inspect_only
         if not problems:
             if not enabled and attended and self._save_enabled(True):
                 return _passed("Studio users can use the AI models again, so AI features are back on.")
@@ -330,6 +339,24 @@ class AiAccess:
 
 def _quote_name(full_name: str) -> str:
     return ".".join(instruction_identifier(part) for part in full_name.split("."))
+
+
+def _retired_model_problem(name: str, models: ModelServices, *, embedding: bool) -> tuple[str, tuple[str, ...]] | None:
+    """Send model service *name* one tiny request and report it when Databricks says it's deprecated.
+
+    Other failures are left to the existence and grant checks: a missing grant or OAuth scope on the
+    administrator's token isn't proof that Studio users can't use the model.
+    """
+    try:
+        if embedding:
+            models.embed(model=name, inputs=["ping"])
+        else:
+            models.chat(model=name, messages=[{"role": "user", "content": "ping"}], max_tokens=1)
+    except ModelServiceRetiredError as e:
+        return "ai_endpoint_missing", (e.reason,)
+    except Exception:
+        logger.info("Setup's test call to an AI model failed; the access checks report any access problem.")
+    return None
 
 
 def _passed(summary: str) -> SetupStep:
