@@ -2950,29 +2950,47 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None."
+                    "description": "The value to compare with. Can be a number, date, timestamp literal, column name, SQL expression or a Spark Column. Defaults to None."
                   },
                   "abs_tolerance": {
                     "anyOf": [
                       {
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
+                      },
+                      {
                         "type": "number"
+                      },
+                      {
+                        "type": "string"
                       },
                       {
                         "type": "null"
                       }
                     ],
-                    "description": "Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019)."
+                    "description": "Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019). Can be a non-negative number, a column name or a Spark Column, so the tolerance can vary per row. A string is always read as a column name, not as a SQL expression. A row fails the check when its tolerance is null, NaN, negative or infinite."
                   },
                   "rel_tolerance": {
                     "anyOf": [
                       {
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
+                      },
+                      {
                         "type": "number"
+                      },
+                      {
+                        "type": "string"
                       },
                       {
                         "type": "null"
                       }
                     ],
-                    "description": "Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2)."
+                    "description": "Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2). Accepts the same types as abs_tolerance, with the same per-row validation."
                   },
                   "allow_nulls": {
                     "type": "boolean",
@@ -4505,29 +4523,47 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None."
+                    "description": "The value to compare with. Can be a number, date, timestamp literal, column name, SQL expression or a Spark Column. Defaults to None."
                   },
                   "abs_tolerance": {
                     "anyOf": [
                       {
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
+                      },
+                      {
                         "type": "number"
+                      },
+                      {
+                        "type": "string"
                       },
                       {
                         "type": "null"
                       }
                     ],
-                    "description": "Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019)."
+                    "description": "Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019). Can be a non-negative number, a column name or a Spark Column, so the tolerance can vary per row. A string is always read as a column name, not as a SQL expression. A row fails the check when its tolerance is null, NaN, negative or infinite."
                   },
                   "rel_tolerance": {
                     "anyOf": [
                       {
+                        "type": [
+                          "integer",
+                          "boolean"
+                        ]
+                      },
+                      {
                         "type": "number"
+                      },
+                      {
+                        "type": "string"
                       },
                       {
                         "type": "null"
                       }
                     ],
-                    "description": "Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2)."
+                    "description": "Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2). Accepts the same types as abs_tolerance, with the same per-row validation."
                   },
                   "allow_nulls": {
                     "type": "boolean",

@@ -5140,9 +5140,9 @@ def test_col_is_equal_to_with_tolerance(spark, set_utc_timezone):
     assertDataFrameEqual(actual, expected)
 
 
-def test_col_is_equal_to_with_column_and_expression_tolerance(spark):
-    """Tolerances given as a column name, a SQL expression or a Column are evaluated per row, and apply when
-    *value* is a column name, a SQL expression or a Column."""
+def test_col_is_equal_to_with_column_tolerance(spark):
+    """Tolerances given as a column name or a Column are evaluated per row, and apply when *value* is a column
+    name, a SQL expression or a Column."""
     schema = "a: double, b: double, tol: double, rel: double, itol: int, dtol: decimal(10,2), `tol col`: double"
     test_df = spark.createDataFrame(
         [
@@ -5157,7 +5157,7 @@ def test_col_is_equal_to_with_column_and_expression_tolerance(spark):
     actual = test_df.select(
         is_equal_to("a", "b", abs_tolerance="tol").alias("abs_col_name"),
         is_equal_to("a", F.col("b"), rel_tolerance=F.col("rel")).alias("rel_column"),
-        is_equal_to("a", "b", abs_tolerance="tol * 2").alias("abs_sql_expr"),
+        is_equal_to("a", "b", abs_tolerance=F.col("tol") * 2).alias("abs_column_expr"),
         is_equal_to("a", "b", abs_tolerance="itol").alias("abs_int_col"),
         is_equal_to("a", "b", abs_tolerance="dtol").alias("abs_decimal_col"),
         is_equal_to("a", "b", abs_tolerance="tol col").alias("abs_quoted_col_name"),
@@ -5166,7 +5166,7 @@ def test_col_is_equal_to_with_column_and_expression_tolerance(spark):
         is_equal_to("a", "b", abs_tolerance=0.5, rel_tolerance="rel").alias("scalar_abs_or_column_rel"),
     )
     expected_schema = (
-        "abs_col_name: string, rel_column: string, abs_sql_expr: string, abs_int_col: string, "
+        "abs_col_name: string, rel_column: string, abs_column_expr: string, abs_int_col: string, "
         "abs_decimal_col: string, abs_quoted_col_name: string, abs_or_rel: string, scalar_abs_column_value: string, "
         "scalar_abs_or_column_rel: string"
     )
@@ -5191,7 +5191,7 @@ def test_col_is_equal_to_with_column_and_expression_tolerance(spark):
     assertDataFrameEqual(actual, expected)
 
 
-def test_col_is_not_equal_to_with_column_and_expression_tolerance(spark):
+def test_col_is_not_equal_to_with_column_tolerance(spark):
     schema = "a: double, b: double, tol: double, rel: double"
     test_df = spark.createDataFrame(
         [
@@ -5279,6 +5279,13 @@ def test_col_is_equal_to_fails_rows_with_invalid_column_tolerance(spark):
         "id: int, eq: string, ne: string, eq_no_nulls: string",
     )
     assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_reads_string_tolerance_as_column_name(spark):
+    """A string tolerance is a column name, never a SQL expression."""
+    test_df = spark.createDataFrame([[10.0, 10.4, 0.5]], "a: double, b: double, tol: double")
+    with pytest.raises(AnalysisException, match="UNRESOLVED_COLUMN"):
+        test_df.select(is_equal_to("a", "b", abs_tolerance="tol * 2")).collect()
 
 
 def test_col_is_equal_to_ignores_tolerance_for_temporal_and_string_literals(spark, set_utc_timezone):

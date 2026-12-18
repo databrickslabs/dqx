@@ -36,13 +36,13 @@ def test_valid_checks():
     assert "No errors found" in str(status)
 
 
-def test_valid_equality_checks_with_column_and_expression_tolerances():
+def test_valid_equality_checks_with_column_tolerances():
     checks = [
         {
             "criticality": "error",
             "check": {
                 "function": function,
-                "arguments": {"column": "a", "value": "b", "abs_tolerance": "tol", "rel_tolerance": "rel * 2"},
+                "arguments": {"column": "a", "value": "b", "abs_tolerance": "tol", "rel_tolerance": "rel"},
             },
         }
         for function in ("is_equal_to", "is_not_equal_to")
