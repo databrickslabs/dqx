@@ -620,6 +620,29 @@ def test_disallowed_host_reasons_allow_private_relaxes_only_private() -> None:
     assert "loopback" in disallowed_host_reasons("2002:7f00:1::1", allow_private=True)
 
 
+@pytest.mark.parametrize("host", ["::ffff:10.0.0.5", "::ffff:192.168.1.10", "::ffff:100.64.0.10"])
+def test_disallowed_host_reasons_judges_ipv4_mapped_address_by_its_ipv4_form(host: str) -> None:
+    assert "private" in disallowed_host_reasons(host) or "shared address space" in disallowed_host_reasons(host)
+    assert not disallowed_host_reasons(host, allow_private=True)
+
+
+@pytest.mark.parametrize(
+    "host, reason",
+    [
+        ("::ffff:127.0.0.1", "loopback"),
+        ("::ffff:169.254.169.254", "cloud metadata endpoint"),
+        ("::ffff:169.254.1.1", "link-local"),
+        ("::ffff:0.0.0.0", "unspecified"),
+    ],
+)
+def test_disallowed_host_reasons_blocks_ipv4_mapped_internal_addresses_even_on_opt_in(host: str, reason: str) -> None:
+    assert reason in disallowed_host_reasons(host, allow_private=True)
+
+
+def test_disallowed_host_reasons_allows_ipv4_mapped_public_address() -> None:
+    assert not disallowed_host_reasons("::ffff:8.8.8.8")
+
+
 def test_webhook_url_on_shared_address_space_is_rejected() -> None:
     with pytest.raises(UnsafeWebhookUrlError, match="shared address space"):
         validate_webhook_url("https://100.64.0.10/hook")

@@ -165,24 +165,31 @@ def disallowed_host_reasons(host: str, *, allow_private: bool = False) -> list[s
     addr = _parse_ip_literal(host)
     if addr is None:
         return []
-    # Also judge an IPv4 address embedded in an IPv6 one by its IPv4 form: an IPv4-mapped address
-    # (::ffff:127.0.0.1) or a 6to4 address (2002:7f00:1::) is reported only as private, which
-    # allow_private would otherwise let through to loopback. NAT64 (64:ff9b::/96) is reserved, so it
-    # is always blocked.
-    # An IPv4-mapped address is judged only by its IPv4 form: its IPv6 form falls in the reserved ::/8
-    # block on some Python versions (e.g. 3.12.3), which would block ::ffff:10.0.0.5 even with allow_private.
-    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
-    if isinstance(addr, ipaddress.IPv6Address):
-        if addr.ipv4_mapped is not None:
-            candidates = [addr.ipv4_mapped]
-        elif addr.sixtofour is not None:
-            candidates.append(addr.sixtofour)
     reasons: list[str] = []
-    for candidate in candidates:
+    for candidate in _addresses_to_judge(addr):
         for reason in _ip_reasons(candidate, allow_private=allow_private):
             if reason not in reasons:
                 reasons.append(reason)
     return reasons
+
+
+def _addresses_to_judge(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Return the addresses to check for *addr*, looking through IPv4 embedded in IPv6.
+
+    An IPv4-mapped address (::ffff:127.0.0.1) is judged only by its IPv4 form. Its IPv6 form is
+    reported only as private, which *allow_private* would let through to loopback, and on some Python
+    versions (3.12.3) it falls in the reserved ::/8 block, which would block ::ffff:10.0.0.5 even with
+    *allow_private*. A 6to4 address (2002:7f00:1::) is judged by both forms. NAT64 (64:ff9b::/96) is
+    reserved, so it is always blocked.
+    """
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return [addr.ipv4_mapped]
+        if addr.sixtofour is not None:
+            return [addr, addr.sixtofour]
+    return [addr]
 
 
 def _ip_reasons(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool) -> list[str]:
