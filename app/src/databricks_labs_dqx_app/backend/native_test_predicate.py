@@ -275,7 +275,8 @@ def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str |
             f"({tol} IS NOT NULL AND NOT ISNAN({as_double}) AND {as_double} >= 0 AND {as_double} < DOUBLE('Infinity'))"
         )
         return tol, guard
-    if isinstance(tolerance, bool):
+    # DQX reads any other string tolerance, numeric-looking or not, as a column name.
+    if isinstance(tolerance, (bool, str)):
         raise NativeTestCompileError(f"Expected a number or a {{{{slot}}}} placeholder for '{param}'.")
     try:
         value = float(tolerance)

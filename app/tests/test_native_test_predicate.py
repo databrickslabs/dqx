@@ -97,7 +97,7 @@ class TestCompileNativeTestPredicate:
         )
         assert pred == "(NOT (ABS({{amount}} - 10) <= 1.0))"
 
-    @pytest.mark.parametrize("tolerance", [-1, float("nan"), float("inf"), True, "tol", [0.1]])
+    @pytest.mark.parametrize("tolerance", [-1, float("nan"), float("inf"), True, "tol", "0.01", [0.1]])
     @pytest.mark.parametrize("param", ["abs_tolerance", "rel_tolerance"])
     def test_is_equal_to_rejects_invalid_tolerance(self, param, tolerance):
         with pytest.raises(NativeTestCompileError, match=param):
