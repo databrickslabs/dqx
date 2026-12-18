@@ -13,7 +13,7 @@ from pyspark.sql import SparkSession
 
 import pytest
 
-from databricks.labs.dqx.ai_endpoint import is_endpoint_request_failure
+from databricks.labs.dqx.ai_endpoint import is_endpoint_request_failure, is_response_format_rejection
 from databricks.labs.dqx.anomaly import anomaly_llm_explainer as llm_explainer
 from databricks.labs.dqx.anomaly.anomaly_llm_explainer import ExplanationContext
 from databricks.labs.dqx.anomaly.scoring_config import ScoringConfig, ScoringOutputColumns
@@ -614,3 +614,76 @@ def test_ai_query_model_parameters_leave_out_unset_temperature():
 def test_ai_query_model_parameters_include_explicit_temperature():
     params = llm_explainer.ai_query_model_parameters(LLMModelConfig(max_tokens=200, temperature=0.0))
     assert params == "named_struct('max_tokens', 200, 'temperature', 0.0)"
+
+
+def test_ai_query_request_arguments_send_the_schema_for_structured_output():
+    arguments = llm_explainer.ai_query_request_arguments(LLMModelConfig(), structured_output=True)
+    assert arguments.startswith("modelParameters => named_struct('max_tokens', 1000), responseFormat => '")
+    assert '"required":["narrative","business_impact","action"]' in arguments
+
+
+def test_ai_query_request_arguments_leave_out_the_schema_for_a_prompt_only_model():
+    arguments = llm_explainer.ai_query_request_arguments(LLMModelConfig(), structured_output=False)
+    assert arguments == "modelParameters => named_struct('max_tokens', 1000)"
+
+
+# The text Databricks returns through Spark Connect when a model has no structured output (Claude Sonnet 5.5).
+_RESPONSE_FORMAT_REJECTION = (
+    "Job aborted due to stage failure: org.apache.spark.SparkException: The responseFormat is invalid or "
+    "unsupported by the model. Please revise it and retry."
+)
+
+
+def test_response_format_rejection_is_recognised():
+    assert is_response_format_rejection(_RESPONSE_FORMAT_REJECTION)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The model does not support the parameter(s): temperature. Please remove and retry.",
+        "request failed with status code 400, bad parameter",
+        "'databricks-x' does not exist or is not accessible",
+    ],
+)
+def test_other_failures_are_not_a_response_format_rejection(message):
+    assert not is_response_format_rejection(message)
+
+
+def test_probe_sends_the_explanation_schema_once():
+    spark = _FakeSpark()
+    assert llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint")) is True
+    assert len(spark.queries) == 1
+    assert "responseFormat => '" in spark.queries[0]
+    assert "'temperature'" not in spark.queries[0]
+
+
+def test_model_without_structured_output_is_reachable_after_one_probe():
+    """Claude Sonnet 5.5 refuses the schema; that refusal shows the model answers, so it isn't unreachable."""
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = Exception(_RESPONSE_FORMAT_REJECTION)
+    assert llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint")) is True
+    assert spark.sql.call_count == 1
+
+
+def test_probe_retries_without_the_schema_on_any_other_failure():
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = [
+        AnalysisException("invalid response schema", errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR"),
+        spark.sql.return_value,
+    ]
+    assert llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint")) is True
+    queries = [call.args[0] for call in spark.sql.call_args_list]
+    assert len(queries) == 2
+    assert "responseFormat" in queries[0]
+    assert "responseFormat" not in queries[1]
+
+
+def test_unreachable_endpoint_is_classified_on_the_probe_without_the_schema(caplog):
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = AnalysisException(
+        "request failed with code 404", errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR"
+    )
+    assert llm_explainer.probe_endpoint_reachable(spark, LLMModelConfig(model_name="my-endpoint")) is False
+    assert spark.sql.call_count == 2
+    assert caplog.text.count("serving endpoint not reachable") == 1

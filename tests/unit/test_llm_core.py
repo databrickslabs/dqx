@@ -2,6 +2,9 @@ import json
 import logging
 from unittest.mock import Mock
 
+import litellm
+import pytest
+
 from databricks.labs.dqx.config import LLMModelConfig
 from databricks.labs.dqx.llm.llm_core import (
     DspyRuleGeneration,
@@ -293,13 +296,43 @@ def test_dspy_rule_using_data_stats_forward_none_quality_rules_unchanged():
 # --- LM construction from LLMModelConfig ---
 
 
-def test_create_lm_leaves_temperature_unset_by_default():
-    # None is dropped from the request by litellm, so models that reject temperature still work.
-    language_model = LLMModelConfigurator(LLMModelConfig()).create_lm()
-    assert language_model.kwargs["temperature"] is None
-    assert language_model.kwargs["max_tokens"] == 1000
+def _outbound_request(monkeypatch: pytest.MonkeyPatch, config: LLMModelConfig) -> tuple[dict, dict]:
+    """Call the LM once with litellm's completion stubbed (the third-party boundary, no network).
+
+    Returns the kwargs DSPy passed to *litellm.completion*, and the provider parameters litellm builds from
+    them for the outbound Databricks request.
+    """
+    calls: list[dict] = []
+
+    def completion(**kwargs: object) -> litellm.ModelResponse:
+        calls.append(kwargs)
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "ok"}}],
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        )
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    assert LLMModelConfigurator(config).create_lm()("hi", cache=False) == ["ok"]
+    assert len(calls) == 1
+    kwargs = calls[0]
+    outbound = litellm.get_optional_params(
+        model=str(kwargs["model"]).removeprefix("databricks/"),
+        custom_llm_provider="databricks",
+        temperature=kwargs.get("temperature"),
+        max_tokens=kwargs.get("max_tokens"),
+    )
+    return kwargs, outbound
 
 
-def test_create_lm_forwards_explicit_temperature():
-    language_model = LLMModelConfigurator(LLMModelConfig(temperature=0.0)).create_lm()
-    assert language_model.kwargs["temperature"] == 0.0
+def test_unset_temperature_is_left_out_of_the_outbound_request(monkeypatch):
+    # The default model, Claude Sonnet 5.5, returns a 400 for any temperature, even 0.
+    kwargs, outbound = _outbound_request(monkeypatch, LLMModelConfig())
+    assert kwargs["model"] == "databricks/databricks-claude-sonnet-5-5"
+    assert kwargs.get("temperature") is None
+    assert "temperature" not in outbound
+    assert outbound["max_tokens"] == 1000
+
+
+def test_explicit_temperature_is_sent(monkeypatch):
+    _, outbound = _outbound_request(monkeypatch, LLMModelConfig(temperature=0.0))
+    assert outbound["temperature"] == 0.0
