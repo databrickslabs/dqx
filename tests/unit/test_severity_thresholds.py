@@ -94,7 +94,7 @@ def test_dataset_rule_carries_thresholds():
     "warn_if, error_if, message",
     [
         ("=> 5", None, "Invalid 'severity_warn_if' value"),
-        (None, ">= 150", "'severity_error_if' value: '>= 150'. The violation rate percentage must be between"),
+        (None, ">= 150", "'severity_error_if' value: '>= 150'. Expected an operator"),
         (">= 5", "five", "Invalid 'severity_error_if' value"),
     ],
 )

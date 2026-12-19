@@ -153,6 +153,7 @@ def test_shipped_check_examples_are_valid(validator, resource: str):
         {"check": {"function": "is_unique", "for_each_column": ["a", "b"]}},
         {"severity_warn_if": "=> 5", "check": {"function": "is_not_null", "arguments": {"column": "a"}}},
         {"severity_error_if": 5, "check": {"function": "is_not_null", "arguments": {"column": "a"}}},
+        {"severity_error_if": ">= 150", "check": {"function": "is_not_null", "arguments": {"column": "a"}}},
     ],
     ids=[
         "unknown argument",
@@ -165,6 +166,7 @@ def test_shipped_check_examples_are_valid(validator, resource: str):
         "for_each_column columns not lists",
         "malformed severity threshold",
         "severity threshold not a string",
+        "severity threshold above 100",
     ],
 )
 def test_invalid_checks_are_rejected(validator, check: dict):

@@ -7,11 +7,11 @@ from databricks.labs.dqx.errors import InvalidParameterError
 
 __all__ = ["SEVERITY_THRESHOLD_PATTERN", "SeverityThreshold", "parse_severity_thresholds"]
 
-# An operator followed by a non-negative number, e.g. ">= 5" or "<12.5". Only ASCII digits are accepted, so the
-# number can be written into a Spark SQL expression as-is. The pattern has no nested quantifiers (no ReDoS risk).
-SEVERITY_THRESHOLD_PATTERN = r"^\s*(>=|<=|>|<)\s*([0-9]+(?:\.[0-9]+)?)\s*$"
+# An operator followed by a percentage between 0 and 100, e.g. ">= 5" or "<12.5". The JSON schema uses the same
+# pattern, so both accept the same values. Only ASCII digits are accepted, so the number can be written into a
+# Spark SQL expression as-is. The pattern has no nested quantifiers (no ReDoS risk).
+SEVERITY_THRESHOLD_PATTERN = r"^\s*(>=|<=|>|<)\s*(100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*$"
 _SEVERITY_THRESHOLD_RE = re.compile(SEVERITY_THRESHOLD_PATTERN)
-_MAX_RATE = 100.0
 
 
 @dataclass(frozen=True)
@@ -42,8 +42,8 @@ class SeverityThreshold:
             The parsed threshold.
 
         Raises:
-            InvalidParameterError: If *value* is not a string, does not match the format, or the percentage is
-                greater than 100.
+            InvalidParameterError: If *value* is not a string, or is not an operator followed by a percentage
+                between 0 and 100.
         """
         if not isinstance(value, str):
             raise InvalidParameterError(
@@ -55,12 +55,7 @@ class SeverityThreshold:
                 f"Invalid '{field_name}' value: '{value}'. Expected an operator (>=, >, <=, <) followed by "
                 "a violation rate percentage between 0 and 100, e.g. '>= 5'."
             )
-        operator, number = match.group(1), match.group(2)
-        if float(number) > _MAX_RATE:
-            raise InvalidParameterError(
-                f"Invalid '{field_name}' value: '{value}'. The violation rate percentage must be between 0 and 100."
-            )
-        return cls(operator=operator, number=number)
+        return cls(operator=match.group(1), number=match.group(2))
 
     def to_sql_condition(self, rate_expr: str) -> str:
         """Builds the Spark SQL condition comparing a violation rate with this threshold.
