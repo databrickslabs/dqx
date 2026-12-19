@@ -91,7 +91,7 @@ def build_checks_json_schema() -> JsonSchemaValue:
     check_spec = definitions["CheckSpec"]
     check_spec["properties"]["criticality"]["enum"] = [criticality.value for criticality in Criticality]
     # CheckSpec validates the severity thresholds in a field validator, which pydantic does not emit as a constraint.
-    # The pattern covers the format; the 0-100 range is checked when the checks are validated.
+    # The shared pattern covers both the format and the 0-100 range, so the schema accepts what the validator accepts.
     for field in ("severity_warn_if", "severity_error_if"):
         for option in check_spec["properties"][field]["anyOf"]:
             if option.get("type") == "string":

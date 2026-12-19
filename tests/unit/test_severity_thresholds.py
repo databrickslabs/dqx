@@ -138,6 +138,19 @@ def test_deserialize_carries_thresholds():
     assert rule.severity_error_if == "> 20"
 
 
+def test_deserialize_sql_expression_check_carries_thresholds():
+    check = {
+        "check": {"function": "sql_expression", "arguments": {"expression": "amount >= 0"}},
+        "severity_warn_if": ">= 25",
+        "severity_error_if": ">= 50",
+    }
+
+    rule = deserialize_checks([check])[0]
+
+    assert (rule.severity_warn_if, rule.severity_error_if) == (">= 25", ">= 50")
+    assert list(rule.severity_thresholds) == ["error", "warn"]
+
+
 def test_deserialize_for_each_column_carries_thresholds():
     check = {
         "check": {"function": "is_not_null", "for_each_column": ["a", "b"]},
