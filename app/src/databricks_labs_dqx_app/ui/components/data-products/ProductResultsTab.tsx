@@ -8,6 +8,7 @@ import {
   useGetProductResults,
   useGetProductResultsRuns,
   useGetDataProductSuspense,
+  SavedViewPage,
   type DataProductOut,
 } from "@/lib/api";
 import selector from "@/lib/selector";
@@ -21,6 +22,8 @@ import {
   MultiTableResultsSection,
   type UseEntityResults,
 } from "@/components/results/MultiTableResults";
+import { COLLECTION_RESULTS_FILTER_KEYS, RESULTS_ELEMENT_ORDER } from "@/components/results/global-results-view";
+import { useScopedResultsView } from "@/components/results/useScopedResultsView";
 import { usePassThresholdEnabled } from "@/hooks/use-pass-threshold-enabled";
 
 // Ported from dqlake's `components/products/ProductResultsTab.tsx` (the spec —
@@ -160,6 +163,15 @@ function ResultsBody({ productId }: { productId: string }) {
   // unconditionally a fixed number of times, so the rules of hooks hold.
   const useEntityResults: UseEntityResults = (params, queryOptions) =>
     useGetProductResults(productId, params, { query: queryOptions });
+  // Saved views (Edit View): the elements and filter bubbles of this tab.
+  const savedView = useScopedResultsView(
+    SavedViewPage.collection_results,
+    COLLECTION_RESULTS_FILTER_KEYS,
+    RESULTS_ELEMENT_ORDER,
+    useEntityResults,
+    includeDrafts,
+    selectedBatch,
+  );
 
   return (
     // Genie chat scope (P3.10, restoring dqlake's ProductResultsTab wrapper):
@@ -197,6 +209,7 @@ function ResultsBody({ productId }: { productId: string }) {
           // run) drives the review-status card between the score and the
           // trend; falls back to the newest batch when nothing is pinned.
           reviewStatusRunId={selectedBatch ?? runs[0]?.run_id}
+          {...savedView}
         />
       </div>
     </GenieChatProvider>
