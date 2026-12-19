@@ -1,0 +1,110 @@
+# Runs one anomaly integration suite -- AnomalyDetection-Core, or one shard of AnomalyDetection-Extended --
+# on classic or serverless compute. Called by anomaly.yml on pull requests and by nightly.yml.
+#
+# The suite and shard are chosen by environment variables, read when tests/integration_anomaly is collected
+# (see tests/anomaly_suites.py). The acceptance action stops a pytest session at a fixed one-hour deadline and
+# then reports success with whatever finished, so the session ledger (tests/session_ledger.py) checks
+# afterwards that every collected test finished, and fails the job when one did not.
+#
+# Permissions are inherited from the calling job: it grants id-token: write (OIDC for the test infrastructure
+# and Codecov) and pull-requests (write on pull requests, for the action's comment; read nightly).
+name: anomaly-suite
+
+on:
+  workflow_call:
+    inputs:
+      suite:
+        description: core or extended, see tests/anomaly_suites.py
+        type: string
+        required: true
+      shard:
+        description: The k/n shard of the suite to run
+        type: string
+        default: "1/1"
+      serverless:
+        description: Run on serverless compute instead of the configured cluster
+        type: boolean
+        default: false
+      coverage_flag:
+        description: The Codecov flag to upload coverage under
+        type: string
+        required: true
+
+jobs:
+  tests:
+    environment: tool
+    runs-on:
+      group: larger-runners
+      labels: larger
+    timeout-minutes: 120
+    env:
+      DQX_ANOMALY_SUITE: ${{ inputs.suite }}
+      DQX_ANOMALY_SHARD: ${{ inputs.shard }}
+      DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
+      # A hung test fails after 20 minutes instead of using up the session; the action's single-test
+      # re-runs set their own limit.
+      PYTEST_ADDOPTS: --timeout 1200
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Setup environment
+        uses: ./.github/actions/setup-env
+
+      - name: Pre-build DQX wheel
+        uses: ./.github/actions/prebuild-wheel
+
+      # Create .coveragerc with correct relative path to source code.
+      - name: Prepare code coverage configuration for anomaly tests
+        run: |
+          cat > tests/integration_anomaly/.coveragerc << EOF
+          [run]
+          source = ../../src
+          relative_files = true
+          parallel = true
+          branch = true
+          EOF
+
+      # Only set for serverless: the tests treat the variable's presence, not its value, as serverless.
+      - name: Select serverless compute
+        if: inputs.serverless
+        run: echo "DATABRICKS_SERVERLESS_COMPUTE_ID=auto" >> "$GITHUB_ENV"
+
+      - name: Run anomaly integration tests
+        id: anomaly
+        uses: databrickslabs/sandbox/acceptance@83461e5dd7021feabb1a9ca3ee10d6f46b72092a # pinned wrapper downloads acceptance/v0.4.4
+        with:
+          vault_uri: ${{ secrets.VAULT_URI }}
+          timeout: 3h
+          create_issues: false  # the action's default, made explicit: failures don't open issues (PRs or nightly)
+          codegen_path: tests/integration_anomaly/.codegen.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+          COVERAGE_FILE: ${{ github.workspace }}/.coverage
+          MLFLOW_ENABLE_DB_SDK: "true"
+          MLFLOW_TRACKING_URI: databricks
+          MLFLOW_REGISTRY_URI: databricks-uc
+          MLFLOW_HTTP_REQUEST_TIMEOUT: "600"
+          MLFLOW_HTTP_REQUEST_MAX_RETRIES: "9"
+
+      - name: Check that every collected test finished
+        id: ledger
+        if: ${{ !cancelled() && (steps.anomaly.outcome == 'success' || steps.anomaly.outcome == 'failure') }}
+        run: make check-session-ledger
+
+      - name: Merge coverage reports and convert them to XML
+        if: ${{ always() && (steps.anomaly.outcome == 'success' || steps.anomaly.outcome == 'failure') }}
+        run: make combine-coverage
+
+      # A session cut short loses its coverage data, so its partial report is not uploaded.
+      - name: Publish test coverage
+        if: ${{ !cancelled() && steps.ledger.outcome == 'success' && hashFiles('coverage-combined.xml') != '' }}
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4.6.0
+        with:
+          use_oidc: true
+          files: coverage-combined.xml
+          flags: ${{ inputs.coverage_flag }}
