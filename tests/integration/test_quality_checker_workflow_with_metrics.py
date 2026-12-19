@@ -26,6 +26,8 @@ _WORKFLOW_CHECK_METRICS_VALUE = json.dumps(
             "error_count": 1,
             "warning_count": 0,
             "checked_count": 10,
+            "violation_count": 1,
+            "violation_rate": 10.0,
         },
         {
             "check_name": "name_is_not_null_and_not_empty",
@@ -33,6 +35,8 @@ _WORKFLOW_CHECK_METRICS_VALUE = json.dumps(
             "error_count": 2,
             "warning_count": 0,
             "checked_count": 10,
+            "violation_count": 2,
+            "violation_rate": 20.0,
         },
     ],
     separators=(",", ":"),

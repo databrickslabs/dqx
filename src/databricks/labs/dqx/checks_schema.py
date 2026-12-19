@@ -22,6 +22,7 @@ from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.checks_validator import CheckSpec
 from databricks.labs.dqx.geo import check_funcs as geo_check_funcs
 from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY, Criticality
+from databricks.labs.dqx.severity_threshold import SEVERITY_THRESHOLD_PATTERN
 
 __all__ = ["build_checks_json_schema", "write_checks_json_schema"]
 
@@ -56,6 +57,11 @@ _FIELD_DESCRIPTIONS = {
         "filter": "Spark SQL expression selecting the rows the check applies to.",
         "user_metadata": "Key-value pairs added to the reported errors and warnings.",
         "message_expr": "Spark SQL expression for a custom message reported when the check fails.",
+        "severity_warn_if": "Condition on the check's violation rate (percentage of checked rows reported as an "
+        "error or a warning) that grades the check as 'warn' in the summary metrics, e.g. '>= 5'. Operators: >=, >, "
+        "<=, <. Does not change how rows are reported.",
+        "severity_error_if": "Condition on the check's violation rate that grades the check as 'error' in the summary "
+        "metrics, e.g. '>= 20'. Takes precedence over severity_warn_if. Does not change how rows are reported.",
     },
     "CheckBlock": {
         "arguments": "Keyword arguments passed to the check function.",
@@ -84,6 +90,12 @@ def build_checks_json_schema() -> JsonSchemaValue:
             definitions[model]["properties"][field]["description"] = field_description
     check_spec = definitions["CheckSpec"]
     check_spec["properties"]["criticality"]["enum"] = [criticality.value for criticality in Criticality]
+    # CheckSpec validates the severity thresholds in a field validator, which pydantic does not emit as a constraint.
+    # The pattern covers the format; the 0-100 range is checked when the checks are validated.
+    for field in ("severity_warn_if", "severity_error_if"):
+        for option in check_spec["properties"][field]["anyOf"]:
+            if option.get("type") == "string":
+                option["pattern"] = SEVERITY_THRESHOLD_PATTERN
 
     functions = _built_in_check_functions()
     check_block = definitions["CheckBlock"]

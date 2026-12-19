@@ -61,6 +61,8 @@ TEST_CHECK_METRICS = [
         "error_count": 1,
         "warning_count": 0,
         "checked_count": 4,
+        "violation_count": 1,
+        "violation_rate": 25.0,
     },
     {
         "check_name": "name_is_not_null_and_not_empty",
@@ -68,6 +70,8 @@ TEST_CHECK_METRICS = [
         "error_count": 0,
         "warning_count": 1,
         "checked_count": 4,
+        "violation_count": 1,
+        "violation_rate": 25.0,
     },
 ]
 TEST_CHECK_METRICS_VALUE = json.dumps(TEST_CHECK_METRICS, separators=(",", ":"))
@@ -110,6 +114,8 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 1,
         "warning_count": 0,
         "checked_count": 4,
+        "violation_count": 1,
+        "violation_rate": 25.0,
         "user_metadata": {"owner": "data-eng", "team": "ingest"},
     },
     {
@@ -118,6 +124,8 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 0,
         "warning_count": 1,
         "checked_count": 3,
+        "violation_count": 1,
+        "violation_rate": 33.33,
     },
     {
         "check_name": "name_check",
@@ -125,6 +133,8 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 0,
         "warning_count": 0,
         "checked_count": 1,
+        "violation_count": 0,
+        "violation_rate": 0.0,
     },
     {
         "check_name": "salary_sum_within_limit",
@@ -132,6 +142,8 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 3,
         "warning_count": 0,
         "checked_count": 3,
+        "violation_count": 3,
+        "violation_rate": 100.0,
     },
 ]
 
@@ -3128,6 +3140,8 @@ def test_observer_check_metrics_name_round_trip(ws, spark, check_name):
             "error_count": 1,
             "warning_count": 0,
             "checked_count": 2,
+            "violation_count": 1,
+            "violation_rate": 50.0,
         }
     ]
 
@@ -3355,6 +3369,123 @@ def test_check_metrics_dataset_check_counts_rows_not_groups(ws, spark, metrics_s
 
     assert check_metrics["checked_count"] == 4
     assert check_metrics["error_count"] == 4
+
+
+@pytest.mark.parametrize("metrics_source", ["observer", "compute_summary_metrics"])
+def test_check_metrics_grade_severity_thresholds(ws, spark, metrics_source):
+    """Test that check_metrics grades each check's violation rate against its severity thresholds."""
+    checks = [
+        {
+            # 1 of 4 rows violates (25%): the error threshold is met and wins over the warn threshold.
+            "name": "id_graded_error",
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": ">= 10",
+            "severity_error_if": ">= 25",
+        },
+        {
+            # 1 of 4 rows violates (25%): only the warn threshold is met, although the check reports warnings.
+            "name": "name_graded_warn",
+            "criticality": "warn",
+            "check": {"function": "is_not_null_and_not_empty", "arguments": {"column": "name"}},
+            "severity_warn_if": ">= 25",
+            "severity_error_if": "> 25",
+        },
+        {
+            # 1 of 4 rows violates (25%): no threshold is met.
+            "name": "id_graded_pass",
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": "> 50",
+        },
+        {
+            # 1 of 3 filtered rows violates (33.333...%): the unrounded rate is compared with the threshold.
+            "name": "name_filtered",
+            "criticality": "warn",
+            "filter": "age > 26",
+            "check": {"function": "is_not_null_and_not_empty", "arguments": {"column": "name"}},
+            "severity_error_if": "> 33.33",
+        },
+        {
+            # Skipped for an unresolvable filter: no rows are checked, so the rate and severity are null.
+            "name": "skipped_check",
+            "criticality": "error",
+            "filter": "missing_column > 1",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": ">= 0",
+        },
+        {
+            # No thresholds: violation fields are reported, severity is not.
+            "name": "no_thresholds",
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "salary"}},
+        },
+    ]
+
+    check_metrics = {
+        m["check_name"]: m for m in _get_check_metrics(ws, spark, _standard_test_df(spark), checks, metrics_source)
+    }
+
+    assert {name: m.get("severity") for name, m in check_metrics.items()} == {
+        "id_graded_error": "error",
+        "name_graded_warn": "warn",
+        "id_graded_pass": "pass",
+        "name_filtered": "error",
+        "skipped_check": None,
+        "no_thresholds": None,
+    }
+    assert "severity" in check_metrics["skipped_check"]
+    assert "severity" not in check_metrics["no_thresholds"]
+    assert {name: (m["violation_count"], m["violation_rate"]) for name, m in check_metrics.items()} == {
+        "id_graded_error": (1, 25.0),
+        "name_graded_warn": (1, 25.0),
+        "id_graded_pass": (1, 25.0),
+        "name_filtered": (1, 33.33),
+        "skipped_check": (check_metrics["skipped_check"]["error_count"], None),
+        "no_thresholds": (0, 0.0),
+    }
+
+
+def test_check_metrics_with_severity_thresholds_are_valid_json_in_metrics_table(ws, spark):
+    """Test that check_metrics with severity fields parses with from_json, including null rates for skipped checks."""
+    checks = [
+        {
+            "name": "id_is_not_null",
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": "> 0",
+        },
+        {
+            "name": "skipped_check",
+            "criticality": "error",
+            "filter": "missing_column > 1",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": "> 0",
+        },
+    ]
+    observer = DQMetricsObserver(name="test_observer")
+    dq_engine = DQEngine(workspace_client=ws, spark=spark, observer=observer, extra_params=EXTRA_PARAMS)
+    checked_df, _ = dq_engine.apply_checks_by_metadata(_standard_test_df(spark), checks)
+    metrics_df = dq_engine.compute_summary_metrics(checked_df, checks=checks)
+
+    rows = (
+        metrics_df.where("metric_name = 'check_metrics'")
+        .select(
+            F.explode(
+                F.from_json(
+                    "metric_value",
+                    "array<struct<check_name:string,violation_count:bigint,violation_rate:double,severity:string>>",
+                )
+            ).alias("check")
+        )
+        .select("check.*")
+        .collect()
+    )
+
+    assert {row["check_name"]: (row["violation_rate"], row["severity"]) for row in rows} == {
+        "id_is_not_null": (25.0, "warn"),
+        "skipped_check": (None, None),
+    }
 
 
 def test_check_metrics_parse_with_narrow_from_json_schema(ws, spark):

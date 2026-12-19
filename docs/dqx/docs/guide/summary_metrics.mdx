@@ -30,7 +30,7 @@ DQX automatically captures the following built-in metrics for every data quality
 | `error_row_count`        | `int`                                           | Number of rows that failed error-level checks                       |
 | `warning_row_count`      | `int`                                           | Number of rows that triggered warning-level checks                  |
 | `valid_row_count`        | `int`                                           | Number of rows that passed all checks (have no errors and warnings) |
-| `check_metrics`          | `string` (JSON)                                 | Per-check breakdown of error, warning, and checked row counts, stored as a JSON array of structs: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "user_metadata": {...}}, ...]`. Automatically included when checks are applied. See [Per-Check Metrics](#per-check-metrics). |
+| `check_metrics`          | `string` (JSON)                                 | Per-check breakdown of error, warning, checked and violating row counts, stored as a JSON array of structs: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "violation_count": N, "violation_rate": R, "severity": "...", "user_metadata": {...}}, ...]`. Automatically included when checks are applied. See [Per-Check Metrics](#per-check-metrics). |
 
 ### Per-Check Metrics
 
@@ -46,9 +46,9 @@ The `check_metrics` value is a JSON-serialized array of structs, with one entry 
 
 ```json
 [
-  {"check_name": "id_is_not_null", "rule_fingerprint": "c7cdc9ef...", "error_count": 5, "warning_count": 0, "checked_count": 100, "user_metadata": {"owner": "data-eng", "team": "ingest"}},
-  {"check_name": "name_is_not_null_and_not_empty", "rule_fingerprint": "8a41f0d2...", "error_count": 0, "warning_count": 3, "checked_count": 100},
-  {"check_name": "passenger_incorrect_count", "rule_fingerprint": "3e9b72aa...", "error_count": 0, "warning_count": 0, "checked_count": 40}
+  {"check_name": "id_is_not_null", "rule_fingerprint": "c7cdc9ef...", "error_count": 5, "warning_count": 0, "checked_count": 100, "violation_count": 5, "violation_rate": 5.0, "user_metadata": {"owner": "data-eng", "team": "ingest"}},
+  {"check_name": "name_is_not_null_and_not_empty", "rule_fingerprint": "8a41f0d2...", "error_count": 0, "warning_count": 3, "checked_count": 100, "violation_count": 3, "violation_rate": 3.0, "severity": "warn"},
+  {"check_name": "passenger_incorrect_count", "rule_fingerprint": "3e9b72aa...", "error_count": 0, "warning_count": 0, "checked_count": 40, "violation_count": 0, "violation_rate": 0.0}
 ]
 ```
 
@@ -58,6 +58,9 @@ Each entry contains:
 - `error_count` — number of rows where this check triggered an error (`0` if no rows failed the check)
 - `warning_count` — number of rows where this check triggered a warning (`0` if no rows failed the check)
 - `checked_count` — number of rows the check was applied to: rows matching the check's filter (the `filter` field, or a `row_filter` passed in the check function arguments), or all input rows when the check has no filter. This applies to row-level and dataset-level checks alike; for dataset-level checks it counts input rows, not groups. It is `0` when the check is skipped (e.g. because its columns or filter cannot be resolved). Skipped checks are still marked as `skipped` in `_errors` / `_warnings` unless `suppress_skipped` is enabled. Use it with `error_count` / `warning_count` to compute a per-check failure rate.
+- `violation_count` — number of rows where this check triggered an error or a warning (available since 0.19.0).
+- `violation_rate` — `violation_count` as a percentage of `checked_count`, rounded to 2 decimals (e.g. `33.33`). It is `null` when `checked_count` is `0`, for example when the check is skipped (available since 0.19.0).
+- `severity` — the grade of the check's violation rate against its [severity thresholds](#severity-thresholds): `"error"`, `"warn"` or `"pass"`, or `null` when `violation_rate` is `null`. Only present when the check sets `severity_warn_if` or `severity_error_if` (available since 0.19.0).
 - `user_metadata` — the check's own `user_metadata`, with values converted to strings the same way as in the row-level `_errors` / `_warnings` results (e.g. `true`, `0.95`). Only present when set on the check. Run-level metadata is stored separately in the `user_metadata` column of the metrics table.
 
 Error and warning counts are matched to row-level results by `rule_fingerprint`, so two checks with the same name get separate counts. When `compute_summary_metrics` runs on results written before DQX 0.14.0 (which have no `rule_fingerprint` in `_errors` / `_warnings`), counts are matched by check name instead.
@@ -73,16 +76,69 @@ SELECT
   check.warning_count,
   check.checked_count,
   check.error_count / NULLIF(check.checked_count, 0) AS error_rate,
+  check.violation_rate,
+  check.severity,
   check.user_metadata
 FROM main.analytics.dq_metrics
 LATERAL VIEW explode(
   from_json(
     metric_value,
-    'array<struct<check_name:string,rule_fingerprint:string,error_count:bigint,warning_count:bigint,checked_count:bigint,user_metadata:map<string,string>>>'
+    'array<struct<check_name:string,rule_fingerprint:string,error_count:bigint,warning_count:bigint,checked_count:bigint,violation_count:bigint,violation_rate:double,severity:string,user_metadata:map<string,string>>>'
   )
 ) AS check
 WHERE metric_name = 'check_metrics'
 ```
+
+### Severity Thresholds
+
+<FeatureTags>
+  <AvailableSinceVersion version="0.19.0" heading={false} />
+</FeatureTags>
+
+A check reports every violating row at its declared `criticality`. To judge a check by how many rows it flags across the whole dataset, set one or both of these optional fields on the check:
+
+- `severity_warn_if` — the check is graded `"warn"` when its violation rate meets this condition.
+- `severity_error_if` — the check is graded `"error"` when its violation rate meets this condition. It takes precedence over `severity_warn_if`.
+
+Each condition is an operator (`>=`, `>`, `<=` or `<`) followed by a percentage between 0 and 100, for example `">= 5"` or `"<12.5"`. DQX validates the format when a rule is built and when metadata checks are validated. The thresholds don't change how rows are reported: the check still adds violating rows to `_errors` or `_warnings` at its `criticality`. They only add the `severity` field to the check's entry in `check_metrics`, which is `"pass"` when no condition is met. The conditions are compared with the unrounded violation rate, so `"> 0"` grades any violation even when the reported `violation_rate` rounds to `0.0`.
+
+For example, to report every row with a missing email as a warning, but grade the check as an error once more than 20% of the rows are affected:
+
+<Tabs>
+  <TabItem value="Python" label="Python" default>
+    ```python
+    from databricks.labs.dqx import check_funcs
+    from databricks.labs.dqx.rule import DQRowRule
+
+    checks = [
+        DQRowRule(
+            name="email_is_not_null",
+            criticality="warn",
+            check_func=check_funcs.is_not_null,
+            column="email",
+            severity_warn_if=">= 5",
+            severity_error_if="> 20",
+        ),
+    ]
+    ```
+  </TabItem>
+  <TabItem value="YAML" label="YAML">
+    ```yaml
+    - name: email_is_not_null
+      criticality: warn
+      check:
+        function: is_not_null
+        arguments:
+          column: email
+      severity_warn_if: ">= 5"
+      severity_error_if: "> 20"
+    ```
+  </TabItem>
+</Tabs>
+
+If 300 of 1,000 rows have no email, the check's entry in `check_metrics` contains `"violation_count": 300, "violation_rate": 30.0, "severity": "error"`. You can read the `severity` field in your own reporting or alerting queries on the metrics table, as in the query above.
+
+The thresholds are part of the rule fingerprint when they are set, so adding or changing a threshold creates a new rule set version in checks storage. Rules without thresholds keep their existing fingerprints.
 
 ### Custom Metrics
 

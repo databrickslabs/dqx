@@ -151,6 +151,8 @@ def test_shipped_check_examples_are_valid(validator, resource: str):
         {"criticality": "error"},
         {"check": {"function": "is_not_null", "for_each_column": []}},
         {"check": {"function": "is_unique", "for_each_column": ["a", "b"]}},
+        {"severity_warn_if": "=> 5", "check": {"function": "is_not_null", "arguments": {"column": "a"}}},
+        {"severity_error_if": 5, "check": {"function": "is_not_null", "arguments": {"column": "a"}}},
     ],
     ids=[
         "unknown argument",
@@ -161,6 +163,8 @@ def test_shipped_check_examples_are_valid(validator, resource: str):
         "no check",
         "empty for_each_column",
         "for_each_column columns not lists",
+        "malformed severity threshold",
+        "severity threshold not a string",
     ],
 )
 def test_invalid_checks_are_rejected(validator, check: dict):
@@ -181,8 +185,20 @@ def test_invalid_checks_are_rejected(validator, check: dict):
         {"check": {"function": "is_unique", "for_each_column": [["a"], ["b", "c"]]}},
         # The runtime validator accepts true/false for an int argument, so the schema does too.
         {"check": {"function": "is_older_than_n_days", "arguments": {"column": "a", "days": True}}},
+        {
+            "severity_warn_if": ">= 5",
+            "severity_error_if": " >12.5 ",
+            "check": {"function": "is_not_null", "arguments": {"column": "a"}},
+        },
     ],
-    ids=["for_each_column", "custom function", "optional fields", "for_each_column columns", "bool for int"],
+    ids=[
+        "for_each_column",
+        "custom function",
+        "optional fields",
+        "for_each_column columns",
+        "bool for int",
+        "severity thresholds",
+    ],
 )
 def test_valid_checks_are_accepted(validator, check: dict):
     assert not list(validator.iter_errors([check]))
