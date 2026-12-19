@@ -76,6 +76,7 @@ import { PredicatePolaritySwitch } from "@/components/rules/PredicatePolaritySwi
 import { GranularitySwitch, GranularityTag } from "@/components/rules/GranularitySwitch";
 import { PredicateEditorExplainer } from "@/components/rules/PredicateEditorExplainer";
 import { PredicateEditor } from "@/components/rules/PredicateEditor";
+import { findUnknownRefs } from "@/lib/columnRefs";
 import { AdvancedDisclosure } from "@/components/rules/AdvancedDisclosure";
 import { CursorTooltip } from "@/components/rules/CursorTooltip";
 import { ReferenceGrantPrompt } from "@/components/common/ReferenceGrantPrompt";
@@ -3254,6 +3255,27 @@ export function RegistryRuleFormDialog({
     ? sqlParameters.filter((p) => slotNameSet.has(p.name))
     : [];
 
+  // Row filter (issue #1823). A registry rule is table-agnostic — its filter
+  // names `{{slot}}` placeholders, not real columns — so there is no table to
+  // run Spark analysis against here; that happens where the rule is applied to
+  // a table (Apply Rules → row filter). What CAN be known here blocks the
+  // draft: prohibited SQL / a statement terminator (the same guard the
+  // condition uses), and a `{{ref}}` that is neither a declared column nor a
+  // parameter — the editor already squiggles it, and the materializer would
+  // leave it unreplaced, so the run would fail on it.
+  const filterRefNames = [
+    ...(mode === "dqx_native" ? nativeSlots : sqlSlots).map((s) => s.name),
+    ...(sqlParamsActive ? sqlParameters.map((p) => p.name) : []),
+  ];
+  const unknownFilterRefs = findUnknownRefs(filter, filterRefNames);
+  const filterError =
+    validateSqlPredicate(filter, t) ??
+    (unknownFilterRefs.length > 0
+      ? t("rulesRegistry.filterUnknownReferences", {
+          names: unknownFilterRefs.map((n) => `{{${n}}}`).join(", "),
+        })
+      : null);
+
   const structurallyValid =
     mode === "dqx_native"
       ? functionName.trim().length > 0 && slotsHaveValidNames(nativeSlots)
@@ -3271,6 +3293,7 @@ export function RegistryRuleFormDialog({
     name.trim().length > 0 &&
     !nameError &&
     structurallyValid &&
+    filterError === null &&
     unusedSlots.length === 0 &&
     unusedParameters.length === 0;
   // Mandatory tags gate submission, not draft saves, like severity/dimension.
@@ -3320,6 +3343,7 @@ export function RegistryRuleFormDialog({
     if (!lowcodePredicate) missingDraftFieldLabels.push(t("rulesRegistry.lowcodeConditionsLabel"));
     if (!slotsHaveValidNames(sqlSlots)) missingDraftFieldLabels.push(t("rulesRegistry.columnSlotsLabel"));
   }
+  if (filterError) missingDraftFieldLabels.push(t("rulesRegistry.filterLabel"));
   if (unusedSlots.length > 0)
     missingDraftFieldLabels.push(
       t("rulesRegistry.unusedColumnsError", {
@@ -4946,6 +4970,14 @@ export function RegistryRuleFormDialog({
   // editor SQL mode uses. Clearing the text hands the field back to the builder.
   const rowFilterIsRawSql = filter.trim().length > 0 && filterAst.rows.length === 0;
 
+  // Inline reason a raw-SQL row filter blocks Save (see `filterError`).
+  const rowFilterErrorLine = filterError ? (
+    <p role="alert" className="text-[10px] text-red-500 flex items-center gap-1">
+      <AlertCircle className="h-2.5 w-2.5 shrink-0" />
+      {filterError}
+    </p>
+  ) : null;
+
   // Row filter — a SQL WHERE predicate applied before the rule condition,
   // scoping the rows the check considers. Shared verbatim by the low-code and
   // native Advanced sections (the SQL mode's own editor lives inline in its
@@ -4956,25 +4988,31 @@ export function RegistryRuleFormDialog({
       <Label className="text-xs">{t("rulesRegistry.filterLabel")}</Label>
       {rowFilterIsRawSql ? (
         <>
-          <PredicateEditor
-            value={filter}
-            onChange={setFilter}
-            declaredColumns={currentSlots}
-            declaredParameters={mode === "sql" || mode === "lowcode" ? sqlParameters : []}
-            placeholder={t("rulesRegistry.filterPlaceholder")}
-            disabled={readOnly}
-            autoHeight
-          />
+          <div className={cn(filterError && "rounded-md ring-1 ring-red-400")}>
+            <PredicateEditor
+              value={filter}
+              onChange={setFilter}
+              declaredColumns={currentSlots}
+              declaredParameters={mode === "sql" || mode === "lowcode" ? sqlParameters : []}
+              placeholder={t("rulesRegistry.filterPlaceholder")}
+              disabled={readOnly}
+              autoHeight
+            />
+          </div>
+          {rowFilterErrorLine}
           <p className="text-[11px] text-muted-foreground">{t("rulesRegistry.filterRawSqlHint")}</p>
         </>
       ) : (
-        <FilterBuilder
-          ast={filterAst}
-          onChange={handleFilterAstChange}
-          declaredColumns={filterColumns}
-          readOnly={readOnly}
-          renderOperator={renderFilterOperator}
-        />
+        <>
+          <FilterBuilder
+            ast={filterAst}
+            onChange={handleFilterAstChange}
+            declaredColumns={filterColumns}
+            readOnly={readOnly}
+            renderOperator={renderFilterOperator}
+          />
+          {rowFilterErrorLine}
+        </>
       )}
     </div>
   );
@@ -5512,15 +5550,18 @@ export function RegistryRuleFormDialog({
                 {{slot}} placeholders. */}
             <div className="space-y-1.5">
               <Label className="text-xs">{t("rulesRegistry.filterLabel")}</Label>
-              <PredicateEditor
-                value={filter}
-                onChange={setFilter}
-                declaredColumns={sqlSlots}
-                declaredParameters={sqlParameters}
-                placeholder={t("rulesRegistry.filterPlaceholder")}
-                disabled={readOnly}
-                autoHeight
-              />
+              <div className={cn(filterError && "rounded-md ring-1 ring-red-400")}>
+                <PredicateEditor
+                  value={filter}
+                  onChange={setFilter}
+                  declaredColumns={sqlSlots}
+                  declaredParameters={sqlParameters}
+                  placeholder={t("rulesRegistry.filterPlaceholder")}
+                  disabled={readOnly}
+                  autoHeight
+                />
+              </div>
+              {rowFilterErrorLine}
             </div>
             {thresholdField}
           </AdvancedDisclosure>

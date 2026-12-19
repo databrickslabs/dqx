@@ -178,7 +178,11 @@ Expand it when your rule needs more than a plain condition:
 - **Filter** — apply the rule to only *some* rows. A filter is a condition that
   decides which rows the check runs on, so you can say "only check `amount` on
   rows where `status` is `active`" or "only rows from this year". Rows that don't
-  match the filter are skipped rather than failed.
+  match the filter are skipped rather than failed. When you apply the rule to a
+  table, you can replace its filter for that table under **Rule logic**. DQX Studio
+  checks that filter against the table as you type and shows any error under the
+  editor, such as a misspelled column or a date unit written in quotes;
+  **Submit for review** stays disabled until the filter works on the table.
 - **Join / reference another table** — check a value against a *different* table.
   This is how referential checks work — for example "every `product_id` in orders
   must exist in the products table". You point at the reference table and the

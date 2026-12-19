@@ -3416,6 +3416,68 @@ export interface RoleMappingOut {
 }
 
 /**
+ * Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does.
+ */
+export type RowFilterValidationInColumnMapping = {[key: string]: string};
+
+/**
+ * A row filter to check against the table it will run on.
+ */
+export interface RowFilterValidationIn {
+  /**
+     * Three-part name of the table.
+     * @minLength 1
+     * @maxLength 512
+     */
+  table_fqn: string;
+  /**
+     * The SQL WHERE predicate: an applied rule's override, or the rule default it inherits.
+     * @minLength 1
+     * @maxLength 4000
+     */
+  row_filter: string;
+  /** Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does. */
+  column_mapping?: RowFilterValidationInColumnMapping;
+}
+
+/**
+ * valid: Spark analysed the filter; invalid: it could not; unverified: the check couldn't run.
+ */
+export type RowFilterValidationOutStatus = typeof RowFilterValidationOutStatus[keyof typeof RowFilterValidationOutStatus];
+
+
+export const RowFilterValidationOutStatus = {
+  valid: 'valid',
+  invalid: 'invalid',
+  unverified: 'unverified',
+} as const;
+
+export type RowFilterValidationOutReason = typeof RowFilterValidationOutReason[keyof typeof RowFilterValidationOutReason] | null;
+
+
+export const RowFilterValidationOutReason = {
+  unsafe_sql: 'unsafe_sql',
+  analysis_error: 'analysis_error',
+  unresolved_placeholder: 'unresolved_placeholder',
+  table_unavailable: 'table_unavailable',
+} as const;
+
+/**
+ * Whether Spark can analyse a row filter against a table. Never carries warehouse text.
+ */
+export interface RowFilterValidationOut {
+  /** valid: Spark analysed the filter; invalid: it could not; unverified: the check couldn't run. */
+  status: RowFilterValidationOutStatus;
+  reason?: RowFilterValidationOutReason;
+  /** Spark error class of an invalid filter, e.g. UNRESOLVED_COLUMN.WITH_SUGGESTION. */
+  error_class?: string | null;
+  /** The task runner's fix hint for error_class, when it has one. */
+  hint?: string | null;
+  /** A generic summary; never includes the filter or data values. */
+  message: string;
+}
+
+/**
  * Row-weighted DQ score for one table, computed from its latest run.
  *
  * *score* is None when the latest run has no rows or no per-check
@@ -39121,6 +39183,86 @@ export const usePrewarmRuleTestWarehouse = <TError = AxiosError<HTTPValidationEr
         TContext
       > => {
       return useMutation(getPrewarmRuleTestWarehouseMutationOptions(options), queryClient);
+    }
+
+/**
+ * Check that Spark can analyse a row filter against the table it will run on.
+ * @summary Validate Row Filter
+ */
+export const validateRowFilter = (
+    rowFilterValidationIn: RowFilterValidationIn, options?: AxiosRequestConfig
+ ): Promise<AxiosResponse<RowFilterValidationOut>> => {
+
+
+    return axios.post(
+      `/api/v1/row-filters/validate`,
+      rowFilterValidationIn,options
+    );
+  }
+
+export const getValidateRowFilterUrl = () => {
+
+  return axios.create({
+    baseURL: '',
+    params: null,
+  }).getUri({
+    url: `/api/v1/row-filters/validate`,
+    baseURL: '',
+
+
+  });
+}
+
+
+
+
+export const getValidateRowFilterMutationKey = () => ['validateRowFilter'] as const;
+
+export const getValidateRowFilterMutationOptions = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof validateRowFilter>>, TError,ValidateRowFilterMutationVariables, TContext>, axios?: AxiosRequestConfig}
+): UseMutationOptions<Awaited<ReturnType<typeof validateRowFilter>>, TError,ValidateRowFilterMutationVariables, TContext> => {
+
+const mutationKey = getValidateRowFilterMutationKey();
+const {mutation: mutationOptions, axios: axiosOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, axios: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof validateRowFilter>>, ValidateRowFilterMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  validateRowFilter(data,axiosOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ValidateRowFilterMutationResult = NonNullable<Awaited<ReturnType<typeof validateRowFilter>>>
+    export type ValidateRowFilterMutationBody = RowFilterValidationIn
+    export type ValidateRowFilterMutationError = AxiosError<HTTPValidationError>
+    export type ValidateRowFilterMutationVariables = {data: RowFilterValidationIn}
+
+    /**
+ * Check that Spark can analyse a row filter against the table it will run on.
+ * @summary Validate Row Filter
+ */
+export const useValidateRowFilter = <TError = AxiosError<HTTPValidationError>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof validateRowFilter>>, TError,ValidateRowFilterMutationVariables, TContext>, axios?: AxiosRequestConfig}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof validateRowFilter>>,
+        TError,
+        ValidateRowFilterMutationVariables,
+        TContext
+      > => {
+      return useMutation(getValidateRowFilterMutationOptions(options), queryClient);
     }
 
 /**

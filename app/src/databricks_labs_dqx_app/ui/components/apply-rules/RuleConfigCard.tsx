@@ -7,12 +7,11 @@
 // here writes to the network. Persistence happens once, in a batch, when the
 // caller hits Save-as-draft/Publish on the tab.
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, Check, ChevronDown, Loader2, MoreVertical, RotateCcw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,6 +26,8 @@ import { useListCheckFunctions, useListRegistryRuleVersions } from "@/lib/api";
 import type { LabelDefinition } from "@/lib/api-custom";
 import { paramValueToRaw } from "@/lib/registry-rule-conversion";
 import { PredicatePolaritySwitch } from "@/components/rules/PredicatePolaritySwitch";
+import { PredicateEditor, type PredicateEditorTableColumn } from "@/components/rules/PredicateEditor";
+import type { RuleRowFilterValidation } from "./rowFilterValidation";
 import { LowcodeBuilder } from "@/components/rules/lowcode/LowcodeBuilder";
 import { JoinsBuilder } from "@/components/rules/lowcode/JoinsBuilder";
 import { GroupByField } from "@/components/rules/lowcode/GroupByField";
@@ -302,6 +303,58 @@ export function RuleLogicBody({
   );
 }
 
+// Inline outcome of checking a row filter against the table (issue #1823).
+// Only the Spark error class and the task runner's hint are shown — never
+// warehouse text, which can quote the filter's literals.
+function RowFilterValidationMessage({ validation }: { validation: RuleRowFilterValidation }) {
+  const { t } = useTranslation();
+  if (validation.status === "pending") {
+    return (
+      <p className="text-[11px] text-muted-foreground flex items-center gap-1" aria-live="polite">
+        <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden />
+        {t("monitoredTables.rowFilterChecking")}
+      </p>
+    );
+  }
+  if (validation.status === "valid") {
+    return (
+      <p className="text-[11px] text-muted-foreground flex items-center gap-1" aria-live="polite">
+        <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden />
+        {t("monitoredTables.rowFilterValid")}
+      </p>
+    );
+  }
+  if (validation.status === "invalid") {
+    const message =
+      validation.reason === "unsafe_sql"
+        ? t("monitoredTables.rowFilterUnsafe")
+        : validation.inherited
+          ? t("monitoredTables.rowFilterInheritedInvalid", { errorClass: validation.errorClass })
+          : t("monitoredTables.rowFilterInvalid", { errorClass: validation.errorClass });
+    return (
+      <div role="alert" className="text-[11px] text-red-600 dark:text-red-400 space-y-0.5">
+        <p className="flex items-start gap-1">
+          <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" aria-hidden />
+          <span>{message}</span>
+        </p>
+        {validation.hint && <p className="pl-4">{t("monitoredTables.rowFilterHint", { hint: validation.hint })}</p>}
+      </div>
+    );
+  }
+  const message =
+    validation.status === "unverified"
+      ? validation.reason === "unresolved_placeholder"
+        ? t("monitoredTables.rowFilterUnresolvedPlaceholder")
+        : t("monitoredTables.rowFilterTableUnavailable")
+      : t("monitoredTables.rowFilterCheckUnavailable");
+  return (
+    <p className="text-[11px] text-amber-700 dark:text-amber-400 flex items-start gap-1" aria-live="polite">
+      <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" aria-hidden />
+      <span>{message}</span>
+    </p>
+  );
+}
+
 // Exported so the AddRulesDialog map step can render the exact same
 // disclosure (name, chevron, read-only rule body) for a not-yet-applied
 // rule, instead of re-implementing its own "view rule logic" affordance —
@@ -320,9 +373,14 @@ export function RuleLogicDisclosure({
     value: string;
     onChange: (value: string) => void;
     disabled?: boolean;
+    /** Result of checking the effective filter against the table, when it changed. */
+    validation?: RuleRowFilterValidation;
+    /** The table's real columns, offered as completions in the filter editor. */
+    tableColumns?: PredicateEditorTableColumn[];
   };
 }) {
   const { t } = useTranslation();
+  const filterSlots = registryRule?.definition.slots ?? [];
   return (
     <div className="rounded border">
       <button
@@ -351,24 +409,28 @@ export function RuleLogicDisclosure({
               <p className="text-xs italic text-muted-foreground">{t("monitoredTables.ruleLogicUnavailable")}</p>
             )}
             {filter && (
-              <div className="space-y-1">
-                <label
-                  htmlFor={filter.id}
-                  className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground"
-                >
+              <div id={filter.id} className="space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">
                   {t("monitoredTables.applyRowFilterLabel")}
-                </label>
-                <Input
-                  id={filter.id}
-                  value={filter.value}
-                  placeholder={
-                    registryRule?.definition?.filter?.trim() || t("monitoredTables.applyRowFilterPlaceholder")
-                  }
-                  disabled={filter.disabled}
-                  // Base Input sets md:text-sm, which would override text-xs on desktop.
-                  className="font-mono text-xs md:text-xs"
-                  onChange={(e) => filter.onChange(e.target.value)}
-                />
+                </div>
+                {/* The same SQL editor the rule form uses: highlighting, `{{slot}}`
+                    completion from the rule, and bare-name completion from the
+                    table's own columns (issue #1823). */}
+                <div className={cn(filter.validation?.status === "invalid" && "rounded-md ring-1 ring-red-400")}>
+                  <PredicateEditor
+                    value={filter.value}
+                    onChange={filter.onChange}
+                    declaredColumns={filterSlots}
+                    tableColumns={filter.tableColumns}
+                    placeholder={
+                      registryRule?.definition?.filter?.trim() || t("monitoredTables.applyRowFilterPlaceholder")
+                    }
+                    disabled={filter.disabled}
+                    ariaLabel={t("monitoredTables.applyRowFilterLabel")}
+                    autoHeight
+                  />
+                </div>
+                {filter.validation && <RowFilterValidationMessage validation={filter.validation} />}
               </div>
             )}
           </div>
@@ -696,6 +758,8 @@ interface RuleConfigCardProps {
   thresholdEnabled?: boolean;
   /** Per-table population override. Empty inherits the rule's default filter. */
   onRowFilterChange?: (value: string) => void;
+  /** Result of checking this rule's changed row filter against the table; absent when unchanged. */
+  rowFilterValidation?: RuleRowFilterValidation;
   /** Per-mapping-group apply-time parameter values. */
   onParameterValuesChange?: (groupIdx: number, values: Record<string, unknown>) => void;
 }
@@ -725,10 +789,18 @@ export function RuleConfigCard({
   columnTags,
   thresholdEnabled = true,
   onRowFilterChange,
+  rowFilterValidation,
   onParameterValuesChange,
 }: RuleConfigCardProps) {
   const { t } = useTranslation();
   const [logicOpen, setLogicOpen] = useState(false);
+  // A filter that can't run on this table blocks Submit; reveal it so the
+  // inline error is in view rather than hidden in the collapsed disclosure.
+  const rowFilterInvalid = rowFilterValidation?.status === "invalid";
+  useEffect(() => {
+    if (rowFilterInvalid) setLogicOpen(true);
+  }, [rowFilterInvalid]);
+  const tableColumns = useMemo(() => (columns ?? []).map((c) => ({ name: c.name, type: c.type_name })), [columns]);
   // `null` = no "add mapping group" flow in progress; an object (possibly
   // `{}`) = one is, with the values picked so far keyed by slot name. See
   // the comment above the component for how this drives `MappingChips`.
@@ -1015,6 +1087,8 @@ export function RuleConfigCard({
                       value: rule.row_filter ?? "",
                       onChange: onRowFilterChange,
                       disabled: !canEdit,
+                      validation: rowFilterValidation,
+                      tableColumns,
                     }
                   : undefined
               }

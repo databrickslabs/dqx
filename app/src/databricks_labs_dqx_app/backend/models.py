@@ -3443,3 +3443,32 @@ class BrandingOut(BaseModel):
     logos: BrandingLogosOut
     custom_presets: list[BrandingCustomPresetOut] = Field(default_factory=list)
     edited_presets: list[BrandingEditedPresetOut] = Field(default_factory=list)
+
+
+class RowFilterValidationIn(BaseModel):
+    """A row filter to check against the table it will run on."""
+
+    table_fqn: str = Field(min_length=1, max_length=512, description="Three-part name of the table.")
+    row_filter: str = Field(
+        min_length=1,
+        max_length=4000,
+        description="The SQL WHERE predicate: an applied rule's override, or the rule default it inherits.",
+    )
+    column_mapping: dict[str, str] = Field(
+        default_factory=dict,
+        description="Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does.",
+    )
+
+
+class RowFilterValidationOut(BaseModel):
+    """Whether Spark can analyse a row filter against a table. Never carries warehouse text."""
+
+    status: Literal["valid", "invalid", "unverified"] = Field(
+        description="valid: Spark analysed the filter; invalid: it could not; unverified: the check couldn't run."
+    )
+    reason: Literal["unsafe_sql", "analysis_error", "unresolved_placeholder", "table_unavailable"] | None = None
+    error_class: str | None = Field(
+        default=None, description="Spark error class of an invalid filter, e.g. UNRESOLVED_COLUMN.WITH_SUGGESTION."
+    )
+    hint: str | None = Field(default=None, description="The task runner's fix hint for error_class, when it has one.")
+    message: str = Field(description="A generic summary; never includes the filter or data values.")

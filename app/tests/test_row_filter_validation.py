@@ -1,0 +1,277 @@
+"""Row-filter validation: the service's Spark-analysis probe and the route's error mapping.
+
+The probe runs on a spec-bound SqlExecutor mock; Spark's answer is simulated by the
+SqlStatementError the executor raises for a failed statement.
+"""
+
+from unittest.mock import MagicMock, create_autospec
+
+import pytest
+from databricks.labs.dqx.errors import UnsafeSqlQueryError
+from fastapi import HTTPException
+
+from databricks_labs_dqx_app.backend.models import RowFilterValidationIn
+from databricks_labs_dqx_app.backend.routes.v1.row_filters import validate_row_filter
+from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+from databricks_labs_dqx_app.backend.services.row_filter_validation_service import (
+    RowFilterCheck,
+    RowFilterValidationService,
+    substitute_column_mapping,
+)
+from databricks_labs_dqx_app.backend.spark_error_hints import DATETIME_UNIT_HINT
+from databricks_labs_dqx_app.backend.sql_executor import SqlStatementError
+
+_TABLE = "main.sales.orders"
+# Warehouse messages quote the statement's literals; none of this may reach a response.
+_SECRET_LITERAL = "customer-4711"
+
+
+def _analysis_error(error_class: str | None) -> SqlStatementError:
+    prefix = f"[{error_class}] " if error_class else ""
+    return SqlStatementError(
+        f"SQL query failed: {prefix}cannot analyse '{_SECRET_LITERAL}'\nSQL: SELECT 1",
+        "42703",
+        error_class=error_class,
+    )
+
+
+@pytest.fixture
+def service(sql_executor_mock: MagicMock) -> RowFilterValidationService:
+    return RowFilterValidationService(sql=sql_executor_mock)
+
+
+class TestService:
+    @pytest.mark.asyncio
+    async def test_filter_spark_can_analyse_is_valid(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+
+        check = await service.validate(table_fqn=_TABLE, row_filter="region = 'EU'")
+
+        assert check == RowFilterCheck(status="valid")
+        probe = sql_executor_mock.query.call_args.args[0]
+        assert probe == "SELECT 1 FROM `main`.`sales`.`orders` WHERE (region = 'EU'\n) LIMIT 0"
+
+    @pytest.mark.asyncio
+    async def test_quoted_date_unit_is_invalid_with_the_runner_hint(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        # The filter probe fails; the table-only probe that follows succeeds.
+        sql_executor_mock.query.side_effect = [_analysis_error("INVALID_PARAMETER_VALUE.DATETIME_UNIT"), []]
+
+        check = await service.validate(table_fqn=_TABLE, row_filter="order_date >= dateadd('year', -3, current_date())")
+
+        assert check == RowFilterCheck(
+            status="invalid",
+            reason="analysis_error",
+            error_class="INVALID_PARAMETER_VALUE.DATETIME_UNIT",
+            hint=DATETIME_UNIT_HINT,
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_column_is_invalid_without_a_hint(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = [_analysis_error("UNRESOLVED_COLUMN.WITH_SUGGESTION"), []]
+
+        check = await service.validate(table_fqn=_TABLE, row_filter="regon = 'EU'")
+
+        assert check.status == "invalid"
+        assert check.error_class == "UNRESOLVED_COLUMN.WITH_SUGGESTION"
+        assert check.hint is None
+
+    @pytest.mark.asyncio
+    async def test_failure_without_an_error_class_is_unknown(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = [_analysis_error(None), []]
+
+        check = await service.validate(table_fqn=_TABLE, row_filter="region = 'EU'")
+
+        assert check.status == "invalid"
+        assert check.error_class == "UNKNOWN"
+
+    @pytest.mark.asyncio
+    async def test_unreadable_table_leaves_the_filter_unverified(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = [
+            _analysis_error("TABLE_OR_VIEW_NOT_FOUND"),
+            _analysis_error("TABLE_OR_VIEW_NOT_FOUND"),
+        ]
+
+        check = await service.validate(table_fqn=_TABLE, row_filter="region = 'EU'")
+
+        assert check == RowFilterCheck(status="unverified", reason="table_unavailable")
+        assert sql_executor_mock.query.call_args.args[0] == "SELECT 1 FROM `main`.`sales`.`orders` LIMIT 0"
+
+    @pytest.mark.asyncio
+    async def test_slot_placeholders_are_replaced_by_the_mapped_columns(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+
+        await service.validate(
+            table_fqn=_TABLE, row_filter="{{region_col}} = 'EU'", column_mapping={"region_col": "ship_region"}
+        )
+
+        assert "(ship_region = 'EU'\n)" in sql_executor_mock.query.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_unmapped_placeholder_is_unverified_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate(table_fqn=_TABLE, row_filter="{{region_col}} = 'EU'")
+
+        assert check == RowFilterCheck(status="unverified", reason="unresolved_placeholder")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("row_filter", ["1 = 1) OR (DROP TABLE x", "region = 'EU' /* delete */"])
+    async def test_unsafe_filter_is_rejected_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, row_filter: str
+    ) -> None:
+        with pytest.raises(UnsafeSqlQueryError):
+            await service.validate(table_fqn=_TABLE, row_filter=row_filter)
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unsafe_mapped_column_is_rejected_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        with pytest.raises(UnsafeSqlQueryError):
+            await service.validate(
+                table_fqn=_TABLE, row_filter="{{c}} > 0", column_mapping={"c": "x) OR (TRUNCATE TABLE y"}
+            )
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("table_fqn", ["orders", "main.sales.or`ders", "__sql_check__/cross_table"])
+    async def test_non_table_name_is_rejected_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, table_fqn: str
+    ) -> None:
+        with pytest.raises(ValueError):
+            await service.validate(table_fqn=table_fqn, row_filter="region = 'EU'")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_warehouse_failure_propagates(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = RuntimeError("SQL query ended in unexpected state CANCELED")
+
+        with pytest.raises(RuntimeError):
+            await service.validate(table_fqn=_TABLE, row_filter="region = 'EU'")
+
+
+def test_substitution_keeps_unmapped_placeholders() -> None:
+    assert substitute_column_mapping("{{a}} > {{b}}", {"a": "amount"}) == "amount > {{b}}"
+
+
+@pytest.fixture
+def validation_service() -> MagicMock:
+    return create_autospec(RowFilterValidationService, instance=True)
+
+
+@pytest.fixture
+def app_settings() -> MagicMock:
+    settings = create_autospec(AppSettingsService, instance=True)
+    settings.get_sql_warehouse_id.return_value = "wh-1"
+    return settings
+
+
+def _body(row_filter: str = "region = 'EU'") -> RowFilterValidationIn:
+    return RowFilterValidationIn(table_fqn=_TABLE, row_filter=row_filter, column_mapping={"r": "region"})
+
+
+class TestRoute:
+    @pytest.mark.asyncio
+    async def test_valid_filter(self, validation_service: MagicMock, app_settings: MagicMock) -> None:
+        validation_service.validate.return_value = RowFilterCheck(status="valid")
+
+        out = await validate_row_filter(_body(), validation_service, app_settings)
+
+        assert out.status == "valid"
+        assert out.error_class is None
+        validation_service.validate.assert_awaited_once_with(
+            table_fqn=_TABLE, row_filter="region = 'EU'", column_mapping={"r": "region"}
+        )
+
+    @pytest.mark.asyncio
+    async def test_invalid_filter_returns_class_and_hint_only(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate.return_value = RowFilterCheck(
+            status="invalid",
+            reason="analysis_error",
+            error_class="INVALID_PARAMETER_VALUE.DATETIME_UNIT",
+            hint=DATETIME_UNIT_HINT,
+        )
+
+        out = await validate_row_filter(_body(f"id = '{_SECRET_LITERAL}'"), validation_service, app_settings)
+
+        assert out.status == "invalid"
+        assert out.reason == "analysis_error"
+        assert out.error_class == "INVALID_PARAMETER_VALUE.DATETIME_UNIT"
+        assert out.hint == DATETIME_UNIT_HINT
+        assert _SECRET_LITERAL not in out.model_dump_json()
+
+    @pytest.mark.asyncio
+    async def test_unverified_filter(self, validation_service: MagicMock, app_settings: MagicMock) -> None:
+        validation_service.validate.return_value = RowFilterCheck(status="unverified", reason="table_unavailable")
+
+        out = await validate_row_filter(_body(), validation_service, app_settings)
+
+        assert out.status == "unverified"
+        assert out.reason == "table_unavailable"
+
+    @pytest.mark.asyncio
+    async def test_unsafe_filter_is_reported_invalid(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate.side_effect = UnsafeSqlQueryError("prohibited")
+
+        out = await validate_row_filter(_body(), validation_service, app_settings)
+
+        assert out.status == "invalid"
+        assert out.reason == "unsafe_sql"
+        assert out.error_class is None
+
+    @pytest.mark.asyncio
+    async def test_bad_table_name_is_400_without_echoing_it(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate.side_effect = ValueError("Invalid fully qualified name: 'evil'")
+
+        with pytest.raises(HTTPException) as exc:
+            await validate_row_filter(_body(), validation_service, app_settings)
+
+        assert exc.value.status_code == 400
+        assert "evil" not in exc.value.detail
+
+    @pytest.mark.asyncio
+    async def test_warehouse_failure_is_502_without_raw_text(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate.side_effect = RuntimeError(f"timed out on '{_SECRET_LITERAL}'")
+
+        with pytest.raises(HTTPException) as exc:
+            await validate_row_filter(_body(), validation_service, app_settings)
+
+        assert exc.value.status_code == 502
+        assert _SECRET_LITERAL not in exc.value.detail
+
+    @pytest.mark.asyncio
+    async def test_no_warehouse_is_503_without_a_check(
+        self, validation_service: MagicMock, app_settings: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app_settings.get_sql_warehouse_id.return_value = ""
+        monkeypatch.delenv("DATABRICKS_WAREHOUSE_ID", raising=False)
+        monkeypatch.delenv("DATABRICKS_SQL_WAREHOUSE_ID", raising=False)
+
+        with pytest.raises(HTTPException) as exc:
+            await validate_row_filter(_body(), validation_service, app_settings)
+
+        assert exc.value.status_code == 503
+        validation_service.validate.assert_not_called()

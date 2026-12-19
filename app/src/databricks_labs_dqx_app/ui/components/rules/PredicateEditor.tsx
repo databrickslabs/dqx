@@ -11,6 +11,16 @@ import { useResolvedTheme } from "@/hooks/use-resolved-theme";
 
 export type PredicateEditorDeclaredColumn = { name: string; family: string };
 export type PredicateEditorDeclaredParameter = { name: string; type?: string };
+/** A real column of the table a filter runs on (completed bare, not as a `{{slot}}`). */
+export type PredicateEditorTableColumn = { name: string; type?: string };
+
+const SIMPLE_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const EMPTY_TABLE_COLUMNS: PredicateEditorTableColumn[] = [];
+
+/** How a table column is written in SQL: bare when it's a plain identifier, otherwise backtick-quoted. */
+export function sqlColumnReference(name: string): string {
+  return SIMPLE_IDENTIFIER.test(name) ? name : `\`${name.replace(/`/g, "``")}\``;
+}
 
 type Props = {
   value: string;
@@ -24,6 +34,12 @@ type Props = {
    * instead of being fixed at the default 132px. Used for the row-filter field
    * (a short WHERE clause) so it isn't a big empty box by default. */
   autoHeight?: boolean;
+  /** The real columns of the table the predicate runs on (a table-level row
+   * filter), offered as bare-name completions alongside the `{{slot}}` ones. */
+  tableColumns?: PredicateEditorTableColumn[];
+  /** Accessible name of the editable area; the editor is not a native input,
+   * so a `<label htmlFor>` cannot name it. */
+  ariaLabel?: string;
 };
 
 /**
@@ -85,6 +101,8 @@ export function PredicateEditor({
   placeholder,
   disabled,
   autoHeight,
+  tableColumns = EMPTY_TABLE_COLUMNS,
+  ariaLabel,
 }: Props) {
   const { t } = useTranslation();
   // Item 14: the editor was hard-locked to CodeMirror's default light theme
@@ -165,9 +183,31 @@ export function PredicateEditor({
               options: [...columnOpts, ...paramOpts],
             };
           },
+          (context: CompletionContext) => {
+            if (tableColumns.length === 0) return null;
+            // Inside a `{{...}}` placeholder the slot source above answers instead.
+            if (context.matchBefore(/\{\{[a-zA-Z0-9_]*$/)) return null;
+            const word = context.matchBefore(/[A-Za-z_][A-Za-z0-9_]*$/);
+            if (!word && !context.explicit) return null;
+            return {
+              from: word?.from ?? context.pos,
+              options: tableColumns.map((c) => ({
+                label: c.name,
+                detail: c.type,
+                apply: sqlColumnReference(c.name),
+                type: "property",
+              })),
+              validFor: /^[A-Za-z0-9_]*$/,
+            };
+          },
         ],
       }),
-    [declaredColumns, declaredParameters],
+    [declaredColumns, declaredParameters, tableColumns],
+  );
+
+  const accessibleName = useMemo(
+    () => (ariaLabel ? [EditorView.contentAttributes.of({ "aria-label": ariaLabel })] : []),
+    [ariaLabel],
   );
 
   const fontSizeTheme = useMemo(
@@ -197,7 +237,16 @@ export function PredicateEditor({
       height={autoHeight ? undefined : "132px"}
       placeholder={placeholder}
       theme={resolvedTheme}
-      extensions={[sql(), unknownRefLinter, slotCompletion, fontSizeTheme, placeholderTheme, highlight, EditorView.lineWrapping]}
+      extensions={[
+        sql(),
+        unknownRefLinter,
+        slotCompletion,
+        fontSizeTheme,
+        placeholderTheme,
+        highlight,
+        EditorView.lineWrapping,
+        ...accessibleName,
+      ]}
       className="border rounded-md overflow-hidden"
       basicSetup={{ foldGutter: false }}
     />
