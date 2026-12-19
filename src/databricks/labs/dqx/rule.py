@@ -27,7 +27,11 @@ from databricks.labs.dqx.utils import (
     SparkColumn,
 )
 from databricks.labs.dqx.errors import InvalidCheckError, InvalidParameterError
-from databricks.labs.dqx.severity_threshold import SeverityThreshold, parse_severity_thresholds
+from databricks.labs.dqx.severity_threshold import (
+    SeverityThreshold,
+    parse_severity_thresholds,
+    validate_rule_severity_thresholds,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -396,22 +400,8 @@ class DQRule(BaseModel, abc.ABC, DQRuleTypeMixin, SingleColumnMixin, MultipleCol
     @model_validator(mode="before")
     @classmethod
     def _validate_severity_thresholds(cls, data: object) -> object:
-        """Validate the severity thresholds before Pydantic type validation.
-
-        Runs before field coercion so a threshold of the wrong type raises the same error as a malformed one.
-
-        Args:
-            data: Raw input passed to the model (a mapping of field values when constructed with keywords).
-
-        Returns:
-            The unmodified input data.
-
-        Raises:
-            InvalidParameterError: If a severity threshold is not a valid threshold string.
-        """
-        if isinstance(data, dict):
-            parse_severity_thresholds(data.get("severity_error_if"), data.get("severity_warn_if"))
-        return data
+        """Validate the severity thresholds before Pydantic type validation (see *validate_rule_severity_thresholds*)."""
+        return validate_rule_severity_thresholds(data)
 
     @property
     def severity_thresholds(self) -> dict[str, SeverityThreshold]:
@@ -870,20 +860,8 @@ class DQForEachColRule(BaseModel, DQRuleTypeMixin):
     @model_validator(mode="before")
     @classmethod
     def _validate_severity_thresholds(cls, data: object) -> object:
-        """Validate the severity thresholds when the rule is built, before any rule is generated from it.
-
-        Args:
-            data: Raw input passed to the model (a mapping of field values when constructed with keywords).
-
-        Returns:
-            The unmodified input data.
-
-        Raises:
-            InvalidParameterError: If a severity threshold is not a valid threshold string.
-        """
-        if isinstance(data, dict):
-            parse_severity_thresholds(data.get("severity_error_if"), data.get("severity_warn_if"))
-        return data
+        """Validate the severity thresholds when the rule is built, before any rule is generated from it."""
+        return validate_rule_severity_thresholds(data)
 
     def get_rules(self) -> list[DQRule]:
         """Build a list of rules for a set of columns.

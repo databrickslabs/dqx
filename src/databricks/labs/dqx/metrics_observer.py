@@ -202,12 +202,22 @@ class DQMetricsObserver:
         error_match = self._matches(self._error_column_name, match_field, match_value)
         warning_match = self._matches(self._warning_column_name, match_field, match_value)
         checked_count = _build_checked_count_expr(check, skipped_checks)
-        violation_count = f"count(case when {error_match} or {warning_match} then 1 end)"
+        error_count = f"count(case when {error_match} then 1 end)"
+        warning_count = f"count(case when {warning_match} then 1 end)"
+        # The rule fingerprint includes the criticality, so a check matched by fingerprint is reported in only one
+        # of the two result columns and its violations are the sum of the two counts, which Spark computes once.
+        # Matched by name (results written before DQX 0.14.0), checks of both criticalities can share a name, so
+        # a row is counted once even when it is reported in both columns.
+        violation_count = (
+            f"({error_count} + {warning_count})"
+            if match_field == "rule_fingerprint"
+            else f"count(case when {error_match} or {warning_match} then 1 end)"
+        )
         parts = [
             _sql_text(f'{head},"error_count":'),
-            f"cast(count(case when {error_match} then 1 end) as string)",
+            f"cast({error_count} as string)",
             _sql_text(',"warning_count":'),
-            f"cast(count(case when {warning_match} then 1 end) as string)",
+            f"cast({warning_count} as string)",
             _sql_text(',"checked_count":'),
             f"cast({checked_count} as string)",
             _sql_text(',"violation_count":'),

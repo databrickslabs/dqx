@@ -5,7 +5,12 @@ from dataclasses import dataclass
 
 from databricks.labs.dqx.errors import InvalidParameterError
 
-__all__ = ["SEVERITY_THRESHOLD_PATTERN", "SeverityThreshold", "parse_severity_thresholds"]
+__all__ = [
+    "SEVERITY_THRESHOLD_PATTERN",
+    "SeverityThreshold",
+    "parse_severity_thresholds",
+    "validate_rule_severity_thresholds",
+]
 
 # An operator followed by a percentage between 0 and 100, e.g. ">= 5" or "<12.5". The JSON schema uses the same
 # pattern, so both accept the same values. Only ASCII digits are accepted, so the number can be written into a
@@ -89,3 +94,23 @@ def parse_severity_thresholds(severity_error_if: object, severity_warn_if: objec
     if severity_warn_if is not None:
         thresholds["warn"] = SeverityThreshold.parse(severity_warn_if, "severity_warn_if")
     return thresholds
+
+
+def validate_rule_severity_thresholds(data: object) -> object:
+    """Validates the severity thresholds in the raw input of a rule model, before Pydantic type validation.
+
+    Used by the rule models' *before* validators, so a threshold of the wrong type raises the same error as a
+    malformed one.
+
+    Args:
+        data: Raw input passed to the model (a mapping of field values when constructed with keywords).
+
+    Returns:
+        The unmodified input data.
+
+    Raises:
+        InvalidParameterError: If a severity threshold is not a valid threshold string.
+    """
+    if isinstance(data, dict):
+        parse_severity_thresholds(data.get("severity_error_if"), data.get("severity_warn_if"))
+    return data
