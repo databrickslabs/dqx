@@ -2332,6 +2332,8 @@
     "rowFilterInheritedInvalid": "Der Standardfilter der Regel kann auf dieser Tabelle nicht ausgeführt werden (Spark-Fehler: {{errorClass}}). Geben Sie einen Filter ein, der auf dieser Tabelle funktioniert.",
     "rowFilterUnsafe": "Dieser Filter enthält unzulässiges SQL und kann nicht verwendet werden.",
     "rowFilterHint": "Hinweis: {{hint}}",
+    "rowFilterHintDatetimeUnit": "eine Datumseinheit wie YEAR muss ohne Anführungszeichen geschrieben werden, z. B. dateadd(YEAR, -3, current_date())",
+    "rowFilterUnbalancedParentheses": "Dieser Filter schließt eine Klammer, die er nie geöffnet hat, und ist daher keine einzelne Bedingung.",
     "rowFilterTableUnavailable": "Diese Tabelle konnte zum Prüfen des Filters nicht gelesen werden. Er wird geprüft, wenn die Regeln ausgeführt werden.",
     "rowFilterUnresolvedPlaceholder": "Der Filter verwendet einen Platzhalter, der keiner Spalte zugeordnet ist, und kann daher noch nicht geprüft werden.",
     "rowFilterCheckUnavailable": "Der Filter konnte gerade nicht geprüft werden. Er wird geprüft, wenn die Regeln ausgeführt werden.",

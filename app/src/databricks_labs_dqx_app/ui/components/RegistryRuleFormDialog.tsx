@@ -80,7 +80,7 @@ import { findUnknownRefs } from "@/lib/columnRefs";
 import {
   RuleFilterAnalysisWarning,
   ruleFilterAnalysisKey,
-  ruleFilterBlocksSave,
+  ruleFilterBlockingReason,
 } from "@/components/rules/RuleFilterAnalysisWarning";
 import { useRuleFilterAnalysis } from "@/hooks/use-rule-filter-analysis";
 import { AdvancedDisclosure } from "@/components/rules/AdvancedDisclosure";
@@ -3275,24 +3275,29 @@ export function RegistryRuleFormDialog({
     ...(sqlParamsActive ? sqlParameters.map((p) => p.name) : []),
   ];
   const unknownFilterRefs = findUnknownRefs(filter, filterRefNames);
-  const filterError =
+  const unbalancedFilterError = t("monitoredTables.rowFilterUnbalancedParentheses");
+  const clientFilterError =
     validateSqlPredicate(filter, t) ??
     (unknownFilterRefs.length > 0
       ? t("rulesRegistry.filterUnknownReferences", {
           names: unknownFilterRefs.map((n) => `{{${n}}}`).join(", "),
         })
-      : null);
+      : null) ??
+    (ruleFilterBlockingReason(filter, null) ? unbalancedFilterError : null);
   // Beyond those client-side checks, a changed filter is run through Spark
   // analysis against a typed NULL column per slot (no table exists here). The
-  // slot families only approximate real column types, so a failure is shown as
-  // an amber warning and never blocks Save / Submit (`ruleFilterBlocksSave`).
+  // slot families only approximate real column types, so an analysis failure is
+  // an amber warning and never blocks Save / Submit. Only a filter that is not
+  // one expression (unbalanced parentheses) blocks, as `filterError` below.
   // Never on open: only once the filter or its slots differ from the saved rule.
   const persistedFilterSlots = mode === "dqx_native" ? persistedSnapshot.nativeSlots : persistedSnapshot.sqlSlots;
   const filterAnalysisEnabled =
     !readOnly &&
-    filterError === null &&
+    clientFilterError === null &&
     ruleFilterAnalysisKey(filter, filterSlots) !== ruleFilterAnalysisKey(persistedSnapshot.filter, persistedFilterSlots);
   const filterAnalysis = useRuleFilterAnalysis(filter, filterSlots, filterAnalysisEnabled);
+  const filterError =
+    clientFilterError ?? (ruleFilterBlockingReason(filter, filterAnalysis) ? unbalancedFilterError : null);
 
   const structurallyValid =
     mode === "dqx_native"
@@ -3311,7 +3316,8 @@ export function RegistryRuleFormDialog({
     name.trim().length > 0 &&
     !nameError &&
     structurallyValid &&
-    !ruleFilterBlocksSave(filterError, filterAnalysis) &&
+    // Filter blockers: prohibited SQL, unknown {{refs}}, not one expression. Type-based analysis only warns.
+    filterError === null &&
     unusedSlots.length === 0 &&
     unusedParameters.length === 0;
   // Mandatory tags gate submission, not draft saves, like severity/dimension.

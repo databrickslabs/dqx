@@ -3439,7 +3439,7 @@ export interface RowFilterSlotIn {
 }
 
 /**
- * Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does.
+ * Slot name -> mapped column (comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer does. Each column must be a plain column reference.
  */
 export type RowFilterValidationInColumnMapping = {[key: string]: string};
 
@@ -3455,7 +3455,7 @@ export interface RowFilterValidationIn {
      * @maxLength 4000
      */
   row_filter: string;
-  /** Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does. */
+  /** Slot name -> mapped column (comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer does. Each column must be a plain column reference. */
   column_mapping?: RowFilterValidationInColumnMapping;
   /**
      * Without a table: the rule's slots, each analysed as a typed NULL column of its family.
@@ -3481,6 +3481,7 @@ export type RowFilterValidationOutReason = typeof RowFilterValidationOutReason[k
 
 export const RowFilterValidationOutReason = {
   unsafe_sql: 'unsafe_sql',
+  unbalanced_parentheses: 'unbalanced_parentheses',
   analysis_error: 'analysis_error',
   unresolved_placeholder: 'unresolved_placeholder',
   table_unavailable: 'table_unavailable',

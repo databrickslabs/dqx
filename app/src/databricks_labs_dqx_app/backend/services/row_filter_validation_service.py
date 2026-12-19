@@ -34,12 +34,21 @@ from databricks.labs.dqx.utils import is_sql_query_safe
 from databricks_labs_dqx_app.backend.rule_test_sql import sql_type_for_family, substitute_slots
 from databricks_labs_dqx_app.backend.spark_error_hints import UNKNOWN_ERROR_CLASS, error_hint
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor, SqlStatementError
-from databricks_labs_dqx_app.backend.sql_utils import quote_fqn, quote_ident, validate_fqn, validate_identifier
+from databricks_labs_dqx_app.backend.registry_models import split_mapped_columns
+from databricks_labs_dqx_app.backend.sql_utils import (
+    is_simple_identifier,
+    quote_fqn,
+    quote_ident,
+    validate_fqn,
+    validate_identifier,
+)
 
 logger = logging.getLogger(__name__)
 
 RowFilterStatus = Literal["valid", "invalid", "unverified"]
-RowFilterReason = Literal["analysis_error", "unresolved_placeholder", "table_unavailable", "undeclared_column"]
+RowFilterReason = Literal[
+    "unbalanced_parentheses", "analysis_error", "unresolved_placeholder", "table_unavailable", "undeclared_column"
+]
 
 # The analysis-only probe returns no rows, but a cold warehouse can take a while to start.
 _PROBE_TIMEOUT_SECONDS = 60
@@ -49,6 +58,11 @@ _PLACEHOLDER = re.compile(r"\{\{\s*[A-Za-z0-9_]+\s*\}\}")
 _UNRESOLVED_COLUMN_CLASS = "UNRESOLVED_COLUMN"
 # Alias of the typed-NULL subquery a rule-level filter is analysed against.
 _SLOTS_ALIAS = "dqx_slots"
+# String literals, quoted identifiers and comments, whose parentheses are not SQL structure.
+_SQL_LITERAL_OR_COMMENT = re.compile(
+    r"--[^\n]*|/\*.*?\*/|'(?:[^'\\]|''|\\.)*'|\"(?:[^\"\\]|\"\"|\\.)*\"|`(?:[^`]|``)*`",
+    re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -70,6 +84,10 @@ class RowFilterCheck:
     hint: str | None = None
 
 
+# A filter that closes the probe's wrapping parenthesis is not one expression; the runner rejects it.
+_NOT_ONE_EXPRESSION = RowFilterCheck(status="invalid", reason="unbalanced_parentheses")
+
+
 @dataclass(frozen=True)
 class FilterSlot:
     """A rule slot a rule-level filter may name as *{{name}}*, with its column family."""
@@ -89,6 +107,46 @@ def _require_safe(*texts: str) -> None:
         raise UnsafeSqlQueryError("The row filter contains prohibited SQL and cannot be used.")
 
 
+def closes_unopened_parenthesis(row_filter: str) -> bool:
+    """Return whether *row_filter* closes a parenthesis it never opened.
+
+    The probe wraps the filter as *WHERE (<filter>)*, so a filter such as *1=1) OR (1=1*
+    would close that wrapper early and still analyse, while the task runner, which
+    parses the filter as one expression, rejects it. Parentheses inside string
+    literals, quoted identifiers and comments are ignored.
+
+    Args:
+        row_filter: The filter text.
+
+    Returns:
+        True when the parenthesis depth drops below zero anywhere in the filter.
+    """
+    depth = 0
+    for char in _SQL_LITERAL_OR_COMMENT.sub(" ", row_filter):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return False
+
+
+def _require_column_reference(column: str) -> None:
+    """Reject a mapped column that is not a plain (optionally dotted) column reference.
+
+    The materializer substitutes mapped columns into the filter as written, so only a
+    plain reference reaches Spark unchanged; anything else could alter the SQL around it.
+
+    Raises:
+        ValueError: *column* is empty, has a disallowed character, or isn't a plain reference.
+    """
+    for part in column.split("."):
+        validate_identifier(part)
+        if not is_simple_identifier(part):
+            raise ValueError("A mapped column must be a plain column reference.")
+
+
 def _invalid(error_class: str) -> RowFilterCheck:
     return RowFilterCheck(
         status="invalid", reason="analysis_error", error_class=error_class, hint=error_hint(error_class)
@@ -104,11 +162,20 @@ def substitute_column_mapping(row_filter: str, column_mapping: dict[str, str]) -
             multi-column slot).
 
     Returns:
-        The filter with every mapped placeholder replaced; unmapped placeholders are kept.
+        The filter with every mapped placeholder replaced (a multi-column value as its
+        columns joined by ", ", like the materializer); unmapped placeholders are kept.
+
+    Raises:
+        ValueError: A mapped column is not a plain column reference.
     """
     result = row_filter
-    for slot, column in column_mapping.items():
-        result = result.replace(f"{{{{{slot}}}}}", column)
+    for slot, value in column_mapping.items():
+        columns = split_mapped_columns(value)
+        if not columns:
+            raise ValueError("A mapped column must not be empty.")
+        for column in columns:
+            _require_column_reference(column)
+        result = result.replace(f"{{{{{slot}}}}}", ", ".join(columns))
     return result
 
 
@@ -173,6 +240,8 @@ class RowFilterValidationService:
             raise ValueError("A row filter can only be checked against a table.")
         mapped = substitute_column_mapping(row_filter, column_mapping or {})
         _require_safe(row_filter, mapped)
+        if closes_unopened_parenthesis(mapped):
+            return _NOT_ONE_EXPRESSION
         if _PLACEHOLDER.search(mapped):
             return RowFilterCheck(status="unverified", reason="unresolved_placeholder")
 
@@ -209,6 +278,8 @@ class RowFilterValidationService:
         """
         mapped = substitute_slots(row_filter, {slot.name: slot.name for slot in slots})
         _require_safe(row_filter, mapped)
+        if closes_unopened_parenthesis(mapped):
+            return _NOT_ONE_EXPRESSION
         if _PLACEHOLDER.search(mapped):
             return RowFilterCheck(status="unverified", reason="unresolved_placeholder")
         error_class = await self._analysis_failure(build_slot_probe(row_filter, slots))

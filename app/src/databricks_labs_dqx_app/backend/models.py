@@ -3469,7 +3469,9 @@ class RowFilterValidationIn(BaseModel):
     )
     column_mapping: dict[str, str] = Field(
         default_factory=dict,
-        description="Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does.",
+        max_length=200,
+        description="Slot name -> mapped column (comma-separated for a multi-column slot), used to replace "
+        "{{slot}} placeholders as the materializer does. Each column must be a plain column reference.",
     )
     slots: list[RowFilterSlotIn] = Field(
         default_factory=list,
@@ -3485,7 +3487,14 @@ class RowFilterValidationOut(BaseModel):
         description="valid: Spark analysed the filter; invalid: it could not; unverified: the check couldn't run."
     )
     reason: (
-        Literal["unsafe_sql", "analysis_error", "unresolved_placeholder", "table_unavailable", "undeclared_column"]
+        Literal[
+            "unsafe_sql",
+            "unbalanced_parentheses",
+            "analysis_error",
+            "unresolved_placeholder",
+            "table_unavailable",
+            "undeclared_column",
+        ]
         | None
     ) = None
     error_class: str | None = Field(

@@ -2332,6 +2332,8 @@
     "rowFilterInheritedInvalid": "Le filtre par défaut de la règle ne peut pas s'exécuter sur cette table (erreur Spark : {{errorClass}}). Saisissez un filtre qui fonctionne sur cette table.",
     "rowFilterUnsafe": "Ce filtre contient du SQL interdit et ne peut pas être utilisé.",
     "rowFilterHint": "Conseil : {{hint}}",
+    "rowFilterHintDatetimeUnit": "une unité de date comme YEAR doit être écrite sans guillemets, par ex. dateadd(YEAR, -3, current_date())",
+    "rowFilterUnbalancedParentheses": "Ce filtre ferme une parenthèse qu'il n'a jamais ouverte ; ce n'est donc pas une condition unique.",
     "rowFilterTableUnavailable": "Impossible de lire cette table pour vérifier le filtre. Il sera vérifié lors de l'exécution des règles.",
     "rowFilterUnresolvedPlaceholder": "Le filtre utilise un espace réservé qui n'est associé à aucune colonne ; il ne peut pas encore être vérifié.",
     "rowFilterCheckUnavailable": "Impossible de vérifier le filtre pour le moment. Il sera vérifié lors de l'exécution des règles.",

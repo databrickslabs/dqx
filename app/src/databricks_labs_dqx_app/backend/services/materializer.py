@@ -95,6 +95,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
     get_rule_severity,
     resolve_criticality,
     resolve_pass_threshold,
+    split_mapped_columns,
 )
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService
@@ -139,8 +140,8 @@ def _substitute_value(value: Any, group: ColumnMappingGroup, slots: list[RuleSlo
         mapped = group[slot.name]
         if slot.cardinality == "many":
             if value == placeholder:
-                return [c.strip() for c in mapped.split(",") if c.strip()]
-            replacement = ", ".join(c.strip() for c in mapped.split(",") if c.strip())
+                return split_mapped_columns(mapped)
+            replacement = ", ".join(split_mapped_columns(mapped))
         else:
             replacement = mapped
         value = value.replace(placeholder, replacement)
@@ -213,7 +214,7 @@ def _substitute_arguments(
                 continue
             mapped = group.get(slot.name, "")
             if slot.cardinality == "many":
-                filter_only_columns.update(c.strip() for c in mapped.split(",") if c.strip())
+                filter_only_columns.update(split_mapped_columns(mapped))
             elif mapped.strip():
                 filter_only_columns.add(mapped.strip())
         if filter_only_columns:
@@ -232,7 +233,7 @@ def _substitute_text(text: str, group: ColumnMappingGroup, slots: list[RuleSlot]
             raise ValueError(f"Mapping group is missing slot '{slot.name}'")
         value = group[slot.name]
         if slot.cardinality == "many":
-            replacement = ", ".join(c.strip() for c in value.split(",") if c.strip())
+            replacement = ", ".join(split_mapped_columns(value))
         else:
             replacement = value
         result = result.replace(f"{{{{{slot.name}}}}}", replacement)
@@ -262,7 +263,7 @@ def _mapped_columns(group: ColumnMappingGroup, slots: list[RuleSlot]) -> list[st
         if not value:
             continue
         if slot.cardinality == "many":
-            mapped = [c.strip() for c in value.split(",") if c.strip()]
+            mapped = split_mapped_columns(value)
         else:
             mapped = [value.strip()] if value.strip() else []
         for col in mapped:

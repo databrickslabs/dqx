@@ -28,6 +28,7 @@ import { paramValueToRaw } from "@/lib/registry-rule-conversion";
 import { PredicatePolaritySwitch } from "@/components/rules/PredicatePolaritySwitch";
 import { PredicateEditor, type PredicateEditorTableColumn } from "@/components/rules/PredicateEditor";
 import type { RuleRowFilterValidation } from "./rowFilterValidation";
+import { rowFilterHintText } from "@/lib/row-filter-hints";
 import { LowcodeBuilder } from "@/components/rules/lowcode/LowcodeBuilder";
 import { JoinsBuilder } from "@/components/rules/lowcode/JoinsBuilder";
 import { GroupByField } from "@/components/rules/lowcode/GroupByField";
@@ -328,16 +329,19 @@ function RowFilterValidationMessage({ validation }: { validation: RuleRowFilterV
     const message =
       validation.reason === "unsafe_sql"
         ? t("monitoredTables.rowFilterUnsafe")
-        : validation.inherited
-          ? t("monitoredTables.rowFilterInheritedInvalid", { errorClass: validation.errorClass })
-          : t("monitoredTables.rowFilterInvalid", { errorClass: validation.errorClass });
+        : validation.reason === "unbalanced_parentheses"
+          ? t("monitoredTables.rowFilterUnbalancedParentheses")
+          : validation.inherited
+            ? t("monitoredTables.rowFilterInheritedInvalid", { errorClass: validation.errorClass })
+            : t("monitoredTables.rowFilterInvalid", { errorClass: validation.errorClass });
+    const hint = rowFilterHintText(t, validation.errorClass, validation.hint);
     return (
       <div role="alert" className="text-[11px] text-red-600 dark:text-red-400 space-y-0.5">
         <p className="flex items-start gap-1">
           <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" aria-hidden />
           <span>{message}</span>
         </p>
-        {validation.hint && <p className="pl-4">{t("monitoredTables.rowFilterHint", { hint: validation.hint })}</p>}
+        {hint && <p className="pl-4">{t("monitoredTables.rowFilterHint", { hint })}</p>}
       </div>
     );
   }

@@ -4,33 +4,44 @@ import { I18nextProvider } from "react-i18next";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import type { RowFilterValidationOut } from "@/lib/api";
+import de from "@/lib/i18n/locales/de.json";
 import en from "@/lib/i18n/locales/en.json";
 import {
   RuleFilterAnalysisWarning,
+  closesUnopenedParenthesis,
   ruleFilterAnalysisKey,
-  ruleFilterBlocksSave,
+  ruleFilterBlockingReason,
   type RuleFilterAnalysis,
 } from "../RuleFilterAnalysisWarning";
 
-const testI18n = i18next.createInstance();
-void testI18n.init({
-  lng: "en",
-  resources: { en: { translation: en } },
-  interpolation: { escapeValue: false },
-  initImmediate: false,
-});
+function i18nFor(lng: string, translation: object) {
+  const instance = i18next.createInstance();
+  void instance.init({
+    lng,
+    resources: { [lng]: { translation } },
+    interpolation: { escapeValue: false },
+    initImmediate: false,
+  });
+  return instance;
+}
+
+const EN = i18nFor("en", en);
+const DE = i18nFor("de", de);
+
+// The backend always answers in English; the UI translates hints it knows.
+const BACKEND_HINT = "a date-part unit such as YEAR must be written without quotes, e.g. dateadd(YEAR, -3, current_date())";
 
 const QUOTED_UNIT: RowFilterValidationOut = {
   status: "invalid",
   reason: "analysis_error",
   error_class: "INVALID_PARAMETER_VALUE.DATETIME_UNIT",
-  hint: "a date-part unit such as YEAR must be written without quotes",
+  hint: BACKEND_HINT,
   message: "Spark could not analyse the filter.",
 };
 
-function render(analysis: RuleFilterAnalysis | null): string {
+function render(analysis: RuleFilterAnalysis | null, i18n = EN): string {
   return renderToStaticMarkup(
-    <I18nextProvider i18n={testI18n}>
+    <I18nextProvider i18n={i18n}>
       <RuleFilterAnalysisWarning analysis={analysis} />
     </I18nextProvider>,
   );
@@ -41,9 +52,25 @@ describe("RuleFilterAnalysisWarning", () => {
     const html = render(QUOTED_UNIT);
     expect(html).toContain("text-amber-700");
     expect(html).toContain("INVALID_PARAMETER_VALUE.DATETIME_UNIT");
-    expect(html).toContain("Hint: a date-part unit such as YEAR must be written without quotes");
+    expect(html).toContain(`Hint: ${BACKEND_HINT}`);
     expect(html).toContain("may not run on the tables this rule is applied to");
     expect(html).not.toContain('role="alert"');
+  });
+
+  test("a known error class's hint is translated, keeping its SQL example", () => {
+    const html = render(QUOTED_UNIT, DE);
+    expect(html).toContain("Hinweis: eine Datumseinheit wie YEAR muss ohne Anführungszeichen geschrieben werden");
+    expect(html).toContain("dateadd(YEAR, -3, current_date())");
+    expect(html).not.toContain("must be written without quotes");
+  });
+
+  test("a class without a translated hint falls back to the backend's hint", () => {
+    const html = render({ ...QUOTED_UNIT, error_class: "SOME_NEW_CLASS", hint: "an English hint" }, DE);
+    expect(html).toContain("Hinweis: an English hint");
+  });
+
+  test("unbalanced parentheses are not a warning (the editor shows them as a blocking error)", () => {
+    expect(render({ status: "invalid", reason: "unbalanced_parentheses", message: "" })).toBe("");
   });
 
   test("a valid, pending, unverified or unchecked filter renders nothing", () => {
@@ -55,13 +82,44 @@ describe("RuleFilterAnalysisWarning", () => {
   });
 });
 
-describe("ruleFilterBlocksSave", () => {
-  test("a Spark-analysis warning keeps Save and Submit enabled", () => {
-    expect(ruleFilterBlocksSave(null, QUOTED_UNIT)).toBe(false);
+describe("ruleFilterBlockingReason", () => {
+  test("a filter closing a parenthesis it never opened blocks, with no analysis needed", () => {
+    expect(ruleFilterBlockingReason("{{c}} = 1) OR (1=1", null)).toBe("unbalanced_parentheses");
   });
 
-  test("a client-side filter error still blocks", () => {
-    expect(ruleFilterBlocksSave("prohibited SQL", null)).toBe(true);
+  test("the backend reporting unbalanced parentheses blocks", () => {
+    expect(
+      ruleFilterBlockingReason("{{c}} = 1", { status: "invalid", reason: "unbalanced_parentheses", message: "" }),
+    ).toBe("unbalanced_parentheses");
+  });
+
+  test("a type-based analysis failure does not block", () => {
+    expect(ruleFilterBlockingReason("{{d}} >= dateadd('year', -3, current_date())", QUOTED_UNIT)).toBeNull();
+  });
+
+  test("pending, unverified or unchecked results do not block", () => {
+    expect(ruleFilterBlockingReason("{{c}} > 0", { status: "pending" })).toBeNull();
+    expect(ruleFilterBlockingReason("{{c}} > 0", { status: "unavailable" })).toBeNull();
+    expect(
+      ruleFilterBlockingReason("{{c}} > 0", { status: "unverified", reason: "unresolved_placeholder", message: "" }),
+    ).toBeNull();
+  });
+});
+
+describe("closesUnopenedParenthesis", () => {
+  test.each(["1=1) OR (1=1", "a = 1)", "(a = 1)) OR ((b = 2)"])("detects %s", (filter) => {
+    expect(closesUnopenedParenthesis(filter)).toBe(true);
+  });
+
+  test.each([
+    "region = 'a)b'",
+    "region = 'it''s (open'",
+    "`odd)name` = 1",
+    "region = 'EU' -- closes ) in a comment",
+    "region = 'EU' /* ) */",
+    "(a = 1) AND (b = 2)",
+  ])("ignores parentheses in literals, quoted names and comments: %s", (filter) => {
+    expect(closesUnopenedParenthesis(filter)).toBe(false);
   });
 });
 

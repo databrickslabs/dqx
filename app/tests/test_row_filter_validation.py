@@ -9,15 +9,19 @@ from unittest.mock import MagicMock, create_autospec
 import pytest
 from databricks.labs.dqx.errors import UnsafeSqlQueryError
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from databricks_labs_dqx_app.backend.models import RowFilterSlotIn, RowFilterValidationIn
+from databricks_labs_dqx_app.backend.registry_models import RuleDefinition, RuleVersion
 from databricks_labs_dqx_app.backend.routes.v1.row_filters import validate_row_filter
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+from databricks_labs_dqx_app.backend.services.materializer import render_check
 from databricks_labs_dqx_app.backend.services.row_filter_validation_service import (
     FilterSlot,
     RowFilterCheck,
     RowFilterValidationService,
     build_slot_probe,
+    closes_unopened_parenthesis,
     substitute_column_mapping,
 )
 from databricks_labs_dqx_app.backend.spark_error_hints import DATETIME_UNIT_HINT
@@ -142,7 +146,8 @@ class TestService:
     async def test_unsafe_mapped_column_is_rejected_without_a_query(
         self, service: RowFilterValidationService, sql_executor_mock: MagicMock
     ) -> None:
-        with pytest.raises(UnsafeSqlQueryError):
+        # Not a plain column reference, so it is rejected before the SQL safety gate even runs.
+        with pytest.raises(ValueError):
             await service.validate(
                 table_fqn=_TABLE, row_filter="{{c}} > 0", column_mapping={"c": "x) OR (TRUNCATE TABLE y"}
             )
@@ -282,6 +287,115 @@ class TestRuleFilter:
 
 def test_substitution_keeps_unmapped_placeholders() -> None:
     assert substitute_column_mapping("{{a}} > {{b}}", {"a": "amount"}) == "amount > {{b}}"
+
+
+def test_multi_column_mapping_substitutes_like_the_materializer() -> None:
+    row_filter = "coalesce({{cols}}) IS NOT NULL"
+    group = {"cols": " ship_region ,  bill_region ,"}
+    version = RuleVersion(
+        rule_id="r1",
+        version=1,
+        definition=RuleDefinition.model_validate(
+            {
+                "body": {"predicate": "{{cols}} IS NOT NULL"},
+                "slots": [{"name": "cols", "family": "any", "position": 0, "cardinality": "many"}],
+                "filter": row_filter,
+            }
+        ),
+        user_metadata={},
+    )
+    settings = create_autospec(AppSettingsService, instance=True)
+    settings.get_label_definitions.return_value = []
+    settings.get_pass_threshold_enabled.return_value = False
+    materialized, _ = render_check(
+        mode="sql",
+        version=version,
+        group=group,
+        effective_severity="High",
+        per_application_tags={},
+        registry_rule_id="r1",
+        registry_version=1,
+        applied_rule_id="ar1",
+        app_settings=settings,
+    )
+
+    assert substitute_column_mapping(row_filter, group) == "coalesce(ship_region, bill_region) IS NOT NULL"
+    assert substitute_column_mapping(row_filter, group) == materialized["filter"]
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["a) OR (1=1", "a OR 1=1", "x -- comment", "order date", "1st", "`quoted`", "a.", ""],
+)
+def test_mapped_column_that_is_not_a_plain_reference_is_rejected(column: str) -> None:
+    with pytest.raises(ValueError):
+        substitute_column_mapping("{{c}} > 0", {"c": column})
+
+
+def test_dotted_mapped_column_is_kept() -> None:
+    assert substitute_column_mapping("{{c}} > 0", {"c": "address.zip_code"}) == "address.zip_code > 0"
+
+
+@pytest.mark.parametrize(
+    "row_filter",
+    [
+        "region = 'a)b'",
+        "region = 'it''s (open'",
+        "`odd)name` = 1",
+        "region = 'EU' -- closes ) in a comment",
+        "region = 'EU' /* ) */",
+        "(a = 1) AND (b = 2)",
+    ],
+)
+def test_parentheses_inside_literals_identifiers_and_comments_are_ignored(row_filter: str) -> None:
+    assert closes_unopened_parenthesis(row_filter) is False
+
+
+@pytest.mark.parametrize("row_filter", ["1=1) OR (1=1", "a = 1)", ") OR (", "(a = 1)) OR ((b = 2)"])
+def test_filter_closing_the_wrapper_is_detected(row_filter: str) -> None:
+    assert closes_unopened_parenthesis(row_filter) is True
+
+
+class TestSingleExpression:
+    """The runner parses a filter as one expression; one that closes the probe's wrapper is not."""
+
+    @pytest.mark.asyncio
+    async def test_table_filter_closing_the_wrapper_is_invalid_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate(table_fqn=_TABLE, row_filter="1=1) OR (1=1")
+
+        assert check == RowFilterCheck(status="invalid", reason="unbalanced_parentheses")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rule_filter_closing_the_wrapper_is_invalid_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate_rule_filter(row_filter="{{c}} = 1) OR (1=1", slots=[FilterSlot("c", "any")])
+
+        assert check == RowFilterCheck(status="invalid", reason="unbalanced_parentheses")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("row_filter", ["region = 'a) OR (b'", "`a)b` = 1"])
+    async def test_parenthesis_in_a_literal_or_quoted_name_still_probes(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, row_filter: str
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+
+        check = await service.validate(table_fqn=_TABLE, row_filter=row_filter)
+
+        assert check == RowFilterCheck(status="valid")
+        sql_executor_mock.query.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_mapped_column_that_breaks_out_is_rejected_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        with pytest.raises(ValueError):
+            await service.validate(table_fqn=_TABLE, row_filter="{{c}} > 0", column_mapping={"c": "a) OR (1=1"})
+        sql_executor_mock.query.assert_not_called()
 
 
 @pytest.fixture
@@ -438,3 +552,31 @@ class TestRoute:
 
         assert exc.value.status_code == 400
         assert "evil" not in exc.value.detail
+
+    @pytest.mark.asyncio
+    async def test_mapped_column_that_breaks_out_is_400_and_never_queried(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, app_settings: MagicMock
+    ) -> None:
+        body = RowFilterValidationIn(table_fqn=_TABLE, row_filter="{{c}} > 0", column_mapping={"c": "a) OR (1=1"})
+
+        with pytest.raises(HTTPException) as exc:
+            await validate_row_filter(body, service, app_settings)
+
+        assert exc.value.status_code == 400
+        assert "1=1" not in exc.value.detail
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_filter_closing_the_wrapper_is_reported_as_unbalanced(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, app_settings: MagicMock
+    ) -> None:
+        body = RowFilterValidationIn(table_fqn=_TABLE, row_filter="1=1) OR (1=1")
+
+        out = await validate_row_filter(body, service, app_settings)
+
+        assert (out.status, out.reason, out.error_class) == ("invalid", "unbalanced_parentheses", None)
+        sql_executor_mock.query.assert_not_called()
+
+    def test_column_mapping_is_capped(self) -> None:
+        with pytest.raises(ValidationError):
+            RowFilterValidationIn(table_fqn=_TABLE, row_filter="x", column_mapping={f"s{i}": "c" for i in range(201)})

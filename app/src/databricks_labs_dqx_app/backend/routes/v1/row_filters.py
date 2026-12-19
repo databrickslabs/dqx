@@ -87,7 +87,7 @@ async def validate_row_filter(
         )
     except ValueError:
         # The validators' messages echo the name; a fixed message is enough here.
-        raise HTTPException(status_code=400, detail="Invalid table or slot name.")
+        raise HTTPException(status_code=400, detail="Invalid table, slot or column name.")
     except Exception as e:
         # Never relay or log the exception text: warehouse messages can quote the filter's literals.
         logger.warning(f"Row filter check could not run ({type(e).__name__})")
