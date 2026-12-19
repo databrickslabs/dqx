@@ -367,8 +367,8 @@ class DQRule(BaseModel, abc.ABC, DQRuleTypeMixin, SingleColumnMixin, MultipleCol
     * *severity_warn_if* (optional) - Condition on the check's violation rate that grades the check as *warn* in
         the summary metrics, written as an operator (*>=*, *>*, *<=* or *<*) and a percentage between 0 and 100,
         e.g. *">= 5"*. The violation rate is the percentage of checked rows the check reported as an error or a
-        warning. Rows are still reported at the check's *criticality*; the threshold only affects the *severity*
-        reported in the per-check summary metrics.
+        warning. Rows are still reported at the check's *criticality*; the threshold adds a *severity* to the
+        per-check summary metrics and, when set, is part of the rule fingerprint.
     * *severity_error_if* (optional) - Condition on the check's violation rate that grades the check as *error* in
         the summary metrics, in the same format as *severity_warn_if*. Takes precedence over *severity_warn_if*.
     """

@@ -105,8 +105,8 @@ When storing checks in Delta or Lakebase tables (see [Loading and Storing Qualit
 | `rule_fingerprint`     | STRING                                                       | SHA-256 hash of the single rule.                                            |
 | `rule_set_fingerprint` | STRING                                                       | SHA-256 hash of the complete rule set.                                      |
 | `expanded_rule_fingerprints` | ARRAY&lt;STRING&gt;                                    | `rule_fingerprint`s of the rules the check expands into when applied, in `for_each_column` order. A check without `for_each_column` has a single element. Use it to join result columns and summary metrics to the stored check. NULL for rows saved before the column existed, unless backfilled. Stored as JSONB in Lakebase. |
-| `severity_warn_if`     | STRING                                                       | Optional violation rate condition (e.g. `>= 5`) that grades the check as `warn` in the summary metrics. Stored as TEXT in Lakebase. Available since 0.19.0. |
-| `severity_error_if`    | STRING                                                       | Optional violation rate condition (e.g. `> 20`) that grades the check as `error` in the summary metrics. Stored as TEXT in Lakebase. Available since 0.19.0. |
+| `severity_warn_if`     | STRING                                                       | Optional violation rate condition (e.g. `>= 5`) that grades the check as `warn` in the summary metrics. Stored as TEXT in Lakebase. |
+| `severity_error_if`    | STRING                                                       | Optional violation rate condition (e.g. `> 20`) that grades the check as `error` in the summary metrics. Stored as TEXT in Lakebase. |
 
 ## Summary metrics table schema
 
