@@ -18,6 +18,7 @@ __all__ = [
 SEVERITY_THRESHOLD_PATTERN = r"^\s*(>=|<=|>|<)\s*(100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*$"
 _SEVERITY_THRESHOLD_RE = re.compile(SEVERITY_THRESHOLD_PATTERN)
 _OPERATORS = frozenset({">=", ">", "<=", "<"})
+_PERCENTAGE_RE = re.compile(r"100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?")
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,7 @@ class SeverityThreshold:
         Raises:
             InvalidParameterError: If the operator or the number is not valid.
         """
-        if not _SEVERITY_THRESHOLD_RE.match(f"{self.operator}{self.number}") or self.operator not in _OPERATORS:
+        if self.operator not in _OPERATORS or not _PERCENTAGE_RE.fullmatch(self.number):
             raise InvalidParameterError(
                 f"Invalid severity threshold: operator '{self.operator}' and number '{self.number}'. Expected an "
                 "operator (>=, >, <=, <) and a percentage between 0 and 100."

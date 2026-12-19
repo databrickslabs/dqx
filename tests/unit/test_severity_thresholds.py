@@ -121,7 +121,7 @@ def test_for_each_col_rule_rejects_invalid_threshold_when_built():
 
 @pytest.mark.parametrize(
     "operator, number",
-    [("=", "5"), (">= 5 OR 1", "1"), (">=", "5) OR (1 = 1"), (">=", "101"), ("<", "١٢")],
+    [("=", "5"), (">= 5 OR 1", "1"), (">=", "5) OR (1 = 1"), (">=", "101"), ("<", "١٢"), (">", "=5"), (">=", " 5")],
 )
 def test_threshold_built_directly_is_validated(operator: str, number: str):
     with pytest.raises(InvalidParameterError, match="Invalid severity threshold"):
