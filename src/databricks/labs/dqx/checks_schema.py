@@ -59,9 +59,10 @@ _FIELD_DESCRIPTIONS = {
         "message_expr": "Spark SQL expression for a custom message reported when the check fails.",
         "severity_warn_if": "Condition on the check's violation rate (percentage of checked rows reported as an "
         "error or a warning) that grades the check as 'warn' in the summary metrics, e.g. '>= 5'. Operators: >=, >, "
-        "<=, <. Does not change how rows are reported.",
+        "<=, <. Rows are still reported at the check's criticality.",
         "severity_error_if": "Condition on the check's violation rate that grades the check as 'error' in the summary "
-        "metrics, e.g. '>= 20'. Takes precedence over severity_warn_if. Does not change how rows are reported.",
+        "metrics, e.g. '>= 20'. Takes precedence over severity_warn_if. Rows are still reported at the check's "
+        "criticality.",
     },
     "CheckBlock": {
         "arguments": "Keyword arguments passed to the check function.",

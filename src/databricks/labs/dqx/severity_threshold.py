@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.errors import InvalidCheckError, InvalidParameterError
 
 __all__ = [
     "SEVERITY_THRESHOLD_PATTERN",
@@ -17,6 +17,7 @@ __all__ = [
 # Spark SQL expression as-is. The pattern has no nested quantifiers (no ReDoS risk).
 SEVERITY_THRESHOLD_PATTERN = r"^\s*(>=|<=|>|<)\s*(100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*$"
 _SEVERITY_THRESHOLD_RE = re.compile(SEVERITY_THRESHOLD_PATTERN)
+_OPERATORS = frozenset({">=", ">", "<=", "<"})
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,18 @@ class SeverityThreshold:
 
     operator: str
     number: str
+
+    def __post_init__(self) -> None:
+        """Rejects an operator or number that *to_sql_condition* could not write into SQL safely.
+
+        Raises:
+            InvalidParameterError: If the operator or the number is not valid.
+        """
+        if not _SEVERITY_THRESHOLD_RE.match(f"{self.operator}{self.number}") or self.operator not in _OPERATORS:
+            raise InvalidParameterError(
+                f"Invalid severity threshold: operator '{self.operator}' and number '{self.number}'. Expected an "
+                "operator (>=, >, <=, <) and a percentage between 0 and 100."
+            )
 
     @classmethod
     def parse(cls, value: object, field_name: str) -> "SeverityThreshold":
@@ -109,8 +122,11 @@ def validate_rule_severity_thresholds(data: object) -> object:
         The unmodified input data.
 
     Raises:
-        InvalidParameterError: If a severity threshold is not a valid threshold string.
+        InvalidCheckError: If a severity threshold is not a valid threshold string, like any other invalid rule.
     """
     if isinstance(data, dict):
-        parse_severity_thresholds(data.get("severity_error_if"), data.get("severity_warn_if"))
+        try:
+            parse_severity_thresholds(data.get("severity_error_if"), data.get("severity_warn_if"))
+        except InvalidParameterError as exc:
+            raise InvalidCheckError(str(exc)) from exc
     return data

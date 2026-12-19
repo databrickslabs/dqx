@@ -99,7 +99,7 @@ def test_dataset_rule_carries_thresholds():
     ],
 )
 def test_row_rule_rejects_invalid_threshold(warn_if: str | None, error_if: str | None, message: str):
-    with pytest.raises(InvalidParameterError, match=re.escape(message)):
+    with pytest.raises(InvalidCheckError, match=re.escape(message)):
         DQRowRule(check_func=check_funcs.is_not_null, column="id", severity_warn_if=warn_if, severity_error_if=error_if)
 
 
@@ -115,8 +115,17 @@ def test_for_each_col_rule_passes_thresholds_to_generated_rules():
 
 
 def test_for_each_col_rule_rejects_invalid_threshold_when_built():
-    with pytest.raises(InvalidParameterError, match="severity_warn_if"):
+    with pytest.raises(InvalidCheckError, match="severity_warn_if"):
         DQForEachColRule(check_func=check_funcs.is_not_null, columns=["a"], severity_warn_if="about 5")
+
+
+@pytest.mark.parametrize(
+    "operator, number",
+    [("=", "5"), (">= 5 OR 1", "1"), (">=", "5) OR (1 = 1"), (">=", "101"), ("<", "١٢")],
+)
+def test_threshold_built_directly_is_validated(operator: str, number: str):
+    with pytest.raises(InvalidParameterError, match="Invalid severity threshold"):
+        SeverityThreshold(operator=operator, number=number)
 
 
 def test_to_dict_includes_thresholds_only_when_set():
