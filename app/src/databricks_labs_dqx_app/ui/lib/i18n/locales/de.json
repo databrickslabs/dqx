@@ -1882,6 +1882,7 @@
     "filterPlaceholder": "z. B. {{region}} = 'EU'",
     "filterRawSqlHint": "Dieser Zeilenfilter ist reines SQL (importiert oder im SQL-Modus geschrieben) und wird daher als Text statt im visuellen Builder angezeigt. Leeren Sie ihn, um einen visuell zu erstellen.",
     "filterUnknownReferences": "Der Zeilenfilter verwendet {{names}}, das weder eine deklarierte Spalte noch ein deklarierter Parameter ist.",
+    "filterAnalysisWarning": "Spark konnte diesen Filter mit den Spalten der Regel nicht analysieren (Spark-Fehler: {{errorClass}}). Die Spaltentypen sind hier nur Näherungen, daher läuft er möglicherweise nicht auf den Tabellen, auf die diese Regel angewendet wird.",
     "polarityFail": "Schlägt fehl, wenn wahr",
     "polarityPass": "Besteht, wenn wahr",
     "polarityHint": "Legt fest, ob ein wahres Prädikat als bestanden oder fehlgeschlagen gilt.",

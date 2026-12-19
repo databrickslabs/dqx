@@ -1,12 +1,16 @@
-"""Row filter routes — check a rule's row filter against its table before it is saved.
+"""Row filter routes — check a rule's row filter before it is saved.
 
-- ``POST /row-filters/validate`` runs the filter through Spark analysis against the
-  table (``SELECT 1 FROM <table> WHERE (<filter>) LIMIT 0``) on the configured SQL
-  warehouse, as the caller (OBO). The editors call it as the author types, so a
-  filter that would fail the run shows an inline error before Save or Submit.
+- ``POST /row-filters/validate`` runs the filter through Spark analysis on the
+  configured SQL warehouse, as the caller (OBO). With ``table_fqn`` it is analysed
+  against that table (``SELECT 1 FROM <table> WHERE (<filter>) LIMIT 0``); the
+  Apply Rules editor blocks Submit while it is invalid. Without one it is a rule's
+  default filter, analysed against a typed NULL column per declared slot; the
+  slot families only approximate real column types, so the rule editor shows a
+  failure as a warning and keeps Save enabled.
 
 Security: the filter must pass DQX's ``is_sql_query_safe`` (in the service), the
-table name goes through ``validate_fqn`` + ``quote_fqn``, and no response or log
+table name goes through ``validate_fqn`` + ``quote_fqn`` and slot names through
+``validate_identifier`` + backtick quoting, and no response or log
 carries warehouse text, which can quote the filter's literals: only the Spark error
 class, the task runner's hint for it, and a generic message.
 """
@@ -27,6 +31,7 @@ from databricks_labs_dqx_app.backend.models import RowFilterValidationIn, RowFil
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.compute_service import resolve_warehouse_id
 from databricks_labs_dqx_app.backend.services.row_filter_validation_service import (
+    FilterSlot,
     RowFilterCheck,
     RowFilterValidationService,
 )
@@ -37,9 +42,9 @@ _AUTHORS_AND_ABOVE = [UserRole.ADMIN, UserRole.RULE_APPROVER, UserRole.RULE_AUTH
 router = APIRouter(dependencies=[require_role(*_AUTHORS_AND_ABOVE)])
 
 _MESSAGES = {
-    "valid": "The filter can be analysed against the table.",
-    "invalid": "The filter could not be analysed against the table.",
-    "unverified": "The filter could not be checked against the table.",
+    "valid": "Spark could analyse the filter.",
+    "invalid": "Spark could not analyse the filter.",
+    "unverified": "The filter could not be checked.",
 }
 
 
@@ -63,11 +68,17 @@ async def validate_row_filter(
     if not resolve_warehouse_id(app_settings):
         raise HTTPException(status_code=503, detail="No SQL warehouse is configured. Set one in Configuration.")
     try:
-        check = await svc.validate(
-            table_fqn=body.table_fqn,
-            row_filter=body.row_filter,
-            column_mapping=body.column_mapping,
-        )
+        if body.table_fqn is not None:
+            check = await svc.validate(
+                table_fqn=body.table_fqn,
+                row_filter=body.row_filter,
+                column_mapping=body.column_mapping,
+            )
+        else:
+            check = await svc.validate_rule_filter(
+                row_filter=body.row_filter,
+                slots=[FilterSlot(name=s.name, family=s.family) for s in body.slots],
+            )
     except UnsafeSqlQueryError:
         return RowFilterValidationOut(
             status="invalid",
@@ -75,8 +86,8 @@ async def validate_row_filter(
             message="The filter contains prohibited SQL and cannot be used.",
         )
     except ValueError:
-        # validate_fqn's message echoes the name; a fixed message is enough here.
-        raise HTTPException(status_code=400, detail="Invalid table name.")
+        # The validators' messages echo the name; a fixed message is enough here.
+        raise HTTPException(status_code=400, detail="Invalid table or slot name.")
     except Exception as e:
         # Never relay or log the exception text: warehouse messages can quote the filter's literals.
         logger.warning(f"Row filter check could not run ({type(e).__name__})")

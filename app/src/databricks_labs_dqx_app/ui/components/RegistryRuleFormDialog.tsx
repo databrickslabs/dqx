@@ -77,6 +77,12 @@ import { GranularitySwitch, GranularityTag } from "@/components/rules/Granularit
 import { PredicateEditorExplainer } from "@/components/rules/PredicateEditorExplainer";
 import { PredicateEditor } from "@/components/rules/PredicateEditor";
 import { findUnknownRefs } from "@/lib/columnRefs";
+import {
+  RuleFilterAnalysisWarning,
+  ruleFilterAnalysisKey,
+  ruleFilterBlocksSave,
+} from "@/components/rules/RuleFilterAnalysisWarning";
+import { useRuleFilterAnalysis } from "@/hooks/use-rule-filter-analysis";
 import { AdvancedDisclosure } from "@/components/rules/AdvancedDisclosure";
 import { CursorTooltip } from "@/components/rules/CursorTooltip";
 import { ReferenceGrantPrompt } from "@/components/common/ReferenceGrantPrompt";
@@ -3263,8 +3269,9 @@ export function RegistryRuleFormDialog({
   // condition uses), and a `{{ref}}` that is neither a declared column nor a
   // parameter — the editor already squiggles it, and the materializer would
   // leave it unreplaced, so the run would fail on it.
+  const filterSlots = mode === "dqx_native" ? nativeSlots : sqlSlots;
   const filterRefNames = [
-    ...(mode === "dqx_native" ? nativeSlots : sqlSlots).map((s) => s.name),
+    ...filterSlots.map((s) => s.name),
     ...(sqlParamsActive ? sqlParameters.map((p) => p.name) : []),
   ];
   const unknownFilterRefs = findUnknownRefs(filter, filterRefNames);
@@ -3275,6 +3282,17 @@ export function RegistryRuleFormDialog({
           names: unknownFilterRefs.map((n) => `{{${n}}}`).join(", "),
         })
       : null);
+  // Beyond those client-side checks, a changed filter is run through Spark
+  // analysis against a typed NULL column per slot (no table exists here). The
+  // slot families only approximate real column types, so a failure is shown as
+  // an amber warning and never blocks Save / Submit (`ruleFilterBlocksSave`).
+  // Never on open: only once the filter or its slots differ from the saved rule.
+  const persistedFilterSlots = mode === "dqx_native" ? persistedSnapshot.nativeSlots : persistedSnapshot.sqlSlots;
+  const filterAnalysisEnabled =
+    !readOnly &&
+    filterError === null &&
+    ruleFilterAnalysisKey(filter, filterSlots) !== ruleFilterAnalysisKey(persistedSnapshot.filter, persistedFilterSlots);
+  const filterAnalysis = useRuleFilterAnalysis(filter, filterSlots, filterAnalysisEnabled);
 
   const structurallyValid =
     mode === "dqx_native"
@@ -3293,7 +3311,7 @@ export function RegistryRuleFormDialog({
     name.trim().length > 0 &&
     !nameError &&
     structurallyValid &&
-    filterError === null &&
+    !ruleFilterBlocksSave(filterError, filterAnalysis) &&
     unusedSlots.length === 0 &&
     unusedParameters.length === 0;
   // Mandatory tags gate submission, not draft saves, like severity/dimension.
@@ -4970,13 +4988,16 @@ export function RegistryRuleFormDialog({
   // editor SQL mode uses. Clearing the text hands the field back to the builder.
   const rowFilterIsRawSql = filter.trim().length > 0 && filterAst.rows.length === 0;
 
-  // Inline reason a raw-SQL row filter blocks Save (see `filterError`).
+  // Inline reason a raw-SQL row filter blocks Save (see `filterError`), or,
+  // when nothing blocks it, the non-blocking Spark-analysis warning.
   const rowFilterErrorLine = filterError ? (
     <p role="alert" className="text-[10px] text-red-500 flex items-center gap-1">
       <AlertCircle className="h-2.5 w-2.5 shrink-0" />
       {filterError}
     </p>
-  ) : null;
+  ) : (
+    <RuleFilterAnalysisWarning analysis={filterAnalysis} />
+  );
 
   // Row filter — a SQL WHERE predicate applied before the rule condition,
   // scoping the rows the check considers. Shared verbatim by the low-code and
@@ -4996,6 +5017,7 @@ export function RegistryRuleFormDialog({
               declaredParameters={mode === "sql" || mode === "lowcode" ? sqlParameters : []}
               placeholder={t("rulesRegistry.filterPlaceholder")}
               disabled={readOnly}
+              ariaLabel={t("rulesRegistry.filterLabel")}
               autoHeight
             />
           </div>
@@ -5558,6 +5580,7 @@ export function RegistryRuleFormDialog({
                   declaredParameters={sqlParameters}
                   placeholder={t("rulesRegistry.filterPlaceholder")}
                   disabled={readOnly}
+                  ariaLabel={t("rulesRegistry.filterLabel")}
                   autoHeight
                 />
               </div>

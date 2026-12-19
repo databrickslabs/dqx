@@ -1,11 +1,20 @@
-"""RowFilterValidationService — check a row filter against a table before it is saved.
+"""RowFilterValidationService — check a row filter before it is saved.
 
 A rule's row filter is a SQL WHERE predicate the task runner applies before the
 check. A filter that Spark can't analyse fails the whole run, and the author used
 to find out only then. This service runs the filter through Spark analysis on the
-configured SQL warehouse, as the signed-in user (OBO), with
-``SELECT 1 FROM <table> WHERE (<filter>) LIMIT 0``: Spark resolves every column
-and function against the table's schema, and no row is read or returned.
+configured SQL warehouse, as the signed-in user (OBO), in an analysis-only probe
+that reads and returns no rows:
+
+- Against a table (an applied rule's filter):
+  ``SELECT 1 FROM <table> WHERE (<filter>) LIMIT 0``. Spark resolves every column
+  and function against the table's schema.
+- Without a table (a registry rule's default filter): against a one-row subquery
+  holding a typed NULL column per declared slot,
+  ``SELECT 1 FROM (SELECT CAST(NULL AS <type>) AS `<slot>`, ...) AS dqx_slots
+  WHERE (<filter>) LIMIT 0``. The types come from the slot families, so they only
+  approximate the tables the rule will be applied to; callers treat a failure as
+  a warning.
 
 The result never carries warehouse text, which can quote the filter's literals:
 only the Spark error class (an identifier) and, for classes with a known fix, the
@@ -15,33 +24,40 @@ same hint the task runner adds to a failed run (:mod:`spark_error_hints`).
 import asyncio
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from databricks.labs.dqx.errors import UnsafeSqlQueryError
 from databricks.labs.dqx.utils import is_sql_query_safe
 
+from databricks_labs_dqx_app.backend.rule_test_sql import sql_type_for_family, substitute_slots
 from databricks_labs_dqx_app.backend.spark_error_hints import UNKNOWN_ERROR_CLASS, error_hint
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor, SqlStatementError
-from databricks_labs_dqx_app.backend.sql_utils import quote_fqn, validate_fqn
+from databricks_labs_dqx_app.backend.sql_utils import quote_fqn, quote_ident, validate_fqn, validate_identifier
 
 logger = logging.getLogger(__name__)
 
 RowFilterStatus = Literal["valid", "invalid", "unverified"]
-RowFilterReason = Literal["analysis_error", "unresolved_placeholder", "table_unavailable"]
+RowFilterReason = Literal["analysis_error", "unresolved_placeholder", "table_unavailable", "undeclared_column"]
 
 # The analysis-only probe returns no rows, but a cold warehouse can take a while to start.
 _PROBE_TIMEOUT_SECONDS = 60
 _PLACEHOLDER = re.compile(r"\{\{\s*[A-Za-z0-9_]+\s*\}\}")
+# Spark's class (and subclasses) for a column it cannot resolve. A rule-level filter may name a column the
+# tables it is applied to have, so this class says nothing about the filter when there is no table.
+_UNRESOLVED_COLUMN_CLASS = "UNRESOLVED_COLUMN"
+# Alias of the typed-NULL subquery a rule-level filter is analysed against.
+_SLOTS_ALIAS = "dqx_slots"
 
 
 @dataclass(frozen=True)
 class RowFilterCheck:
-    """The outcome of checking one row filter against one table.
+    """The outcome of checking one row filter.
 
     Attributes:
-        status: *valid* when Spark analysed the filter against the table; *invalid* when it
-            could not; *unverified* when the check couldn't run (see *reason*).
+        status: *valid* when Spark analysed the filter; *invalid* when it could not;
+            *unverified* when the check couldn't run (see *reason*).
         reason: Why the filter is invalid or unverified, or None when it is valid.
         error_class: The Spark error class for an invalid filter (*UNKNOWN* when the
             warehouse named none), otherwise None.
@@ -54,10 +70,29 @@ class RowFilterCheck:
     hint: str | None = None
 
 
+@dataclass(frozen=True)
+class FilterSlot:
+    """A rule slot a rule-level filter may name as *{{name}}*, with its column family."""
+
+    name: str
+    family: str
+
+
 def _is_filter_safe(row_filter: str) -> bool:
     # The task runner's gate, verbatim: the trailing newline ends a final line comment so
     # it can't swallow the closing parenthesis.
     return is_sql_query_safe(f"SELECT * FROM _t WHERE ({row_filter}\n)")
+
+
+def _require_safe(*texts: str) -> None:
+    if not all(_is_filter_safe(text) for text in texts):
+        raise UnsafeSqlQueryError("The row filter contains prohibited SQL and cannot be used.")
+
+
+def _invalid(error_class: str) -> RowFilterCheck:
+    return RowFilterCheck(
+        status="invalid", reason="analysis_error", error_class=error_class, hint=error_hint(error_class)
+    )
 
 
 def substitute_column_mapping(row_filter: str, column_mapping: dict[str, str]) -> str:
@@ -77,8 +112,33 @@ def substitute_column_mapping(row_filter: str, column_mapping: dict[str, str]) -
     return result
 
 
+def build_slot_probe(row_filter: str, slots: Sequence[FilterSlot]) -> str:
+    """Build the analysis-only probe for a rule-level filter, which has no table.
+
+    Each slot becomes a typed NULL column of a one-row subquery, named after the slot,
+    and each *{{slot}}* in the filter becomes a reference to that column.
+
+    Args:
+        row_filter: The rule's default filter, with *{{slot}}* placeholders.
+        slots: The rule's declared slots.
+
+    Returns:
+        The probe SQL. Placeholders that name no slot (e.g. apply-time parameters) are kept.
+
+    Raises:
+        ValueError: A slot name can't be used as a column name.
+    """
+    columns = [
+        f"CAST(NULL AS {sql_type_for_family(slot.family)}) AS {quote_ident(validate_identifier(slot.name))}"
+        for slot in slots
+    ]
+    mapped = substitute_slots(row_filter, {slot.name: slot.name for slot in slots})
+    projection = ", ".join(columns) if columns else "1"
+    return f"SELECT 1 FROM (SELECT {projection}) AS {_SLOTS_ALIAS} WHERE ({mapped}\n) LIMIT 0"
+
+
 class RowFilterValidationService:
-    """Analyse row filters against Unity Catalog tables (OBO, configured warehouse)."""
+    """Analyse row filters with Spark (OBO, configured warehouse)."""
 
     def __init__(self, sql: SqlExecutor) -> None:
         self._sql = sql
@@ -112,39 +172,64 @@ class RowFilterValidationService:
         if table_fqn.startswith("__sql_check__/"):
             raise ValueError("A row filter can only be checked against a table.")
         mapped = substitute_column_mapping(row_filter, column_mapping or {})
-        if not _is_filter_safe(row_filter) or not _is_filter_safe(mapped):
-            raise UnsafeSqlQueryError("The row filter contains prohibited SQL and cannot be used.")
+        _require_safe(row_filter, mapped)
         if _PLACEHOLDER.search(mapped):
             return RowFilterCheck(status="unverified", reason="unresolved_placeholder")
 
         table = quote_fqn(table_fqn)
-        probe = f"SELECT 1 FROM {table} WHERE ({mapped}\n) LIMIT 0"
+        error_class = await self._analysis_failure(f"SELECT 1 FROM {table} WHERE ({mapped}\n) LIMIT 0")
+        if error_class is None:
+            return RowFilterCheck(status="valid")
+        # The filter failed; make sure the table itself can be read before blaming the filter.
+        if await self._analysis_failure(f"SELECT 1 FROM {table} LIMIT 0") is not None:
+            return RowFilterCheck(status="unverified", reason="table_unavailable")
+        return _invalid(error_class)
+
+    async def validate_rule_filter(self, *, row_filter: str, slots: Sequence[FilterSlot]) -> RowFilterCheck:
+        """Check that Spark can analyse a rule's default filter, which has no table yet.
+
+        The filter is analysed against a typed NULL column per slot (see
+        *build_slot_probe*). The slot families only approximate the real column types,
+        so an *invalid* result means the filter may not run on the tables the rule is
+        applied to, not that it can't.
+
+        Args:
+            row_filter: The rule's default filter, with *{{slot}}* placeholders.
+            slots: The rule's declared slots.
+
+        Returns:
+            The check's outcome; *unverified* when a placeholder names no slot (an apply-time
+            parameter has no value or type to stand in for it), or when the filter names a
+            column that is not a slot: without a table there is no way to know whether the
+            tables the rule is applied to have it.
+
+        Raises:
+            ValueError: A slot name can't be used as a column name.
+            UnsafeSqlQueryError: The filter failed the SQL safety check.
+        """
+        mapped = substitute_slots(row_filter, {slot.name: slot.name for slot in slots})
+        _require_safe(row_filter, mapped)
+        if _PLACEHOLDER.search(mapped):
+            return RowFilterCheck(status="unverified", reason="unresolved_placeholder")
+        error_class = await self._analysis_failure(build_slot_probe(row_filter, slots))
+        if error_class is None:
+            return RowFilterCheck(status="valid")
+        if error_class.startswith(_UNRESOLVED_COLUMN_CLASS):
+            return RowFilterCheck(status="unverified", reason="undeclared_column")
+        return _invalid(error_class)
+
+    async def _analysis_failure(self, probe: str) -> str | None:
+        """Run an analysis-only *probe*; return None when it succeeds, else the Spark error class.
+
+        Raises:
+            UnsafeSqlQueryError: The assembled probe failed the SQL safety check.
+        """
         if not is_sql_query_safe(probe):
             raise UnsafeSqlQueryError("The row filter contains prohibited SQL and cannot be used.")
         try:
             await asyncio.to_thread(self._sql.query, probe, timeout_seconds=_PROBE_TIMEOUT_SECONDS)
         except SqlStatementError as exc:
-            error_class = exc.error_class or UNKNOWN_ERROR_CLASS
-        else:
-            return RowFilterCheck(status="valid")
-
-        # The filter failed; make sure the table itself can be read before blaming the filter.
-        if not await self._table_is_readable(table):
-            return RowFilterCheck(status="unverified", reason="table_unavailable")
-        return RowFilterCheck(
-            status="invalid",
-            reason="analysis_error",
-            error_class=error_class,
-            hint=error_hint(error_class),
-        )
-
-    async def _table_is_readable(self, quoted_table: str) -> bool:
-        try:
-            await asyncio.to_thread(
-                self._sql.query, f"SELECT 1 FROM {quoted_table} LIMIT 0", timeout_seconds=_PROBE_TIMEOUT_SECONDS
-            )
-        except SqlStatementError as exc:
             # Only the error class is logged: the warehouse text can quote the filter's literals.
-            logger.info(f"Row filter check: the table could not be read (Spark error: {exc.error_class})")
-            return False
-        return True
+            logger.info(f"Row filter check failed analysis (Spark error: {exc.error_class})")
+            return exc.error_class or UNKNOWN_ERROR_CLASS
+        return None

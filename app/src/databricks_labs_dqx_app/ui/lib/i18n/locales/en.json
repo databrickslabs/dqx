@@ -1882,6 +1882,7 @@
     "filterPlaceholder": "e.g. {{region}} = 'EU'",
     "filterRawSqlHint": "This row filter is raw SQL (imported or written in SQL mode), so it is shown as text instead of in the visual builder. Clear it to build one visually.",
     "filterUnknownReferences": "The row filter uses {{names}}, which is not a declared column or parameter.",
+    "filterAnalysisWarning": "Spark couldn't analyse this filter against the rule's columns (Spark error: {{errorClass}}). Column types are approximate here, so it may not run on the tables this rule is applied to.",
     "polarityFail": "Fails when true",
     "polarityPass": "Passes when true",
     "polarityHint": "Controls whether a true predicate is a pass or a fail.",

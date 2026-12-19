@@ -1881,6 +1881,7 @@
     "filterPlaceholder": "e.g. / ex. {{region}} = 'EU'",
     "filterRawSqlHint": "Ce filtre de lignes est du SQL brut (importé ou écrit en mode SQL), il est donc affiché en texte plutôt que dans le constructeur visuel. Effacez-le pour en construire un visuellement.",
     "filterUnknownReferences": "Le filtre de lignes utilise {{names}}, qui n'est ni une colonne ni un paramètre déclaré.",
+    "filterAnalysisWarning": "Spark n'a pas pu analyser ce filtre avec les colonnes de la règle (erreur Spark : {{errorClass}}). Les types de colonnes sont approximatifs ici ; il risque donc de ne pas s'exécuter sur les tables auxquelles cette règle est appliquée.",
     "polarityFail": "Échoue si vrai",
     "polarityPass": "Réussit si vrai",
     "polarityHint": "Contrôle si un prédicat vrai est une réussite ou un échec.",

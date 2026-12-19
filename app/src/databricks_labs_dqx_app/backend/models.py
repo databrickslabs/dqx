@@ -13,6 +13,7 @@ from .registry_models import Polarity as RegistryPolarity
 from .registry_models import RegistryRule as RegistryRuleDomain
 from .registry_models import RuleDefinition as RegistryRuleDefinition
 from .registry_models import RuleMode as RegistryRuleMode
+from .registry_models import SlotFamily as RegistrySlotFamily
 from .registry_models import RuleStatus as RegistryRuleStatus
 from .registry_models import RuleVersion as RegistryRuleVersionDomain
 from .registry_models import RuleDisplayStatus as RegistryRuleStatusDisplay
@@ -3445,10 +3446,22 @@ class BrandingOut(BaseModel):
     edited_presets: list[BrandingEditedPresetOut] = Field(default_factory=list)
 
 
-class RowFilterValidationIn(BaseModel):
-    """A row filter to check against the table it will run on."""
+class RowFilterSlotIn(BaseModel):
+    """A rule slot a rule-level filter may name as {{name}}."""
 
-    table_fqn: str = Field(min_length=1, max_length=512, description="Three-part name of the table.")
+    name: str = Field(min_length=1, max_length=255)
+    family: RegistrySlotFamily = "any"
+
+
+class RowFilterValidationIn(BaseModel):
+    """A row filter to check: against the table it will run on, or, with no table, a rule's default filter."""
+
+    table_fqn: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=512,
+        description="Three-part name of the table. Omit it to check a rule's default filter against its slots.",
+    )
     row_filter: str = Field(
         min_length=1,
         max_length=4000,
@@ -3458,6 +3471,11 @@ class RowFilterValidationIn(BaseModel):
         default_factory=dict,
         description="Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does.",
     )
+    slots: list[RowFilterSlotIn] = Field(
+        default_factory=list,
+        max_length=200,
+        description="Without a table: the rule's slots, each analysed as a typed NULL column of its family.",
+    )
 
 
 class RowFilterValidationOut(BaseModel):
@@ -3466,7 +3484,10 @@ class RowFilterValidationOut(BaseModel):
     status: Literal["valid", "invalid", "unverified"] = Field(
         description="valid: Spark analysed the filter; invalid: it could not; unverified: the check couldn't run."
     )
-    reason: Literal["unsafe_sql", "analysis_error", "unresolved_placeholder", "table_unavailable"] | None = None
+    reason: (
+        Literal["unsafe_sql", "analysis_error", "unresolved_placeholder", "table_unavailable", "undeclared_column"]
+        | None
+    ) = None
     error_class: str | None = Field(
         default=None, description="Spark error class of an invalid filter, e.g. UNRESOLVED_COLUMN.WITH_SUGGESTION."
     )

@@ -2032,6 +2032,7 @@
     "filterPlaceholder": "np. {{region}} = 'EU'",
     "filterRawSqlHint": "Ten filtr wierszy to surowy SQL (zaimportowany lub napisany w trybie SQL), dlatego jest wyświetlany jako tekst, a nie w kreatorze wizualnym. Wyczyść go, aby zbudować filtr wizualnie.",
     "filterUnknownReferences": "Filtr wierszy używa {{names}}, co nie jest zadeklarowaną kolumną ani parametrem.",
+    "filterAnalysisWarning": "Spark nie mógł przeanalizować tego filtra względem kolumn reguły (błąd Spark: {{errorClass}}). Typy kolumn są tu przybliżone, więc filtr może nie działać na tabelach, do których ta reguła jest stosowana.",
     "polarityFail": "Niepowodzenie, gdy prawda",
     "polarityPass": "Powodzenie, gdy prawda",
     "polarityHint": "Określa, czy prawdziwy predykat oznacza powodzenie, czy niepowodzenie.",

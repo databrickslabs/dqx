@@ -97,7 +97,8 @@ _TABLE_REF_RE = re.compile(
 _STRIP_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
-def _sql_type_for_family(family: str | None) -> str:
+def sql_type_for_family(family: str | None) -> str:
+    """Return the SQL type a value of slot *family* is typed as (STRING for text, any or unknown)."""
     return _FAMILY_SQL_TYPE.get((family or "").lower(), "STRING")
 
 
@@ -443,7 +444,7 @@ def _lit(value: Any) -> str:
 def _cast_col(families: dict[str, str], col: str) -> str:
     if col == ROW_IDX_COL:
         return f"CAST({ROW_IDX_COL} AS BIGINT) AS {ROW_IDX_COL}"
-    return f"TRY_CAST({_q(col)} AS {_sql_type_for_family(families.get(col))}) AS {_q(col)}"
+    return f"TRY_CAST({_q(col)} AS {sql_type_for_family(families.get(col))}) AS {_q(col)}"
 
 
 def _values_cell(col: str, value: Any) -> str:

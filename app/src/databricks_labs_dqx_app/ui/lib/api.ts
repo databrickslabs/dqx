@@ -3415,21 +3415,40 @@ export interface RoleMappingOut {
   updated_at?: string | null;
 }
 
+export type RowFilterSlotInFamily = typeof RowFilterSlotInFamily[keyof typeof RowFilterSlotInFamily];
+
+
+export const RowFilterSlotInFamily = {
+  numeric: 'numeric',
+  text: 'text',
+  temporal: 'temporal',
+  boolean: 'boolean',
+  any: 'any',
+} as const;
+
+/**
+ * A rule slot a rule-level filter may name as {{name}}.
+ */
+export interface RowFilterSlotIn {
+  /**
+     * @minLength 1
+     * @maxLength 255
+     */
+  name: string;
+  family?: RowFilterSlotInFamily;
+}
+
 /**
  * Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does.
  */
 export type RowFilterValidationInColumnMapping = {[key: string]: string};
 
 /**
- * A row filter to check against the table it will run on.
+ * A row filter to check: against the table it will run on, or, with no table, a rule's default filter.
  */
 export interface RowFilterValidationIn {
-  /**
-     * Three-part name of the table.
-     * @minLength 1
-     * @maxLength 512
-     */
-  table_fqn: string;
+  /** Three-part name of the table. Omit it to check a rule's default filter against its slots. */
+  table_fqn?: string | null;
   /**
      * The SQL WHERE predicate: an applied rule's override, or the rule default it inherits.
      * @minLength 1
@@ -3438,6 +3457,11 @@ export interface RowFilterValidationIn {
   row_filter: string;
   /** Slot name -> mapped column, used to replace {{slot}} placeholders as the materializer does. */
   column_mapping?: RowFilterValidationInColumnMapping;
+  /**
+     * Without a table: the rule's slots, each analysed as a typed NULL column of its family.
+     * @maxItems 200
+     */
+  slots?: RowFilterSlotIn[];
 }
 
 /**
@@ -3460,6 +3484,7 @@ export const RowFilterValidationOutReason = {
   analysis_error: 'analysis_error',
   unresolved_placeholder: 'unresolved_placeholder',
   table_unavailable: 'table_unavailable',
+  undeclared_column: 'undeclared_column',
 } as const;
 
 /**

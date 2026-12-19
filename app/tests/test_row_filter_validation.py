@@ -10,12 +10,14 @@ import pytest
 from databricks.labs.dqx.errors import UnsafeSqlQueryError
 from fastapi import HTTPException
 
-from databricks_labs_dqx_app.backend.models import RowFilterValidationIn
+from databricks_labs_dqx_app.backend.models import RowFilterSlotIn, RowFilterValidationIn
 from databricks_labs_dqx_app.backend.routes.v1.row_filters import validate_row_filter
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.row_filter_validation_service import (
+    FilterSlot,
     RowFilterCheck,
     RowFilterValidationService,
+    build_slot_probe,
     substitute_column_mapping,
 )
 from databricks_labs_dqx_app.backend.spark_error_hints import DATETIME_UNIT_HINT
@@ -165,6 +167,119 @@ class TestService:
             await service.validate(table_fqn=_TABLE, row_filter="region = 'EU'")
 
 
+class TestRuleFilter:
+    """A rule's default filter has no table: it is analysed against a typed NULL column per slot."""
+
+    @pytest.mark.asyncio
+    async def test_slots_become_typed_null_columns_named_after_the_slot(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+
+        check = await service.validate_rule_filter(
+            row_filter="{{amount}} > 0 AND {{placed_at}} >= dateadd(YEAR, -1, current_date())",
+            slots=[FilterSlot("amount", "numeric"), FilterSlot("placed_at", "temporal")],
+        )
+
+        assert check == RowFilterCheck(status="valid")
+        assert sql_executor_mock.query.call_args.args[0] == (
+            "SELECT 1 FROM (SELECT CAST(NULL AS DOUBLE) AS `amount`, CAST(NULL AS TIMESTAMP) AS `placed_at`)"
+            " AS dqx_slots WHERE (`amount` > 0 AND `placed_at` >= dateadd(YEAR, -1, current_date())\n) LIMIT 0"
+        )
+
+    @pytest.mark.parametrize(
+        ("family", "sql_type"),
+        [
+            ("numeric", "DOUBLE"),
+            ("text", "STRING"),
+            ("temporal", "TIMESTAMP"),
+            ("boolean", "BOOLEAN"),
+            ("any", "STRING"),
+        ],
+    )
+    def test_each_family_has_its_sql_type(self, family: str, sql_type: str) -> None:
+        probe = build_slot_probe("{{c}} IS NOT NULL", [FilterSlot("c", family)])
+
+        expected_columns = f"(SELECT CAST(NULL AS {sql_type}) AS `c`) AS dqx_slots"
+        assert probe == f"SELECT 1 FROM {expected_columns} WHERE (`c` IS NOT NULL\n) LIMIT 0"
+
+    def test_filter_without_slots_runs_over_one_row(self) -> None:
+        assert build_slot_probe("current_date() > DATE'2020-01-01'", []) == (
+            "SELECT 1 FROM (SELECT 1) AS dqx_slots WHERE (current_date() > DATE'2020-01-01'\n) LIMIT 0"
+        )
+
+    @pytest.mark.asyncio
+    async def test_quoted_date_unit_is_invalid_with_the_runner_hint(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = _analysis_error("INVALID_PARAMETER_VALUE.DATETIME_UNIT")
+
+        check = await service.validate_rule_filter(
+            row_filter="{{d}} >= dateadd('year', -3, current_date())", slots=[FilterSlot("d", "temporal")]
+        )
+
+        assert check == RowFilterCheck(
+            status="invalid",
+            reason="analysis_error",
+            error_class="INVALID_PARAMETER_VALUE.DATETIME_UNIT",
+            hint=DATETIME_UNIT_HINT,
+        )
+        # No table to fall back on: only the one probe runs.
+        sql_executor_mock.query.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_unknown_function_is_invalid_without_a_hint(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = _analysis_error("UNRESOLVED_ROUTINE")
+
+        check = await service.validate_rule_filter(row_filter="no_such_fn({{c}})", slots=[FilterSlot("c", "text")])
+
+        assert check == RowFilterCheck(status="invalid", reason="analysis_error", error_class="UNRESOLVED_ROUTINE")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error_class", ["UNRESOLVED_COLUMN", "UNRESOLVED_COLUMN.WITH_SUGGESTION"])
+    async def test_column_that_is_not_a_slot_is_unverified_not_invalid(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, error_class: str
+    ) -> None:
+        # A rule may filter on a column its tables have; with no table, that can't be judged.
+        sql_executor_mock.query.side_effect = _analysis_error(error_class)
+
+        check = await service.validate_rule_filter(
+            row_filter="is_active AND {{c}} > 0", slots=[FilterSlot("c", "numeric")]
+        )
+
+        assert check == RowFilterCheck(status="unverified", reason="undeclared_column")
+
+    @pytest.mark.asyncio
+    async def test_unbound_parameter_is_unverified_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate_rule_filter(
+            row_filter="{{c}} > {{min_value}}", slots=[FilterSlot("c", "numeric")]
+        )
+
+        assert check == RowFilterCheck(status="unverified", reason="unresolved_placeholder")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unsafe_filter_is_rejected_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        with pytest.raises(UnsafeSqlQueryError):
+            await service.validate_rule_filter(row_filter="{{c}} = 1) OR (DROP TABLE x", slots=[FilterSlot("c", "any")])
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slot_name", ["bad`name", "line\nbreak"])
+    async def test_unusable_slot_name_is_rejected_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, slot_name: str
+    ) -> None:
+        with pytest.raises(ValueError):
+            await service.validate_rule_filter(row_filter="{{c}} > 0", slots=[FilterSlot(slot_name, "any")])
+        sql_executor_mock.query.assert_not_called()
+
+
 def test_substitution_keeps_unmapped_placeholders() -> None:
     assert substitute_column_mapping("{{a}} > {{b}}", {"a": "amount"}) == "amount > {{b}}"
 
@@ -275,3 +390,51 @@ class TestRoute:
 
         assert exc.value.status_code == 503
         validation_service.validate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_a_table_the_rule_filter_is_checked_against_its_slots(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate_rule_filter.return_value = RowFilterCheck(
+            status="invalid",
+            reason="analysis_error",
+            error_class="INVALID_PARAMETER_VALUE.DATETIME_UNIT",
+            hint=DATETIME_UNIT_HINT,
+        )
+        body = RowFilterValidationIn(
+            row_filter=f"{{{{d}}}} > dateadd('year', -1, DATE'{_SECRET_LITERAL}')",
+            slots=[RowFilterSlotIn(name="d", family="temporal")],
+        )
+
+        out = await validate_row_filter(body, validation_service, app_settings)
+
+        assert out.status == "invalid"
+        assert out.error_class == "INVALID_PARAMETER_VALUE.DATETIME_UNIT"
+        assert out.hint == DATETIME_UNIT_HINT
+        assert _SECRET_LITERAL not in out.model_dump_json()
+        validation_service.validate.assert_not_called()
+        validation_service.validate_rule_filter.assert_awaited_once_with(
+            row_filter=body.row_filter, slots=[FilterSlot(name="d", family="temporal")]
+        )
+
+    @pytest.mark.asyncio
+    async def test_unsafe_rule_filter_is_reported_invalid(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate_rule_filter.side_effect = UnsafeSqlQueryError("prohibited")
+
+        out = await validate_row_filter(RowFilterValidationIn(row_filter="x"), validation_service, app_settings)
+
+        assert (out.status, out.reason) == ("invalid", "unsafe_sql")
+
+    @pytest.mark.asyncio
+    async def test_bad_slot_name_is_400_without_echoing_it(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate_rule_filter.side_effect = ValueError("Invalid identifier: 'evil'")
+
+        with pytest.raises(HTTPException) as exc:
+            await validate_row_filter(RowFilterValidationIn(row_filter="x"), validation_service, app_settings)
+
+        assert exc.value.status_code == 400
+        assert "evil" not in exc.value.detail

@@ -182,7 +182,10 @@ Expand it when your rule needs more than a plain condition:
   table, you can replace its filter for that table under **Rule logic**. DQX Studio
   checks that filter against the table as you type and shows any error under the
   editor, such as a misspelled column or a date unit written in quotes;
-  **Submit for review** stays disabled until the filter works on the table.
+  **Submit for review** stays disabled until the filter works on the table. In the
+  rule editor itself there is no table yet, so a changed filter is checked against
+  the rule's columns with approximate types; a problem shows as a warning and
+  doesn't stop you saving the rule.
 - **Join / reference another table** — check a value against a *different* table.
   This is how referential checks work — for example "every `product_id` in orders
   must exist in the products table". You point at the reference table and the
