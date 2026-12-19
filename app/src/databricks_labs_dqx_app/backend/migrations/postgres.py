@@ -481,6 +481,10 @@ PG_MIGRATIONS: list[PgMigration] = [
             # How much data a scheduled run reads: NULL or 0 = the whole table,
             # N = sample N rows.
             "  schedule_sample_size INTEGER,"
+            # Incremental scans: how a scheduled run reads the table, and the
+            # columns identifying a row when the table has no primary key.
+            "  schedule_scan_mode TEXT NOT NULL DEFAULT 'full',"
+            "  row_key_columns JSONB NOT NULL DEFAULT '[]'::jsonb,"
             "  last_profiled_at TIMESTAMPTZ,"
             # Denormalized run/profile pointers written on completion
             # (write-on-complete, T-perf) so the list/detail read paths never
@@ -498,6 +502,8 @@ PG_MIGRATIONS: list[PgMigration] = [
             "  CONSTRAINT uq_dq_monitored_tables_table_fqn UNIQUE (table_fqn),"
             "  CONSTRAINT chk_dq_monitored_tables_schedule_kind "
             "    CHECK (schedule_kind IN ('profiling_only','dq_only','profiling_and_dq')),"
+            "  CONSTRAINT chk_dq_monitored_tables_scan_mode "
+            "    CHECK (schedule_scan_mode IN ('full','incremental')),"
             "  CONSTRAINT chk_dq_monitored_tables_status "
             "    CHECK (status IN ('draft','pending_approval','approved','rejected'))"
             ");"
@@ -623,6 +629,7 @@ PG_MIGRATIONS: list[PgMigration] = [
             "  schedule_kind  TEXT NOT NULL DEFAULT 'dq_only',"
             # NULL or 0 = the whole table, N = sample N rows per member.
             "  schedule_sample_size INTEGER,"
+            "  schedule_scan_mode TEXT NOT NULL DEFAULT 'full',"
             "  status         TEXT NOT NULL,"
             "  version        INTEGER NOT NULL DEFAULT 0,"
             "  pending_rationale TEXT,"
@@ -634,6 +641,8 @@ PG_MIGRATIONS: list[PgMigration] = [
             "  CONSTRAINT uq_dq_data_products_name UNIQUE (name),"
             "  CONSTRAINT chk_dq_data_products_schedule_kind "
             "    CHECK (schedule_kind IN ('profiling_only','dq_only','profiling_and_dq')),"
+            "  CONSTRAINT chk_dq_data_products_scan_mode "
+            "    CHECK (schedule_scan_mode IN ('full','incremental')),"
             "  CONSTRAINT chk_dq_data_products_status "
             "    CHECK (status IN ('draft','pending_approval','approved','rejected'))"
             ");"
@@ -957,6 +966,24 @@ PG_MIGRATIONS: list[PgMigration] = [
         sql=(
             f"ALTER TABLE {_S}.dq_pending_applications "
             "ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '{{}}'::jsonb;"
+        ),
+    ),
+    PgMigration(
+        version=8,
+        description="Incremental scans: schedule scan mode and monitored-table row key columns",
+        sql=(
+            f"ALTER TABLE {_S}.dq_monitored_tables "
+            "ADD COLUMN IF NOT EXISTS schedule_scan_mode TEXT NOT NULL DEFAULT 'full';"
+            f"ALTER TABLE {_S}.dq_monitored_tables "
+            "ADD COLUMN IF NOT EXISTS row_key_columns JSONB NOT NULL DEFAULT '[]'::jsonb;"
+            f"ALTER TABLE {_S}.dq_data_products "
+            "ADD COLUMN IF NOT EXISTS schedule_scan_mode TEXT NOT NULL DEFAULT 'full';"
+            f"ALTER TABLE {_S}.dq_monitored_tables DROP CONSTRAINT IF EXISTS chk_dq_monitored_tables_scan_mode;"
+            f"ALTER TABLE {_S}.dq_monitored_tables ADD CONSTRAINT chk_dq_monitored_tables_scan_mode "
+            "CHECK (schedule_scan_mode IN ('full','incremental'));"
+            f"ALTER TABLE {_S}.dq_data_products DROP CONSTRAINT IF EXISTS chk_dq_data_products_scan_mode;"
+            f"ALTER TABLE {_S}.dq_data_products ADD CONSTRAINT chk_dq_data_products_scan_mode "
+            "CHECK (schedule_scan_mode IN ('full','incremental'));"
         ),
     ),
 ]
