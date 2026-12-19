@@ -395,7 +395,7 @@ class DQRule(BaseModel, abc.ABC, DQRuleTypeMixin, SingleColumnMixin, MultipleCol
 
     @model_validator(mode="before")
     @classmethod
-    def _validate_severity_thresholds(cls, data: Any) -> Any:
+    def _validate_severity_thresholds(cls, data: object) -> object:
         """Validate the severity thresholds before Pydantic type validation.
 
         Runs before field coercion so a threshold of the wrong type raises the same error as a malformed one.
@@ -869,7 +869,7 @@ class DQForEachColRule(BaseModel, DQRuleTypeMixin):
 
     @model_validator(mode="before")
     @classmethod
-    def _validate_severity_thresholds(cls, data: Any) -> Any:
+    def _validate_severity_thresholds(cls, data: object) -> object:
         """Validate the severity thresholds when the rule is built, before any rule is generated from it.
 
         Args:
