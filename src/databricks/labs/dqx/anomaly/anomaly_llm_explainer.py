@@ -16,6 +16,7 @@ import logging
 import re
 import warnings
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING
 
 import pyspark.sql.functions as F
@@ -23,7 +24,11 @@ from pyspark.errors import PySparkException
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql.types import ArrayType, DoubleType, LongType, MapType, StringType, StructField, StructType
 
-from databricks.labs.dqx.ai_endpoint import endpoint_unavailable_reason, is_endpoint_request_failure
+from databricks.labs.dqx.ai_endpoint import (
+    endpoint_unavailable_reason,
+    is_endpoint_request_failure,
+    is_response_format_rejection,
+)
 from databricks.labs.dqx.anomaly.anomaly_info_schema import ai_explanation_struct_schema
 from databricks.labs.dqx.anomaly.feature_naming import (
     AttributionKeys,
@@ -992,16 +997,42 @@ def _mean_basis_contributions(
     )
 
 
+def ai_query_model_parameters(llm_cfg: LLMModelConfig) -> str:
+    """Render the *modelParameters* struct for ``ai_query``; *temperature* is included only when set."""
+    params = f"'max_tokens', {int(llm_cfg.max_tokens)}"
+    if llm_cfg.temperature is not None:
+        params += f", 'temperature', {float(llm_cfg.temperature)}"
+    return f"named_struct({params})"
+
+
+def ai_query_request_arguments(llm_cfg: LLMModelConfig, *, structured_output: bool) -> str:
+    """Render the ``ai_query`` arguments that follow the prompt, as the explainer sends them.
+
+    Args:
+        llm_cfg: Model configuration supplying *max_tokens* and the optional *temperature*.
+        structured_output: Whether to add the explanation JSON schema as *responseFormat*. Pass False for a
+            model that doesn't support structured output; the prompt's JSON instructions then shape the answer.
+
+    Returns:
+        The *modelParameters* argument, followed by *responseFormat* when *structured_output* is set.
+    """
+    arguments = f"modelParameters => {ai_query_model_parameters(llm_cfg)}"
+    if structured_output:
+        arguments += f", responseFormat => '{escape_sql_string_literal(_AI_QUERY_RESPONSE_FORMAT)}'"
+    return arguments
+
+
 def _call_llm_for_groups_ai_query(
     kept_groups_sdf: DataFrame,
     ctx: ExplanationContext,
     is_ensemble: bool,
     drift_summary: str,
+    structured_output: bool = True,
 ) -> DataFrame:
     """Submit each retained visible-attribution group to ``ai_query`` and return rows shaped for
     *_attach_explanation_struct* (pattern key + narrative/business_impact/action + group stats).
 
-    Budget caps (max_tokens, temperature) come from *LLMModelConfig* via *modelParameters*.
+    Budget caps (max_tokens, and temperature when set) come from *LLMModelConfig* via *modelParameters*.
     Sanitisation of the response (control-char strip + length cap) is applied as Spark
     expressions so a misbehaving model can't forge log entries or write multi-KB output.
     """
@@ -1029,18 +1060,17 @@ def _call_llm_for_groups_ai_query(
 
     # ai_query is parameterised through the SQL string. *endpoint* is matched against the strict
     # serving-endpoint pattern in *_resolve_ai_query_endpoint*; max_tokens/temperature come from
-    # validated config fields. responseFormat is built from *_PROMPT_OUTPUT_FIELDS* (no user
-    # input). failOnError => false: per-row failures (after the platform's internal retries)
-    # yield NULL instead of aborting the whole job, so one bad completion doesn't kill an
-    # otherwise-successful scoring run. The platform's retry count is not exposed, so
-    # *max_retries* on *LLMModelConfig* has no effect on this path.
+    # validated config fields, and temperature is left out when unset, because some models (e.g. Claude
+    # Sonnet 5.5) reject it. responseFormat is built from *_PROMPT_OUTPUT_FIELDS* (no user input) and is
+    # left out for a model the endpoint probe found doesn't support structured output. failOnError => false:
+    # per-row failures (after the platform's internal retries) yield NULL instead of aborting the whole job,
+    # so one bad completion doesn't kill an otherwise-successful scoring run. The platform's retry count is
+    # not exposed, so *max_retries* on *LLMModelConfig* has no effect on this path.
     raw = enriched.withColumn(
         "__raw_response",
         F.expr(
             f"ai_query('{endpoint}', __prompt, "
-            f"modelParameters => named_struct('max_tokens', {int(llm_cfg.max_tokens)}, "
-            f"'temperature', {float(llm_cfg.temperature)}), "
-            f"responseFormat => '{escape_sql_string_literal(_AI_QUERY_RESPONSE_FORMAT)}', "
+            f"{ai_query_request_arguments(llm_cfg, structured_output=structured_output)}, "
             f"failOnError => false)"
         ),
     )
@@ -1194,33 +1224,58 @@ def _log_dropped_groups(dropped_groups_count: int, dropped_rows_count: int, max_
         )
 
 
-def _endpoint_reachable(spark: object, endpoint: str) -> bool:
-    """One-shot probe: can this workspace reach the ``ai_query`` serving endpoint?
+# The probe asks for a single token and never sends a temperature, whatever the caller configured.
+_PROBE_MODEL_CONFIG = LLMModelConfig(max_tokens=1)
+
+
+class _EndpointSupport(Enum):
+    """What the endpoint probe found: unreachable, or reachable with or without structured output."""
+
+    UNREACHABLE = "unreachable"
+    STRUCTURED_OUTPUT = "structured_output"
+    PROMPT_ONLY = "prompt_only"
+
+
+def _probe_endpoint(spark: object, endpoint: str) -> _EndpointSupport:
+    """One-shot probe: can this workspace reach the ``ai_query`` serving endpoint, and does the model support
+    structured output?
 
     AI explanations are on by default, but ``ai_query`` runs lazily — a missing or un-entitled
     endpoint (no Foundation Model APIs, wrong region, etc.) would otherwise fail the whole scoring
-    run at action time. Probe once with a 1-token call. Availability failures and any other failure of
-    the endpoint's own HTTP response (a 500, a malformed response) degrade to null explanations, so an
-    optional explanation can never fail the scoring run. Failures of the query itself, or of DQX, still
-    propagate: those are regressions, and hiding them as skipped explanations would mask them.
+    run at action time. Probe once with a 1-token call that carries the explanation schema. A model that
+    rejects the schema (e.g. Claude Sonnet 5.5, which has no structured output) is reachable: its explanations
+    are requested without the schema, and the prompt's JSON instructions and examples shape the answer. Any
+    other failure is retried once without the schema and classified as before. Availability failures and any
+    other failure of the endpoint's own HTTP response (a 500, a malformed response) degrade to null
+    explanations, so an optional explanation can never fail the scoring run. Failures of the query itself,
+    or of DQX, still propagate: those are regressions, and hiding them as skipped explanations would mask them.
     """
-    try:
-        spark.sql(  # type: ignore[attr-defined]
-            f"SELECT ai_query('{endpoint}', 'ping', modelParameters => named_struct('max_tokens', 1))"
-        ).collect()
-        return True
-    except Exception as exc:
-        error_class = None
-        if isinstance(exc, PySparkException):
-            error_class = exc.getCondition() if hasattr(exc, "getCondition") else exc.getErrorClass()
-        reason = endpoint_unavailable_reason(error_class, str(exc))
-        if reason is None and is_endpoint_request_failure(error_class, str(exc)):
-            reason = "Model serving endpoint request failed"
-        if reason is None:
-            raise
-        # Only classifier-owned text reaches the log; endpoint names and response bodies may be sensitive.
-        logger.warning(f"ai_explanation: serving endpoint not reachable: {reason}; skipping AI explanations.")
-        return False
+    for structured_output in (True, False):
+        try:
+            spark.sql(  # type: ignore[attr-defined]
+                f"SELECT ai_query('{endpoint}', 'ping', "
+                f"{ai_query_request_arguments(_PROBE_MODEL_CONFIG, structured_output=structured_output)})"
+            ).collect()
+            return _EndpointSupport.STRUCTURED_OUTPUT
+        except Exception as exc:
+            if structured_output:
+                if is_response_format_rejection(str(exc)):
+                    logger.info(
+                        "ai_explanation: the model doesn't support structured output; requesting JSON by prompt."
+                    )
+                    return _EndpointSupport.PROMPT_ONLY
+                continue
+            error_class = None
+            if isinstance(exc, PySparkException):
+                error_class = exc.getCondition() if hasattr(exc, "getCondition") else exc.getErrorClass()
+            reason = endpoint_unavailable_reason(error_class, str(exc))
+            if reason is None and is_endpoint_request_failure(error_class, str(exc)):
+                reason = "Model serving endpoint request failed"
+            if reason is None:
+                raise
+            # Only classifier-owned text reaches the log; endpoint names and response bodies may be sensitive.
+            logger.warning(f"ai_explanation: serving endpoint not reachable: {reason}; skipping AI explanations.")
+    return _EndpointSupport.UNREACHABLE
 
 
 def probe_endpoint_reachable(spark: object, llm_model_config: LLMModelConfig | None) -> bool:
@@ -1235,7 +1290,7 @@ def probe_endpoint_reachable(spark: object, llm_model_config: LLMModelConfig | N
         InvalidParameterError: When *model_name* does not resolve to a Databricks serving endpoint.
     """
     endpoint = _resolve_ai_query_endpoint((llm_model_config or LLMModelConfig()).model_name)
-    return _endpoint_reachable(spark, endpoint)
+    return _probe_endpoint(spark, endpoint) is not _EndpointSupport.UNREACHABLE
 
 
 def _add_explanation_column_ai_query(
@@ -1278,12 +1333,19 @@ def _add_explanation_column_ai_query(
     # a completion; keep them within the same ranking and group limit as all other groups.
     result_sdf = _explanations_without_visible_attribution(kept_sdf.filter(~visible), ctx)
     if has_visible:
+        # A precomputed reachability can't say whether the model supports structured output, so the schema is
+        # sent; only the probe run here can turn it off.
+        structured_output = True
         if endpoint_reachable is None:
             endpoint = _resolve_ai_query_endpoint((ctx.llm_model_config or LLMModelConfig()).model_name)
-            endpoint_reachable = _endpoint_reachable(df_with_pattern.sparkSession, endpoint)
+            support = _probe_endpoint(df_with_pattern.sparkSession, endpoint)
+            endpoint_reachable = support is not _EndpointSupport.UNREACHABLE
+            structured_output = support is not _EndpointSupport.PROMPT_ONLY
         if endpoint_reachable:
             result_sdf = result_sdf.unionByName(
-                _call_llm_for_groups_ai_query(kept_sdf.filter(visible), ctx, is_ensemble, drift_summary)
+                _call_llm_for_groups_ai_query(
+                    kept_sdf.filter(visible), ctx, is_ensemble, drift_summary, structured_output=structured_output
+                )
             )
     # Pin the generated responses once, regardless of how many
     # actions the caller takes on the returned DataFrame afterwards.
@@ -1317,7 +1379,9 @@ def add_explanation_column(
         is_ensemble: Whether the scoring model is an ensemble (drives the confidence label).
         drift_summary: Baseline-drift summary string for the prompt, or "none".
         endpoint_reachable: Pre-computed serving-endpoint reachability. When None (default) the
-            endpoint is probed here with a single 1-token ai_query call.
+            endpoint is probed here with a single 1-token ai_query call, which also finds out whether the
+            model supports structured output. A precomputed value always sends the response schema, so
+            leave it None for a model that doesn't support structured output (e.g. Claude Sonnet 5.5).
 
     Raises:
       InvalidParameterError: When *model_name* does not resolve to a Databricks serving endpoint.
