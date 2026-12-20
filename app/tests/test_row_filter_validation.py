@@ -351,7 +351,20 @@ def test_parentheses_inside_literals_identifiers_and_comments_are_ignored(row_fi
     assert closes_unopened_parenthesis(row_filter) is False
 
 
-@pytest.mark.parametrize("row_filter", ["1=1) OR (1=1", "a = 1)", ") OR (", "(a = 1)) OR ((b = 2)"])
+@pytest.mark.parametrize(
+    "row_filter",
+    [
+        "1=1) OR (1=1",
+        "a = 1)",
+        ") OR (",
+        "(a = 1)) OR ((b = 2)",
+        # A raw literal has no backslash escape, so r'\' ends at its second quote, as in Spark.
+        r"x = r'\' ) OR (1=1 -- '",
+        r'x = R"\" ) OR (1=1 -- "',
+        # Spark ends a line comment at a carriage return.
+        "a = 1 -- note\r) OR (1=1",
+    ],
+)
 def test_filter_closing_the_wrapper_is_detected(row_filter: str) -> None:
     assert closes_unopened_parenthesis(row_filter) is True
 

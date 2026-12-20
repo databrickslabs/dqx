@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import type { AppliedRuleOut, RegistryRuleOut, RowFilterValidationOut } from "@/lib/api";
 import {
   countInvalidRowFilters,
+  hasPendingRowFilter,
   planRowFilterValidation,
+  rowFilterCheckBaseline,
   summarizeRuleValidation,
   type RuleRowFilterValidation,
 } from "./rowFilterValidation";
@@ -143,5 +145,32 @@ describe("countInvalidRowFilters", () => {
       ["d", { status: "pending", inherited: false }],
     ]);
     expect(countInvalidRowFilters(states)).toBe(2);
+  });
+});
+
+describe("rowFilterCheckBaseline", () => {
+  test("a filter saved in a draft is checked again, so Submit can't skip it", () => {
+    const saved = [applied("r1", "state = ")];
+    const plan = planRowFilterValidation(saved, rowFilterCheckBaseline(saved, false), byId(registryRule("r1", null)));
+    expect(plan.targets.map((t) => t.rowFilter)).toEqual(["state ="]);
+    expect(plan.keysByRule.has("r1")).toBe(true);
+  });
+
+  test("an approved rule set is not checked again, so opening it runs nothing", () => {
+    const saved = [applied("r1", "state = 'TX'")];
+    const plan = planRowFilterValidation(saved, rowFilterCheckBaseline(saved, true), byId(registryRule("r1", null)));
+    expect(plan.targets).toEqual([]);
+  });
+});
+
+describe("hasPendingRowFilter", () => {
+  test("a check still running blocks Submit; finished ones do not", () => {
+    const finished = new Map<string, RuleRowFilterValidation>([
+      ["a", { status: "valid", inherited: false }],
+      ["b", { status: "unavailable", inherited: false }],
+    ]);
+    expect(hasPendingRowFilter(finished)).toBe(false);
+    finished.set("c", { status: "pending", inherited: false });
+    expect(hasPendingRowFilter(finished)).toBe(true);
   });
 });

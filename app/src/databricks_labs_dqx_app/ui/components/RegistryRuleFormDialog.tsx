@@ -3261,14 +3261,8 @@ export function RegistryRuleFormDialog({
     ? sqlParameters.filter((p) => slotNameSet.has(p.name))
     : [];
 
-  // Row filter (issue #1823). A registry rule is table-agnostic — its filter
-  // names `{{slot}}` placeholders, not real columns — so there is no table to
-  // run Spark analysis against here; that happens where the rule is applied to
-  // a table (Apply Rules → row filter). What CAN be known here blocks the
-  // draft: prohibited SQL / a statement terminator (the same guard the
-  // condition uses), and a `{{ref}}` that is neither a declared column nor a
-  // parameter — the editor already squiggles it, and the materializer would
-  // leave it unreplaced, so the run would fail on it.
+  // Row filter (issue #1823): prohibited SQL, an undeclared `{{ref}}` and
+  // unbalanced parentheses always fail the run, so they block Save here.
   const filterSlots = mode === "dqx_native" ? nativeSlots : sqlSlots;
   const filterRefNames = [
     ...filterSlots.map((s) => s.name),
@@ -3280,6 +3274,7 @@ export function RegistryRuleFormDialog({
     validateSqlPredicate(filter, t) ??
     (unknownFilterRefs.length > 0
       ? t("rulesRegistry.filterUnknownReferences", {
+          count: unknownFilterRefs.length,
           names: unknownFilterRefs.map((n) => `{{${n}}}`).join(", "),
         })
       : null) ??

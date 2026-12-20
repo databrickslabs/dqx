@@ -16,12 +16,12 @@ const VALIDATE_DEBOUNCE_MS = 600;
 const NO_TARGETS: RowFilterValidationTarget[] = [];
 
 /**
- * Checks, against the table, every row filter the author has changed on the
- * Apply Rules tab (see `planRowFilterValidation`), once typing pauses. Results
- * are cached per (table, filter, mapping), so the header's Submit gate and the
- * rule cards read the same answers.
+ * Checks, against the table, every staged row filter that differs from
+ * *baselineRows* (see `planRowFilterValidation` and `rowFilterCheckBaseline`),
+ * once typing pauses. Results are cached per (table, filter, mapping), so the
+ * header's Submit gate and the rule cards read the same answers.
  *
- * @returns The validation state per rule_id; rules whose filters are unchanged are absent.
+ * @returns The validation state per rule_id; rules whose filters match the baseline are absent.
  */
 export function useRowFilterValidations(
   stagedRows: AppliedRuleOut[],

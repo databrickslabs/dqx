@@ -147,6 +147,8 @@ import { useDefaultPassThreshold } from "@/hooks/use-default-pass-threshold";
 import { useRowFilterValidations } from "@/hooks/use-row-filter-validation";
 import {
   countInvalidRowFilters,
+  hasPendingRowFilter,
+  rowFilterCheckBaseline,
   type RuleRowFilterValidation,
 } from "@/components/apply-rules/rowFilterValidation";
 import { formatDateShort } from "@/lib/format-utils";
@@ -630,19 +632,22 @@ function MonitoredTableDetailPage() {
   // save. Schema drift and rules staged to map later are allowed, so they don't block.
   const attentionCount = useSubmitBlockingRuleCount(stagedRows, table.table_fqn);
   const needsAttention = attentionCount > 0;
-  // Row filters the author changed are checked against the table as they type
-  // (issue #1823); one Spark can't analyse would fail the run, so it blocks
-  // Submit until it is fixed. Save as draft stays available, like every other
-  // completeness gate on drafts.
+  // Row filters are checked against the table as the author types (issue #1823):
+  // on an approved table only the changed ones, on a draft every one, so a filter
+  // saved in a draft is checked again. One Spark can't analyse would fail the run,
+  // so it blocks Submit, as does a check still running. Save as draft stays available.
+  const savedRulesApproved = table.status === "approved" && !detail.unapproved_rule_changes;
   const rowFilterValidations = useRowFilterValidations(
     stagedRows,
-    baseline,
+    rowFilterCheckBaseline(baseline, savedRulesApproved),
     table.table_fqn,
     perms.canCreateRules,
   );
   const invalidRowFilterCount = countInvalidRowFilters(rowFilterValidations);
   const hasInvalidRowFilter = invalidRowFilterCount > 0;
-  const submitBlocked = submitDisabledNoChanges || needsDraftRun || needsAttention || hasInvalidRowFilter;
+  const rowFilterCheckPending = hasPendingRowFilter(rowFilterValidations);
+  const submitBlocked =
+    submitDisabledNoChanges || needsDraftRun || needsAttention || hasInvalidRowFilter || rowFilterCheckPending;
 
   return (
     <FadeIn>
@@ -709,12 +714,18 @@ function MonitoredTableDetailPage() {
                         </Button>
                       </span>
                     </TooltipTrigger>
-                    {(needsAttention || hasInvalidRowFilter || needsDraftRun || submitDisabledNoChanges) && (
+                    {(needsAttention ||
+                      hasInvalidRowFilter ||
+                      rowFilterCheckPending ||
+                      needsDraftRun ||
+                      submitDisabledNoChanges) && (
                       <TooltipContent side="bottom">
                         {needsAttention
                           ? t("monitoredTables.submitDisabledNeedsAttentionHint", { count: attentionCount })
                           : hasInvalidRowFilter
                           ? t("monitoredTables.submitDisabledInvalidRowFilterHint", { count: invalidRowFilterCount })
+                          : rowFilterCheckPending
+                          ? t("monitoredTables.submitDisabledRowFilterPendingHint")
                           : needsDraftRun
                           ? staleDraftRun
                             ? t("monitoredTables.submitDisabledStaleDraftRunHint")

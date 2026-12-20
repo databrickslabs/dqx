@@ -13,8 +13,10 @@ import { rowFilterHintText } from "@/lib/row-filter-hints";
 export type RuleFilterAnalysis = RowFilterValidationOut | { status: "pending" } | { status: "unavailable" };
 
 // String literals, quoted identifiers and comments, whose parentheses are not SQL
-// structure. Mirrors the backend's `closes_unopened_parenthesis` scan.
-const SQL_LITERAL_OR_COMMENT = /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^'\\]|''|\\.)*'|"(?:[^"\\]|""|\\.)*"|`(?:[^`]|``)*`/g;
+// structure. Mirrors the backend's `closes_unopened_parenthesis` scan, including
+// Spark's raw literals (r'...', no backslash escape) and \r ending a line comment.
+const SQL_LITERAL_OR_COMMENT =
+  /--(?:\\\n|[^\r\n])*|\/\*[\s\S]*?\*\/|(?<![A-Za-z0-9_])[rR]'[^']*'|(?<![A-Za-z0-9_])[rR]"[^"]*"|'(?:[^'\\]|''|\\.)*'|"(?:[^"\\]|""|\\.)*"|`(?:[^`]|``)*`/g;
 
 /**
  * Whether *filter* closes a parenthesis it never opened (e.g. `1=1) OR (1=1`).

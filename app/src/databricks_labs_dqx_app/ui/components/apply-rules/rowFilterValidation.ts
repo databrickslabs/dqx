@@ -4,9 +4,10 @@
 // override when one is set, otherwise the rule's default filter, with every
 // `{{slot}}` replaced by the mapping group's column. Each distinct effective
 // filter is sent to `POST /row-filters/validate`, which runs it through Spark
-// analysis against the table. Only filters the author is changing are checked
-// (a new override, a cleared one, a remap of a slot the filter uses, or a newly
-// applied rule), so opening a table never starts the SQL warehouse.
+// analysis against the table. On an approved table only the filters the author
+// is changing are checked, so opening it never starts the SQL warehouse. A draft
+// or a table with unapproved changes has every filter checked, so a filter saved
+// in a draft can't reach Submit unchecked.
 
 import type { AppliedRuleOut, RegistryRuleOut, RowFilterValidationOut } from "@/lib/api";
 import { findRefs } from "@/lib/columnRefs";
@@ -64,6 +65,14 @@ function targetsForRule(
     targets.push({ key: JSON.stringify([rowFilter, mapping]), rowFilter, columnMapping: mapping });
   }
   return { targets, inherited: !override };
+}
+
+/**
+ * The rows whose filters count as already checked. Only an approved rule set has
+ * been through review; saved draft filters are checked again.
+ */
+export function rowFilterCheckBaseline(savedRows: AppliedRuleOut[], savedRulesApproved: boolean): AppliedRuleOut[] {
+  return savedRulesApproved ? savedRows : [];
 }
 
 /**
@@ -138,4 +147,10 @@ export function countInvalidRowFilters(validations: Map<string, RuleRowFilterVal
   let count = 0;
   for (const v of validations.values()) if (v.status === "invalid") count++;
   return count;
+}
+
+/** Whether any rule's filter check is still waiting for typing to pause or for the warehouse. */
+export function hasPendingRowFilter(validations: Map<string, RuleRowFilterValidation>): boolean {
+  for (const v of validations.values()) if (v.status === "pending") return true;
+  return false;
 }

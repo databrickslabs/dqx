@@ -107,7 +107,15 @@ describe("ruleFilterBlockingReason", () => {
 });
 
 describe("closesUnopenedParenthesis", () => {
-  test.each(["1=1) OR (1=1", "a = 1)", "(a = 1)) OR ((b = 2)"])("detects %s", (filter) => {
+  test.each([
+    "1=1) OR (1=1",
+    "a = 1)",
+    "(a = 1)) OR ((b = 2)",
+    // A raw literal has no backslash escape, so r'\' ends at its second quote, as in Spark.
+    String.raw`x = r'\' ) OR (1=1 -- '`,
+    // Spark ends a line comment at a carriage return.
+    "a = 1 -- note\r) OR (1=1",
+  ])("detects %s", (filter) => {
     expect(closesUnopenedParenthesis(filter)).toBe(true);
   });
 

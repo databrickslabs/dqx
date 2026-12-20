@@ -58,9 +58,12 @@ _PLACEHOLDER = re.compile(r"\{\{\s*[A-Za-z0-9_]+\s*\}\}")
 _UNRESOLVED_COLUMN_CLASS = "UNRESOLVED_COLUMN"
 # Alias of the typed-NULL subquery a rule-level filter is analysed against.
 _SLOTS_ALIAS = "dqx_slots"
-# String literals, quoted identifiers and comments, whose parentheses are not SQL structure.
+# String literals, quoted identifiers and comments, whose parentheses are not SQL structure. Lexed as Spark
+# does: a line comment ends at \r or \n, and a raw literal (r'...' / R"...") has no backslash escape.
 _SQL_LITERAL_OR_COMMENT = re.compile(
-    r"--[^\n]*|/\*.*?\*/|'(?:[^'\\]|''|\\.)*'|\"(?:[^\"\\]|\"\"|\\.)*\"|`(?:[^`]|``)*`",
+    r"--(?:\\\n|[^\r\n])*|/\*.*?\*/"
+    r"|(?<![A-Za-z0-9_])[rR]'[^']*'|(?<![A-Za-z0-9_])[rR]\"[^\"]*\""
+    r"|'(?:[^'\\]|''|\\.)*'|\"(?:[^\"\\]|\"\"|\\.)*\"|`(?:[^`]|``)*`",
     re.DOTALL,
 )
 
