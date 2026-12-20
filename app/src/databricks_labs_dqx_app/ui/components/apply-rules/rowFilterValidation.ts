@@ -149,8 +149,35 @@ export function countInvalidRowFilters(validations: Map<string, RuleRowFilterVal
   return count;
 }
 
-/** Whether any rule's filter check is still waiting for typing to pause or for the warehouse. */
-export function hasPendingRowFilter(validations: Map<string, RuleRowFilterValidation>): boolean {
+/**
+ * The checks allowed to run now: every one that already has an answer (it is read
+ * from the cache) plus the first *maxInFlight* still waiting, so opening a draft
+ * with many filters doesn't send them all to the warehouse at once. The rest stay
+ * pending until a slot frees up.
+ */
+export function runnableTargetKeys(
+  keys: string[],
+  isSettled: (key: string) => boolean,
+  maxInFlight: number,
+): Set<string> {
+  const runnable = new Set<string>();
+  let waiting = 0;
+  for (const key of keys) {
+    if (isSettled(key)) runnable.add(key);
+    else if (waiting < maxInFlight) {
+      runnable.add(key);
+      waiting++;
+    }
+  }
+  return runnable;
+}
+
+/**
+ * Whether a filter check is still to come: the checks aren't planned yet, or one is
+ * waiting for typing to pause or for the warehouse.
+ */
+export function hasPendingRowFilter(validations: Map<string, RuleRowFilterValidation>, planning: boolean): boolean {
+  if (planning) return true;
   for (const v of validations.values()) if (v.status === "pending") return true;
   return false;
 }

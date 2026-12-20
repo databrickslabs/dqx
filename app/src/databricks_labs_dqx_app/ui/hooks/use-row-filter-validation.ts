@@ -1,10 +1,11 @@
 import { useMemo } from "react";
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useListRegistryRules, validateRowFilter } from "@/lib/api";
 import type { AppliedRuleOut, RegistryRuleOut } from "@/lib/api";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
   planRowFilterValidation,
+  runnableTargetKeys,
   summarizeRuleValidation,
   type RowFilterTargetResult,
   type RowFilterValidationTarget,
@@ -13,6 +14,8 @@ import {
 
 /** Typing pause before a changed filter is sent for checking. */
 const VALIDATE_DEBOUNCE_MS = 600;
+/** Checks sent to the warehouse at once; the rest wait their turn as pending. */
+const MAX_CHECKS_IN_FLIGHT = 4;
 const NO_TARGETS: RowFilterValidationTarget[] = [];
 
 /**
@@ -21,15 +24,17 @@ const NO_TARGETS: RowFilterValidationTarget[] = [];
  * once typing pauses. Results are cached per (table, filter, mapping), so the
  * header's Submit gate and the rule cards read the same answers.
  *
- * @returns The validation state per rule_id; rules whose filters match the baseline are absent.
+ * @returns *validations*: the state per rule_id, without rules whose filters match
+ *   the baseline. *planning*: true until the registry rules load, since a rule's
+ *   default filter can't be planned before then (a failed load counts as loaded).
  */
 export function useRowFilterValidations(
   stagedRows: AppliedRuleOut[],
   baselineRows: AppliedRuleOut[],
   tableFqn: string,
   enabled: boolean,
-): Map<string, RuleRowFilterValidation> {
-  const { data: registryData } = useListRegistryRules({ status: "approved" });
+): { validations: Map<string, RuleRowFilterValidation>; planning: boolean } {
+  const { data: registryData, isPending: registryPending } = useListRegistryRules({ status: "approved" });
   const plan = useMemo(() => {
     const ruleById = new Map<string, RegistryRuleOut>();
     for (const r of registryData?.data ?? []) ruleById.set(r.rule_id, r);
@@ -43,9 +48,28 @@ export function useRowFilterValidations(
     [debouncedKey, enabled],
   );
 
+  const queryClient = useQueryClient();
+  const queryKeyFor = (target: RowFilterValidationTarget) =>
+    ["validateRowFilter", tableFqn, target.rowFilter, target.columnMapping] as const;
+  // Re-read on every render: a check settling re-renders this hook and frees a slot.
+  const settledKeys = new Set(
+    targets
+      .filter((t) => {
+        const status = queryClient.getQueryState(queryKeyFor(t))?.status;
+        return status === "success" || status === "error";
+      })
+      .map((t) => t.key),
+  );
+  const runnable = runnableTargetKeys(
+    targets.map((t) => t.key),
+    (key) => settledKeys.has(key),
+    MAX_CHECKS_IN_FLIGHT,
+  );
+
   const results = useQueries({
     queries: targets.map((target) => ({
-      queryKey: ["validateRowFilter", tableFqn, target.rowFilter, target.columnMapping],
+      queryKey: queryKeyFor(target),
+      enabled: runnable.has(target.key),
       queryFn: async ({ signal }: { signal: AbortSignal }) =>
         (
           await validateRowFilter(
@@ -58,7 +82,7 @@ export function useRowFilterValidations(
     })),
   });
 
-  return useMemo(() => {
+  const validations = useMemo(() => {
     const out = new Map<string, RuleRowFilterValidation>();
     if (!enabled) return out;
     const byKey = new Map<string, RowFilterTargetResult>();
@@ -77,4 +101,5 @@ export function useRowFilterValidations(
     }
     return out;
   }, [enabled, plan, results, targets]);
+  return { validations, planning: enabled && registryPending };
 }

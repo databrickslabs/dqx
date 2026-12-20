@@ -5,6 +5,7 @@ import {
   hasPendingRowFilter,
   planRowFilterValidation,
   rowFilterCheckBaseline,
+  runnableTargetKeys,
   summarizeRuleValidation,
   type RuleRowFilterValidation,
 } from "./rowFilterValidation";
@@ -169,8 +170,26 @@ describe("hasPendingRowFilter", () => {
       ["a", { status: "valid", inherited: false }],
       ["b", { status: "unavailable", inherited: false }],
     ]);
-    expect(hasPendingRowFilter(finished)).toBe(false);
+    expect(hasPendingRowFilter(finished, false)).toBe(false);
     finished.set("c", { status: "pending", inherited: false });
-    expect(hasPendingRowFilter(finished)).toBe(true);
+    expect(hasPendingRowFilter(finished, false)).toBe(true);
+  });
+
+  test("checks not planned yet block Submit, so a rule's default filter can't be skipped", () => {
+    expect(hasPendingRowFilter(new Map(), true)).toBe(true);
+  });
+});
+
+describe("runnableTargetKeys", () => {
+  test("runs answered checks from the cache and at most the cap of the waiting ones", () => {
+    const answered = new Set(["a", "c"]);
+    const runnable = runnableTargetKeys(["a", "b", "c", "d", "e", "f"], (k) => answered.has(k), 2);
+    expect([...runnable]).toEqual(["a", "b", "c", "d"]);
+  });
+
+  test("a settled check frees a slot for the next waiting one", () => {
+    const answered = new Set(["a", "b", "c"]);
+    const runnable = runnableTargetKeys(["a", "b", "c", "d", "e", "f"], (k) => answered.has(k), 2);
+    expect([...runnable]).toEqual(["a", "b", "c", "d", "e"]);
   });
 });

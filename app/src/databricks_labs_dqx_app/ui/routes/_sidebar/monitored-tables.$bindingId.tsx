@@ -637,7 +637,7 @@ function MonitoredTableDetailPage() {
   // saved in a draft is checked again. One Spark can't analyse would fail the run,
   // so it blocks Submit, as does a check still running. Save as draft stays available.
   const savedRulesApproved = table.status === "approved" && !detail.unapproved_rule_changes;
-  const rowFilterValidations = useRowFilterValidations(
+  const { validations: rowFilterValidations, planning: rowFilterPlanning } = useRowFilterValidations(
     stagedRows,
     rowFilterCheckBaseline(baseline, savedRulesApproved),
     table.table_fqn,
@@ -645,7 +645,7 @@ function MonitoredTableDetailPage() {
   );
   const invalidRowFilterCount = countInvalidRowFilters(rowFilterValidations);
   const hasInvalidRowFilter = invalidRowFilterCount > 0;
-  const rowFilterCheckPending = hasPendingRowFilter(rowFilterValidations);
+  const rowFilterCheckPending = hasPendingRowFilter(rowFilterValidations, rowFilterPlanning);
   const submitBlocked =
     submitDisabledNoChanges || needsDraftRun || needsAttention || hasInvalidRowFilter || rowFilterCheckPending;
 
