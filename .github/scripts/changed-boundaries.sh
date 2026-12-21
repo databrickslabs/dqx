@@ -27,16 +27,16 @@ boundary_of() {
   esac
 }
 
-# AnomalyDetection-Extended (the anomaly edge cases) runs only for changes that can alter anomaly behaviour:
-# the anomaly package and its tests, the shared modules it builds on, its dependencies and its own CI. It
-# is not a boundary, so a core change does not turn it on: AnomalyDetection-Core runs for those, and
-# nightly runs both suites in full.
+# AnomalyDetection-Extended (the anomaly edge cases) runs only for changes to the anomaly package, its
+# integration tests and the helpers that select its suites, its dependencies, and its own CI. It is not a boundary,
+# and it deliberately does not follow the shared modules the anomaly code imports: a change to one of those runs
+# AnomalyDetection-Core on every pull request, and the nightly run runs both suites in full. To run Extended for
+# such a change, add the run-anomaly-extended label to the pull request.
 touches_anomaly_extended() {
   case "$1" in
-    src/databricks/labs/dqx/anomaly/* | src/databricks/labs/dqx/config.py | src/databricks/labs/dqx/errors.py | \
-      src/databricks/labs/dqx/utils.py | tests/integration_anomaly/* | tests/anomaly_*.py | tests/conftest.py | \
-      tests/constants.py | tests/session_ledger.py | pyproject.toml | uv.lock | .github/workflows/anomaly.yml | \
-      .github/workflows/anomaly-suite.yml | .github/workflows/changes.yml | .github/scripts/changed-boundaries.sh)
+    src/databricks/labs/dqx/anomaly/* | tests/integration_anomaly/* | tests/anomaly_*.py | tests/session_ledger.py | \
+      pyproject.toml | uv.lock | .github/workflows/anomaly*.yml | .github/workflows/changes.yml | \
+      .github/scripts/changed-boundaries.sh)
       return 0 ;;
   esac
   return 1

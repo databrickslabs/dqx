@@ -36,7 +36,9 @@ jobs:
     runs-on:
       group: larger-runners
       labels: larger
-    timeout-minutes: 120
+    # Longer than the action's own timeout (3h) plus setup, so a session that runs to its limit still reaches
+    # the ledger check and the coverage steps, and the action's timeout applies before this one.
+    timeout-minutes: 240
     env:
       DQX_ANOMALY_SUITE: ${{ inputs.suite }}
       DQX_ANOMALY_SHARD: ${{ inputs.shard }}

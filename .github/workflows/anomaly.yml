@@ -3,10 +3,11 @@ name: anomaly
 on:
   # Workspace suites run on pull requests (and in full nightly, see nightly.yml), not in the merge queue: no
   # anomaly check is required there. acceptance.yml keeps a merge_group trigger, but its gate skips every suite.
-  # labeled: adding run-anomaly-extended starts AnomalyDetection-Extended without a new push. Any other label
-  # stops at not-a-fork, so triage labels do not re-run the suites.
+  # This workflow does not subscribe to labeled: a label event would share this workflow's concurrency group and
+  # could replace a pending push run, and its summary would stand in for the push run's. Adding the
+  # run-anomaly-extended label starts AnomalyDetection-Extended through anomaly-extended-label.yml instead.
   pull_request:
-    types: [ opened, synchronize, ready_for_review, labeled ]
+    types: [ opened, synchronize, ready_for_review ]
 
 permissions:
   contents: read
@@ -28,8 +29,7 @@ jobs:
       labels: linux-ubuntu-latest
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork &&
-      (github.event.action != 'labeled' || github.event.label.name == 'run-anomaly-extended')
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork
     steps:
       - run: echo "Trusted pull request, proceeding"
 
@@ -38,8 +38,7 @@ jobs:
   core:
     name: AnomalyDetection-Core${{ matrix.serverless && ' (serverless)' || '' }}
     needs: [not-a-fork, changes]
-    # Core already ran for this commit when it was pushed; adding the label only adds Extended.
-    if: needs.changes.outputs.anomaly == 'true' && github.event.action != 'labeled'
+    if: needs.changes.outputs.anomaly == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -58,8 +57,10 @@ jobs:
   # AnomalyDetection-Extended: every other anomaly test, in two shards so that each session stays well
   # inside the acceptance action's one-hour limit. It runs only for changes that can alter anomaly
   # behaviour (see .github/scripts/changed-boundaries.sh), or when the pull request has the
-  # run-anomaly-extended label (adding it starts Extended). The classic shards run one at a time, to keep
-  # the load on the shared test cluster at today's level.
+  # run-anomaly-extended label when the run starts (adding the label later starts Extended through
+  # anomaly-extended-label.yml). The classic Extended shards run one at a time; Core's classic job runs
+  # alongside the current shard, so a pull request that runs both Core and Extended has two sessions on the
+  # shared classic test cluster at once.
   extended-classic:
     name: AnomalyDetection-Extended ${{ matrix.shard }}
     needs: [not-a-fork, changes]

@@ -132,8 +132,21 @@ def outputs(root: Path, *args: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
 
-def test_a_core_change_runs_anomaly_core_but_not_extended(repo: Path) -> None:
-    commit(repo, {"src/databricks/labs/dqx/engine.py": "x = 1\n"})
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/databricks/labs/dqx/engine.py",
+        "src/databricks/labs/dqx/check_funcs.py",
+        "src/databricks/labs/dqx/config.py",
+        "src/databricks/labs/dqx/errors.py",
+        "src/databricks/labs/dqx/utils.py",
+        "tests/conftest.py",
+        "tests/constants.py",
+    ],
+)
+def test_a_shared_module_change_runs_anomaly_core_but_not_extended(repo: Path, path: str) -> None:
+    # Shared code is covered by Core on every pull request and by the nightly run; the label runs Extended for it.
+    commit(repo, {path: "x = 1\n"})
     result = outputs(repo, "main")
     assert result["anomaly"] == "true"
     assert result["anomaly_extended"] == "false"
@@ -143,16 +156,15 @@ def test_a_core_change_runs_anomaly_core_but_not_extended(repo: Path) -> None:
     "path",
     [
         "src/databricks/labs/dqx/anomaly/scoring_run.py",
-        "src/databricks/labs/dqx/config.py",
-        "src/databricks/labs/dqx/errors.py",
-        "src/databricks/labs/dqx/utils.py",
         "tests/integration_anomaly/test_x.py",
         "tests/anomaly_suites.py",
-        "tests/conftest.py",
+        "tests/session_ledger.py",
         "uv.lock",
         "pyproject.toml",
         ".github/workflows/anomaly.yml",
         ".github/workflows/anomaly-suite.yml",
+        ".github/workflows/anomaly-extended-label.yml",
+        ".github/workflows/changes.yml",
     ],
 )
 def test_an_anomaly_related_change_runs_extended(repo: Path, path: str) -> None:
