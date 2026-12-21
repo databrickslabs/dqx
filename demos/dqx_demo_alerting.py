@@ -4,7 +4,7 @@
 # MAGIC
 # MAGIC This short demo shows how to react automatically to data quality problems using DQX **actions**. After checks run, DQX evaluates each action's optional *condition* against the observed summary metrics and, when it matches, fires the action — for example sending an alert.
 # MAGIC
-# MAGIC We use a `DQLogAlertDestination`, which writes the alert to the driver log and contacts no external system, so the demo runs end-to-end anywhere. We also show how to add Slack and Microsoft Teams destinations: supply a Slack incoming-webhook URL in the `slack_webhook_url` widget and/or a Teams Workflows webhook URL in the `teams_webhook_url` widget, and the demo will additionally deliver to those. Finally, we show how to register and fire a **custom action** of your own.
+# MAGIC We use a `DQLogAlertDestination`, which writes the alert to the driver log and contacts no external system, so the demo runs end-to-end anywhere. We also show how to add Slack and Microsoft Teams destinations: supply a Slack incoming-webhook URL in the `slack_webhook_url` widget and/or a Teams Workflows webhook URL in the `teams_webhook_url` widget, and the demo will additionally deliver to those. Fill in the `email_*` widgets to also send the alert by email through an SMTP server. Finally, we show how to register and fire a **custom action** of your own.
 # MAGIC
 # MAGIC See the [Actions and Alerting guide](https://databrickslabs.github.io/dqx/docs/guide/actions_and_alerts) for the full reference.
 
@@ -31,6 +31,12 @@ dbutils.widgets.text("slack_webhook_url_secret", "", "Slack Webhook Secret (scop
 dbutils.widgets.text("slack_webhook_url", "", "Slack Webhook URL (plaintext, dev only)")
 dbutils.widgets.text("teams_webhook_url_secret", "", "Teams Webhook Secret (scope/key)")
 dbutils.widgets.text("teams_webhook_url", "", "Teams Webhook URL (plaintext, dev only)")
+dbutils.widgets.text("email_smtp_host", "", "Email SMTP Host")
+dbutils.widgets.text("email_smtp_port", "587", "Email SMTP Port")
+dbutils.widgets.text("email_sender", "", "Email Sender Address")
+dbutils.widgets.text("email_recipients", "", "Email Recipients (comma-separated)")
+dbutils.widgets.text("email_username_secret", "", "Email SMTP Username Secret (scope/key)")
+dbutils.widgets.text("email_password_secret", "", "Email SMTP Password Secret (scope/key)")
 dbutils.widgets.text("demo_catalog", "main", "Catalog Name")
 dbutils.widgets.text("demo_schema", "default", "Schema Name")
 
@@ -54,6 +60,11 @@ dbutils.widgets.text("demo_schema", "default", "Schema Name")
 # MAGIC   In production, store each webhook URL in a Databricks secret and pass its `scope/key` reference to
 # MAGIC   the `*_webhook_url_secret` widget — the demo resolves it via `DQSecret` so the URL is never held in
 # MAGIC   plaintext. The `*_webhook_url` widgets accept a plaintext URL for local development only.
+# MAGIC - **Email** — fill in the SMTP host, sender and recipients to also send the alert by email, for example
+# MAGIC   through Amazon SES (`email-smtp.<region>.amazonaws.com`) or Azure Communication Services
+# MAGIC   (`smtp.azurecomm.net`). Store the SMTP username and password in Databricks secrets and pass their
+# MAGIC   `scope/key` references. Leave the host empty to skip email. The compute must be able to reach the SMTP
+# MAGIC   server; see the guide for the settings of common email services.
 
 # COMMAND ----------
 
@@ -62,6 +73,12 @@ slack_webhook_url_secret = dbutils.widgets.get("slack_webhook_url_secret")
 slack_webhook_url = dbutils.widgets.get("slack_webhook_url")
 teams_webhook_url_secret = dbutils.widgets.get("teams_webhook_url_secret")
 teams_webhook_url = dbutils.widgets.get("teams_webhook_url")
+email_smtp_host = dbutils.widgets.get("email_smtp_host")
+email_smtp_port = int(dbutils.widgets.get("email_smtp_port") or "587")
+email_sender = dbutils.widgets.get("email_sender")
+email_recipients = [address.strip() for address in dbutils.widgets.get("email_recipients").split(",") if address.strip()]
+email_username_secret = dbutils.widgets.get("email_username_secret")
+email_password_secret = dbutils.widgets.get("email_password_secret")
 demo_catalog_name = dbutils.widgets.get("demo_catalog")
 demo_schema_name = dbutils.widgets.get("demo_schema")
 
@@ -112,7 +129,7 @@ checks = yaml.safe_load(
 # MAGIC %md
 # MAGIC ## Configure the alerting action
 # MAGIC
-# MAGIC Our action fires whenever at least one error row is observed (`error_row_count > 0`) and delivers the alert to the driver log — plus Slack and/or Teams if their webhook URLs were provided.
+# MAGIC Our action fires whenever at least one error row is observed (`error_row_count > 0`) and delivers the alert to the driver log — plus Slack, Teams and email if they were configured.
 
 # COMMAND ----------
 
@@ -120,6 +137,7 @@ from databricks.labs.dqx.config import DQSecret
 from databricks.labs.dqx.actions import (
     DQAction,
     DQAlert,
+    DQEmailAlertDestination,
     DQLogAlertDestination,
     DQSlackAlertDestination,
     DQTeamsAlertDestination,
@@ -136,7 +154,7 @@ def _resolve_webhook(secret_ref: str, plaintext_url: str):
     return None
 
 
-# Always log alerts; add Slack and/or Teams only when a webhook (secret or plaintext URL) is supplied.
+# Always log alerts; add Slack, Teams and email only when they are configured.
 destinations = [DQLogAlertDestination(name="driver-log", level="warning")]
 
 slack_webhook = _resolve_webhook(slack_webhook_url_secret, slack_webhook_url)
@@ -146,6 +164,21 @@ if slack_webhook is not None:
 teams_webhook = _resolve_webhook(teams_webhook_url_secret, teams_webhook_url)
 if teams_webhook is not None:
     destinations.append(DQTeamsAlertDestination(name="teams", webhook_url=teams_webhook))
+
+if email_smtp_host and email_sender and email_recipients:
+    destinations.append(
+        DQEmailAlertDestination(
+            name="email",
+            smtp_host=email_smtp_host,
+            smtp_port=email_smtp_port,
+            use_ssl=email_smtp_port == 465,
+            sender=email_sender,
+            recipients=email_recipients,
+            # SMTP login is optional; both secrets must be set to log in.
+            username=DQSecret.from_reference(email_username_secret) if email_username_secret else None,
+            password=DQSecret.from_reference(email_password_secret) if email_password_secret else None,
+        )
+    )
 
 actions = [
     DQAction(
