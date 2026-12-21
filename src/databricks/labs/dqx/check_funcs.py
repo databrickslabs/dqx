@@ -1314,7 +1314,9 @@ def is_equal_to(
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
         Tolerances apply when *value* is a number, a column name, a SQL expression or a Spark Column; they are
-        ignored when *value* is a date, timestamp or string literal.
+        ignored when *value* is a date, timestamp or string literal. For a column, SQL expression or Spark Column
+        *value*, values that are not numbers (for example in date, timestamp or non-numeric string columns) are
+        compared exactly.
     """
     return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=False)
 
@@ -1356,7 +1358,9 @@ def is_not_equal_to(
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
         Tolerances apply when *value* is a number, a column name, a SQL expression or a Spark Column; they are
-        ignored when *value* is a date, timestamp or string literal.
+        ignored when *value* is a date, timestamp or string literal. For a column, SQL expression or Spark Column
+        *value*, values that are not numbers (for example in date, timestamp or non-numeric string columns) are
+        compared exactly.
     """
     return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=True)
 
@@ -1403,9 +1407,9 @@ def _resolve_tolerance(
 
     # a string tolerance is only ever a column name; SQL expressions are not supported for tolerances
     tol_expr = F.col(tolerance.strip()) if isinstance(tolerance, str) else tolerance
-    tol_double = tol_expr.cast("double")
-    # Never null, as TRUE OR NULL is TRUE. A value that does not cast to a number counts as null. NaN is checked
-    # explicitly because Spark orders NaN above +Infinity.
+    # try_cast, so a value that is not a number counts as null instead of failing the query under ANSI mode
+    tol_double = tol_expr.try_cast("double")
+    # Never null, as TRUE OR NULL is TRUE. NaN is checked explicitly because Spark orders NaN above +Infinity.
     is_invalid = (
         tol_double.isNull() | F.isnan(tol_double) | (tol_double < F.lit(0.0)) | (tol_double == F.lit(float("inf")))
     )
@@ -1415,7 +1419,7 @@ def _resolve_tolerance(
         F.coalesce(tol_expr.cast("string"), F.lit("null")),
         F.lit(f"' for Column '{col_expr_str}' is null, NaN, negative or infinite"),
     )
-    return tol_expr, (is_invalid, invalid_message)
+    return tol_double, (is_invalid, invalid_message)
 
 
 def _is_non_numeric_literal(value: object) -> bool:
@@ -1433,6 +1437,37 @@ def _is_non_numeric_literal(value: object) -> bool:
     if len(text) >= 2 and text.startswith("'") and text.endswith("'"):
         return True
     return not value.isdigit() and _parse_iso_limit(value) is not None
+
+
+def _to_double_or_null(expr: Column) -> Column:
+    """Cast *expr* of any type to double, or null when its value is not a number.
+
+    Casting through string keeps the cast valid under ANSI mode for types that cannot be cast to double directly,
+    such as dates and timestamps.
+    """
+    return expr.cast("string").try_cast("double")
+
+
+def _match_equality_values_with_tolerance(
+    col_expr: Column,
+    value_expr: Column,
+    abs_tolerance: float | Column,
+    rel_tolerance: float | Column,
+    numeric_literal_value: bool,
+) -> Column:
+    """Whether the column value matches *value* within the tolerances.
+
+    With a numeric literal *value* the column is compared numerically, as before. Otherwise the types of both
+    sides are unknown when the check is built, and abs(a - b) does not resolve for dates, timestamps or strings,
+    so numeric views of both sides are compared instead: values that are not numbers convert to null and fall
+    back to exact equality.
+    """
+    if numeric_literal_value:
+        return _match_values_with_tolerance(col_expr, value_expr, abs_tolerance, rel_tolerance)
+    tolerance_match = _match_values_with_tolerance(
+        _to_double_or_null(col_expr), _to_double_or_null(value_expr), abs_tolerance, rel_tolerance
+    )
+    return (col_expr == value_expr) | F.coalesce(tolerance_match, F.lit(False))
 
 
 def _equality_check(
@@ -1457,11 +1492,12 @@ def _equality_check(
     invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None] if tolerances_apply else []
 
     if tolerances_apply and (abs_expr is not None or rel_expr is not None):
-        values_match = _match_values_with_tolerance(
+        values_match = _match_equality_values_with_tolerance(
             col_expr,
             value_expr,
             abs_expr if abs_expr is not None else 0.0,
             rel_expr if rel_expr is not None else 0.0,
+            numeric_literal_value=isinstance(value, (int, float, Decimal)),
         )
     else:
         values_match = col_expr == value_expr

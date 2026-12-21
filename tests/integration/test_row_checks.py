@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import pytest
 import pyspark.sql.functions as F
@@ -5306,6 +5306,63 @@ def test_col_is_equal_to_reads_string_tolerance_as_column_name(spark):
     test_df = spark.createDataFrame([[10.0, 10.4, 0.5]], "a: double, b: double, tol: double")
     with pytest.raises(AnalysisException, match="UNRESOLVED_COLUMN"):
         test_df.select(is_equal_to("a", "b", abs_tolerance="tol * 2")).collect()
+
+
+def test_col_is_equal_to_fails_rows_with_non_numeric_string_tolerance(spark):
+    """A string tolerance that is not a number fails the row instead of failing the query under ANSI mode."""
+    test_df = spark.createDataFrame(
+        [[1, 10.0, 10.2, "0.5"], [2, 10.0, 10.0, "abc"], [3, 10.0, 10.0, ""]],
+        "id: int, a: double, b: double, tol: string",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("a", "b", abs_tolerance="tol").alias("eq"),
+        is_not_equal_to("a", "b", rel_tolerance="tol").alias("ne"),
+    )
+
+    def invalid_msg(name: str, tol: str) -> str:
+        return f"Tolerance '{name}' value '{tol}' for Column 'a' is null, NaN, negative or infinite"
+
+    expected = spark.createDataFrame(
+        [
+            # a numeric string tolerance is used as a number: diff=0.2 is within both 0.5 and 0.5 * 10.2
+            [1, None, "Value '10.0' in Column 'a' is equal to value: 10.2"],
+            [2, invalid_msg("abs_tolerance", "abc"), invalid_msg("rel_tolerance", "abc")],
+            [3, invalid_msg("abs_tolerance", ""), invalid_msg("rel_tolerance", "")],
+        ],
+        "id: int, eq: string, ne: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_compares_non_numeric_column_values_exactly_with_tolerance(spark, set_utc_timezone):
+    """Tolerances do not break date, timestamp or string column comparisons; those values are compared exactly."""
+    test_df = spark.createDataFrame(
+        [
+            [1, date(2025, 1, 1), date(2025, 1, 1), datetime(2025, 1, 1, 1), datetime(2025, 1, 1, 1), "x", "x"],
+            [2, date(2025, 1, 1), date(2025, 1, 2), datetime(2025, 1, 1, 1), datetime(2025, 1, 1, 2), "x", "y"],
+        ],
+        "id: int, d1: date, d2: date, t1: timestamp, t2: timestamp, s1: string, s2: string",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("d1", "d2", abs_tolerance=1).alias("date_cols"),
+        is_equal_to("t1", F.col("t2"), rel_tolerance=0.5).alias("timestamp_cols"),
+        is_not_equal_to("s1", "s2", abs_tolerance=1).alias("string_cols"),
+    )
+    expected = spark.createDataFrame(
+        [
+            [1, None, None, "Value 'x' in Column 's1' is equal to value: x"],
+            [
+                2,
+                "Value '2025-01-01' in Column 'd1' is not equal to value: 2025-01-02",
+                "Value '2025-01-01 01:00:00' in Column 't1' is not equal to value: 2025-01-01 02:00:00",
+                None,
+            ],
+        ],
+        "id: int, date_cols: string, timestamp_cols: string, string_cols: string",
+    )
+    assertDataFrameEqual(actual, expected)
 
 
 def test_col_is_equal_to_ignores_tolerance_for_temporal_and_string_literals(spark, set_utc_timezone):
