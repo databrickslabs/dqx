@@ -5,6 +5,7 @@ import os
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 
@@ -30,6 +31,7 @@ from databricks.labs.dqx.rule import DQDatasetRule
 from databricks.labs.pytester.fixtures.baseline import factory
 from tests.anomaly_diagnostics import endpoint_unavailable_reason
 from tests import anomaly_resources
+from tests.anomaly_suites import apply_suite_selection
 from tests.anomaly_resources import drop_registered_models_in_schemas
 from tests.constants import TEST_CATALOG
 from tests.llm_endpoints import AI_QUERY_TEST_ENDPOINT
@@ -51,6 +53,11 @@ logger = logging.getLogger(__name__)
 # Bind the shared fixtures into this conftest module so pytest discovers them here.
 fixture_make_mlflow_experiment_resource = anomaly_resources.fixture_make_mlflow_experiment_resource
 fixture_mlflow_worker_experiment = anomaly_resources.fixture_mlflow_worker_experiment
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep only the anomaly suite and shard this CI job runs; see *tests.anomaly_suites*."""
+    apply_suite_selection(config, items, Path(__file__).parent)
 
 
 @pytest.fixture
