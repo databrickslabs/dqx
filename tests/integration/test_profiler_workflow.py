@@ -410,8 +410,8 @@ def test_profiler_workflow_with_ai_rules_generation(ws, spark_keep_alive, setup_
 
 @pytest.mark.parametrize("legacy_reference", [False, True], ids=["secret_reference", "legacy_scope_key_string"])
 def test_profiler_workflow_with_ai_rules_generation_and_model_api_keys_as_secrets(
-    ws, spark_keep_alive, setup_serverless_workflows, make_secret_scope, legacy_reference
-):
+    ws, spark_keep_alive, setup_serverless_workflows, make_secret_scope, legacy_reference: bool
+) -> None:
     installation_ctx, run_config = setup_serverless_workflows()
     spark = spark_keep_alive.spark
 
