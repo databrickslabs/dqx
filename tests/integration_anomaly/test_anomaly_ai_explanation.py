@@ -48,6 +48,7 @@ def _make_outlier_df(spark, factory, *, repeat: int = 1):
     )
 
 
+@pytest.mark.anomaly_core
 def test_ai_query_explanation_populated_for_anomalous_row(
     spark: SparkSession, shared_3d_model, test_df_factory, anomaly_scorer, ai_query_endpoint
 ):
