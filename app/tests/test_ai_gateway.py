@@ -17,8 +17,17 @@ from databricks_labs_dqx_app.backend.services.ai_gateway import (
     AIRateLimitExceededError,
     AIResponseParseError,
     AIUnavailableError,
+    forget_models_rejecting_temperature,
 )
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+
+
+@pytest.fixture(autouse=True)
+def _forget_temperature_rejections():
+    """The gateway remembers, process-wide, which models rejected a temperature; each test starts clean."""
+    forget_models_rejecting_temperature()
+    yield
+    forget_models_rejecting_temperature()
 
 
 def _settings(*, enabled: bool = True, endpoint: str = "system.ai.my-model", rate_limit: int = 30) -> MagicMock:
@@ -272,6 +281,71 @@ class TestTemperatureFallback:
         assert len(bodies) == 2
         assert "temperature" in bodies[0]
         assert "temperature" not in bodies[1]
+
+    async def test_a_model_that_rejected_temperature_is_not_sent_it_again(self):
+        """The rejected request is paid once per model, not on every call: gateways are created per request."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        bodies: list[dict] = []
+
+        def _do(method, path, **kwargs):
+            bodies.append(kwargs["body"])
+            if "temperature" in kwargs["body"]:
+                raise BadRequest("Unsupported value: 'temperature' does not support 0 with this model.")
+            return _completion("ok")
+
+        ws.api_client.do.side_effect = _do
+        messages = [{"role": "user", "content": "hi"}]
+
+        await AIGateway(user_ws=ws, app_settings=_settings()).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+        # A new gateway, as the next request would get.
+        await AIGateway(user_ws=ws, app_settings=_settings()).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+
+        assert len(bodies) == 3  # rejected once, retried, then sent without temperature from the start
+        assert "temperature" in bodies[0]
+        assert all("temperature" not in body for body in bodies[1:])
+
+    async def test_another_model_is_still_sent_the_temperature(self):
+        ws = create_autospec(WorkspaceClient, instance=True)
+        bodies: list[dict] = []
+
+        def _do(method, path, **kwargs):
+            bodies.append(kwargs["body"])
+            if "temperature" in kwargs["body"] and kwargs["body"]["model"] == "system.ai.rejecting-model":
+                raise BadRequest("Model does not support the temperature parameter.")
+            return _completion("ok")
+
+        ws.api_client.do.side_effect = _do
+        messages = [{"role": "user", "content": "hi"}]
+
+        await AIGateway(user_ws=ws, app_settings=_settings(endpoint="system.ai.rejecting-model")).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+        await AIGateway(user_ws=ws, app_settings=_settings(endpoint="system.ai.accepting-model")).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+
+        assert "temperature" in bodies[-1]
+        assert bodies[-1]["model"] == "system.ai.accepting-model"
+
+    async def test_unrelated_bad_request_does_not_mark_the_model(self):
+        """A 400 that is not about temperature is not retried, and the model is not remembered as rejecting it."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = BadRequest("some other validation error")
+        gateway = AIGateway(user_ws=ws, app_settings=_settings())
+        with pytest.raises(AIUnavailableError):
+            await gateway.query(
+                user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0
+            )
+
+        ws.api_client.do.side_effect = None
+        ws.api_client.do.return_value = _completion("ok")
+        await gateway.query(user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0)
+
+        assert "temperature" in _request_body(ws)
 
     async def test_unrelated_bad_request_is_not_retried(self):
         ws = create_autospec(WorkspaceClient, instance=True)

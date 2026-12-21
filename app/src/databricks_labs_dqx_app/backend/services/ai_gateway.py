@@ -60,6 +60,15 @@ _CHAT_ROLES = frozenset({"system", "user", "assistant"})
 
 _RATE_LIMIT_WINDOW_SECONDS = 3600.0
 
+# Model services that rejected an explicit ``temperature``, remembered for the life of the process so only the first
+# call to such a model pays for the rejected request. Module-level because a gateway is created per request.
+_models_rejecting_temperature: set[str] = set()
+
+
+def forget_models_rejecting_temperature() -> None:
+    """Forget which model services rejected an explicit ``temperature``, so the next call tries it again."""
+    _models_rejecting_temperature.clear()
+
 
 class AIUnavailableError(Exception):
     """Raised when the AI Gateway cannot serve a request.
@@ -258,7 +267,13 @@ class AIGateway:
         and retry once when (and only when) the endpoint rejects that
         specific parameter. Any other ``BadRequest`` propagates to :meth:`query`, which reports it as
         :class:`AIUnavailableError`.
+
+        A model that rejected the parameter once is remembered, and later calls to it leave the parameter out
+        from the start, so the rejected request is not repeated on every call.
         """
+        model = str(query_kwargs.get("model", ""))
+        if "temperature" in query_kwargs and model in _models_rejecting_temperature:
+            query_kwargs = {k: v for k, v in query_kwargs.items() if k != "temperature"}
         try:
             return await asyncio.to_thread(lambda: self._models.chat(**query_kwargs))
         except BadRequest as e:
@@ -266,7 +281,11 @@ class AIGateway:
                 raise
             retry_kwargs = {k: v for k, v in query_kwargs.items() if k != "temperature"}
             logger.info("Model service rejected explicit temperature; retrying with the model default")
-            return await asyncio.to_thread(lambda: self._models.chat(**retry_kwargs))
+            response = await asyncio.to_thread(lambda: self._models.chat(**retry_kwargs))
+            # Remembered only once the retry worked, so an unrelated 400 that happens to mention temperature
+            # does not mark the model.
+            _models_rejecting_temperature.add(model)
+            return response
 
     @staticmethod
     def _extract_content(response: JsonObject) -> str:
