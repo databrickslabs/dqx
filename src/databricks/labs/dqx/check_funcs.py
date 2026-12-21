@@ -1289,14 +1289,13 @@ def is_equal_to(
 
     Args:
         column (str | Column): Column to check. Can be a string column name or a column expression.
-        value: The value to compare with. Can be a number, date, timestamp literal, column name, SQL expression
-            or a Spark Column. Defaults to None.
+        value: The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None.
         abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance.
             This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
             values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
-            Can be a non-negative number, a column name or a Spark Column, so the tolerance can vary per row.
-            A string is always read as a column name, not as a SQL expression. A row fails the check when its
-            tolerance is null, NaN, negative or infinite.
+            Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression. A row
+            fails the check when its tolerance is null, NaN, negative or infinite.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
             ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
             With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
@@ -1309,14 +1308,12 @@ def is_equal_to(
 
     Raises:
         InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
-            is empty, or if a tolerance has an unsupported type.
+            is empty, if a tolerance has an unsupported type, or if a column tolerance is given when *value*
+            is not a number.
 
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
-        Tolerances apply when *value* is a number, a column name, a SQL expression or a Spark Column; they are
-        ignored when *value* is a date, timestamp or string literal. For a column, SQL expression or Spark Column
-        *value*, values that are not numbers (for example in date, timestamp or non-numeric string columns) are
-        compared exactly.
+        Tolerances only apply when *value* is a number. A numeric tolerance is ignored for any other *value*.
     """
     return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=False)
 
@@ -1333,14 +1330,13 @@ def is_not_equal_to(
 
     Args:
         column (str | Column): Column to check. Can be a string column name or a column expression.
-        value: The value to compare with. Can be a number, date, timestamp literal, column name, SQL expression
-            or a Spark Column. Defaults to None.
+        value: The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None.
         abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance.
             This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
             values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
-            Can be a non-negative number, a column name or a Spark Column, so the tolerance can vary per row.
-            A string is always read as a column name, not as a SQL expression. A row fails the check when its
-            tolerance is null, NaN, negative or infinite.
+            Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression. A row
+            fails the check when its tolerance is null, NaN, negative or infinite.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
             ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
             With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
@@ -1353,14 +1349,12 @@ def is_not_equal_to(
 
     Raises:
         InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
-            is empty, or if a tolerance has an unsupported type.
+            is empty, if a tolerance has an unsupported type, or if a column tolerance is given when *value*
+            is not a number.
 
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
-        Tolerances apply when *value* is a number, a column name, a SQL expression or a Spark Column; they are
-        ignored when *value* is a date, timestamp or string literal. For a column, SQL expression or Spark Column
-        *value*, values that are not numbers (for example in date, timestamp or non-numeric string columns) are
-        compared exactly.
+        Tolerances only apply when *value* is a number. A numeric tolerance is ignored for any other *value*.
     """
     return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=True)
 
@@ -1422,54 +1416,6 @@ def _resolve_tolerance(
     return tol_double, (is_invalid, invalid_message)
 
 
-def _is_non_numeric_literal(value: object) -> bool:
-    """Whether *value* is a date, timestamp or string literal, which tolerances do not apply to.
-
-    Strings are classified the same way *get_limit_expr* reads them: digits are numbers, ISO 8601 strings are
-    dates or timestamps, single-quoted strings are string literals, and anything else is a column name or a
-    SQL expression.
-    """
-    if isinstance(value, (datetime.date, datetime.datetime)):
-        return True
-    if not isinstance(value, str):
-        return False
-    text = value.strip()
-    if len(text) >= 2 and text.startswith("'") and text.endswith("'"):
-        return True
-    return not value.isdigit() and _parse_iso_limit(value) is not None
-
-
-def _to_double_or_null(expr: Column) -> Column:
-    """Cast *expr* of any type to double, or null when its value is not a number.
-
-    Casting through string keeps the cast valid under ANSI mode for types that cannot be cast to double directly,
-    such as dates and timestamps.
-    """
-    return expr.cast("string").try_cast("double")
-
-
-def _match_equality_values_with_tolerance(
-    col_expr: Column,
-    value_expr: Column,
-    abs_tolerance: float | Column,
-    rel_tolerance: float | Column,
-    numeric_literal_value: bool,
-) -> Column:
-    """Whether the column value matches *value* within the tolerances.
-
-    With a numeric literal *value* the column is compared numerically, as before. Otherwise the types of both
-    sides are unknown when the check is built, and abs(a - b) does not resolve for dates, timestamps or strings,
-    so numeric views of both sides are compared instead: values that are not numbers convert to null and fall
-    back to exact equality.
-    """
-    if numeric_literal_value:
-        return _match_values_with_tolerance(col_expr, value_expr, abs_tolerance, rel_tolerance)
-    tolerance_match = _match_values_with_tolerance(
-        _to_double_or_null(col_expr), _to_double_or_null(value_expr), abs_tolerance, rel_tolerance
-    )
-    return (col_expr == value_expr) | F.coalesce(tolerance_match, F.lit(False))
-
-
 def _equality_check(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None,
@@ -1486,18 +1432,22 @@ def _equality_check(
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
     abs_expr, abs_invalid = _resolve_tolerance(abs_tolerance, "abs_tolerance", col_expr_str)
     rel_expr, rel_invalid = _resolve_tolerance(rel_tolerance, "rel_tolerance", col_expr_str)
+    invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None]
+    # Tolerances only apply to a numeric literal value. A numeric tolerance is ignored for any other value,
+    # as before, while a per-row tolerance is rejected so that it is never silently ignored.
+    tolerances_apply = isinstance(value, (int, float, Decimal))
+    if invalid_checks and not tolerances_apply:
+        raise InvalidParameterError(
+            "Column tolerances for 'abs_tolerance' or 'rel_tolerance' are only supported when 'value' is a number"
+        )
     value_expr = get_limit_expr(value)
 
-    tolerances_apply = not _is_non_numeric_literal(value)
-    invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None] if tolerances_apply else []
-
     if tolerances_apply and (abs_expr is not None or rel_expr is not None):
-        values_match = _match_equality_values_with_tolerance(
+        values_match = _match_values_with_tolerance(
             col_expr,
             value_expr,
             abs_expr if abs_expr is not None else 0.0,
             rel_expr if rel_expr is not None else 0.0,
-            numeric_literal_value=isinstance(value, (int, float, Decimal)),
         )
     else:
         values_match = col_expr == value_expr
@@ -6509,37 +6459,26 @@ def get_limit_expr(
         if limit.isdigit():
             return F.expr(limit)
 
-        parsed = _parse_iso_limit(limit)
-        if parsed is None:
-            # not a date or timestamp, so treat as an expression
-            return F.expr(limit)
+        try:
+            clean_limit = limit[:-1] + "+00:00" if limit.endswith(("Z", "z")) else limit
+            parsed_dt = datetime.datetime.fromisoformat(clean_limit)
 
-        parsed_dt, has_time = parsed
-        if has_time:
-            return _get_timestamp_limit_expr(parsed_dt)
-        return F.to_date(F.lit(parsed_dt.date()))
+            # Check if the string contains time component
+            has_time = any(sep in clean_limit for sep in (":", "T", "t", " "))
+
+            if has_time:
+                return _get_timestamp_limit_expr(parsed_dt)
+            return F.to_date(F.lit(parsed_dt.date()))
+        except ValueError:
+            # If parsing fails, treat as an expression
+            pass
+
+        return F.expr(limit)
     if isinstance(limit, Column):
         return limit
     if isinstance(limit, datetime.datetime):
         return _get_timestamp_limit_expr(limit)
     return F.lit(limit)
-
-
-def _parse_iso_limit(limit: str) -> tuple[datetime.datetime, bool] | None:
-    """Parse a string limit as an ISO 8601 date or timestamp, reading a trailing *Z* as UTC.
-
-    Args:
-        limit: The string limit.
-
-    Returns:
-        The parsed value and whether the string has a time component, or None when it is not a date or timestamp.
-    """
-    clean_limit = limit[:-1] + "+00:00" if limit.endswith(("Z", "z")) else limit
-    try:
-        parsed_dt = datetime.datetime.fromisoformat(clean_limit)
-    except ValueError:
-        return None
-    return parsed_dt, any(sep in clean_limit for sep in (":", "T", "t", " "))
 
 
 def _get_timestamp_limit_expr(value: datetime.datetime) -> Column:

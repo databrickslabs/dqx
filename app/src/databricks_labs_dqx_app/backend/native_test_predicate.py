@@ -263,18 +263,19 @@ def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str |
     """Resolve a tolerance argument to ``(sql, validity_guard)``.
 
     A ``{{slot}}`` tolerance is evaluated per row; its guard is FALSE when the row's tolerance is null, NaN,
-    negative or infinite, so such rows fail the rule as they do in DQX. A numeric tolerance has no guard and
-    returns no SQL when it is 0 (tolerance disabled).
+    negative, infinite or not a number, so such rows fail the rule as they do in DQX. A numeric tolerance has no
+    guard and returns no SQL when it is 0 (tolerance disabled).
     """
     if tolerance is None:
         return None, None
     if _is_slot(tolerance):
-        tol = tolerance.strip()
-        as_double = f"CAST({tol} AS DOUBLE)"
+        # TRY_CAST, so a value that is not a number fails the row instead of the query under ANSI mode
+        as_double = f"TRY_CAST({tolerance.strip()} AS DOUBLE)"
         guard = (
-            f"({tol} IS NOT NULL AND NOT ISNAN({as_double}) AND {as_double} >= 0 AND {as_double} < DOUBLE('Infinity'))"
+            f"({as_double} IS NOT NULL AND NOT ISNAN({as_double}) AND {as_double} >= 0 "
+            f"AND {as_double} < DOUBLE('Infinity'))"
         )
-        return tol, guard
+        return as_double, guard
     # Strings are rejected too: DQX reads any other string tolerance, numeric-looking or not, as a column name.
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
         raise NativeTestCompileError(f"Expected a number or a {{{{slot}}}} placeholder for '{param}'.")
@@ -286,10 +287,19 @@ def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str |
 
 def _equality_parts(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> tuple[str, str | None]:
     """Return ``(match, guard)``: *match* is TRUE when *col* equals *value* within tolerance, and *guard*
-    (when not None) is TRUE only for rows whose per-row tolerances are valid."""
+    (when not None) is TRUE only for rows whose per-row tolerances are valid.
+
+    As in DQX, tolerances only apply when *value* is a number: a numeric tolerance is ignored for any other
+    value, and a ``{{slot}}`` tolerance is rejected.
+    """
     val_sql = _sql_operand(value)
     abs_sql, abs_guard = _tolerance_operand(abs_tol, param="abs_tolerance")
     rel_sql, rel_guard = _tolerance_operand(rel_tol, param="rel_tolerance")
+    guards = [g for g in (abs_guard, rel_guard) if g is not None]
+    if not isinstance(value, (int, float)):
+        if guards:
+            raise NativeTestCompileError("{{slot}} tolerances are only supported when 'value' is a number.")
+        return f"({col} = {val_sql})", None
     parts: list[str] = []
     if abs_sql is not None:
         parts.append(f"ABS({col} - {val_sql}) <= {abs_sql}")
@@ -301,7 +311,6 @@ def _equality_parts(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> tuple[s
         match = f"({parts[0]})"
     else:
         match = "(" + " OR ".join(f"({p})" for p in parts) + ")"
-    guards = [g for g in (abs_guard, rel_guard) if g is not None]
     return match, (" AND ".join(guards) if guards else None)
 
 

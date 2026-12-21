@@ -72,24 +72,36 @@ class TestCompileNativeTestPredicate:
         )
         assert pred == "(ABS({{amount}} - 10) <= 0.5)"
 
-    def test_is_equal_to_slot_value_and_tolerances(self):
+    def test_is_equal_to_slot_tolerance(self):
         pred = compile_native_test_predicate(
             "is_equal_to",
-            {"column": "{{a}}", "value": "{{b}}", "abs_tolerance": "{{tol}}", "rel_tolerance": 0.01},
+            {"column": "{{a}}", "value": 10, "abs_tolerance": "{{tol}}", "rel_tolerance": 0.01},
         )
-        guard = (
-            "({{tol}} IS NOT NULL AND NOT ISNAN(CAST({{tol}} AS DOUBLE)) AND CAST({{tol}} AS DOUBLE) >= 0 "
-            "AND CAST({{tol}} AS DOUBLE) < DOUBLE('Infinity'))"
-        )
-        match = "((ABS({{a}} - {{b}}) <= {{tol}}) OR (ABS({{a}} - {{b}}) <= 0.01 * GREATEST(ABS({{a}}), ABS({{b}}))))"
+        tol = "TRY_CAST({{tol}} AS DOUBLE)"
+        guard = f"({tol} IS NOT NULL AND NOT ISNAN({tol}) AND {tol} >= 0 AND {tol} < DOUBLE('Infinity'))"
+        match = f"((ABS({{{{a}}}} - 10) <= {tol}) OR (ABS({{{{a}}}} - 10) <= 0.01 * GREATEST(ABS({{{{a}}}}), ABS(10))))"
         assert pred == f"({guard} AND {match})"
 
     def test_is_not_equal_to_slot_tolerance_keeps_guard_unnegated(self):
         pred = compile_native_test_predicate(
-            "is_not_equal_to", {"column": "{{a}}", "value": "{{b}}", "rel_tolerance": "{{rel}}"}
+            "is_not_equal_to", {"column": "{{a}}", "value": 10, "rel_tolerance": "{{rel}}"}
         )
-        assert pred.startswith("(({{rel}} IS NOT NULL AND ")
-        assert pred.endswith(" AND NOT (ABS({{a}} - {{b}}) <= {{rel}} * GREATEST(ABS({{a}}), ABS({{b}}))))")
+        rel = "TRY_CAST({{rel}} AS DOUBLE)"
+        assert pred.startswith(f"(({rel} IS NOT NULL AND ")
+        assert pred.endswith(f" AND NOT (ABS({{{{a}}}} - 10) <= {rel} * GREATEST(ABS({{{{a}}}}), ABS(10))))")
+
+    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x"])
+    def test_is_equal_to_ignores_numeric_tolerance_for_non_numeric_value(self, value):
+        pred = compile_native_test_predicate(
+            "is_equal_to", {"column": "{{a}}", "value": value, "abs_tolerance": 0.5, "rel_tolerance": 0.1}
+        )
+        assert pred.startswith("({{a}} = ") and "ABS" not in pred
+
+    @pytest.mark.parametrize("function", ["is_equal_to", "is_not_equal_to"])
+    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x"])
+    def test_rejects_slot_tolerance_for_non_numeric_value(self, function, value):
+        with pytest.raises(NativeTestCompileError, match="only supported when 'value' is a number"):
+            compile_native_test_predicate(function, {"column": "{{a}}", "value": value, "abs_tolerance": "{{tol}}"})
 
     def test_is_not_equal_to_scalar_tolerance(self):
         pred = compile_native_test_predicate(

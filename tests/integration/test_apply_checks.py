@@ -3005,13 +3005,13 @@ def test_apply_checks_with_multiple_cols_and_common_name(ws, spark):
 
 def test_apply_checks_by_metadata_with_column_tolerances(ws, spark):
     dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
-    schema = "id: int, a: double, b: double, tol: double, rel_tol: double"
+    schema = "id: int, a: double, tol: double, rel_tol: double"
     test_df = spark.createDataFrame(
         [
-            [1, 10.0, 10.4, 0.5, 0.0],  # within abs tolerance
-            [2, 10.0, 11.0, 0.5, 0.1],  # within rel tolerance
-            [3, 10.0, 12.0, 0.5, 0.1],  # outside both tolerances
-            [4, 10.0, 10.0, None, 0.1],  # invalid (null) abs tolerance
+            [1, 10.4, 0.5, 0.0],  # within abs tolerance
+            [2, 11.0, 0.5, 0.1],  # within rel tolerance
+            [3, 12.0, 0.5, 0.1],  # outside both tolerances
+            [4, 10.0, None, 0.1],  # invalid (null) abs tolerance
         ],
         schema,
     )
@@ -3022,7 +3022,7 @@ def test_apply_checks_by_metadata_with_column_tolerances(ws, spark):
             function: is_equal_to
             arguments:
               column: a
-              value: b
+              value: 10.0
               abs_tolerance: tol
               rel_tolerance: rel_tol
         """

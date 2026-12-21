@@ -42,7 +42,7 @@ def test_valid_equality_checks_with_column_tolerances():
             "criticality": "error",
             "check": {
                 "function": function,
-                "arguments": {"column": "a", "value": "b", "abs_tolerance": "tol", "rel_tolerance": "rel"},
+                "arguments": {"column": "a", "value": 10, "abs_tolerance": "tol", "rel_tolerance": "rel"},
             },
         }
         for function in ("is_equal_to", "is_not_equal_to")
