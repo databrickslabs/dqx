@@ -679,6 +679,36 @@ def test_probe_retries_without_the_schema_on_any_other_failure():
     assert "responseFormat" not in queries[1]
 
 
+def test_probe_support_is_structured_output_when_the_schema_is_accepted():
+    spark = _FakeSpark()
+    support = llm_explainer.probe_endpoint_support(spark, LLMModelConfig(model_name="my-endpoint"))
+    assert support is llm_explainer.EndpointSupport.STRUCTURED_OUTPUT
+
+
+def test_probe_support_is_prompt_only_when_the_model_refuses_the_schema():
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = Exception(_RESPONSE_FORMAT_REJECTION)
+    support = llm_explainer.probe_endpoint_support(spark, LLMModelConfig(model_name="my-endpoint"))
+    assert support is llm_explainer.EndpointSupport.PROMPT_ONLY
+
+
+def test_probe_support_is_prompt_only_when_only_the_retry_without_the_schema_succeeds():
+    """A failure with the schema that isn't the known refusal (transient, or a reworded refusal) followed by a
+    success without it proves the endpoint answers, not that it supports the schema."""
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = [
+        AnalysisException("invalid response schema", errorClass="REMOTE_FUNCTION_HTTP_FAILED_ERROR"),
+        spark.sql.return_value,
+    ]
+    support = llm_explainer.probe_endpoint_support(spark, LLMModelConfig(model_name="my-endpoint"))
+    assert support is llm_explainer.EndpointSupport.PROMPT_ONLY
+
+
+def test_probe_support_is_unreachable_when_the_endpoint_is_not_available():
+    support = llm_explainer.probe_endpoint_support(_FakeSpark(fail=True), LLMModelConfig(model_name="my-endpoint"))
+    assert support is llm_explainer.EndpointSupport.UNREACHABLE
+
+
 def test_unreachable_endpoint_is_classified_on_the_probe_without_the_schema(caplog):
     spark = create_autospec(SparkSession)
     spark.sql.side_effect = AnalysisException(

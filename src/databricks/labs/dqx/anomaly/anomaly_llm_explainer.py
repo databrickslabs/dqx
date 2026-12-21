@@ -1022,6 +1022,20 @@ def ai_query_request_arguments(llm_cfg: LLMModelConfig, *, structured_output: bo
     return arguments
 
 
+# A model asked for JSON through the prompt alone (no responseFormat) may wrap the object in a markdown fence or a
+# sentence. The outermost {...} is what from_json should read; a plain JSON answer is returned unchanged.
+_JSON_OBJECT_PATTERN = r"(?s)\{.*\}"
+
+
+def _json_object_text(text: Column) -> Column:
+    """The outermost ``{...}`` of *text*, so a fenced or prose-wrapped JSON answer still parses.
+
+    A null stays null. Text with no braces becomes an empty string, which ``from_json`` reads as null, as it
+    reads any answer that is not valid JSON.
+    """
+    return F.regexp_extract(text, _JSON_OBJECT_PATTERN, 0)
+
+
 def _call_llm_for_groups_ai_query(
     kept_groups_sdf: DataFrame,
     ctx: ExplanationContext,
@@ -1090,7 +1104,7 @@ def _call_llm_for_groups_ai_query(
         json_text_expr = F.col("__raw_response")
 
     response_schema = StructType([StructField(name, StringType(), True) for name, _ in _PROMPT_OUTPUT_FIELDS])
-    parsed = raw.withColumn("__parsed", F.from_json(json_text_expr, response_schema))
+    parsed = raw.withColumn("__parsed", F.from_json(_json_object_text(json_text_expr), response_schema))
 
     def _sanitize(col_name: str) -> Column:
         # Strip C0/DEL control chars (CWE-117) and length-cap each LLM output field. Treat the
@@ -1228,7 +1242,7 @@ def _log_dropped_groups(dropped_groups_count: int, dropped_rows_count: int, max_
 _PROBE_MODEL_CONFIG = LLMModelConfig(max_tokens=1)
 
 
-class _EndpointSupport(Enum):
+class EndpointSupport(Enum):
     """What the endpoint probe found: unreachable, or reachable with or without structured output."""
 
     UNREACHABLE = "unreachable"
@@ -1236,7 +1250,7 @@ class _EndpointSupport(Enum):
     PROMPT_ONLY = "prompt_only"
 
 
-def _probe_endpoint(spark: object, endpoint: str) -> _EndpointSupport:
+def _probe_endpoint(spark: object, endpoint: str) -> EndpointSupport:
     """One-shot probe: can this workspace reach the ``ai_query`` serving endpoint, and does the model support
     structured output?
 
@@ -1245,7 +1259,8 @@ def _probe_endpoint(spark: object, endpoint: str) -> _EndpointSupport:
     run at action time. Probe once with a 1-token call that carries the explanation schema. A model that
     rejects the schema (e.g. Claude Sonnet 5.5, which has no structured output) is reachable: its explanations
     are requested without the schema, and the prompt's JSON instructions and examples shape the answer. Any
-    other failure is retried once without the schema and classified as before. Availability failures and any
+    other failure is retried once without the schema and classified as before; a retry that succeeds leaves the
+    model treated as prompt-only, because nothing showed it supports the schema. Availability failures and any
     other failure of the endpoint's own HTTP response (a 500, a malformed response) degrade to null
     explanations, so an optional explanation can never fail the scoring run. Failures of the query itself,
     or of DQX, still propagate: those are regressions, and hiding them as skipped explanations would mask them.
@@ -1256,14 +1271,17 @@ def _probe_endpoint(spark: object, endpoint: str) -> _EndpointSupport:
                 f"SELECT ai_query('{endpoint}', 'ping', "
                 f"{ai_query_request_arguments(_PROBE_MODEL_CONFIG, structured_output=structured_output)})"
             ).collect()
-            return _EndpointSupport.STRUCTURED_OUTPUT
+            # Success without the schema, after a failure with it, shows only that the endpoint answers, not that the
+            # model supports the schema (the failure may have been transient, or a rejection worded differently).
+            # Prompt-only is the mode every model accepts.
+            return EndpointSupport.STRUCTURED_OUTPUT if structured_output else EndpointSupport.PROMPT_ONLY
         except Exception as exc:
             if structured_output:
                 if is_response_format_rejection(str(exc)):
                     logger.info(
                         "ai_explanation: the model doesn't support structured output; requesting JSON by prompt."
                     )
-                    return _EndpointSupport.PROMPT_ONLY
+                    return EndpointSupport.PROMPT_ONLY
                 continue
             error_class = None
             if isinstance(exc, PySparkException):
@@ -1275,22 +1293,38 @@ def _probe_endpoint(spark: object, endpoint: str) -> _EndpointSupport:
                 raise
             # Only classifier-owned text reaches the log; endpoint names and response bodies may be sensitive.
             logger.warning(f"ai_explanation: serving endpoint not reachable: {reason}; skipping AI explanations.")
-    return _EndpointSupport.UNREACHABLE
+    return EndpointSupport.UNREACHABLE
 
 
-def probe_endpoint_reachable(spark: object, llm_model_config: LLMModelConfig | None) -> bool:
-    """Resolve the serving endpoint from *llm_model_config* and probe its reachability once.
+def probe_endpoint_support(spark: object, llm_model_config: LLMModelConfig | None) -> EndpointSupport:
+    """Resolve the serving endpoint from *llm_model_config* and probe it once.
 
     Public entry point so a caller that invokes ``add_explanation_column`` repeatedly within a
-    single scoring run can reuse a known reachability result through
-    ``add_explanation_column(..., endpoint_reachable=...)``. Prefer letting the explainer probe
-    lazily when there may be no visible attribution, because those groups need no serving call.
+    single scoring run can reuse what the probe found through
+    ``add_explanation_column(..., endpoint_reachable=..., structured_output=...)``. Prefer letting the
+    explainer probe lazily when there may be no visible attribution, because those groups need no serving call.
+
+    Returns:
+        *UNREACHABLE*, *STRUCTURED_OUTPUT* (the model accepts the response schema) or *PROMPT_ONLY* (the model is
+        reachable but is asked for JSON through the prompt alone).
 
     Raises:
         InvalidParameterError: When *model_name* does not resolve to a Databricks serving endpoint.
     """
     endpoint = _resolve_ai_query_endpoint((llm_model_config or LLMModelConfig()).model_name)
-    return _probe_endpoint(spark, endpoint) is not _EndpointSupport.UNREACHABLE
+    return _probe_endpoint(spark, endpoint)
+
+
+def probe_endpoint_reachable(spark: object, llm_model_config: LLMModelConfig | None) -> bool:
+    """Resolve the serving endpoint from *llm_model_config* and probe its reachability once.
+
+    Reports reachability only. A model that is reachable may still lack structured output, which this does not
+    say: use *probe_endpoint_support* when the answer feeds ``add_explanation_column``.
+
+    Raises:
+        InvalidParameterError: When *model_name* does not resolve to a Databricks serving endpoint.
+    """
+    return probe_endpoint_support(spark, llm_model_config) is not EndpointSupport.UNREACHABLE
 
 
 def _add_explanation_column_ai_query(
@@ -1299,6 +1333,7 @@ def _add_explanation_column_ai_query(
     is_ensemble: bool,
     drift_summary: str,
     endpoint_reachable: bool | None = None,
+    structured_output: bool = True,
 ) -> DataFrame:
     """ai_query-path explainer: SQL ``ai_query`` on executors, results pinned once per run.
 
@@ -1333,14 +1368,13 @@ def _add_explanation_column_ai_query(
     # a completion; keep them within the same ranking and group limit as all other groups.
     result_sdf = _explanations_without_visible_attribution(kept_sdf.filter(~visible), ctx)
     if has_visible:
-        # A precomputed reachability can't say whether the model supports structured output, so the schema is
-        # sent; only the probe run here can turn it off.
-        structured_output = True
+        # With a precomputed reachability the caller's *structured_output* decides whether the schema is sent; the
+        # probe run here finds out for itself.
         if endpoint_reachable is None:
             endpoint = _resolve_ai_query_endpoint((ctx.llm_model_config or LLMModelConfig()).model_name)
             support = _probe_endpoint(df_with_pattern.sparkSession, endpoint)
-            endpoint_reachable = support is not _EndpointSupport.UNREACHABLE
-            structured_output = support is not _EndpointSupport.PROMPT_ONLY
+            endpoint_reachable = support is not EndpointSupport.UNREACHABLE
+            structured_output = support is not EndpointSupport.PROMPT_ONLY
         if endpoint_reachable:
             result_sdf = result_sdf.unionByName(
                 _call_llm_for_groups_ai_query(
@@ -1360,6 +1394,7 @@ def add_explanation_column(
     is_ensemble: bool,
     drift_summary: str = "none",
     endpoint_reachable: bool | None = None,
+    structured_output: bool = True,
 ) -> DataFrame:
     """Add the AI explanation column to df using the group-based algorithm.
 
@@ -1380,8 +1415,10 @@ def add_explanation_column(
         drift_summary: Baseline-drift summary string for the prompt, or "none".
         endpoint_reachable: Pre-computed serving-endpoint reachability. When None (default) the
             endpoint is probed here with a single 1-token ai_query call, which also finds out whether the
-            model supports structured output. A precomputed value always sends the response schema, so
-            leave it None for a model that doesn't support structured output (e.g. Claude Sonnet 5.5).
+            model supports structured output.
+        structured_output: Whether to send the response schema. Used only with a precomputed
+            *endpoint_reachable*; pass False for a model that doesn't support structured output (e.g. Claude
+            Sonnet 5.5), as found by *probe_endpoint_support*. Ignored when the endpoint is probed here.
 
     Raises:
       InvalidParameterError: When *model_name* does not resolve to a Databricks serving endpoint.
@@ -1389,5 +1426,10 @@ def add_explanation_column(
     redact_set = redaction_set(ctx.redact_columns, ctx.feature_metadata)
     df_with_pattern = df.withColumn(ctx.pattern_col, pattern_spark_expr(ctx.contributions_col, redact_set))
     return _add_explanation_column_ai_query(
-        df_with_pattern, ctx, is_ensemble, drift_summary, endpoint_reachable=endpoint_reachable
+        df_with_pattern,
+        ctx,
+        is_ensemble,
+        drift_summary,
+        endpoint_reachable=endpoint_reachable,
+        structured_output=structured_output,
     )
