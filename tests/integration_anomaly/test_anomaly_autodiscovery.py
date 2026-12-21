@@ -11,9 +11,10 @@ from pyspark.sql import types as T
 from databricks.labs.dqx.anomaly.profiler import auto_discover_columns, suggest_baseline_columns
 from databricks.labs.dqx.anomaly.training_service import AnomalyTrainingService
 from databricks.labs.dqx.config import AnomalyParams
+from databricks.labs.dqx.engine import DQEngine
 from tests.constants import TEST_CATALOG
 from tests.integration_anomaly.constants import SEGMENT_REGIONS
-from tests.integration_anomaly.conftest import qualify_model_name
+from tests.integration_anomaly.conftest import create_anomaly_check_rule, qualify_model_name
 
 #: A Monday, so the weekday and weekend calendar features the advisory warns about are meaningful.
 START = datetime.datetime(2025, 1, 6)
@@ -231,7 +232,8 @@ def test_auto_discover_excludes_high_cardinality(spark: SparkSession):
     assert any("category" in w for w in profile.warnings)
 
 
-def test_zero_config_training(spark: SparkSession, make_schema, make_random, anomaly_engine):
+@pytest.mark.anomaly_core
+def test_zero_config_training(ws, spark: SparkSession, make_schema, make_random, anomaly_engine):
     """Zero-config training discovers the metrics *and* a grouping, and conditions on it.
 
     A discovered grouping produces **one** model that judges each metric against its own group's
@@ -272,6 +274,20 @@ def test_zero_config_training(spark: SparkSession, make_schema, make_random, ano
     # One conditioned model, not one per region: the discovered grouping becomes baseline_by.
     assert len(models) == 1
     assert models[0].grouping.baseline_by == ["region"]
+
+    # The zero-config model also scores with no columns given: it reads the metrics and grouping it
+    # discovered. One row repeats a US training row; the other keeps US amounts but breaks the
+    # amount/discount relationship every US row follows.
+    source = spark.createDataFrame(
+        [("US", 150.0, 110.0), ("US", 199.5, 80.0)], "region string, amount double, discount double"
+    )
+    rule = create_anomaly_check_rule(f"test_auto_{suffix}", registry_table, threshold=95.0)
+    scored = {
+        row.amount: row["_dq_info"][0]["anomaly"] for row in DQEngine(ws, spark).apply_checks(source, [rule]).collect()
+    }
+    assert scored[150.0]["score"] is not None and scored[199.5]["score"] is not None
+    assert scored[150.0]["is_anomaly"] is False
+    assert scored[199.5]["severity_percentile"] > scored[150.0]["severity_percentile"]
 
     # Verify auto-discovered columns (amount and discount)
     for model in models:
