@@ -1294,8 +1294,9 @@ def is_equal_to(
             This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
             values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
             Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
-            tolerance can vary per row. A string is always read as a column name, not as a SQL expression. A row
-            fails the check when its tolerance is null, NaN, negative or infinite.
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
+            dotted name such as *limits.tol* refers to a struct field. A row fails the check when its tolerance is
+            null, NaN, negative or infinite.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
             ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
             With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
@@ -1335,8 +1336,9 @@ def is_not_equal_to(
             This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
             values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
             Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
-            tolerance can vary per row. A string is always read as a column name, not as a SQL expression. A row
-            fails the check when its tolerance is null, NaN, negative or infinite.
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
+            dotted name such as *limits.tol* refers to a struct field. A row fails the check when its tolerance is
+            null, NaN, negative or infinite.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
             ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
             With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
@@ -1389,7 +1391,9 @@ def _resolve_tolerance(
         )
 
     if isinstance(tolerance, (int, float, Decimal)):
-        if not math.isfinite(float(tolerance)) or tolerance < 0:
+        # check Decimal directly, as float() and comparisons raise on a signaling NaN
+        is_finite = tolerance.is_finite() if isinstance(tolerance, Decimal) else math.isfinite(tolerance)
+        if not is_finite or tolerance < 0:
             raise InvalidParameterError(
                 f"Absolute and/or relative tolerances if provided must be non-negative and finite: "
                 f"'{name}' is {tolerance}"
