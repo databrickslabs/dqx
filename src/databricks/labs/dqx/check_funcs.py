@@ -1296,11 +1296,12 @@ def is_equal_to(
             Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
             tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
             dotted name such as *limits.tol* refers to a struct field. A row fails the check when its tolerance is
-            null, NaN, negative or infinite.
+            null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
+            15 significant digits (e.g. integers above 2^53) may not be compared exactly.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
             ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
             With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
-            Accepts the same types as *abs_tolerance*, with the same per-row validation.
+            Accepts the same types as *abs_tolerance*, with the same per-row validation and precision.
         allow_nulls: If True (default), null values pass the check, following Spark's null comparison
             semantics. If False, null values fail the check.
 
@@ -1338,11 +1339,12 @@ def is_not_equal_to(
             Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
             tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
             dotted name such as *limits.tol* refers to a struct field. A row fails the check when its tolerance is
-            null, NaN, negative or infinite.
+            null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
+            15 significant digits (e.g. integers above 2^53) may not be compared exactly.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
             ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
             With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
-            Accepts the same types as *abs_tolerance*, with the same per-row validation.
+            Accepts the same types as *abs_tolerance*, with the same per-row validation and precision.
         allow_nulls: If True (default), null values pass the check, following Spark's null comparison
             semantics. If False, null values fail the check.
 
