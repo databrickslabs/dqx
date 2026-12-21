@@ -62,7 +62,7 @@ profile-driven generation can carry UC enrichment too.
 ### Model Access
 
 The feature requires access to an LLM model. DQX supports:
-- **Databricks Foundation Model APIs** (recommended): Use Databricks-hosted models like `databricks/databricks-claude-sonnet-4-5` (default).
+- **Databricks Foundation Model APIs** (recommended): Use Databricks-hosted models like `databricks/databricks-claude-sonnet-5-5` (default).
 - **Custom API endpoints**: Any OpenAI-compatible API endpoint.
 - **Local models**: Any model supported by DSPy.
 
@@ -243,13 +243,13 @@ You can configure the generator to use custom models or API endpoints:
 
     # Option 1: Using Databricks Foundation Model API
     model_config = LLMModelConfig(
-      model_name="databricks/databricks-claude-sonnet-4-5"  # default
+      model_name="databricks/databricks-claude-sonnet-5-5"  # default
     )
     generator = DQGenerator(workspace_client=ws, spark=spark, llm_model_config=model_config)
 
     # Option 2: Using Databricks Foundation Model API with explicit credentials
     model_config = LLMModelConfig(
-      model_name="databricks/databricks-claude-sonnet-4-5",
+      model_name="databricks/databricks-claude-sonnet-5-5",
       api_key="your-api-key",
       api_base="https://your-workspace.azuredatabricks.net/serving-endpoints"
     )
@@ -473,7 +473,7 @@ Example of the configuration file (relevant fields only):
   serverless_clusters: true  # ai-assisted rules generation via workflow requires serverless cluster for execution
   llm_config:
     model:
-      model_name: "databricks/databricks-claude-sonnet-4-5"
+      model_name: "databricks/databricks-claude-sonnet-5-5"
       api_key:        # optional API key for the model as a reference to a Databricks secret. Not required by foundational models
         scope: secret_scope
         key: secret_key
