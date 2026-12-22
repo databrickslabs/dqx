@@ -254,6 +254,7 @@ def test_group_columns_do_not_become_features(spark: SparkSession):
     assert "country" not in engineered.columns
 
 
+@pytest.mark.anomaly_core
 def test_relative_value_is_the_signed_log_ratio_to_the_group_median(spark: SparkSession):
     """Hand-computed value, so the formula is pinned rather than merely self-consistent."""
     rows = [("DE", 100.0)] * 30 + [("IT", 10.0)] * 30
@@ -363,6 +364,7 @@ def test_negative_metrics_stay_finite(spark: SparkSession):
     assert all(v is not None and math.isfinite(v) for v in values), values
 
 
+@pytest.mark.anomaly_core
 def test_unseen_group_falls_back_to_the_global_baseline(spark: SparkSession):
     """A group absent at training must resolve to a defined value, not null the feature."""
     train = spark.createDataFrame([("DE", 100.0), ("DE", 110.0)], "country string, amount double")
@@ -386,6 +388,7 @@ def test_unseen_group_falls_back_to_the_global_baseline(spark: SparkSession):
 # ============================================================================
 
 
+@pytest.mark.anomaly_core
 def test_unscored_row_keeps_its_info_when_merged_back(spark: SparkSession):
     """An unseen-group row carries a null score but a real is_new_baseline flag to report.
 

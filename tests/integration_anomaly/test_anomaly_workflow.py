@@ -14,6 +14,7 @@ def _make_workflow_ctx(run_config, spark, ws):
     return WorkflowContext().replace(run_config=run_config, spark=spark, workspace_client=ws)
 
 
+@pytest.mark.anomaly_core
 def test_anomaly_workflow_deploy_and_run(spark, setup_anomaly_deployed_workflow):
     """Deploy DQX and run the anomaly-trainer workflow as a job; verify the model is in the registry."""
     installation_ctx, run_config, registry_table, model_name = setup_anomaly_deployed_workflow()
