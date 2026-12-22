@@ -210,7 +210,7 @@ class DQMetricsObserver:
         # of the two result columns and its violations are the sum of the two counts, which Spark computes once.
         # Matched by name (results written before DQX 0.14.0), checks of both criticalities can share a name, so
         # a row is counted once even when it is reported in both columns.
-        violation_count = (
+        violating_row_count = (
             f"({error_count} + {warning_count})"
             if match_field == "rule_fingerprint"
             else f"count(case when {error_match} or {warning_match} then 1 end)"
@@ -223,13 +223,13 @@ class DQMetricsObserver:
             _sql_text(',"checked_count":'),
             f"cast({checked_count} as string)",
             _sql_text(',"violation_rate":'),
-            _build_violation_rate_json_expr(violation_count, checked_count),
+            _build_violation_rate_json_expr(violating_row_count, checked_count),
         ]
         thresholds = check.severity_thresholds
         if thresholds:
             parts += [
                 _sql_text(',"severity":'),
-                _build_severity_json_expr(violation_count, checked_count, thresholds),
+                _build_severity_json_expr(violating_row_count, checked_count, thresholds),
             ]
         if check.user_metadata:
             parts += [_sql_text(',"user_metadata":'), _build_user_metadata_json_expr(check.user_metadata)]
@@ -475,11 +475,11 @@ def _build_user_metadata_json_expr(user_metadata: dict[str, Any]) -> str:
     return f"to_json(map({', '.join(entries)}))"
 
 
-def _build_violation_rate_expr(violation_count: str, checked_count: str) -> str:
+def _build_violation_rate_expr(violating_row_count: str, checked_count: str) -> str:
     """Builds the SQL expression computing the unrounded violation rate of a check.
 
     Args:
-        violation_count: SQL aggregate counting the rows the check reported as an error or a warning.
+        violating_row_count: SQL aggregate counting the rows the check reported as an error or a warning.
         checked_count: SQL aggregate counting the rows the check was applied to.
 
     Returns:
@@ -487,14 +487,14 @@ def _build_violation_rate_expr(violation_count: str, checked_count: str) -> str:
         *checked_count* is 0.
     """
     # try_divide returns null instead of failing on a zero divisor when ANSI mode is on.
-    return f"try_divide(cast({violation_count} as double) * 100, {checked_count})"
+    return f"try_divide(cast({violating_row_count} as double) * 100, {checked_count})"
 
 
-def _build_violation_rate_json_expr(violation_count: str, checked_count: str) -> str:
+def _build_violation_rate_json_expr(violating_row_count: str, checked_count: str) -> str:
     """Builds the SQL expression rendering the violation rate of a check as a JSON value.
 
     Args:
-        violation_count: SQL aggregate counting the rows the check reported as an error or a warning.
+        violating_row_count: SQL aggregate counting the rows the check reported as an error or a warning.
         checked_count: SQL aggregate counting the rows the check was applied to (*0* for skipped checks).
 
     Returns:
@@ -503,13 +503,13 @@ def _build_violation_rate_json_expr(violation_count: str, checked_count: str) ->
     """
     if checked_count == _SKIPPED_CHECKED_COUNT:
         return _sql_text("null")
-    rate = _build_violation_rate_expr(violation_count, checked_count)
+    rate = _build_violation_rate_expr(violating_row_count, checked_count)
     # concat returns null if any part is null, so the null rate is rendered as the JSON text null.
     return f"coalesce(cast(round({rate}, 2) as string), {_sql_text('null')})"
 
 
 def _build_severity_json_expr(
-    violation_count: str, checked_count: str, thresholds: dict[str, SeverityThreshold]
+    violating_row_count: str, checked_count: str, thresholds: dict[str, SeverityThreshold]
 ) -> str:
     """Builds the SQL expression grading the violation rate of a check against its severity thresholds.
 
@@ -517,7 +517,7 @@ def _build_severity_json_expr(
     the reported (rounded) rate is 0.
 
     Args:
-        violation_count: SQL aggregate counting the rows the check reported as an error or a warning.
+        violating_row_count: SQL aggregate counting the rows the check reported as an error or a warning.
         checked_count: SQL aggregate counting the rows the check was applied to (*0* for skipped checks).
         thresholds: The rule's severity thresholds keyed by severity, in evaluation order (error first).
 
@@ -527,7 +527,7 @@ def _build_severity_json_expr(
     """
     if checked_count == _SKIPPED_CHECKED_COUNT:
         return _sql_text("null")
-    rate = _build_violation_rate_expr(violation_count, checked_count)
+    rate = _build_violation_rate_expr(violating_row_count, checked_count)
     branches = [f"when {rate} is null then {_sql_text('null')}"]
     branches += [
         f"when {threshold.to_sql_condition(rate)} then {_sql_text(json.dumps(severity))}"

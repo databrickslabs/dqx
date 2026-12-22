@@ -260,7 +260,7 @@ def test_check_metrics_expr_omits_user_metadata_when_not_set():
     assert "user_metadata" not in expr
 
 
-def _fingerprint_violation_count(fingerprint: str) -> str:
+def _fingerprint_violating_row_count(fingerprint: str) -> str:
     # Matched by fingerprint, a check is reported in one result column only, so its violations are the sum of
     # the error and warning counts (the same aggregates as error_count and warning_count).
     return (
@@ -288,10 +288,10 @@ def test_check_metrics_expr_counts_violations_once_per_row_when_matching_on_name
 def test_check_metrics_expr_includes_violation_rate_rounded_with_null_fallback():
     check = _rule("id_is_not_null")
     expr = DQMetricsObserver().get_metrics([check])[-1]
-    violation_count = _fingerprint_violation_count(check.rule_fingerprint)
+    violating_row_count = _fingerprint_violating_row_count(check.rule_fingerprint)
 
     assert (
-        f"',\"violation_rate\":', coalesce(cast(round(try_divide(cast({violation_count} as double) * 100, "
+        f"',\"violation_rate\":', coalesce(cast(round(try_divide(cast({violating_row_count} as double) * 100, "
         "count(1)), 2) as string), 'null')"
     ) in expr
 
@@ -321,7 +321,7 @@ def test_check_metrics_expr_omits_severity_without_thresholds():
 def test_check_metrics_expr_grades_severity_error_before_warn():
     check = _rule("id_is_not_null", severity_warn_if=">= 10", severity_error_if=" > 50.5 ")
     expr = DQMetricsObserver().get_metrics([check])[-1]
-    rate = f"try_divide(cast({_fingerprint_violation_count(check.rule_fingerprint)} as double) * 100, count(1))"
+    rate = f"try_divide(cast({_fingerprint_violating_row_count(check.rule_fingerprint)} as double) * 100, count(1))"
 
     assert (
         f"',\"severity\":', case when {rate} is null then 'null' "
