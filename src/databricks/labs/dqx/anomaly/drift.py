@@ -21,6 +21,9 @@ from databricks.labs.dqx.utils import quote_column_name
 # Minimum sample size for reliable drift detection
 # Small batches have high variance and lead to false positives
 MIN_SAMPLE_SIZE_FOR_DRIFT = 1000
+# Relative tolerance for treating the current mean of a feature that was constant in training as unchanged. Both
+# means are Spark averages over different row counts, so the same constant can differ in its last bits.
+CONSTANT_MEAN_TOLERANCE = 1e-9
 
 
 @dataclass
@@ -73,6 +76,7 @@ def _compute_column_drift_score(
     baseline_std: float,
     current_mean: float | None,
     current_std: float | None,
+    threshold: float,
 ) -> float:
     """Compute drift score for a single column.
 
@@ -81,9 +85,13 @@ def _compute_column_drift_score(
         baseline_std: Standard deviation from training data
         current_mean: Mean from current data
         current_std: Standard deviation from current data
+        threshold: Drift score threshold. Also the minimum score for a column that was constant in the
+            training data (*baseline_std* of 0) and has changed: it now varies or has a different value.
 
     Returns:
-        Drift score (weighted average of z-score and std change)
+        Drift score: the weighted average of z-score and std change, raised to at least *threshold* when a
+        column that was constant in the training data has changed. The model cannot learn anything from a
+        feature that never varied in training, so any change in it is reported as drift.
     """
     # Handle None values (can occur with single row or all identical values)
     if current_mean is None:
@@ -91,10 +99,13 @@ def _compute_column_drift_score(
     if current_std is None:
         current_std = 0.0
 
+    # A rounding difference between the two averages of the same constant is not a change
+    mean_changed = abs(current_mean - baseline_mean) > CONSTANT_MEAN_TOLERANCE * max(1.0, abs(baseline_mean))
+
     # Z-score for mean shift
     if baseline_std == 0:
         # Avoid division by zero; if baseline std is 0, any change is drift
-        z_score = abs(current_mean - baseline_mean) if current_mean != baseline_mean else 0.0
+        z_score = abs(current_mean - baseline_mean) if mean_changed else 0.0
     else:
         z_score = abs(current_mean - baseline_mean) / baseline_std
 
@@ -105,11 +116,15 @@ def _compute_column_drift_score(
         # Current std is 0 but baseline is not - this is drift
         std_change = 1.0
     else:
-        # Both are 0 - no change
+        # Baseline std is 0, so there is no spread to compare against; a change is handled below
         std_change = 0.0
 
     # Combined drift score (weighted average)
-    return (z_score * 0.7) + (std_change * 0.3)
+    score = (z_score * 0.7) + (std_change * 0.3)
+    # A feature that was constant in training is invisible to the model, so any change in it is drift
+    if baseline_std == 0 and (current_std > 0 or mean_changed):
+        return max(score, threshold)
+    return score
 
 
 def compute_drift_score(
@@ -175,6 +190,7 @@ def compute_drift_score(
             baseline["std"],
             current_mean,
             current_std,
+            threshold,
         )
 
         column_scores[col] = col_drift_score

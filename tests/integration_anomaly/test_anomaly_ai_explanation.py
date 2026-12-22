@@ -9,23 +9,18 @@ configured endpoint (override with the DQX_AI_QUERY_TEST_ENDPOINT env var).
 import re
 
 import pytest
-from pyspark.errors import PySparkException
 from pyspark.sql import SparkSession
 
 from databricks.labs.dqx.anomaly import anomaly_llm_explainer as llm_explainer
 from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
 from databricks.labs.dqx.config import LLMModelConfig
-from tests.anomaly_diagnostics import endpoint_unavailable_reason
-from tests.integration_anomaly.conftest import (
-    AI_QUERY_TEST_ENDPOINT,
-    ai_query_llm_config,
-    qualify_model_name,
-)
+from tests.integration_anomaly.conftest import ai_query_llm_config, ai_query_unavailable_reason, qualify_model_name
 from tests.integration_anomaly.constants import (
     DEFAULT_SCORE_THRESHOLD,
     OUTLIER_AMOUNT,
     OUTLIER_QUANTITY,
 )
+from tests.llm_endpoints import AI_QUERY_TEST_ENDPOINT
 
 _LLM_EXPLAINER_LOGGER = "databricks.labs.dqx.anomaly.anomaly_llm_explainer"
 
@@ -53,6 +48,7 @@ def _make_outlier_df(spark, factory, *, repeat: int = 1):
     )
 
 
+@pytest.mark.anomaly_core
 def test_ai_query_explanation_populated_for_anomalous_row(
     spark: SparkSession, shared_3d_model, test_df_factory, anomaly_scorer, ai_query_endpoint
 ):
@@ -232,7 +228,8 @@ def test_ai_query_explanation_references_dominant_feature_within_word_caps(
 # models the ai_query docs list as supported for batch inference ("Supported models"). Sonnet 4.6 is the
 # only Sonnet on that list: databricks-claude-sonnet-5 is rejected at scoring time with "not supported for
 # batch inference", even though the one-row probe below succeeds. It replaces the retired
-# databricks-claude-3-7-sonnet.
+# databricks-claude-3-7-sonnet. Support also varies by region, so the test skips an endpoint whose batch
+# run the workspace rejects.
 _AI_QUERY_REGRESSION_ENDPOINTS = [
     "databricks-llama-4-maverick",
     "databricks-gemma-3-12b",
@@ -240,6 +237,9 @@ _AI_QUERY_REGRESSION_ENDPOINTS = [
     "databricks-claude-sonnet-4-6",
     "databricks-gpt-oss-20b",
 ]
+
+# Part of the error Databricks returns when an endpoint cannot serve ai_query batch inference.
+_BATCH_INFERENCE_REJECTION = "not supported for batch inference"
 
 
 @pytest.mark.slow
@@ -256,22 +256,22 @@ def test_ai_query_response_shape_portability(
     """
     # Per-endpoint reachability check: skip individually so one missing endpoint doesn't mask
     # the others' results — that's the whole point of the regression matrix.
-    try:
-        spark.sql(
-            f"SELECT ai_query('{endpoint}', 'reply ok', "
-            f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
-        ).collect()
-    except PySparkException as exc:
-        unavailable = endpoint_unavailable_reason(exc.getErrorClass(), str(exc))
-        if unavailable is None:
-            raise
+    unavailable = ai_query_unavailable_reason(spark, endpoint)
+    if unavailable is not None:
         pytest.skip(unavailable)
 
     test_df = _make_outlier_df(spark, test_df_factory)
-    result_df = _score_with_explanation(
-        anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(endpoint)
-    )
-    row = result_df.collect()[0]
+    try:
+        result_df = _score_with_explanation(
+            anomaly_scorer, test_df, shared_3d_model, llm_model_config=ai_query_llm_config(endpoint)
+        )
+        row = result_df.collect()[0]
+    except Exception as exc:
+        # The probe above is a single call, so it can pass for an endpoint that then rejects the
+        # batch scoring run. Skip only on that rejection; any other error still fails the test.
+        if _BATCH_INFERENCE_REJECTION not in str(exc):
+            raise
+        pytest.skip(f"ai_query endpoint {endpoint!r} {_BATCH_INFERENCE_REJECTION}: {exc!r}"[:200])
     anomaly_info = row["_dq_info"][0]["anomaly"]
 
     assert anomaly_info["is_anomaly"] is True

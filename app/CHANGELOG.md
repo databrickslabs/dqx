@@ -1,5 +1,19 @@
 # DQX Studio changelog
 
+## 0.1.4
+
+Pins DQX Core 0.17.2 for the app and the task runner, on both DAB and Marketplace (unchanged from 0.1.3).
+
+### Features
+
+- Studio is available in German and Polish. Pick either from the language picker ([#1727](https://github.com/databrickslabs/dqx/pull/1727)).
+- Saving a schedule supports group-based, least-privilege access. `MANAGE` granted on the table's schema or catalog counts, and so does authority held through nested groups. If both Studio service principals can already read the table, the schedule saves without `MANAGE` and Studio issues no grants, so administrators can grant read access once to a group holding both. The "ask one of these people" list now includes schema and catalog `MANAGE` holders ([#1843](https://github.com/databrickslabs/dqx/pull/1843), [#1839](https://github.com/databrickslabs/dqx/issues/1839), [#1840](https://github.com/databrickslabs/dqx/issues/1840), [#1841](https://github.com/databrickslabs/dqx/issues/1841)).
+
+### Fixes
+
+- After a deploy or restart, Studio answers immediately with its "checking" screen instead of the proxy returning 502 for up to a minute. Startup checks now run in the background after the server starts accepting requests. A failed startup check is retried up to three times (after 10s and 30s) before the Verify again step appears ([#1822](https://github.com/databrickslabs/dqx/pull/1822)).
+- Scheduler privileges that the app or task-runner service principal holds through a group, including nested groups, are no longer reported as missing when saving a schedule ([#1843](https://github.com/databrickslabs/dqx/pull/1843)).
+
 ## 0.1.3
 
 Pins DQX Core 0.17.2 (was 0.17.0) for the app and the task runner, on both DAB and Marketplace.

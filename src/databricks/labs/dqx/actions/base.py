@@ -7,7 +7,7 @@ This module defines the foundational building blocks used throughout the
 - *ActionContext* — frozen snapshot of run-time state passed to every action.
 - *ActionResult* — frozen record of a single action's outcome.
 - *ActionServices* — container for injectable services (secret resolver,
-  webhook client, workspace client, Spark session).
+  webhook client, email client, workspace client, Spark session).
 - *Action* — abstract Pydantic base class that concrete actions extend.
 
 The *DQAction* binding lives in *actions/dq_action.py* rather than here: its
@@ -26,7 +26,8 @@ from pyspark.sql import SparkSession
 from databricks.sdk import WorkspaceClient
 
 from databricks.labs.dqx.actions.delivery import WebhookClient
-from databricks.labs.dqx.actions.secrets import SecretResolver
+from databricks.labs.dqx.actions.email_delivery import EmailClient
+from databricks.labs.dqx.secrets import SecretResolver
 
 
 # ---------------------------------------------------------------------------
@@ -164,12 +165,15 @@ class ActionServices:
         ws: An authenticated *WorkspaceClient*, or *None* when workspace access
             is not required by this action.
         spark: An active *SparkSession*, or *None* when Spark is not required.
+        email_client: SMTP client for delivering email notifications. Defaults to an *EmailClient*
+            with standard retry settings.
     """
 
     secret_resolver: SecretResolver
     webhook_client: WebhookClient
     ws: WorkspaceClient | None = None
     spark: SparkSession | None = None
+    email_client: EmailClient = field(default_factory=EmailClient)
 
 
 # ---------------------------------------------------------------------------
