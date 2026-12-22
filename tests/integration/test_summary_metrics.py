@@ -3446,6 +3446,37 @@ def test_check_metrics_grade_severity_thresholds(ws, spark, metrics_source):
     }
 
 
+@pytest.mark.parametrize("metrics_source", ["observer", "compute_summary_metrics"])
+@pytest.mark.parametrize("no_rows_checked", ["empty_dataset", "filter_matches_no_rows"])
+def test_check_metrics_report_null_rate_and_severity_when_no_rows_are_checked(
+    ws, spark, metrics_source, no_rows_checked
+):
+    """Test that a check applied to no rows reports a checked count of 0 and a null violation rate and severity.
+
+    Unlike a skipped check, whose rate is the literal null, these go through the zero-divisor handling at run time.
+    """
+    check = {
+        "name": "id_is_not_null",
+        "criticality": "error",
+        "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+        # Any number meets one of these, so only a null rate leaves the severity null.
+        "severity_warn_if": ">= 0",
+        "severity_error_if": "> 0",
+    }
+    if no_rows_checked == "empty_dataset":
+        test_df = spark.createDataFrame([], TEST_SCHEMA)
+    else:
+        test_df = _standard_test_df(spark)
+        check["filter"] = "age > 100"
+
+    [metrics] = _get_check_metrics(ws, spark, test_df, [check], metrics_source)
+
+    assert (metrics["checked_count"], metrics["violation_count"]) == (0, 0)
+    assert metrics["violation_rate"] is None
+    assert "severity" in metrics
+    assert metrics["severity"] is None
+
+
 def test_check_metrics_with_severity_thresholds_are_valid_json_in_metrics_table(ws, spark):
     """Test that check_metrics with severity fields parses with from_json, including null rates for skipped checks."""
     checks = [

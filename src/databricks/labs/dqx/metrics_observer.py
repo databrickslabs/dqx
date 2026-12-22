@@ -19,6 +19,8 @@ OBSERVATION_TABLE_SCHEMA = (
     "checks_location string, rule_set_fingerprint string, metric_name string, metric_value string, run_time timestamp, "
     "error_column_name string, warning_column_name string, user_metadata map<string, string>"
 )
+# The checked-count expression of a skipped check: no rows are checked, so its rate and severity are null.
+_SKIPPED_CHECKED_COUNT = "0"
 
 
 @dataclass(frozen=True)
@@ -501,7 +503,7 @@ def _build_violation_rate_json_expr(violation_count: str, checked_count: str) ->
         A Spark SQL expression producing the violation rate rounded to 2 decimals as JSON text, or *null* when
         *checked_count* is 0.
     """
-    if checked_count == "0":
+    if checked_count == _SKIPPED_CHECKED_COUNT:
         return _sql_text("null")
     rate = _build_violation_rate_expr(violation_count, checked_count)
     # concat returns null if any part is null, so the null rate is rendered as the JSON text null.
@@ -525,7 +527,7 @@ def _build_severity_json_expr(
         A Spark SQL expression producing the JSON string *"error"*, *"warn"* or *"pass"*, or the JSON text *null*
         when the violation rate is null.
     """
-    if checked_count == "0":
+    if checked_count == _SKIPPED_CHECKED_COUNT:
         return _sql_text("null")
     rate = _build_violation_rate_expr(violation_count, checked_count)
     branches = [f"when {rate} is null then {_sql_text('null')}"]
@@ -548,7 +550,7 @@ def _build_checked_count_expr(check: DQRule, skipped_checks: set[str]) -> str:
     """
     check_filter = check.effective_filter
     if check.rule_fingerprint in skipped_checks or (check_filter and not is_sql_query_safe(check_filter)):
-        return "0"
+        return _SKIPPED_CHECKED_COUNT
     if not check_filter:
         return "count(1)"
     return f"count(case when (\n{check_filter}\n) then 1 end)"
