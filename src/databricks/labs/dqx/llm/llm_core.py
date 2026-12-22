@@ -83,8 +83,9 @@ class LLMModelConfigurator:
         """
         Create an LM instance with current config for per-request override.
 
-        Budget caps (max_tokens, temperature, timeout) come from *LLMModelConfig* and are forwarded
-        to litellm via dspy.LM kwargs to bound cost and latency on pathological prompts (OWASP LLM04).
+        Budget caps (max_tokens, timeout) come from *LLMModelConfig* and are forwarded to litellm via
+        dspy.LM kwargs to bound cost and latency on pathological prompts (OWASP LLM04). An unset (None)
+        *temperature* is left out of the request, because some models reject the parameter.
 
         Returns:
             A new LM instance configured with the current model config.
@@ -170,6 +171,7 @@ class DspyRuleSignature(dspy.Signature):
         desc=(
             "Return a valid JSON array of data quality rules. Use double quotes for JSON syntax. "
             "For string literal values in check arguments (eg. value or limit parameter), wrap them in single quotes around the text (e.g. \"'test'\" as the JSON value), not bare test — otherwise Spark treats it as a column name. "
+            "This includes every string entry of a list argument, such as allowed in is_in_list and forbidden in is_not_in_list: write \"allowed\": [\"'confirmed'\", \"'shipped'\"], never \"allowed\": [\"confirmed\", \"shipped\"]. "
             "In SQL filter expressions and sql_expression checks, use single quotes for string literals and capitalize SQL keywords. "
             "Quote every string value inside IN lists and comparisons, e.g. \"status IN ('confirmed', 'shipped')\" or \"status = 'confirmed'\", never \"status IN (confirmed, shipped)\" — an unquoted value is read as a column name and fails to resolve. "
             "Criticality can be error or warn. "
@@ -307,6 +309,7 @@ class DspyRuleUsingDataStatsSignature(dspy.Signature):
         desc=(
             "Return a valid JSON array of data quality rules. Use double quotes for JSON syntax. "
             "For string literal values in check arguments (eg. value or limit parameter), wrap them in single quotes around the text (e.g. \"'test'\" as the JSON value), not bare test — otherwise Spark treats it as a column name. "
+            "This includes every string entry of a list argument, such as allowed in is_in_list and forbidden in is_not_in_list: write \"allowed\": [\"'confirmed'\", \"'shipped'\"], never \"allowed\": [\"confirmed\", \"shipped\"]. "
             "In SQL filter expressions and sql_expression checks, use single quotes for string literals and capitalize SQL keywords. "
             "Quote every string value inside IN lists and comparisons, e.g. \"status IN ('confirmed', 'shipped')\" or \"status = 'confirmed'\", never \"status IN (confirmed, shipped)\" — an unquoted value is read as a column name and fails to resolve. "
             "Criticality can be error or warn. "

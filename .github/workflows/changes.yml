@@ -19,6 +19,9 @@ on:
         value: ${{ jobs.detect.outputs.studio }}
       anomaly:
         value: ${{ jobs.detect.outputs.anomaly }}
+      anomaly_extended:
+        description: Whether the change can alter anomaly behaviour, so AnomalyDetection-Extended should run
+        value: ${{ jobs.detect.outputs.anomaly_extended }}
       mcp:
         value: ${{ jobs.detect.outputs.mcp }}
       skills_and_demos:
@@ -39,6 +42,7 @@ jobs:
       core: ${{ steps.detect.outputs.core }}
       studio: ${{ steps.detect.outputs.studio }}
       anomaly: ${{ steps.detect.outputs.anomaly }}
+      anomaly_extended: ${{ steps.detect.outputs.anomaly_extended }}
       mcp: ${{ steps.detect.outputs.mcp }}
       skills_and_demos: ${{ steps.detect.outputs.skills_and_demos }}
     steps:

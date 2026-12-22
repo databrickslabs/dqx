@@ -397,7 +397,7 @@
     "aiSettingsEndpointLabel": "AI model",
     "aiSettingsEndpointHint": "Unity Gateway model used for AI features.",
     "aiSettingsManageLink": "Manage in AI Gateway",
-    "aiSettingsEndpointPlaceholder": "e.g. system.ai.claude-sonnet-4-5",
+    "aiSettingsEndpointPlaceholder": "e.g. system.ai.claude-sonnet-5-5",
     "aiSettingsSelectEndpointPlaceholder": "Select a model",
     "aiSettingsNoEndpointsFound": "No models found",
     "aiSettingsCustomEndpointOption": "{{value}} (current — not in the model list)",
