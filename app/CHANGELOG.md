@@ -17,7 +17,6 @@ Pins DQX Core 0.17.2 for the app and the task runner, on both DAB and Marketplac
 
 ### Fixes
 
-- After a deploy or restart, Studio answers immediately with its "checking" screen instead of the proxy returning 502 for up to a minute. Startup checks now run in the background after the server starts accepting requests. A failed startup check is retried up to three times (after 10s and 30s) before the Verify again step appears ([#1822](https://github.com/databrickslabs/dqx/pull/1822)).
 - Scheduler privileges that the app or task-runner service principal holds through a group, including nested groups, are no longer reported as missing when saving a schedule ([#1843](https://github.com/databrickslabs/dqx/pull/1843)).
 - AI features that call a deprecated or retired model now say which model and point to **Settings > AI**, instead of failing with "Failed to generate AI rule proposal". When an administrator verifies setup, the AI step sends each configured model a test request and reports a deprecated model as missing ([#1892](https://github.com/databrickslabs/dqx/pull/1892)).
 
