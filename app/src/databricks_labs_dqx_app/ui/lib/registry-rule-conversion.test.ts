@@ -336,6 +336,32 @@ describe("parseDqxCheckJson — reusable slot names survive the round-trip (item
     );
     expect(result.definition.slots?.map((s) => s.name)).toEqual(["customer_email"]);
   });
+
+  test("keeps a filter-only slot named like a scalar argument out of the arguments, on import and re-save", () => {
+    const { definition } = parse(
+      {
+        filter: "{{column}} IS NOT NULL",
+        check: { function: "is_not_null", arguments: { column: "{{email}}" } },
+      },
+      [isNotNull],
+    );
+    expect(definition.slots?.map((s) => s.name)).toEqual(["email", "column"]);
+    expect(definition.body.arguments).toEqual({ column: "{{email}}" });
+    // The form dialog rebuilds the arguments from the stored slots on every save.
+    expect(nativeArguments(definition.slots ?? [], isNotNull)).toEqual({ column: "{{email}}" });
+  });
+
+  test("keeps a filter-only slot named like the list argument out of the imported arguments", () => {
+    const { definition } = parse(
+      {
+        filter: "{{columns}} IS NOT NULL",
+        check: { function: "foreign_key", arguments: { columns: ["{{customer_id}}"] } },
+      },
+      [foreignKey],
+    );
+    expect(definition.slots?.map((s) => s.name)).toEqual(["customer_id", "columns"]);
+    expect(definition.body.arguments).toEqual({ columns: ["{{customer_id}}"] });
+  });
 });
 
 describe("buildDqxCheckJson — the rule filter survives the JSON round-trip", () => {
@@ -742,5 +768,14 @@ describe("nativeArguments — CRIT-1: single-column fn extra slots are filter-on
       slot("column_2", { arg_key: "columns", position: 1 }),
     ];
     expect(nativeArguments(slots, foreignKey)).toEqual({ columns: ["{{column_1}}", "{{column_2}}"] });
+  });
+
+  test("list-arg fn: a legacy slot without arg_key still binds next to an added column", () => {
+    const foreignKey = fn({ params: [param("columns", "columns")] });
+    const slots: RuleSlot[] = [
+      slot("columns", { cardinality: "many", position: 0 }),
+      slot("column_2", { arg_key: "columns", position: 1 }),
+    ];
+    expect(nativeArguments(slots, foreignKey)).toEqual({ columns: ["{{columns}}", "{{column_2}}"] });
   });
 });

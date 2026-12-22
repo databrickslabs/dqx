@@ -389,9 +389,12 @@ export function nativeArguments(slots: RuleSlot[], fn?: ApiCheckFunctionDef): Re
   // unrecognized function) we can't classify parameters, so every slot binds —
   // preserving the pre-existing pass-through behaviour.
   const columnArgKeys = fn ? new Set((fn.params ?? []).filter((p) => COLUMN_KINDS.has(p.kind)).map((p) => p.name)) : null;
+  // A filter-only slot can share its name with a scalar parameter another slot already fills.
+  const boundArgKeys = new Set(slots.map((s) => s.arg_key).filter(Boolean));
   const groups = new Map<string, RuleSlot[]>();
   for (const s of slots) {
     const key = s.arg_key ?? s.name;
+    if (!s.arg_key && key !== listArgKey && boundArgKeys.has(key)) continue;
     if (columnArgKeys && !columnArgKeys.has(key)) continue; // extra/filter-only slot
     const members = groups.get(key);
     if (members) members.push(s);
@@ -981,7 +984,7 @@ export function parseDqxCheckJson(
     mode: "dqx_native",
     polarity: nativePolarity,
     definition: {
-      body: { function: functionName, arguments: nativeArguments(slotsWithFilterRefs, fn) },
+      body: { function: functionName, arguments: nativeArguments(slots, fn) },
       slots: slotsWithFilterRefs,
       parameters,
       error_message: errorMessage,
