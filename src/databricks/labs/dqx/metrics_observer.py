@@ -185,9 +185,9 @@ class DQMetricsObserver:
 
         Error and warning counts match result entries by *rule_fingerprint* (or by *name* for results without it),
         so checks sharing a name are counted separately. *checked_count* counts the rows matching the check filter
-        (all rows when the check has no filter) and is 0 for skipped checks. *violation_count* counts the rows the
-        check reported as an error or a warning, and *violation_rate* is that count as a percentage of
-        *checked_count*, rounded to 2 decimals (null when *checked_count* is 0). *severity* grades the violation rate
+        (all rows when the check has no filter) and is 0 for skipped checks. *violation_rate* is the percentage of
+        those rows that the check reported as an error or a warning (each row counted once, so it is at most 100),
+        rounded to 2 decimals (null when *checked_count* is 0). *severity* grades the violation rate
         against the rule's severity thresholds and is included only when at least one threshold is set. Rule-level
         *user_metadata* is included only when set.
 
@@ -222,8 +222,6 @@ class DQMetricsObserver:
             f"cast({warning_count} as string)",
             _sql_text(',"checked_count":'),
             f"cast({checked_count} as string)",
-            _sql_text(',"violation_count":'),
-            f"cast({violation_count} as string)",
             _sql_text(',"violation_rate":'),
             _build_violation_rate_json_expr(violation_count, checked_count),
         ]

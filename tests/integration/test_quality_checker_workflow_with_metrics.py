@@ -26,7 +26,6 @@ _WORKFLOW_CHECK_METRICS_VALUE = json.dumps(
             "error_count": 1,
             "warning_count": 0,
             "checked_count": 10,
-            "violation_count": 1,
             "violation_rate": 10.0,
         },
         {
@@ -35,7 +34,6 @@ _WORKFLOW_CHECK_METRICS_VALUE = json.dumps(
             "error_count": 2,
             "warning_count": 0,
             "checked_count": 10,
-            "violation_count": 2,
             "violation_rate": 20.0,
         },
     ],

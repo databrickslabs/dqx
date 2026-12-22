@@ -61,7 +61,6 @@ TEST_CHECK_METRICS = [
         "error_count": 1,
         "warning_count": 0,
         "checked_count": 4,
-        "violation_count": 1,
         "violation_rate": 25.0,
     },
     {
@@ -70,7 +69,6 @@ TEST_CHECK_METRICS = [
         "error_count": 0,
         "warning_count": 1,
         "checked_count": 4,
-        "violation_count": 1,
         "violation_rate": 25.0,
     },
 ]
@@ -114,7 +112,6 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 1,
         "warning_count": 0,
         "checked_count": 4,
-        "violation_count": 1,
         "violation_rate": 25.0,
         "user_metadata": {"owner": "data-eng", "team": "ingest"},
     },
@@ -124,7 +121,6 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 0,
         "warning_count": 1,
         "checked_count": 3,
-        "violation_count": 1,
         "violation_rate": 33.33,
     },
     {
@@ -133,7 +129,6 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 0,
         "warning_count": 0,
         "checked_count": 1,
-        "violation_count": 0,
         "violation_rate": 0.0,
     },
     {
@@ -142,7 +137,6 @@ ENRICHED_CHECK_METRICS = [
         "error_count": 3,
         "warning_count": 0,
         "checked_count": 3,
-        "violation_count": 3,
         "violation_rate": 100.0,
     },
 ]
@@ -3140,7 +3134,6 @@ def test_observer_check_metrics_name_round_trip(ws, spark, check_name):
             "error_count": 1,
             "warning_count": 0,
             "checked_count": 2,
-            "violation_count": 1,
             "violation_rate": 50.0,
         }
     ]
@@ -3415,7 +3408,7 @@ def test_check_metrics_grade_severity_thresholds(ws, spark, metrics_source):
             "severity_warn_if": ">= 0",
         },
         {
-            # No thresholds: violation fields are reported, severity is not.
+            # No thresholds: the violation rate is reported, severity is not.
             "name": "no_thresholds",
             "criticality": "error",
             "check": {"function": "is_not_null", "arguments": {"column": "salary"}},
@@ -3436,13 +3429,13 @@ def test_check_metrics_grade_severity_thresholds(ws, spark, metrics_source):
     }
     assert "severity" in check_metrics["skipped_check"]
     assert "severity" not in check_metrics["no_thresholds"]
-    assert {name: (m["violation_count"], m["violation_rate"]) for name, m in check_metrics.items()} == {
-        "id_graded_error": (1, 25.0),
-        "name_graded_warn": (1, 25.0),
-        "id_graded_pass": (1, 25.0),
-        "name_filtered": (1, 33.33),
-        "skipped_check": (check_metrics["skipped_check"]["error_count"], None),
-        "no_thresholds": (0, 0.0),
+    assert {name: m["violation_rate"] for name, m in check_metrics.items()} == {
+        "id_graded_error": 25.0,
+        "name_graded_warn": 25.0,
+        "id_graded_pass": 25.0,
+        "name_filtered": 33.33,
+        "skipped_check": None,
+        "no_thresholds": 0.0,
     }
 
 
@@ -3471,7 +3464,7 @@ def test_check_metrics_report_null_rate_and_severity_when_no_rows_are_checked(
 
     [metrics] = _get_check_metrics(ws, spark, test_df, [check], metrics_source)
 
-    assert (metrics["checked_count"], metrics["violation_count"]) == (0, 0)
+    assert (metrics["checked_count"], metrics["error_count"], metrics["warning_count"]) == (0, 0, 0)
     assert metrics["violation_rate"] is None
     assert "severity" in metrics
     assert metrics["severity"] is None
@@ -3505,7 +3498,7 @@ def test_check_metrics_with_severity_thresholds_are_valid_json_in_metrics_table(
             F.explode(
                 F.from_json(
                     "metric_value",
-                    "array<struct<check_name:string,violation_count:bigint,violation_rate:double,severity:string>>",
+                    "array<struct<check_name:string,violation_rate:double,severity:string>>",
                 )
             ).alias("check")
         )

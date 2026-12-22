@@ -365,7 +365,7 @@ class DQRule(BaseModel, abc.ABC, DQRuleTypeMixin, SingleColumnMixin, MultipleCol
         ``"concat('age_positive: value ', cast(age as string))"``). The same message is shared across all
         rules generated from a ``DQForEachColRule``.
     * *severity_warn_if* (optional) - Condition on the check's violation rate that grades the check as *warn* in
-        the summary metrics, written as an operator (*>=*, *>*, *<=* or *<*) and a percentage between 0 and 100,
+        the summary metrics, written as an operator (*>=* or *>*) and a percentage between 0 and 100,
         e.g. *">= 5"*. The violation rate is the percentage of checked rows the check reported as an error or a
         warning. Rows are still reported at the check's *criticality*; the threshold adds a *severity* to the
         per-check summary metrics and, when set, is part of the rule fingerprint.

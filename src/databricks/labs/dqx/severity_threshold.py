@@ -12,12 +12,14 @@ __all__ = [
     "validate_rule_severity_thresholds",
 ]
 
-# An operator followed by a percentage between 0 and 100, e.g. ">= 5" or "<12.5". The JSON schema uses the same
-# pattern, so both accept the same values. Only ASCII digits are accepted, so the number can be written into a
-# Spark SQL expression as-is. The pattern has no nested quantifiers (no ReDoS risk).
-SEVERITY_THRESHOLD_PATTERN = r"^\s*(>=|<=|>|<)\s*(100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*$"
+# An operator followed by a percentage between 0 and 100, e.g. ">= 5" or "> 12.5". Only *>* and *>=* are accepted:
+# a check is graded worse as its violation rate grows, so a condition met by a low rate would grade a check
+# without violations as a warning or an error. The JSON schema uses the same pattern, so both accept the same
+# values. Only ASCII digits are accepted, so the number can be written into a Spark SQL expression as-is. The
+# pattern has no nested quantifiers (no ReDoS risk).
+SEVERITY_THRESHOLD_PATTERN = r"^\s*(>=|>)\s*(100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*$"
 _SEVERITY_THRESHOLD_RE = re.compile(SEVERITY_THRESHOLD_PATTERN)
-_OPERATORS = frozenset({">=", ">", "<=", "<"})
+_OPERATORS = frozenset({">=", ">"})
 _PERCENTAGE_RE = re.compile(r"100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?")
 
 
@@ -29,7 +31,7 @@ class SeverityThreshold:
     warning.
 
     Args:
-        operator: Comparison operator: *>=*, *>*, *<=* or *<*.
+        operator: Comparison operator: *>=* or *>*.
         number: The threshold percentage as written, made of ASCII digits and at most one decimal point.
     """
 
@@ -45,7 +47,7 @@ class SeverityThreshold:
         if self.operator not in _OPERATORS or not _PERCENTAGE_RE.fullmatch(self.number):
             raise InvalidParameterError(
                 f"Invalid severity threshold: operator '{self.operator}' and number '{self.number}'. Expected an "
-                "operator (>=, >, <=, <) and a percentage between 0 and 100."
+                "operator (>= or >) and a percentage between 0 and 100."
             )
 
     @classmethod
@@ -53,7 +55,7 @@ class SeverityThreshold:
         """Parses a severity threshold.
 
         Args:
-            value: The threshold, a string made of an operator (*>=*, *>*, *<=* or *<*) and a percentage
+            value: The threshold, a string made of an operator (*>=* or *>*) and a percentage
                 between 0 and 100, e.g. *">= 5"*. Whitespace around the parts is allowed.
             field_name: Name of the rule field holding the threshold, used in error messages.
 
@@ -71,7 +73,7 @@ class SeverityThreshold:
         match = _SEVERITY_THRESHOLD_RE.match(value)
         if match is None:
             raise InvalidParameterError(
-                f"Invalid '{field_name}' value: '{value}'. Expected an operator (>=, >, <=, <) followed by "
+                f"Invalid '{field_name}' value: '{value}'. Expected an operator (>= or >) followed by "
                 "a violation rate percentage between 0 and 100, e.g. '>= 5'."
             )
         return cls(operator=match.group(1), number=match.group(2))

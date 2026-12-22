@@ -23,11 +23,11 @@ _CHECK_WITH_THRESHOLDS = {**_CHECK, "severity_warn_if": ">= 5", "severity_error_
     [
         (">=5", ">=", "5"),
         ("> 5", ">", "5"),
-        ("<= 12.5", "<=", "12.5"),
-        ("  <  0  ", "<", "0"),
+        (">= 12.5", ">=", "12.5"),
+        ("  >  0  ", ">", "0"),
         (">=100", ">=", "100"),
         (">= 100.0", ">=", "100.0"),
-        ("<0.01", "<", "0.01"),
+        (">0.01", ">", "0.01"),
     ],
 )
 def test_parse_valid_threshold(value: str, operator: str, number: str):
@@ -43,7 +43,14 @@ def test_parse_rejects_malformed_threshold(value: str):
         SeverityThreshold.parse(value, "severity_warn_if")
 
 
-@pytest.mark.parametrize("value", ["> 100.01", ">= 101", "< 1000"])
+@pytest.mark.parametrize("value", ["< 5", "<= 5", "<=5", "<0", " <= 12.5 "])
+def test_parse_rejects_operators_met_by_a_low_violation_rate(value: str):
+    # A check without violations would be graded as a warning or an error, so only > and >= are accepted.
+    with pytest.raises(InvalidParameterError, match="Expected an operator \\(>= or >\\)"):
+        SeverityThreshold.parse(value, "severity_warn_if")
+
+
+@pytest.mark.parametrize("value", ["> 100.01", ">= 101", "> 1000"])
 def test_parse_rejects_threshold_above_100(value: str):
     with pytest.raises(InvalidParameterError, match="between 0 and 100"):
         SeverityThreshold.parse(value, "severity_error_if")
@@ -56,7 +63,7 @@ def test_parse_rejects_non_string_threshold(value: object):
 
 
 def test_threshold_to_sql_condition():
-    assert SeverityThreshold.parse(" <= 12.5 ", "severity_warn_if").to_sql_condition("rate") == "rate <= 12.5"
+    assert SeverityThreshold.parse(" >= 12.5 ", "severity_warn_if").to_sql_condition("rate") == "rate >= 12.5"
 
 
 def test_parse_severity_thresholds_orders_error_first_and_skips_unset():
@@ -163,12 +170,12 @@ def test_deserialize_sql_expression_check_carries_thresholds():
 def test_deserialize_for_each_column_carries_thresholds():
     check = {
         "check": {"function": "is_not_null", "for_each_column": ["a", "b"]},
-        "severity_warn_if": "< 1",
+        "severity_warn_if": "> 1",
     }
 
     rules = deserialize_checks([check])
 
-    assert [rule.severity_warn_if for rule in rules] == ["< 1", "< 1"]
+    assert [rule.severity_warn_if for rule in rules] == ["> 1", "> 1"]
     assert all(rule.severity_error_if is None for rule in rules)
 
 

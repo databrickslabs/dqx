@@ -58,8 +58,8 @@ _FIELD_DESCRIPTIONS = {
         "user_metadata": "Key-value pairs added to the reported errors and warnings.",
         "message_expr": "Spark SQL expression for a custom message reported when the check fails.",
         "severity_warn_if": "Condition on the check's violation rate (percentage of checked rows reported as an "
-        "error or a warning) that grades the check as 'warn' in the summary metrics, e.g. '>= 5'. Operators: >=, >, "
-        "<=, <. Rows are still reported at the check's criticality.",
+        "error or a warning) that grades the check as 'warn' in the summary metrics, e.g. '>= 5'. Operators: >=, >. "
+        "Rows are still reported at the check's criticality.",
         "severity_error_if": "Condition on the check's violation rate that grades the check as 'error' in the summary "
         "metrics, e.g. '>= 20'. Takes precedence over severity_warn_if. Rows are still reported at the check's "
         "criticality.",

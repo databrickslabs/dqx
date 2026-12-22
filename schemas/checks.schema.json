@@ -7024,7 +7024,7 @@
           "anyOf": [
             {
               "type": "string",
-              "pattern": "^\\s*(>=|<=|>|<)\\s*(100(?:\\.0+)?|[0-9]{1,2}(?:\\.[0-9]+)?)\\s*$"
+              "pattern": "^\\s*(>=|>)\\s*(100(?:\\.0+)?|[0-9]{1,2}(?:\\.[0-9]+)?)\\s*$"
             },
             {
               "type": "null"
@@ -7032,13 +7032,13 @@
           ],
           "default": null,
           "title": "Severity Warn If",
-          "description": "Condition on the check's violation rate (percentage of checked rows reported as an error or a warning) that grades the check as 'warn' in the summary metrics, e.g. '>= 5'. Operators: >=, >, <=, <. Rows are still reported at the check's criticality."
+          "description": "Condition on the check's violation rate (percentage of checked rows reported as an error or a warning) that grades the check as 'warn' in the summary metrics, e.g. '>= 5'. Operators: >=, >. Rows are still reported at the check's criticality."
         },
         "severity_error_if": {
           "anyOf": [
             {
               "type": "string",
-              "pattern": "^\\s*(>=|<=|>|<)\\s*(100(?:\\.0+)?|[0-9]{1,2}(?:\\.[0-9]+)?)\\s*$"
+              "pattern": "^\\s*(>=|>)\\s*(100(?:\\.0+)?|[0-9]{1,2}(?:\\.[0-9]+)?)\\s*$"
             },
             {
               "type": "null"

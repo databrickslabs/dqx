@@ -10,9 +10,9 @@ from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 from databricks.labs.dqx.rule import DQDatasetRule, DQRowRule
 from databricks.labs.dqx.reporting_columns import DefaultColumnNames
 
-# A rule's match on each result column appears in its own count (error_count or warning_count), in
-# violation_count, and in violation_rate, so a rule without severity thresholds matches 3 times per column.
-_MATCHES_PER_RULE = 6
+# A rule's match on each result column appears in its own count (error_count or warning_count) and in
+# violation_rate, so a rule without severity thresholds matches 2 times per column.
+_MATCHES_PER_RULE = 4
 
 
 def test_dq_observer_default_initialization():
@@ -269,11 +269,10 @@ def _fingerprint_violation_count(fingerprint: str) -> str:
     )
 
 
-def test_check_metrics_expr_includes_violation_count():
-    check = _rule("id_is_not_null")
-    expr = DQMetricsObserver().get_metrics([check])[-1]
+def test_check_metrics_expr_does_not_emit_violation_count():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null")])[-1]
 
-    assert f"',\"violation_count\":', cast({_fingerprint_violation_count(check.rule_fingerprint)} as string)" in expr
+    assert "violation_count" not in expr
 
 
 def test_check_metrics_expr_counts_violations_once_per_row_when_matching_on_name():
@@ -281,8 +280,8 @@ def test_check_metrics_expr_counts_violations_once_per_row_when_matching_on_name
 
     # Checks of both criticalities can share a name, so a row reported in both columns is counted once.
     assert (
-        "',\"violation_count\":', cast(count(case when exists(_errors, x -> x.name = 'id_is_not_null') or "
-        "exists(_warnings, x -> x.name = 'id_is_not_null') then 1 end) as string)"
+        "try_divide(cast(count(case when exists(_errors, x -> x.name = 'id_is_not_null') or "
+        "exists(_warnings, x -> x.name = 'id_is_not_null') then 1 end) as double) * 100"
     ) in expr
 
 
@@ -333,16 +332,16 @@ def test_check_metrics_expr_grades_severity_error_before_warn():
 
 
 def test_check_metrics_expr_grades_severity_with_warn_threshold_only():
-    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", severity_warn_if="<= 2")])[-1]
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", severity_warn_if=">= 2")])[-1]
 
-    assert "<= 2 then '\"warn\"' else '\"pass\"' end" in expr
+    assert ">= 2 then '\"warn\"' else '\"pass\"' end" in expr
     assert '"error"' not in expr
 
 
 def test_check_metrics_expr_grades_severity_with_error_threshold_only():
-    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", severity_error_if="< 1")])[-1]
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", severity_error_if="> 1")])[-1]
 
-    assert "< 1 then '\"error\"' else '\"pass\"' end" in expr
+    assert "> 1 then '\"error\"' else '\"pass\"' end" in expr
     assert '"warn"' not in expr
 
 
@@ -351,8 +350,7 @@ def test_check_metrics_expr_orders_new_fields_before_user_metadata():
     expr = DQMetricsObserver().get_metrics([check])[-1]
 
     positions = [
-        expr.index(f"',\"{field}\":'")
-        for field in ("checked_count", "violation_count", "violation_rate", "severity", "user_metadata")
+        expr.index(f"',\"{field}\":'") for field in ("checked_count", "violation_rate", "severity", "user_metadata")
     ]
     assert positions == sorted(positions)
 
