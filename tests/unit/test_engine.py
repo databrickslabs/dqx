@@ -366,8 +366,8 @@ def _save_engine(mock_workspace_client, mock_spark, monkeypatch, save_dataframe:
     checked_df = create_autospec(engine_module.DataFrame)
     checked_df.isStreaming = False
     engine = DQEngine(mock_workspace_client, mock_spark)
-    monkeypatch.setattr(engine._engine, "apply_checks", Mock(return_value=checked_df))
-    monkeypatch.setattr(engine._engine, "apply_checks_by_metadata", Mock(return_value=checked_df))
+    unobserved = engine_module.UnobservedChecks(df=checked_df, checks=None, skipped_checks=None)
+    monkeypatch.setattr(engine._engine, "apply_checks_unobserved", Mock(return_value=unobserved))
     monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
     input_df = create_autospec(engine_module.DataFrame)
     monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
@@ -415,6 +415,127 @@ def test_apply_checks_and_save_in_table_skips_caching_when_use_cached_result_is_
     checked_df.persist.assert_not_called()
     checked_df.unpersist.assert_not_called()
     assert save_dataframe.call_count == 2
+
+
+@pytest.mark.parametrize("use_cached_result", [True, False])
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_apply_checks_and_save_in_table_observes_metrics_on_top_of_the_cache(
+    mock_workspace_client, mock_spark, monkeypatch, save_method_name, use_cached_result
+):
+    """The checked data is cached before its metrics are observed, and the observation is attached on top of the
+    cache. Each write therefore executes the observation, and both writes read the observed data.
+    """
+    events: list[str] = []
+    mock_spark.conf.get.return_value = None
+    checked_df = create_autospec(engine_module.DataFrame)
+    checked_df.isStreaming = False
+    checked_df.persist.side_effect = lambda: events.append("persist")
+    observed_df = create_autospec(engine_module.DataFrame)
+    observation = Mock()
+    observation.get = {"input_row_count": 4}
+
+    def observe(_observer, _spark, df: Mock, _checks, _skipped_checks) -> tuple[Mock, Mock]:
+        assert df is checked_df
+        events.append("observe")
+        return observed_df, observation
+
+    def save(_df: Mock, _config: OutputConfig) -> None:
+        events.append("write")
+
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver())
+    unobserved = engine_module.UnobservedChecks(df=checked_df, checks=None, skipped_checks=None)
+    monkeypatch.setattr(engine._engine, "apply_checks_unobserved", Mock(return_value=unobserved))
+    monkeypatch.setattr(engine_module, "observe_checked_df", Mock(side_effect=observe))
+    monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
+    input_df = create_autospec(engine_module.DataFrame)
+    monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
+    monkeypatch.setattr(engine_module, "save_dataframe_as_table", Mock(side_effect=save))
+    save_summary_metrics = Mock()
+    monkeypatch.setattr(engine, "save_summary_metrics", save_summary_metrics)
+
+    getattr(engine, save_method_name)(
+        **_SPLIT_SAVE_CONFIGS,
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        use_cached_result=use_cached_result,
+    )
+
+    expected_cache_events = ["persist"] if use_cached_result else []
+    assert events == [*expected_cache_events, "observe", "write", "write"]
+    assert observed_df.where.call_count == 2  # both writes split the observed data, not the unobserved one
+    checked_df.where.assert_not_called()
+    save_summary_metrics.assert_called_once()
+    assert save_summary_metrics.call_args.kwargs["observed_metrics"] == {"input_row_count": 4}
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+@pytest.mark.parametrize(
+    "observed_metrics, expect_warning",
+    [({}, True), ({"input_row_count": 4}, False)],
+)
+def test_apply_checks_and_save_in_table_warns_when_observed_metrics_are_empty(
+    mock_workspace_client, mock_spark, monkeypatch, caplog, save_method_name, observed_metrics, expect_warning
+):
+    """Empty observed metrics are logged as a warning, and the run does not fail."""
+    mock_spark.conf.get.return_value = None
+    checked_df = create_autospec(engine_module.DataFrame)
+    checked_df.isStreaming = False
+    observation = Mock()
+    observation.get = observed_metrics
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver())
+    unobserved = engine_module.UnobservedChecks(df=checked_df, checks=None, skipped_checks=None)
+    monkeypatch.setattr(engine._engine, "apply_checks_unobserved", Mock(return_value=unobserved))
+    monkeypatch.setattr(engine_module, "observe_checked_df", Mock(return_value=(checked_df, observation)))
+    monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
+    input_df = create_autospec(engine_module.DataFrame)
+    monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
+    monkeypatch.setattr(engine_module, "save_dataframe_as_table", Mock(return_value=None))
+    save_summary_metrics = Mock()
+    monkeypatch.setattr(engine, "save_summary_metrics", save_summary_metrics)
+
+    with caplog.at_level("WARNING", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(
+            **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+        )
+
+    warnings = [record.message for record in caplog.records if record.levelname == "WARNING"]
+    assert any("No summary metrics were observed" in message for message in warnings) is expect_warning
+    save_summary_metrics.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_apply_checks_and_save_in_table_in_dlt_writes_without_observing_metrics(
+    mock_workspace_client, mock_spark, monkeypatch, save_method_name
+):
+    """In a Spark Declarative Pipeline the observer is not attached: the writes run and no metrics are saved."""
+    mock_spark.conf.get.side_effect = lambda key, default=None: "pipeline-id" if key == "pipelines.id" else default
+    checked_df = create_autospec(engine_module.DataFrame)
+    checked_df.isStreaming = False
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=DQMetricsObserver())
+    unobserved = engine_module.UnobservedChecks(df=checked_df, checks=None, skipped_checks=None)
+    monkeypatch.setattr(engine._engine, "apply_checks_unobserved", Mock(return_value=unobserved))
+    monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
+    input_df = create_autospec(engine_module.DataFrame)
+    monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
+    save_dataframe = Mock(return_value=None)
+    monkeypatch.setattr(engine_module, "save_dataframe_as_table", save_dataframe)
+    save_summary_metrics = Mock()
+    monkeypatch.setattr(engine, "save_summary_metrics", save_summary_metrics)
+
+    getattr(engine, save_method_name)(
+        **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+    )
+
+    assert save_dataframe.call_count == 2
+    save_summary_metrics.assert_not_called()
 
 
 def test_apply_checks_and_save_in_table_unpersists_when_second_write_fails(
