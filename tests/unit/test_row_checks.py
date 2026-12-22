@@ -8,7 +8,7 @@ import pytest
 from pyspark.sql import Column
 from pyspark.sql import functions as F
 
-from databricks.labs.dqx.utils import get_column_name_or_alias
+from databricks.labs.dqx.utils import get_column_name_or_alias, is_spark_column
 from databricks.labs.dqx.check_funcs import (
     DQPattern,
     get_limit_expr,
@@ -232,7 +232,7 @@ def test_col_does_not_contain_pii_invalid_threshold(threshold: float):
         does_not_contain_pii("a", threshold=threshold)
 
 
-@pytest.mark.parametrize("cidr_block", ['192.1', 'test', '::1/xyz', '1234:5678:9abc:def0:1234:5678:9abc:defg/300'])
+@pytest.mark.parametrize("cidr_block", ["192.1", "test", "::1/xyz", "1234:5678:9abc:def0:1234:5678:9abc:defg/300"])
 def test_col_is_ipv6_address_in_cidr_invalid_cidr(cidr_block: str):
     with pytest.raises(InvalidParameterError, match=f"CIDR block '{cidr_block}' is not a valid IPv6 CIDR block."):
         is_ipv6_address_in_cidr("a", cidr_block=cidr_block)
@@ -557,14 +557,14 @@ def test_equality_check_accepts_tolerance_types(
     check_func: Callable[..., Column], tolerance_arg: str, tolerance: object
 ):
     actual = check_func(column="a", value=1, **{tolerance_arg: tolerance})
-    assert isinstance(actual, Column)
+    assert is_spark_column(actual)
 
 
 @pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
 @pytest.mark.parametrize("value", [1, 1.5, Decimal("1.0")])
 def test_equality_check_with_column_tolerance_accepts_numeric_value(check_func: Callable[..., Column], value: object):
     actual = check_func(column="a", value=value, abs_tolerance="tol", rel_tolerance=0.1)
-    assert isinstance(actual, Column)
+    assert is_spark_column(actual)
 
 
 @pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
@@ -586,7 +586,7 @@ def test_equality_check_accepts_numeric_tolerance_for_non_numeric_value(
     check_func: Callable[..., Column], value: object
 ):
     actual = check_func(column="a", value=value, abs_tolerance=0.5, rel_tolerance=0.1)
-    assert isinstance(actual, Column)
+    assert is_spark_column(actual)
 
 
 @pytest.mark.parametrize(

@@ -39,6 +39,7 @@ from databricks.labs.dqx.rule import (
 )
 from databricks.labs.dqx.utils import (
     get_column_name_or_alias,
+    is_spark_column,
     is_sql_query_safe,
     safe_filter_expr,
     normalize_col_str,
@@ -1397,7 +1398,10 @@ def _resolve_tolerance(
         return None, None
 
     # bool is a subclass of int, so reject it before the numeric branch
-    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float, Decimal, str, Column)):
+    # is_spark_column also accepts the Spark Connect Column, which F.col() returns on Spark Connect
+    if isinstance(tolerance, bool) or not (
+        isinstance(tolerance, (int, float, Decimal, str)) or is_spark_column(tolerance)
+    ):
         raise InvalidParameterError(
             f"'{name}' must be a number, a column name or a Column, got {type(tolerance).__name__}"
         )
