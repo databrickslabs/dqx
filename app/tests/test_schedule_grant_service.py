@@ -1343,6 +1343,40 @@ class TestNestedGroupMembership:
 
         assert not service.user_can_manage(FQN)
 
+    def test_a_holder_name_that_cant_be_checked_leaves_access_unverified(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["team`ops", "MANAGE", "TABLE", FQN], ["platform-admins", "MANAGE", "TABLE", FQN]]}
+        )
+
+        with pytest.raises(PrivilegeInspectionError):
+            service.user_can_manage(FQN)
+        assert not any("team`ops" in s for s in _statements(obo))
+
+    def test_an_unchecked_holder_name_doesnt_matter_once_another_group_matches(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["team`ops", "MANAGE", "TABLE", FQN], ["platform-admins", "MANAGE", "TABLE", FQN]]},
+            member_of=frozenset({"platform-admins"}),
+        )
+
+        assert service.user_can_manage(FQN)
+
+    def test_holders_past_the_membership_check_limit_leave_access_unverified(self, service, obo) -> None:
+        holders = [[f"user{i}@example.com", "MANAGE", "TABLE", FQN] for i in range(150)]
+        obo.statement_execution.execute_statement.side_effect = _caller_sql({"TABLE": holders})
+
+        with pytest.raises(PrivilegeInspectionError):
+            service.user_can_manage(FQN)
+
+    def test_an_unchecked_holder_name_shows_the_table_as_unverified(self, service, obo) -> None:
+        obo.statement_execution.execute_statement.side_effect = _caller_sql(
+            {"TABLE": [["team`ops", "MANAGE", "TABLE", FQN]]}
+        )
+
+        (table,) = service.preflight([FQN])
+
+        assert table.access_unverified
+        assert table.unverified_reason == "permissions"
+
     def test_email_shaped_names_never_crowd_plain_groups_out_of_the_check(self, service, obo) -> None:
         holders = [[f"user{i}@example.com", "MANAGE", "TABLE", FQN] for i in range(150)]
         obo.statement_execution.execute_statement.side_effect = _caller_sql(

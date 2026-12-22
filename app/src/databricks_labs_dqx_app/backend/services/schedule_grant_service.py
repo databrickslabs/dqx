@@ -805,6 +805,12 @@ class ScheduleGrantService:
         a group they belong to. ``ALL PRIVILEGES`` alone does *not* confer
         re-grant in Unity Catalog, so only ``MANAGE`` (and ownership) count.
         Synthetic (non-real) FQNs return ``False``.
+
+        ``False`` is returned only when every check gave a definite answer. When the
+        nested-group membership check fails, can't cover every holder, or ownership
+        couldn't be read, this raises :class:`PrivilegeInspectionError` instead: a member
+        of a nested group must not be told they lack access. Callers report that as
+        unverified (preflight) or as a retryable 503 (save), not as a denial.
         """
         validate_fqn(fqn)
         if not _is_real_three_part_fqn(fqn):
@@ -868,9 +874,11 @@ class ScheduleGrantService:
         have email-shaped names, so only UUID-shaped service principals are skipped; checking
         a user's name is harmless (it is never a group the caller belongs to). Email-shaped
         names are checked after the rest so they can't push plain group names past the cap.
-        Names already matched directly and names that can't be a safe SQL literal are skipped.
-        Raises :class:`PrivilegeInspectionError` when the check is rejected, so an unknown
-        answer never reads as a denial.
+        Names already matched directly are skipped. A name that can't be a safe SQL literal,
+        or one past the cap, can't be checked: when no checked group matches, that leaves the
+        answer unknown, so it raises rather than denying. Raises
+        :class:`PrivilegeInspectionError` when the check is rejected or incomplete, so an
+        unknown answer never reads as a denial.
         """
         # Keep each name's original case for the check (the first spelling wins); match on lowercase.
         spellings: dict[str, str] = {}
@@ -883,9 +891,13 @@ class ScheduleGrantService:
             and key not in principals
             and key not in self._group_membership_cache
             and not _UUID_RE.fullmatch(name)
-            and _is_safe_literal(name)
         ]
-        groups = sorted(eligible, key=lambda item: "@" in item[1])[:_MAX_MEMBERSHIP_CHECKS]
+        checkable = sorted(
+            [(key, name) for key, name in eligible if _is_safe_literal(name)], key=lambda item: "@" in item[1]
+        )
+        groups = checkable[:_MAX_MEMBERSHIP_CHECKS]
+        unsupported_names = len(eligible) - len(checkable)
+        past_cap = len(checkable) - len(groups)
         if groups and self._warehouse_id:
             if self._warehouse_unavailable is not None:
                 raise self._warehouse_unavailable
@@ -911,7 +923,17 @@ class ScheduleGrantService:
                 raise PrivilegeInspectionError("The SQL warehouse returned an incomplete group membership result.")
             for (key, _name), value in zip(groups, row):
                 self._group_membership_cache[key] = str(value).strip().lower() == "true"
-        return any(self._group_membership_cache.get(c.strip().lower(), False) for c in candidates)
+        if any(self._group_membership_cache.get(c.strip().lower(), False) for c in candidates):
+            return True
+        if unsupported_names or past_cap:
+            # Counts only: the names come from Unity Catalog grants and aren't safe to log.
+            logger.warning(
+                f"Could not check membership of {unsupported_names + past_cap} principal(s) holding grant "
+                f"authority ({unsupported_names} with unsupported names, {past_cap} past the limit of "
+                f"{_MAX_MEMBERSHIP_CHECKS}); reporting access as unverified."
+            )
+            raise PrivilegeInspectionError("Some principals holding grant authority couldn't be checked.")
+        return False
 
     def scheduler_can_read(self, fqn: str) -> bool:
         """Return whether the app SP can already ``SELECT`` from *fqn*.
