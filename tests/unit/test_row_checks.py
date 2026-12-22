@@ -571,7 +571,7 @@ def test_equality_check_with_column_tolerance_accepts_numeric_value(check_func: 
 @pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
 @pytest.mark.parametrize("tolerance", ["tol", F.col("tol")])
 @pytest.mark.parametrize(
-    "value", ["b", "b + 1", F.col("b"), "2025-01-01", datetime(2025, 1, 1), date(2025, 1, 1), "'x'", None]
+    "value", ["b", "b + 1", F.col("b"), "2025-01-01", datetime(2025, 1, 1), date(2025, 1, 1), "'x'", None, True]
 )
 def test_equality_check_rejects_column_tolerance_for_non_numeric_value(
     check_func: Callable[..., Column], tolerance_arg: str, tolerance: object, value: object
@@ -581,7 +581,7 @@ def test_equality_check_rejects_column_tolerance_for_non_numeric_value(
 
 
 @pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
-@pytest.mark.parametrize("value", ["b", "b + 1", F.col("b"), "2025-01-01", "'x'"])
+@pytest.mark.parametrize("value", ["b", "b + 1", F.col("b"), "2025-01-01", "'x'", True])
 def test_equality_check_accepts_numeric_tolerance_for_non_numeric_value(
     check_func: Callable[..., Column], value: object
 ):

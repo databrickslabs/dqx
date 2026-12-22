@@ -21,6 +21,7 @@ from databricks.labs.dqx.check_funcs import DQPattern
 from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY
 
 _SLOT_RE = re.compile(r"^\{\{\s*(.+?)\s*\}\}$")
+_MAX_FINITE_DOUBLE = "1.7976931348623157E308"
 
 # Row checks that cannot be faithfully row-tested via warehouse SQL today.
 _ROW_UNSUPPORTED: frozenset[str] = frozenset(
@@ -271,10 +272,9 @@ def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str |
     if _is_slot(tolerance):
         # TRY_CAST, so a value that is not a number fails the row instead of the query under ANSI mode
         as_double = f"TRY_CAST({tolerance.strip()} AS DOUBLE)"
-        guard = (
-            f"({as_double} IS NOT NULL AND NOT ISNAN({as_double}) AND {as_double} >= 0 "
-            f"AND {as_double} < DOUBLE('Infinity'))"
-        )
+        # One TRY_CAST: BETWEEN excludes negatives, infinity and NaN (Spark orders NaN above +Infinity), and
+        # COALESCE turns a null or non-numeric tolerance into FALSE.
+        guard = f"COALESCE({as_double} BETWEEN 0 AND {_MAX_FINITE_DOUBLE}, FALSE)"
         return as_double, guard
     # Strings are rejected too: DQX reads any other string tolerance, numeric-looking or not, as a column name.
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
@@ -296,7 +296,7 @@ def _equality_parts(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> tuple[s
     abs_sql, abs_guard = _tolerance_operand(abs_tol, param="abs_tolerance")
     rel_sql, rel_guard = _tolerance_operand(rel_tol, param="rel_tolerance")
     guards = [g for g in (abs_guard, rel_guard) if g is not None]
-    if not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         if guards:
             raise NativeTestCompileError("{{slot}} tolerances are only supported when 'value' is a number.")
         return f"({col} = {val_sql})", None

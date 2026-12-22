@@ -292,6 +292,7 @@ def _make_condition_handling_nulls(
     col_expr_str: str,
     col_str_norm: str,
     alias_suffix: str,
+    priority_failures: list[tuple[Column, Column]] | None = None,
 ) -> Column:
     """Build a check condition column, optionally failing on null values.
 
@@ -308,18 +309,24 @@ def _make_condition_handling_nulls(
         col_expr_str: string representation of the column expression, used in messages
         col_str_norm: normalized column name, used to build the result alias
         alias_suffix: suffix describing the failure, used to build the result alias
+        priority_failures: optional *(condition, message)* pairs that fail the row whatever *allow_nulls* is,
+            and whose message is reported before the null value message; the first matching pair wins
 
     Returns:
         Column object for condition
     """
     if allow_nulls:
-        return make_condition(condition, message, f"{col_str_norm}_{alias_suffix}")
+        alias = f"{col_str_norm}_{alias_suffix}"
+    else:
+        condition = col_expr.isNull() | condition
+        message = F.when(col_expr.isNull(), F.lit(f"Column '{col_expr_str}' value is null")).otherwise(message)
+        alias = f"{col_str_norm}_is_null_or_{alias_suffix}"
 
-    return make_condition(
-        col_expr.isNull() | condition,
-        F.when(col_expr.isNull(), F.lit(f"Column '{col_expr_str}' value is null")).otherwise(message),
-        f"{col_str_norm}_is_null_or_{alias_suffix}",
-    )
+    for failure_condition, failure_message in reversed(priority_failures or []):
+        condition = failure_condition | condition
+        message = F.when(failure_condition, failure_message).otherwise(message)
+
+    return make_condition(condition, message, alias)
 
 
 def _matches_pattern(column: str | Column, pattern: DQPattern) -> Column:
@@ -1441,7 +1448,8 @@ def _equality_check(
     invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None]
     # Tolerances only apply to a numeric literal value. A numeric tolerance is ignored for any other value,
     # as before, while a per-row tolerance is rejected so that it is never silently ignored.
-    tolerances_apply = isinstance(value, (int, float, Decimal))
+    # bool is a subclass of int, so exclude it explicitly
+    tolerances_apply = isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
     if invalid_checks and not tolerances_apply:
         raise InvalidParameterError(
             "Column tolerances for 'abs_tolerance' or 'rel_tolerance' are only supported when 'value' is a number"
@@ -1467,11 +1475,6 @@ def _equality_check(
         F.lit(f"' in Column '{col_expr_str}' is {relation} to value: "),
         value_expr.cast("string"),
     )
-    # abs_tolerance is reported first when both tolerances are invalid
-    for invalid_condition, invalid_message in reversed(invalid_checks):
-        condition = invalid_condition | condition
-        message = F.when(invalid_condition, invalid_message).otherwise(message)
-
     return _make_condition_handling_nulls(
         allow_nulls,
         condition,
@@ -1480,6 +1483,8 @@ def _equality_check(
         col_expr_str,
         col_str_norm,
         "equal_to_value" if negate else "not_equal_to_value",
+        # an invalid tolerance is reported even for a null column value; abs_tolerance first when both are invalid
+        priority_failures=invalid_checks,
     )
 
 

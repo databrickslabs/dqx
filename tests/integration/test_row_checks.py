@@ -5248,8 +5248,8 @@ def test_col_is_equal_to_fails_rows_with_invalid_column_tolerance(spark):
             [3, abs_msg("-1.0"), rel_msg("-1.0"), abs_msg("-1.0")],
             [4, abs_msg("Infinity"), rel_msg("Infinity"), abs_msg("Infinity")],
             [5, abs_msg("-Infinity"), rel_msg("-Infinity"), abs_msg("-Infinity")],
-            # a null column value is reported as such when allow_nulls=False
-            [6, abs_msg("null"), rel_msg("null"), "Column 'a' value is null"],
+            # an invalid tolerance is reported before a null column value, even when allow_nulls=False
+            [6, abs_msg("null"), rel_msg("null"), abs_msg("null")],
             # valid tolerance: nulls follow allow_nulls
             [7, None, None, "Column 'a' value is null"],
         ],

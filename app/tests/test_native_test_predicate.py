@@ -78,7 +78,7 @@ class TestCompileNativeTestPredicate:
             {"column": "{{a}}", "value": 10, "abs_tolerance": "{{tol}}", "rel_tolerance": 0.01},
         )
         tol = "TRY_CAST({{tol}} AS DOUBLE)"
-        guard = f"({tol} IS NOT NULL AND NOT ISNAN({tol}) AND {tol} >= 0 AND {tol} < DOUBLE('Infinity'))"
+        guard = f"COALESCE({tol} BETWEEN 0 AND 1.7976931348623157E308, FALSE)"
         match = f"((ABS({{{{a}}}} - 10) <= {tol}) OR (ABS({{{{a}}}} - 10) <= 0.01 * GREATEST(ABS({{{{a}}}}), ABS(10))))"
         assert pred == f"({guard} AND {match})"
 
@@ -87,10 +87,10 @@ class TestCompileNativeTestPredicate:
             "is_not_equal_to", {"column": "{{a}}", "value": 10, "rel_tolerance": "{{rel}}"}
         )
         rel = "TRY_CAST({{rel}} AS DOUBLE)"
-        assert pred.startswith(f"(({rel} IS NOT NULL AND ")
+        assert pred.startswith(f"(COALESCE({rel} BETWEEN 0 AND ")
         assert pred.endswith(f" AND NOT (ABS({{{{a}}}} - 10) <= {rel} * GREATEST(ABS({{{{a}}}}), ABS(10))))")
 
-    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x"])
+    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x", True])
     def test_is_equal_to_ignores_numeric_tolerance_for_non_numeric_value(self, value):
         pred = compile_native_test_predicate(
             "is_equal_to", {"column": "{{a}}", "value": value, "abs_tolerance": 0.5, "rel_tolerance": 0.1}
@@ -98,7 +98,7 @@ class TestCompileNativeTestPredicate:
         assert pred.startswith("({{a}} = ") and "ABS" not in pred
 
     @pytest.mark.parametrize("function", ["is_equal_to", "is_not_equal_to"])
-    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x"])
+    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x", True])
     def test_rejects_slot_tolerance_for_non_numeric_value(self, function, value):
         with pytest.raises(NativeTestCompileError, match="only supported when 'value' is a number"):
             compile_native_test_predicate(function, {"column": "{{a}}", "value": value, "abs_tolerance": "{{tol}}"})
