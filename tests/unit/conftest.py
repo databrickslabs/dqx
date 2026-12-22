@@ -198,3 +198,28 @@ def anomaly_cleanup_workspace() -> Mock:
     workspace.registered_models = create_autospec(RegisteredModelsAPI, instance=True)
     workspace.model_versions = create_autospec(ModelVersionsAPI, instance=True)
     return workspace
+
+
+@pytest.fixture
+def make_dataframe_mock() -> Callable[..., MagicMock]:
+    """Build DataFrame mocks whose derived DataFrames keep their *isStreaming*, as Spark DataFrames do.
+
+    Every call on a derived DataFrame, including its writes, is recorded on the mock that is returned.
+    """
+
+    def create(*, is_streaming: bool = False) -> MagicMock:
+        dataframe_mock_class = type("DataFrameMock", (MagicMock,), {"isStreaming": is_streaming})
+        return dataframe_mock_class(spec=DataFrame)
+
+    return create
+
+
+@pytest.fixture
+def written_locations() -> Callable[[Mock], list[str]]:
+    """Return the table and path locations written through a mock and its derived objects, in call order."""
+
+    def collect(mock: Mock) -> list[str]:
+        write_methods = (".saveAsTable", ".save", ".toTable", ".start")
+        return [call.args[0] for call in mock.mock_calls if call[0].endswith(write_methods) and call.args]
+
+    return collect
