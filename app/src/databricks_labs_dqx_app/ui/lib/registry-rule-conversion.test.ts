@@ -351,7 +351,7 @@ describe("parseDqxCheckJson — reusable slot names survive the round-trip (item
     expect(nativeArguments(definition.slots ?? [], isNotNull)).toEqual({ column: "{{email}}" });
   });
 
-  test("keeps a filter-only slot named like the list argument out of the imported arguments", () => {
+  test("keeps a filter-only slot named like the list argument out of the arguments, on import and re-save", () => {
     const { definition } = parse(
       {
         filter: "{{columns}} IS NOT NULL",
@@ -361,6 +361,7 @@ describe("parseDqxCheckJson — reusable slot names survive the round-trip (item
     );
     expect(definition.slots?.map((s) => s.name)).toEqual(["customer_id", "columns"]);
     expect(definition.body.arguments).toEqual({ columns: ["{{customer_id}}"] });
+    expect(nativeArguments(definition.slots ?? [], foreignKey)).toEqual({ columns: ["{{customer_id}}"] });
   });
 });
 
