@@ -276,7 +276,12 @@ def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str |
         # COALESCE turns a null or non-numeric tolerance into FALSE.
         guard = f"COALESCE({as_double} BETWEEN 0 AND {_MAX_FINITE_DOUBLE}, FALSE)"
         return as_double, guard
-    # Strings are rejected too: DQX reads any other string tolerance, numeric-looking or not, as a column name.
+    # DQX reads any other string tolerance, numeric-looking or not, as a column name. Column-bearing arguments
+    # reach the Test tab as {{slot}} placeholders, so a bare name here is rejected rather than read as a literal.
+    if isinstance(tolerance, str):
+        raise NativeTestCompileError(
+            f"A column name for '{param}' must be passed as a {{{{slot}}}} placeholder, e.g. '{{{{tol}}}}'."
+        )
     if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
         raise NativeTestCompileError(f"Expected a number or a {{{{slot}}}} placeholder for '{param}'.")
     value = float(tolerance)
@@ -293,12 +298,14 @@ def _equality_parts(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> tuple[s
     value, and a ``{{slot}}`` tolerance is rejected.
     """
     val_sql = _sql_operand(value)
+    numeric_value = isinstance(value, (int, float)) and not isinstance(value, bool)
+    # Check the value first, so a column tolerance with a non-numeric value fails for the same reason as in DQX.
+    if not numeric_value and any(isinstance(tol, str) for tol in (abs_tol, rel_tol)):
+        raise NativeTestCompileError("Column tolerances are only supported when 'value' is a number.")
     abs_sql, abs_guard = _tolerance_operand(abs_tol, param="abs_tolerance")
     rel_sql, rel_guard = _tolerance_operand(rel_tol, param="rel_tolerance")
     guards = [g for g in (abs_guard, rel_guard) if g is not None]
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        if guards:
-            raise NativeTestCompileError("{{slot}} tolerances are only supported when 'value' is a number.")
+    if not numeric_value:
         return f"({col} = {val_sql})", None
     parts: list[str] = []
     if abs_sql is not None:

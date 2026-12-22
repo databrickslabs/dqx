@@ -99,9 +99,18 @@ class TestCompileNativeTestPredicate:
 
     @pytest.mark.parametrize("function", ["is_equal_to", "is_not_equal_to"])
     @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x", True])
-    def test_rejects_slot_tolerance_for_non_numeric_value(self, function, value):
+    @pytest.mark.parametrize("tolerance", ["{{tol}}", "tol"])
+    def test_rejects_column_tolerance_for_non_numeric_value(self, function, value, tolerance):
+        # the value is checked first, so a slot or a bare name fails for the same reason as in DQX
         with pytest.raises(NativeTestCompileError, match="only supported when 'value' is a number"):
-            compile_native_test_predicate(function, {"column": "{{a}}", "value": value, "abs_tolerance": "{{tol}}"})
+            compile_native_test_predicate(function, {"column": "{{a}}", "value": value, "abs_tolerance": tolerance})
+
+    @pytest.mark.parametrize("function", ["is_equal_to", "is_not_equal_to"])
+    @pytest.mark.parametrize("param", ["abs_tolerance", "rel_tolerance"])
+    def test_requires_column_name_tolerance_as_slot(self, function, param):
+        # DQX accepts a bare column name, but column-bearing arguments reach the Test tab as {{slot}} placeholders
+        with pytest.raises(NativeTestCompileError, match=r"must be passed as a \{\{slot\}\} placeholder"):
+            compile_native_test_predicate(function, {"column": "{{a}}", "value": 1, param: "tol"})
 
     def test_is_not_equal_to_scalar_tolerance(self):
         pred = compile_native_test_predicate(

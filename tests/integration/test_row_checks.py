@@ -5305,6 +5305,22 @@ def test_col_is_equal_to_reports_abs_tolerance_first_when_both_tolerances_are_in
     assertDataFrameEqual(actual, expected)
 
 
+def test_col_is_equal_to_resolves_dotted_tolerance_names(spark):
+    """A dotted tolerance name is a struct path, as for the checked column; a back-quoted name is read literally."""
+    test_df = spark.createDataFrame(
+        [[10.4, 0.5, {"tol": 0.1}]], "a: double, `my.tol`: double, limits: struct<tol: double>"
+    )
+    actual = test_df.select(
+        is_equal_to("a", 10.0, abs_tolerance="`my.tol`").alias("quoted_dotted_name"),
+        is_equal_to("a", 10.0, abs_tolerance="limits.tol").alias("struct_field"),
+    )
+    expected = spark.createDataFrame(
+        [[None, "Value '10.4' in Column 'a' is not equal to value: 10.0"]],
+        "quoted_dotted_name: string, struct_field: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
 def test_col_is_equal_to_reads_string_tolerance_as_column_name(spark):
     """A string tolerance is a column name, never a SQL expression."""
     test_df = spark.createDataFrame([[10.0, 0.5]], "a: double, tol: double")

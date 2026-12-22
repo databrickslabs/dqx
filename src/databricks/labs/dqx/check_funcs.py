@@ -1,6 +1,7 @@
 import datetime
 import math
 import re
+import sys
 import warnings
 import ipaddress
 import uuid
@@ -1302,7 +1303,8 @@ def is_equal_to(
             values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
             Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
             tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
-            dotted name such as *limits.tol* refers to a struct field. A row fails the check when its tolerance is
+            dotted name such as *limits.tol* refers to a struct field, as for *column*; wrap a name that itself
+            contains a dot in backticks. A row fails the check when its tolerance is
             null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
             15 significant digits (e.g. integers above 2^53) may not be compared exactly.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
@@ -1345,7 +1347,8 @@ def is_not_equal_to(
             values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
             Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
             tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
-            dotted name such as *limits.tol* refers to a struct field. A row fails the check when its tolerance is
+            dotted name such as *limits.tol* refers to a struct field, as for *column*; wrap a name that itself
+            contains a dot in backticks. A row fails the check when its tolerance is
             null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
             15 significant digits (e.g. integers above 2^53) may not be compared exactly.
         rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
@@ -1416,10 +1419,9 @@ def _resolve_tolerance(
     tol_expr = F.col(tolerance.strip()) if isinstance(tolerance, str) else tolerance
     # try_cast, so a value that is not a number counts as null instead of failing the query under ANSI mode
     tol_double = tol_expr.try_cast("double")
-    # Never null, as TRUE OR NULL is TRUE. NaN is checked explicitly because Spark orders NaN above +Infinity.
-    is_invalid = (
-        tol_double.isNull() | F.isnan(tol_double) | (tol_double < F.lit(0.0)) | (tol_double == F.lit(float("inf")))
-    )
+    # A single reference to the tolerance: between() excludes negatives, infinity and NaN (Spark orders NaN above
+    # +Infinity), and coalesce() turns a null or non-numeric tolerance into an invalid one, so this is never null.
+    is_invalid = ~F.coalesce(tol_double.between(F.lit(0.0), F.lit(sys.float_info.max)), F.lit(False))
     invalid_message = F.concat_ws(
         "",
         F.lit(f"Tolerance '{name}' value '"),
