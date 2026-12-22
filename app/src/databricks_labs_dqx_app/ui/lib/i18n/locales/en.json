@@ -2335,7 +2335,7 @@
     "rowFilterUnsafe": "This filter contains prohibited SQL and can't be used.",
     "rowFilterHint": "Hint: {{hint}}",
     "rowFilterHintDatetimeUnit": "a date-part unit such as YEAR must be written without quotes, e.g. dateadd(YEAR, -3, current_date())",
-    "rowFilterUnbalancedParentheses": "This filter closes a parenthesis it never opened, so it isn't a single condition.",
+    "rowFilterUnbalancedParentheses": "This filter's parentheses don't match, so it isn't a single condition.",
     "rowFilterTableUnavailable": "Couldn't read this table to check the filter. It will be checked when the rules run.",
     "rowFilterUnresolvedPlaceholder": "The filter uses a placeholder that isn't mapped to a column, so it can't be checked yet.",
     "rowFilterCheckUnavailable": "Couldn't check the filter right now. It will be checked when the rules run.",

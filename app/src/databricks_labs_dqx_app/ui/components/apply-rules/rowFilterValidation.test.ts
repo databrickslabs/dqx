@@ -6,13 +6,16 @@ import {
   planRowFilterValidation,
   rowFilterCheckBaseline,
   runnableTargetKeys,
+  shownRowFilterValidation,
   summarizeRuleValidation,
   type RuleRowFilterValidation,
 } from "./rowFilterValidation";
 
-function registryRule(ruleId: string, filter: string | null, slots: string[] = []): RegistryRuleOut {
+function registryRule(ruleId: string, filter: string | null, slots: string[] = [], version = 1): RegistryRuleOut {
   return {
     rule_id: ruleId,
+    version,
+    // The live definition; the server checks the snapshot of the version the application runs.
     definition: { filter, slots: slots.map((name) => ({ name, family: "any", cardinality: "one" })) },
   } as unknown as RegistryRuleOut;
 }
@@ -21,8 +24,14 @@ function applied(
   ruleId: string,
   rowFilter: string | null,
   columnMapping: Record<string, string>[] = [],
+  pinnedVersion: number | null = null,
 ): AppliedRuleOut {
-  return { rule_id: ruleId, row_filter: rowFilter, column_mapping: columnMapping } as unknown as AppliedRuleOut;
+  return {
+    rule_id: ruleId,
+    row_filter: rowFilter,
+    column_mapping: columnMapping,
+    pinned_version: pinnedVersion,
+  } as unknown as AppliedRuleOut;
 }
 
 function byId(...rules: RegistryRuleOut[]): Map<string, RegistryRuleOut> {
@@ -34,14 +43,14 @@ function answer(status: RowFilterValidationOut["status"], extra: Partial<RowFilt
 }
 
 describe("planRowFilterValidation", () => {
-  test("an unchanged filter is not checked, so opening a table runs nothing", () => {
-    const rows = [applied("r1", "state = 'TX'")];
-    const plan = planRowFilterValidation(rows, rows, byId(registryRule("r1", null)));
+  test("an unchanged application is not checked, so opening an approved table runs nothing", () => {
+    const rows = [applied("r1", "state = 'TX'", [], 1)];
+    const plan = planRowFilterValidation(rows, rows, byId(registryRule("r1", null, [], 2)));
     expect(plan.targets).toEqual([]);
     expect(plan.keysByRule.size).toBe(0);
   });
 
-  test("an edited override is checked as typed", () => {
+  test("an edited override is sent as the filter to check", () => {
     const plan = planRowFilterValidation(
       [applied("r1", "state = 'CA'")],
       [applied("r1", "state = 'TX'")],
@@ -51,56 +60,65 @@ describe("planRowFilterValidation", () => {
     expect(plan.inheritedRules.has("r1")).toBe(false);
   });
 
-  test("clearing an override checks the rule's default it now inherits", () => {
+  test("clearing an override sends no filter, so the server checks the version's filter it now inherits", () => {
     const plan = planRowFilterValidation(
       [applied("r1", null)],
       [applied("r1", "state = 'TX'")],
       byId(registryRule("r1", "year > 2000")),
     );
-    expect(plan.targets.map((t) => t.rowFilter)).toEqual(["year > 2000"]);
+    expect(plan.targets.map((t) => t.rowFilter)).toEqual([null]);
     expect(plan.inheritedRules.has("r1")).toBe(true);
   });
 
-  test("a newly applied rule's default filter is checked", () => {
-    const plan = planRowFilterValidation([applied("r1", null)], [], byId(registryRule("r1", "year > 2000")));
-    expect(plan.targets).toHaveLength(1);
+  test("an application pinned to v1 is sent with v1, not the rule's current v2", () => {
+    const plan = planRowFilterValidation([applied("r1", null, [], 1)], [], byId(registryRule("r1", "v2 filter", [], 2)));
+    expect(plan.targets.map((t) => [t.ruleId, t.pinnedVersion, t.rowFilter])).toEqual([["r1", 1, null]]);
   });
 
-  test("a slot the filter names is mapped per group, and remapping it re-checks", () => {
-    const rule = registryRule("r1", "{{col}} IS NOT NULL AND {{col}} <> ''", ["col"]);
+  test("changing the pin from v1 to v2 is checked, though the override is unchanged", () => {
+    const plan = planRowFilterValidation(
+      [applied("r1", null, [], 2)],
+      [applied("r1", null, [], 1)],
+      byId(registryRule("r1", "v2 filter", [], 2)),
+    );
+    expect(plan.targets.map((t) => t.pinnedVersion)).toEqual([2]);
+  });
+
+  test("moving from a pin to following latest is checked", () => {
+    const plan = planRowFilterValidation(
+      [applied("r1", null)],
+      [applied("r1", null, [], 1)],
+      byId(registryRule("r1", "v2 filter", [], 2)),
+    );
+    expect(plan.targets.map((t) => t.pinnedVersion)).toEqual([null]);
+  });
+
+  test("remapping a group re-checks the application with all its groups", () => {
     const plan = planRowFilterValidation(
       [applied("r1", null, [{ col: "a" }, { col: "b" }])],
       [applied("r1", null, [{ col: "a" }])],
-      byId(rule),
+      byId(registryRule("r1", "{{col}} > 0", ["col"])),
     );
-    // Group "a" is unchanged; only the new mapping is checked.
-    expect(plan.targets.map((t) => t.columnMapping)).toEqual([{ col: "b" }]);
+    expect(plan.targets.map((t) => t.columnMappings)).toEqual([[{ col: "a" }, { col: "b" }]]);
   });
 
-  test("a filter naming no slot is checked once however many groups the rule maps", () => {
+  test("the same mapping written in another key order is not a change", () => {
     const plan = planRowFilterValidation(
-      [applied("r1", "state = 'TX'", [{ col: "a" }, { col: "b" }])],
-      [],
-      byId(registryRule("r1", null, ["col"])),
+      [applied("r1", null, [{ b: "y", a: "x" }])],
+      [applied("r1", null, [{ a: "x", b: "y" }])],
+      byId(registryRule("r1", "{{a}} > {{b}}", ["a", "b"])),
     );
-    expect(plan.targets).toHaveLength(1);
-    expect(plan.targets[0].columnMapping).toEqual({});
+    expect(plan.targets).toEqual([]);
   });
 
-  test("a group missing a slot the filter names, or a rule not yet mapped, is skipped", () => {
-    const rule = registryRule("r1", "{{col}} > 0", ["col", "other"]);
-    expect(planRowFilterValidation([applied("r1", null, [{ other: "x" }])], [], byId(rule)).targets).toEqual([]);
-    expect(planRowFilterValidation([applied("r1", null, [])], [], byId(rule)).targets).toEqual([]);
-  });
-
-  test("identical filters across rules are sent once", () => {
+  test("every application is sent, since the server knows which versions have a filter", () => {
     const plan = planRowFilterValidation(
-      [applied("r1", "x > 0"), applied("r2", "x > 0")],
+      [applied("r1", null), applied("r2", null)],
       [],
       byId(registryRule("r1", null), registryRule("r2", null)),
     );
-    expect(plan.targets).toHaveLength(1);
-    expect(plan.keysByRule.get("r1")).toEqual(plan.keysByRule.get("r2"));
+    expect(plan.targets.map((t) => t.ruleId)).toEqual(["r1", "r2"]);
+    expect(plan.keysByRule.get("r1")).not.toEqual(plan.keysByRule.get("r2"));
   });
 });
 
@@ -128,12 +146,17 @@ describe("summarizeRuleValidation", () => {
   });
 
   test("pending, then unavailable, then unverified win over valid", () => {
-    expect(summarizeRuleValidation([answer("valid"), "pending"], true).status).toBe("pending");
-    expect(summarizeRuleValidation([answer("valid"), "unavailable"], true).status).toBe("unavailable");
+    expect(summarizeRuleValidation([answer("valid"), "pending"], true)?.status).toBe("pending");
+    expect(summarizeRuleValidation([answer("valid"), "unavailable"], true)?.status).toBe("unavailable");
     expect(
       summarizeRuleValidation([answer("valid"), answer("unverified", { reason: "table_unavailable" })], true),
     ).toEqual({ status: "unverified", inherited: true, reason: "table_unavailable" });
     expect(summarizeRuleValidation([answer("valid")], false)).toEqual({ status: "valid", inherited: false });
+  });
+
+  test("a rule that runs with no filter shows nothing", () => {
+    expect(summarizeRuleValidation([answer("valid", { reason: "not_applicable" })], true)).toBeNull();
+    expect(summarizeRuleValidation(["pending"], true)?.status).toBe("pending");
   });
 });
 
@@ -191,5 +214,25 @@ describe("runnableTargetKeys", () => {
     const answered = new Set(["a", "b", "c"]);
     const runnable = runnableTargetKeys(["a", "b", "c", "d", "e", "f"], (k) => answered.has(k), 2);
     expect([...runnable]).toEqual(["a", "b", "c", "d", "e"]);
+  });
+});
+
+describe("shownRowFilterValidation", () => {
+  const pending: RuleRowFilterValidation = { status: "pending", inherited: true };
+  const unavailable: RuleRowFilterValidation = { status: "unavailable", inherited: true };
+  const invalid: RuleRowFilterValidation = { status: "invalid", inherited: true, errorClass: "X" };
+
+  test("a card with no filter in view shows no pending or unavailable line", () => {
+    expect(shownRowFilterValidation(pending, null, null)).toBeUndefined();
+    expect(shownRowFilterValidation(unavailable, "  ", "")).toBeUndefined();
+  });
+
+  test("a card with a filter in view shows the check as it runs", () => {
+    expect(shownRowFilterValidation(pending, "state = 'TX'", null)).toBe(pending);
+    expect(shownRowFilterValidation(unavailable, null, "year > 2000")).toBe(unavailable);
+  });
+
+  test("an answer always shows, as a pinned version can hold a filter the rule no longer has", () => {
+    expect(shownRowFilterValidation(invalid, null, null)).toBe(invalid);
   });
 });

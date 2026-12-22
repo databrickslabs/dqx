@@ -19,14 +19,16 @@ const MAX_CHECKS_IN_FLIGHT = 4;
 const NO_TARGETS: RowFilterValidationTarget[] = [];
 
 /**
- * Checks, against the table, every staged row filter that differs from
+ * Checks, against the table, every staged application that differs from
  * *baselineRows* (see `planRowFilterValidation` and `rowFilterCheckBaseline`),
- * once typing pauses. Results are cached per (table, filter, mapping), so the
- * header's Submit gate and the rule cards read the same answers.
+ * once typing pauses. The server resolves the rule version each runs. Results are
+ * cached per (table, rule, version, override, mappings), so the header's Submit
+ * gate and the rule cards read the same answers.
  *
- * @returns *validations*: the state per rule_id, without rules whose filters match
- *   the baseline. *planning*: true until the registry rules load, since a rule's
- *   default filter can't be planned before then (a failed load counts as loaded).
+ * @returns *validations*: the state per rule_id, without rules that match the
+ *   baseline or run with no filter. *planning*: true until the registry rules load,
+ *   since a rule's current version can't be planned before then (a failed load
+ *   counts as loaded).
  */
 export function useRowFilterValidations(
   stagedRows: AppliedRuleOut[],
@@ -50,7 +52,7 @@ export function useRowFilterValidations(
 
   const queryClient = useQueryClient();
   const queryKeyFor = (target: RowFilterValidationTarget) =>
-    ["validateRowFilter", tableFqn, target.rowFilter, target.columnMapping] as const;
+    ["validateRowFilter", tableFqn, target.key] as const;
   // Re-read on every render: a check settling re-renders this hook and frees a slot.
   const settledKeys = new Set(
     targets
@@ -73,7 +75,13 @@ export function useRowFilterValidations(
       queryFn: async ({ signal }: { signal: AbortSignal }) =>
         (
           await validateRowFilter(
-            { table_fqn: tableFqn, row_filter: target.rowFilter, column_mapping: target.columnMapping },
+            {
+              table_fqn: tableFqn,
+              rule_id: target.ruleId,
+              pinned_version: target.pinnedVersion,
+              row_filter: target.rowFilter,
+              column_mappings: target.columnMappings,
+            },
             { signal },
           )
         ).data,
@@ -91,13 +99,11 @@ export function useRowFilterValidations(
       byKey.set(target.key, result?.data ?? (result?.isError ? "unavailable" : "pending"));
     });
     for (const [ruleId, keys] of plan.keysByRule) {
-      out.set(
-        ruleId,
-        summarizeRuleValidation(
-          keys.map((key) => byKey.get(key) ?? "pending"),
-          plan.inheritedRules.has(ruleId),
-        ),
+      const validation = summarizeRuleValidation(
+        keys.map((key) => byKey.get(key) ?? "pending"),
+        plan.inheritedRules.has(ruleId),
       );
+      if (validation) out.set(ruleId, validation);
     }
     return out;
   }, [enabled, plan, results, targets]);

@@ -3438,25 +3438,30 @@ export interface RowFilterSlotIn {
   family?: RowFilterSlotInFamily;
 }
 
-/**
- * Slot name -> mapped column (comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer does. Each column must be a plain column reference.
- */
-export type RowFilterValidationInColumnMapping = {[key: string]: string};
+export type RowFilterValidationInColumnMappingsItem = {[key: string]: string};
 
 /**
- * A row filter to check: against the table it will run on, or, with no table, a rule's default filter.
+ * A row filter to check: an applied rule's on its table, or a registry rule's default filter.
+ *
+ * With *table_fqn* and *rule_id* the server resolves the rule version the application
+ * runs, as the materializer does, and checks its filter (or the *row_filter* override)
+ * for each of *column_mappings*. Without them, *row_filter* is a rule's default filter,
+ * checked against *slots*.
  */
 export interface RowFilterValidationIn {
-  /** Three-part name of the table. Omit it to check a rule's default filter against its slots. */
+  /** With rule_id: the three-part name of the table the rule is applied to. Omit both to check a rule's default filter against its slots. */
   table_fqn?: string | null;
+  /** With table_fqn: the applied registry rule whose filter to check. */
+  rule_id?: string | null;
+  /** With rule_id: the version the application is pinned to; None follows latest. */
+  pinned_version?: number | null;
+  /** The SQL WHERE predicate. With rule_id: the table-level override, or omitted to inherit the rule version's filter. Otherwise required: the rule's default filter. */
+  row_filter?: string | null;
   /**
-     * The SQL WHERE predicate: an applied rule's override, or the rule default it inherits.
-     * @minLength 1
-     * @maxLength 4000
+     * With rule_id: the application's mapping groups, each slot name -> mapped column (comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer does. Each column must be a plain column reference.
+     * @maxItems 200
      */
-  row_filter: string;
-  /** Slot name -> mapped column (comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer does. Each column must be a plain column reference. */
-  column_mapping?: RowFilterValidationInColumnMapping;
+  column_mappings?: RowFilterValidationInColumnMappingsItem[];
   /**
      * Without a table: the rule's slots, each analysed as a typed NULL column of its family.
      * @maxItems 200
@@ -3486,6 +3491,7 @@ export const RowFilterValidationOutReason = {
   unresolved_placeholder: 'unresolved_placeholder',
   table_unavailable: 'table_unavailable',
   undeclared_column: 'undeclared_column',
+  not_applicable: 'not_applicable',
 } as const;
 
 /**

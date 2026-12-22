@@ -27,7 +27,7 @@ import type { LabelDefinition } from "@/lib/api-custom";
 import { paramValueToRaw } from "@/lib/registry-rule-conversion";
 import { PredicatePolaritySwitch } from "@/components/rules/PredicatePolaritySwitch";
 import { PredicateEditor, type PredicateEditorTableColumn } from "@/components/rules/PredicateEditor";
-import type { RuleRowFilterValidation } from "./rowFilterValidation";
+import { shownRowFilterValidation, type RuleRowFilterValidation } from "./rowFilterValidation";
 import { rowFilterHintText } from "@/lib/row-filter-hints";
 import { LowcodeBuilder } from "@/components/rules/lowcode/LowcodeBuilder";
 import { JoinsBuilder } from "@/components/rules/lowcode/JoinsBuilder";
@@ -1091,7 +1091,11 @@ export function RuleConfigCard({
                       value: rule.row_filter ?? "",
                       onChange: onRowFilterChange,
                       disabled: !canEdit,
-                      validation: rowFilterValidation,
+                      validation: shownRowFilterValidation(
+                        rowFilterValidation,
+                        rule.row_filter,
+                        registryRule?.definition?.filter,
+                      ),
                       tableColumns,
                     }
                   : undefined

@@ -24,7 +24,7 @@ same hint the task runner adds to a failed run (:mod:`spark_error_hints`).
 import asyncio
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,7 +34,7 @@ from databricks.labs.dqx.utils import is_sql_query_safe
 from databricks_labs_dqx_app.backend.rule_test_sql import sql_type_for_family, substitute_slots
 from databricks_labs_dqx_app.backend.spark_error_hints import UNKNOWN_ERROR_CLASS, error_hint
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor, SqlStatementError
-from databricks_labs_dqx_app.backend.registry_models import split_mapped_columns
+from databricks_labs_dqx_app.backend.registry_models import RuleDefinition, split_mapped_columns
 from databricks_labs_dqx_app.backend.sql_utils import (
     is_simple_identifier,
     quote_fqn,
@@ -47,22 +47,28 @@ logger = logging.getLogger(__name__)
 
 RowFilterStatus = Literal["valid", "invalid", "unverified"]
 RowFilterReason = Literal[
-    "unbalanced_parentheses", "analysis_error", "unresolved_placeholder", "table_unavailable", "undeclared_column"
+    "unbalanced_parentheses",
+    "analysis_error",
+    "unresolved_placeholder",
+    "table_unavailable",
+    "undeclared_column",
+    "not_applicable",
 ]
 
 # The analysis-only probe returns no rows, but a cold warehouse can take a while to start.
 _PROBE_TIMEOUT_SECONDS = 60
-_PLACEHOLDER = re.compile(r"\{\{\s*[A-Za-z0-9_]+\s*\}\}")
+_PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z0-9_]+)\s*\}\}")
 # Spark's class (and subclasses) for a column it cannot resolve. A rule-level filter may name a column the
 # tables it is applied to have, so this class says nothing about the filter when there is no table.
 _UNRESOLVED_COLUMN_CLASS = "UNRESOLVED_COLUMN"
 # Alias of the typed-NULL subquery a rule-level filter is analysed against.
 _SLOTS_ALIAS = "dqx_slots"
-# String literals, quoted identifiers and comments, whose parentheses are not SQL structure. Lexed as Spark
-# does: a line comment ends at \r or \n, and a raw literal (r'...' / R"...") has no backslash escape. Copied
-# from core's sql_utils, where the pattern is private (the app also pins the published DQX release).
-_SQL_LITERAL_OR_COMMENT = re.compile(
-    r"--(?:\\\n|[^\r\n])*|/\*.*?\*/"
+# String literals, quoted identifiers and line comments, whose parentheses are not SQL structure. Lexed as
+# Spark does: a line comment ends at \r or \n, and a raw literal (r'...' / R"...") has no backslash escape.
+# Copied from core's sql_utils, where the pattern is private (the app runs on the published DQX release).
+# Block comments are matched by hand in _sql_structure, because Spark nests them.
+_SQL_LITERAL_OR_LINE_COMMENT = re.compile(
+    r"--(?:\\\n|[^\r\n])*"
     r"|(?<![A-Za-z0-9_])[rR]'[^']*'|(?<![A-Za-z0-9_])[rR]\"[^\"]*\""
     r"|'(?:[^'\\]|''|\\.)*'|\"(?:[^\"\\]|\"\"|\\.)*\"|`(?:[^`]|``)*`",
     re.DOTALL,
@@ -76,7 +82,8 @@ class RowFilterCheck:
     Attributes:
         status: *valid* when Spark analysed the filter; *invalid* when it could not;
             *unverified* when the check couldn't run (see *reason*).
-        reason: Why the filter is invalid or unverified, or None when it is valid.
+        reason: Why the filter is invalid or unverified, or None when it is valid. A valid
+            check is *not_applicable* when an applied rule runs with no filter to check.
         error_class: The Spark error class for an invalid filter (*UNKNOWN* when the
             warehouse named none), otherwise None.
         hint: The task runner's fix hint for *error_class*, or None.
@@ -88,8 +95,9 @@ class RowFilterCheck:
     hint: str | None = None
 
 
-# A filter that closes the probe's wrapping parenthesis is not one expression; the runner rejects it.
+# A filter whose parentheses don't pair up is not one expression; the runner rejects it.
 _NOT_ONE_EXPRESSION = RowFilterCheck(status="invalid", reason="unbalanced_parentheses")
+_NOT_APPLICABLE = RowFilterCheck(status="valid", reason="not_applicable")
 
 
 @dataclass(frozen=True)
@@ -111,29 +119,89 @@ def _require_safe(*texts: str) -> None:
         raise UnsafeSqlQueryError("The row filter contains prohibited SQL and cannot be used.")
 
 
-def closes_unopened_parenthesis(row_filter: str) -> bool:
-    """Return whether *row_filter* closes a parenthesis it never opened.
+def _sql_structure(text: str) -> str:
+    """Return *text* with its literals, quoted identifiers and comments blanked out, read as Spark lexes it.
 
-    The probe wraps the filter as *WHERE (<filter>)*, so a filter such as *1=1) OR (1=1*
-    would close that wrapper early and still analyse, while the task runner, which
-    parses the filter as one expression, rejects it. Parentheses inside string
-    literals, quoted identifiers and comments are ignored.
+    A block comment nests (``/* /* */ */`` is one comment), and one left open runs to the end.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < len(text) and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        match = _SQL_LITERAL_OR_LINE_COMMENT.match(text, i)
+        if match:
+            out.append(" ")
+            i = match.end()
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def has_unbalanced_parentheses(row_filter: str) -> bool:
+    """Return whether *row_filter*'s parentheses don't pair up.
+
+    The task runner parses a filter as one expression, so such a filter always fails
+    its run. The probe wraps the filter as *WHERE (<filter>)*, so a filter such as
+    *1=1) OR (1=1* would close that wrapper early and still analyse. Parentheses
+    inside string literals, quoted identifiers and comments are ignored.
 
     Args:
         row_filter: The filter text.
 
     Returns:
-        True when the parenthesis depth drops below zero anywhere in the filter.
+        True when the parenthesis depth drops below zero anywhere, or doesn't end at zero.
     """
     depth = 0
-    for char in _SQL_LITERAL_OR_COMMENT.sub(" ", row_filter):
+    for char in _sql_structure(row_filter):
         if char == "(":
             depth += 1
         elif char == ")":
             depth -= 1
             if depth < 0:
                 return True
-    return False
+    return depth != 0
+
+
+def applied_rule_probes(
+    definition: RuleDefinition, row_filter: str | None, column_mappings: Sequence[Mapping[str, str]]
+) -> tuple[str, list[dict[str, str]]]:
+    """Return the filter an applied rule runs with and the distinct mappings to check it with.
+
+    The filter is the table-level override, else the default of *definition*, as the
+    materializer renders it. Groups that leave a slot the filter names unmapped are
+    left out; groups that map the named slots the same way appear once.
+
+    Args:
+        definition: The definition of the rule version the application runs.
+        row_filter: The application's table-level filter override, or None to inherit.
+        column_mappings: The application's mapping groups, slot name to mapped column.
+
+    Returns:
+        The effective filter and the mappings to probe it with; no mappings when the rule
+        runs with no filter or no complete mapping, so there is nothing to check.
+    """
+    effective = (row_filter or "").strip() or (definition.filter or "").strip()
+    if not effective or (definition.slots and not column_mappings):
+        return effective, []
+    slot_names = {slot.name for slot in definition.slots}
+    named = sorted({name for name in _PLACEHOLDER.findall(effective) if name in slot_names})
+    mappings: list[dict[str, str]] = []
+    for group in column_mappings if named else [{}]:
+        mapping = {name: group[name] for name in named if group.get(name)}
+        if len(mapping) == len(named) and mapping not in mappings:
+            mappings.append(mapping)
+    return effective, mappings
 
 
 def _require_column_reference(column: str) -> None:
@@ -244,7 +312,7 @@ class RowFilterValidationService:
             raise ValueError("A row filter can only be checked against a table.")
         mapped = substitute_column_mapping(row_filter, column_mapping or {})
         _require_safe(row_filter, mapped)
-        if closes_unopened_parenthesis(mapped):
+        if has_unbalanced_parentheses(mapped):
             return _NOT_ONE_EXPRESSION
         if _PLACEHOLDER.search(mapped):
             return RowFilterCheck(status="unverified", reason="unresolved_placeholder")
@@ -257,6 +325,50 @@ class RowFilterValidationService:
         if await self._analysis_failure(f"SELECT 1 FROM {table} LIMIT 0") is not None:
             return RowFilterCheck(status="unverified", reason="table_unavailable")
         return _invalid(error_class)
+
+    async def validate_applied_rule(
+        self,
+        *,
+        table_fqn: str,
+        definition: RuleDefinition,
+        row_filter: str | None,
+        column_mappings: Sequence[Mapping[str, str]],
+    ) -> RowFilterCheck:
+        """Check the filter an applied rule runs with, once per mapping group that changes it.
+
+        The filter is the table-level override, else the default of *definition*, which
+        the caller resolves to the rule version the application runs (as the materializer
+        does). Groups that leave a slot the filter names unmapped are skipped, as the
+        Apply Rules card flags them already; groups that map the named slots the same way
+        are checked once.
+
+        Args:
+            table_fqn: The three-part name of the table the rule is applied to.
+            definition: The definition of the rule version the application runs.
+            row_filter: The application's table-level filter override, or None to inherit.
+            column_mappings: The application's mapping groups, slot name to mapped column.
+
+        Returns:
+            The first invalid check (or *table_unavailable*, which ends the scan), else the
+            first unverified one, else valid. Valid with reason *not_applicable* when
+            :func:`applied_rule_probes` finds nothing to check.
+
+        Raises:
+            ValueError: *table_fqn* or a mapped column is not a valid name.
+            UnsafeSqlQueryError: The filter failed the SQL safety check.
+        """
+        effective, mappings = applied_rule_probes(definition, row_filter, column_mappings)
+        first_unverified: RowFilterCheck | None = None
+        for mapping in mappings:
+            check = await self.validate(table_fqn=table_fqn, row_filter=effective, column_mapping=mapping)
+            # An unreadable table fails every group alike, so there is no point probing the rest.
+            if check.status == "invalid" or check.reason == "table_unavailable":
+                return check
+            if check.status == "unverified" and first_unverified is None:
+                first_unverified = check
+        if first_unverified is not None:
+            return first_unverified
+        return RowFilterCheck(status="valid") if mappings else _NOT_APPLICABLE
 
     async def validate_rule_filter(self, *, row_filter: str, slots: Sequence[FilterSlot]) -> RowFilterCheck:
         """Check that Spark can analyse a rule's default filter, which has no table yet.
@@ -282,7 +394,7 @@ class RowFilterValidationService:
         """
         mapped = substitute_slots(row_filter, {slot.name: slot.name for slot in slots})
         _require_safe(row_filter, mapped)
-        if closes_unopened_parenthesis(mapped):
+        if has_unbalanced_parentheses(mapped):
             return _NOT_ONE_EXPRESSION
         if _PLACEHOLDER.search(mapped):
             return RowFilterCheck(status="unverified", reason="unresolved_placeholder")

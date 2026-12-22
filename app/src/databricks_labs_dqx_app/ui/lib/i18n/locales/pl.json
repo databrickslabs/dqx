@@ -2509,7 +2509,7 @@
     "rowFilterUnsafe": "Ten filtr zawiera niedozwolony SQL i nie można go użyć.",
     "rowFilterHint": "Wskazówka: {{hint}}",
     "rowFilterHintDatetimeUnit": "jednostkę daty, taką jak YEAR, należy zapisać bez cudzysłowów, np. dateadd(YEAR, -3, current_date())",
-    "rowFilterUnbalancedParentheses": "Ten filtr zamyka nawias, którego nigdy nie otworzył, więc nie jest pojedynczym warunkiem.",
+    "rowFilterUnbalancedParentheses": "Nawiasy w tym filtrze nie są sparowane, więc nie jest on pojedynczym warunkiem.",
     "rowFilterTableUnavailable": "Nie udało się odczytać tej tabeli, aby sprawdzić filtr. Zostanie sprawdzony podczas uruchamiania reguł.",
     "rowFilterUnresolvedPlaceholder": "Filtr używa symbolu zastępczego, który nie jest przypisany do kolumny, więc nie można go jeszcze sprawdzić.",
     "rowFilterCheckUnavailable": "Nie udało się teraz sprawdzić filtra. Zostanie sprawdzony podczas uruchamiania reguł.",

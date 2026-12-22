@@ -12,16 +12,17 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from databricks_labs_dqx_app.backend.models import RowFilterSlotIn, RowFilterValidationIn
-from databricks_labs_dqx_app.backend.registry_models import RuleDefinition, RuleVersion
+from databricks_labs_dqx_app.backend.registry_models import RegistryRule, RuleDefinition, RuleVersion
 from databricks_labs_dqx_app.backend.routes.v1.row_filters import validate_row_filter
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.materializer import render_check
+from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
 from databricks_labs_dqx_app.backend.services.row_filter_validation_service import (
     FilterSlot,
     RowFilterCheck,
     RowFilterValidationService,
     build_slot_probe,
-    closes_unopened_parenthesis,
+    has_unbalanced_parentheses,
     substitute_column_mapping,
 )
 from databricks_labs_dqx_app.backend.spark_error_hints import DATETIME_UNIT_HINT
@@ -345,10 +346,13 @@ def test_dotted_mapped_column_is_kept() -> None:
         "region = 'EU' -- closes ) in a comment",
         "region = 'EU' /* ) */",
         "(a = 1) AND (b = 2)",
+        "(region = '(open') AND coalesce(a, 0) > 1",
+        # Spark nests block comments, so all of this after "a = 1" is one comment.
+        "a = 1 /* /* */ ) OR (1=1 */",
     ],
 )
 def test_parentheses_inside_literals_identifiers_and_comments_are_ignored(row_filter: str) -> None:
-    assert closes_unopened_parenthesis(row_filter) is False
+    assert has_unbalanced_parentheses(row_filter) is False
 
 
 @pytest.mark.parametrize(
@@ -363,14 +367,21 @@ def test_parentheses_inside_literals_identifiers_and_comments_are_ignored(row_fi
         r'x = R"\" ) OR (1=1 -- "',
         # Spark ends a line comment at a carriage return.
         "a = 1 -- note\r) OR (1=1",
+        # A parenthesis left open can't parse either.
+        "({{col}} > 0",
+        "(a = 1",
+        "((a = 1)",
+        "a IN (1, 2 -- )",
+        # The ")" sits inside a nested block comment, so the "(" stays open.
+        "(a = 1 /* /* */ ) */",
     ],
 )
-def test_filter_closing_the_wrapper_is_detected(row_filter: str) -> None:
-    assert closes_unopened_parenthesis(row_filter) is True
+def test_unbalanced_parentheses_are_detected(row_filter: str) -> None:
+    assert has_unbalanced_parentheses(row_filter) is True
 
 
 class TestSingleExpression:
-    """The runner parses a filter as one expression; one that closes the probe's wrapper is not."""
+    """The runner parses a filter as one expression; one whose parentheses don't pair up is not."""
 
     @pytest.mark.asyncio
     async def test_table_filter_closing_the_wrapper_is_invalid_without_a_query(
@@ -382,10 +393,11 @@ class TestSingleExpression:
         sql_executor_mock.query.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_rule_filter_closing_the_wrapper_is_invalid_without_a_query(
-        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    @pytest.mark.parametrize("row_filter", ["{{c}} = 1) OR (1=1", "({{c}} > 0"])
+    async def test_rule_filter_with_unbalanced_parentheses_is_invalid_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, row_filter: str
     ) -> None:
-        check = await service.validate_rule_filter(row_filter="{{c}} = 1) OR (1=1", slots=[FilterSlot("c", "any")])
+        check = await service.validate_rule_filter(row_filter=row_filter, slots=[FilterSlot("c", "any")])
 
         assert check == RowFilterCheck(status="invalid", reason="unbalanced_parentheses")
         sql_executor_mock.query.assert_not_called()
@@ -423,35 +435,41 @@ def app_settings() -> MagicMock:
     return settings
 
 
-def _body(row_filter: str = "region = 'EU'") -> RowFilterValidationIn:
-    return RowFilterValidationIn(table_fqn=_TABLE, row_filter=row_filter, column_mapping={"r": "region"})
+@pytest.fixture
+def registry() -> MagicMock:
+    return _registry_with_versions(1, {1: ("{{r}} = 'EU'", ("r",))})
+
+
+def _body(row_filter: str | None = None) -> RowFilterValidationIn:
+    return RowFilterValidationIn(
+        table_fqn=_TABLE, rule_id="r1", row_filter=row_filter, column_mappings=[{"r": "region"}]
+    )
 
 
 class TestRoute:
     @pytest.mark.asyncio
-    async def test_valid_filter(self, validation_service: MagicMock, app_settings: MagicMock) -> None:
-        validation_service.validate.return_value = RowFilterCheck(status="valid")
+    async def test_valid_filter(
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
+    ) -> None:
+        validation_service.validate_applied_rule.return_value = RowFilterCheck(status="valid")
 
-        out = await validate_row_filter(_body(), validation_service, app_settings)
+        out = await validate_row_filter(_body(), validation_service, app_settings, registry)
 
         assert out.status == "valid"
         assert out.error_class is None
-        validation_service.validate.assert_awaited_once_with(
-            table_fqn=_TABLE, row_filter="region = 'EU'", column_mapping={"r": "region"}
-        )
 
     @pytest.mark.asyncio
     async def test_invalid_filter_returns_class_and_hint_only(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
-        validation_service.validate.return_value = RowFilterCheck(
+        validation_service.validate_applied_rule.return_value = RowFilterCheck(
             status="invalid",
             reason="analysis_error",
             error_class="INVALID_PARAMETER_VALUE.DATETIME_UNIT",
             hint=DATETIME_UNIT_HINT,
         )
 
-        out = await validate_row_filter(_body(f"id = '{_SECRET_LITERAL}'"), validation_service, app_settings)
+        out = await validate_row_filter(_body(f"id = '{_SECRET_LITERAL}'"), validation_service, app_settings, registry)
 
         assert out.status == "invalid"
         assert out.reason == "analysis_error"
@@ -460,21 +478,25 @@ class TestRoute:
         assert _SECRET_LITERAL not in out.model_dump_json()
 
     @pytest.mark.asyncio
-    async def test_unverified_filter(self, validation_service: MagicMock, app_settings: MagicMock) -> None:
-        validation_service.validate.return_value = RowFilterCheck(status="unverified", reason="table_unavailable")
+    async def test_unverified_filter(
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
+    ) -> None:
+        validation_service.validate_applied_rule.return_value = RowFilterCheck(
+            status="unverified", reason="table_unavailable"
+        )
 
-        out = await validate_row_filter(_body(), validation_service, app_settings)
+        out = await validate_row_filter(_body(), validation_service, app_settings, registry)
 
         assert out.status == "unverified"
         assert out.reason == "table_unavailable"
 
     @pytest.mark.asyncio
     async def test_unsafe_filter_is_reported_invalid(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
-        validation_service.validate.side_effect = UnsafeSqlQueryError("prohibited")
+        validation_service.validate_applied_rule.side_effect = UnsafeSqlQueryError("prohibited")
 
-        out = await validate_row_filter(_body(), validation_service, app_settings)
+        out = await validate_row_filter(_body(), validation_service, app_settings, registry)
 
         assert out.status == "invalid"
         assert out.reason == "unsafe_sql"
@@ -482,45 +504,66 @@ class TestRoute:
 
     @pytest.mark.asyncio
     async def test_bad_table_name_is_400_without_echoing_it(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
-        validation_service.validate.side_effect = ValueError("Invalid fully qualified name: 'evil'")
+        validation_service.validate_applied_rule.side_effect = ValueError("Invalid fully qualified name: 'evil'")
 
         with pytest.raises(HTTPException) as exc:
-            await validate_row_filter(_body(), validation_service, app_settings)
+            await validate_row_filter(_body(), validation_service, app_settings, registry)
 
         assert exc.value.status_code == 400
         assert "evil" not in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_warehouse_failure_is_502_without_raw_text(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
-        validation_service.validate.side_effect = RuntimeError(f"timed out on '{_SECRET_LITERAL}'")
+        validation_service.validate_applied_rule.side_effect = RuntimeError(f"timed out on '{_SECRET_LITERAL}'")
 
         with pytest.raises(HTTPException) as exc:
-            await validate_row_filter(_body(), validation_service, app_settings)
+            await validate_row_filter(_body(), validation_service, app_settings, registry)
 
         assert exc.value.status_code == 502
         assert _SECRET_LITERAL not in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_no_warehouse_is_503_without_a_check(
-        self, validation_service: MagicMock, app_settings: MagicMock, monkeypatch: pytest.MonkeyPatch
+        self,
+        validation_service: MagicMock,
+        app_settings: MagicMock,
+        registry: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         app_settings.get_sql_warehouse_id.return_value = ""
         monkeypatch.delenv("DATABRICKS_WAREHOUSE_ID", raising=False)
         monkeypatch.delenv("DATABRICKS_SQL_WAREHOUSE_ID", raising=False)
 
         with pytest.raises(HTTPException) as exc:
-            await validate_row_filter(_body(), validation_service, app_settings)
+            await validate_row_filter(_body(), validation_service, app_settings, registry)
 
         assert exc.value.status_code == 503
-        validation_service.validate.assert_not_called()
+        validation_service.validate_applied_rule.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_rule_with_no_filter_is_not_applicable_even_without_a_warehouse(
+        self,
+        validation_service: MagicMock,
+        app_settings: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app_settings.get_sql_warehouse_id.return_value = ""
+        monkeypatch.delenv("DATABRICKS_WAREHOUSE_ID", raising=False)
+        monkeypatch.delenv("DATABRICKS_SQL_WAREHOUSE_ID", raising=False)
+        registry = _registry_with_versions(1, {1: ("", ())})
+
+        out = await validate_row_filter(_body(), validation_service, app_settings, registry)
+
+        assert (out.status, out.reason) == ("valid", "not_applicable")
+        validation_service.validate_applied_rule.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_without_a_table_the_rule_filter_is_checked_against_its_slots(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
         validation_service.validate_rule_filter.return_value = RowFilterCheck(
             status="invalid",
@@ -533,47 +576,54 @@ class TestRoute:
             slots=[RowFilterSlotIn(name="d", family="temporal")],
         )
 
-        out = await validate_row_filter(body, validation_service, app_settings)
+        out = await validate_row_filter(body, validation_service, app_settings, registry)
 
         assert out.status == "invalid"
         assert out.error_class == "INVALID_PARAMETER_VALUE.DATETIME_UNIT"
         assert out.hint == DATETIME_UNIT_HINT
         assert _SECRET_LITERAL not in out.model_dump_json()
-        validation_service.validate.assert_not_called()
+        validation_service.validate_applied_rule.assert_not_called()
         validation_service.validate_rule_filter.assert_awaited_once_with(
             row_filter=body.row_filter, slots=[FilterSlot(name="d", family="temporal")]
         )
 
     @pytest.mark.asyncio
     async def test_unsafe_rule_filter_is_reported_invalid(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
         validation_service.validate_rule_filter.side_effect = UnsafeSqlQueryError("prohibited")
 
-        out = await validate_row_filter(RowFilterValidationIn(row_filter="x"), validation_service, app_settings)
+        out = await validate_row_filter(
+            RowFilterValidationIn(row_filter="x"), validation_service, app_settings, registry
+        )
 
         assert (out.status, out.reason) == ("invalid", "unsafe_sql")
 
     @pytest.mark.asyncio
     async def test_bad_slot_name_is_400_without_echoing_it(
-        self, validation_service: MagicMock, app_settings: MagicMock
+        self, validation_service: MagicMock, app_settings: MagicMock, registry: MagicMock
     ) -> None:
         validation_service.validate_rule_filter.side_effect = ValueError("Invalid identifier: 'evil'")
 
         with pytest.raises(HTTPException) as exc:
-            await validate_row_filter(RowFilterValidationIn(row_filter="x"), validation_service, app_settings)
+            await validate_row_filter(RowFilterValidationIn(row_filter="x"), validation_service, app_settings, registry)
 
         assert exc.value.status_code == 400
         assert "evil" not in exc.value.detail
 
     @pytest.mark.asyncio
     async def test_mapped_column_that_breaks_out_is_400_and_never_queried(
-        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, app_settings: MagicMock
+        self,
+        service: RowFilterValidationService,
+        sql_executor_mock: MagicMock,
+        app_settings: MagicMock,
+        registry: MagicMock,
     ) -> None:
-        body = RowFilterValidationIn(table_fqn=_TABLE, row_filter="{{c}} > 0", column_mapping={"c": "a) OR (1=1"})
+        registry = _registry_with_versions(1, {1: ("{{c}} > 0", ("c",))})
+        body = RowFilterValidationIn(table_fqn=_TABLE, rule_id="r1", column_mappings=[{"c": "a) OR (1=1"}])
 
         with pytest.raises(HTTPException) as exc:
-            await validate_row_filter(body, service, app_settings)
+            await validate_row_filter(body, service, app_settings, registry)
 
         assert exc.value.status_code == 400
         assert "1=1" not in exc.value.detail
@@ -581,15 +631,230 @@ class TestRoute:
 
     @pytest.mark.asyncio
     async def test_filter_closing_the_wrapper_is_reported_as_unbalanced(
-        self, service: RowFilterValidationService, sql_executor_mock: MagicMock, app_settings: MagicMock
+        self,
+        service: RowFilterValidationService,
+        sql_executor_mock: MagicMock,
+        app_settings: MagicMock,
+        registry: MagicMock,
     ) -> None:
-        body = RowFilterValidationIn(table_fqn=_TABLE, row_filter="1=1) OR (1=1")
-
-        out = await validate_row_filter(body, service, app_settings)
+        out = await validate_row_filter(_body("1=1) OR (1=1"), service, app_settings, registry)
 
         assert (out.status, out.reason, out.error_class) == ("invalid", "unbalanced_parentheses", None)
         sql_executor_mock.query.assert_not_called()
 
-    def test_column_mapping_is_capped(self) -> None:
+    def test_mapping_groups_are_capped(self) -> None:
         with pytest.raises(ValidationError):
-            RowFilterValidationIn(table_fqn=_TABLE, row_filter="x", column_mapping={f"s{i}": "c" for i in range(201)})
+            RowFilterValidationIn(table_fqn=_TABLE, rule_id="r1", column_mappings=[{f"s{i}": "c" for i in range(201)}])
+        with pytest.raises(ValidationError):
+            RowFilterValidationIn(table_fqn=_TABLE, rule_id="r1", column_mappings=[{"s": "c"}] * 201)
+
+
+def _definition(row_filter: str | None, slots: tuple[str, ...] = ()) -> RuleDefinition:
+    return RuleDefinition.model_validate(
+        {
+            "body": {"predicate": "1 = 1"},
+            "slots": [{"name": n, "family": "any", "position": i, "cardinality": "one"} for i, n in enumerate(slots)],
+            "filter": row_filter,
+        }
+    )
+
+
+class TestAppliedRule:
+    """An applied rule's filter is checked as the materializer renders it: its override, else the version's."""
+
+    @pytest.mark.asyncio
+    async def test_the_given_versions_filter_is_checked_when_inherited(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE, definition=_definition("year > 2000"), row_filter=None, column_mappings=[]
+        )
+
+        assert check == RowFilterCheck(status="valid")
+        assert "(year > 2000\n)" in sql_executor_mock.query.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_the_override_wins_over_the_versions_filter(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+
+        await service.validate_applied_rule(
+            table_fqn=_TABLE, definition=_definition("year > 2000"), row_filter="region = 'EU'", column_mappings=[]
+        )
+
+        assert "(region = 'EU'\n)" in sql_executor_mock.query.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_no_filter_is_not_applicable_without_a_query(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE, definition=_definition(None), row_filter=None, column_mappings=[]
+        )
+
+        assert check == RowFilterCheck(status="valid", reason="not_applicable")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_groups_mapping_the_named_slots_alike_are_checked_once(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+        groups = [{"r": "region", "c": "amount"}, {"r": "region", "c": "price"}, {"c": "qty"}]
+
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE,
+            definition=_definition("{{r}} = 'EU'", ("r", "c")),
+            row_filter=None,
+            column_mappings=groups,
+        )
+
+        assert check == RowFilterCheck(status="valid")
+        sql_executor_mock.query.assert_called_once()
+        assert "(region = 'EU'\n)" in sql_executor_mock.query.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_a_rule_with_slots_and_no_mapping_is_not_applicable(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE, definition=_definition("{{r}} = 'EU'", ("r",)), row_filter=None, column_mappings=[]
+        )
+
+        assert check == RowFilterCheck(status="valid", reason="not_applicable")
+        sql_executor_mock.query.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_first_invalid_group_is_reported(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = [[], _analysis_error("UNRESOLVED_COLUMN.WITH_SUGGESTION"), []]
+
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE,
+            definition=_definition("{{r}} = 'EU'", ("r",)),
+            row_filter=None,
+            column_mappings=[{"r": "region"}, {"r": "regoin"}],
+        )
+
+        assert (check.status, check.error_class) == ("invalid", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_table_stops_after_the_first_group(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        sql_executor_mock.query.side_effect = [_analysis_error("TABLE_OR_VIEW_NOT_FOUND"), _analysis_error(None)]
+
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE,
+            definition=_definition("{{r}} = 'EU'", ("r",)),
+            row_filter=None,
+            column_mappings=[{"r": "region"}, {"r": "zone"}, {"r": "area"}],
+        )
+
+        assert check == RowFilterCheck(status="unverified", reason="table_unavailable")
+        # The filter probe and the bare-table probe for the first group only.
+        assert sql_executor_mock.query.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_unbalanced_parentheses_in_the_versions_filter_are_invalid(
+        self, service: RowFilterValidationService, sql_executor_mock: MagicMock
+    ) -> None:
+        check = await service.validate_applied_rule(
+            table_fqn=_TABLE, definition=_definition("(year > 2000"), row_filter=None, column_mappings=[]
+        )
+
+        assert check == RowFilterCheck(status="invalid", reason="unbalanced_parentheses")
+        sql_executor_mock.query.assert_not_called()
+
+
+def _registry_with_versions(live_version: int, versions: dict[int, tuple[str, tuple[str, ...]]]) -> MagicMock:
+    """A registry whose rule r1 is at *live_version*, with a (filter, slots) snapshot per published version."""
+    registry = create_autospec(RegistryService, instance=True)
+    registry.get_rule.return_value = RegistryRule(
+        rule_id="r1",
+        mode="dqx_native",
+        status="approved",
+        version=live_version,
+        # The live definition can differ from every snapshot: an approved rule is edited in place.
+        definition=_definition("live_edit = 1"),
+        user_metadata={},
+    )
+    registry.get_version.side_effect = lambda rule_id, version: (
+        RuleVersion(rule_id=rule_id, version=version, definition=_definition(*versions[version]))
+        if version in versions
+        else None
+    )
+    return registry
+
+
+class TestAppliedRuleRoute:
+    """The route resolves the version an application runs, as the materializer does, before checking it."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pinned_version", "expected_predicate"),
+        [(1, "(amount > 0\n)"), (2, "(price < 9\n)"), (None, "(price < 9\n)")],
+    )
+    async def test_the_pinned_or_current_versions_filter_and_slots_are_probed(
+        self,
+        service: RowFilterValidationService,
+        sql_executor_mock: MagicMock,
+        app_settings: MagicMock,
+        pinned_version: int | None,
+        expected_predicate: str,
+    ) -> None:
+        sql_executor_mock.query.return_value = []
+        # v1 and v2 differ in both filter and slots; the rule's live definition differs from both.
+        registry = _registry_with_versions(2, {1: ("{{a}} > 0", ("a",)), 2: ("{{b}} < 9", ("b",))})
+        body = RowFilterValidationIn(
+            table_fqn=_TABLE,
+            rule_id="r1",
+            pinned_version=pinned_version,
+            column_mappings=[{"a": "amount", "b": "price"}],
+        )
+
+        out = await validate_row_filter(body, service, app_settings, registry)
+
+        assert out.status == "valid"
+        sql_executor_mock.query.assert_called_once()
+        assert expected_predicate in sql_executor_mock.query.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_a_missing_version_is_404_and_never_checked(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        registry = _registry_with_versions(2, {2: ("year > 2020", ())})
+        body = RowFilterValidationIn(table_fqn=_TABLE, rule_id="r1", pinned_version=1)
+
+        with pytest.raises(HTTPException) as exc:
+            await validate_row_filter(body, validation_service, app_settings, registry)
+
+        assert exc.value.status_code == 404
+        validation_service.validate_applied_rule.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_not_applicable_is_valid_with_its_own_message(
+        self, validation_service: MagicMock, app_settings: MagicMock
+    ) -> None:
+        validation_service.validate_applied_rule.return_value = RowFilterCheck(status="valid", reason="not_applicable")
+        registry = _registry_with_versions(1, {1: ("year > 2000", ())})
+
+        out = await validate_row_filter(
+            RowFilterValidationIn(table_fqn=_TABLE, rule_id="r1"), validation_service, app_settings, registry
+        )
+
+        assert (out.status, out.reason) == ("valid", "not_applicable")
+        assert "no filter" in out.message
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"rule_id": "r1"}, {"table_fqn": _TABLE}, {"table_fqn": _TABLE, "rule_id": "r1", "pinned_version": 0}],
+)
+def test_request_needs_a_filter_source(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        RowFilterValidationIn.model_validate(fields)

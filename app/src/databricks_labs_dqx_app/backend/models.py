@@ -3454,30 +3454,60 @@ class RowFilterSlotIn(BaseModel):
 
 
 class RowFilterValidationIn(BaseModel):
-    """A row filter to check: against the table it will run on, or, with no table, a rule's default filter."""
+    """A row filter to check: an applied rule's on its table, or a registry rule's default filter.
+
+    With *table_fqn* and *rule_id* the server resolves the rule version the application
+    runs, as the materializer does, and checks its filter (or the *row_filter* override)
+    for each of *column_mappings*. Without them, *row_filter* is a rule's default filter,
+    checked against *slots*.
+    """
 
     table_fqn: str | None = Field(
         default=None,
         min_length=1,
         max_length=512,
-        description="Three-part name of the table. Omit it to check a rule's default filter against its slots.",
+        description="With rule_id: the three-part name of the table the rule is applied to. Omit both to check a "
+        "rule's default filter against its slots.",
     )
-    row_filter: str = Field(
+    rule_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="With table_fqn: the applied registry rule whose filter to check.",
+    )
+    pinned_version: int | None = Field(
+        default=None, ge=1, description="With rule_id: the version the application is pinned to; None follows latest."
+    )
+    row_filter: str | None = Field(
+        default=None,
         min_length=1,
         max_length=4000,
-        description="The SQL WHERE predicate: an applied rule's override, or the rule default it inherits.",
+        description="The SQL WHERE predicate. With rule_id: the table-level override, or omitted to inherit the "
+        "rule version's filter. Otherwise required: the rule's default filter.",
     )
-    column_mapping: dict[str, str] = Field(
-        default_factory=dict,
+    column_mappings: list[dict[str, str]] = Field(
+        default_factory=list,
         max_length=200,
-        description="Slot name -> mapped column (comma-separated for a multi-column slot), used to replace "
-        "{{slot}} placeholders as the materializer does. Each column must be a plain column reference.",
+        description="With rule_id: the application's mapping groups, each slot name -> mapped column "
+        "(comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer "
+        "does. Each column must be a plain column reference.",
     )
     slots: list[RowFilterSlotIn] = Field(
         default_factory=list,
         max_length=200,
         description="Without a table: the rule's slots, each analysed as a typed NULL column of its family.",
     )
+
+    @model_validator(mode="after")
+    def _filter_source(self) -> "RowFilterValidationIn":
+        """Require *table_fqn* and *rule_id* together, a filter without them, and bounded mapping groups."""
+        if (self.rule_id is None) != (self.table_fqn is None):
+            raise ValueError("table_fqn and rule_id go together.")
+        if self.rule_id is None and self.row_filter is None:
+            raise ValueError("row_filter is required without rule_id.")
+        if any(len(group) > 200 for group in self.column_mappings):
+            raise ValueError("A mapping group has more than 200 slots.")
+        return self
 
 
 class RowFilterValidationOut(BaseModel):
@@ -3494,6 +3524,7 @@ class RowFilterValidationOut(BaseModel):
             "unresolved_placeholder",
             "table_unavailable",
             "undeclared_column",
+            "not_applicable",
         ]
         | None
     ) = None

@@ -12,24 +12,62 @@ import { rowFilterHintText } from "@/lib/row-filter-hints";
 /** The endpoint's answer, still waiting, or the check could not run. */
 export type RuleFilterAnalysis = RowFilterValidationOut | { status: "pending" } | { status: "unavailable" };
 
-// String literals, quoted identifiers and comments, whose parentheses are not SQL
-// structure. Mirrors the backend's `closes_unopened_parenthesis` scan, including
+// String literals, quoted identifiers and line comments, whose parentheses are not
+// SQL structure. Mirrors the backend's `has_unbalanced_parentheses` scan, including
 // Spark's raw literals (r'...', no backslash escape) and \r ending a line comment.
-const SQL_LITERAL_OR_COMMENT =
-  /--(?:\\\n|[^\r\n])*|\/\*[\s\S]*?\*\/|(?<![A-Za-z0-9_])[rR]'[^']*'|(?<![A-Za-z0-9_])[rR]"[^"]*"|'(?:[^'\\]|''|\\.)*'|"(?:[^"\\]|""|\\.)*"|`(?:[^`]|``)*`/g;
+// Block comments are matched by hand in `sqlStructure`, because Spark nests them.
+const SQL_LITERAL_OR_LINE_COMMENT =
+  /--(?:\\\n|[^\r\n])*|(?<![A-Za-z0-9_])[rR]'[^']*'|(?<![A-Za-z0-9_])[rR]"[^"]*"|'(?:[^'\\]|''|\\.)*'|"(?:[^"\\]|""|\\.)*"|`(?:[^`]|``)*`/y;
 
 /**
- * Whether *filter* closes a parenthesis it never opened (e.g. `1=1) OR (1=1`).
- * The task runner parses a filter as one expression, so such a filter always
- * fails its run. Parentheses in literals, quoted identifiers and comments are ignored.
+ * *text* with its literals, quoted identifiers and comments blanked out, read as
+ * Spark lexes it: a block comment nests, and one left open runs to the end.
  */
-export function closesUnopenedParenthesis(filter: string): boolean {
+function sqlStructure(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith("/*", i)) {
+      let depth = 1;
+      i += 2;
+      while (i < text.length && depth > 0) {
+        if (text.startsWith("/*", i)) {
+          depth++;
+          i += 2;
+        } else if (text.startsWith("*/", i)) {
+          depth--;
+          i += 2;
+        } else i++;
+      }
+      out += " ";
+      continue;
+    }
+    SQL_LITERAL_OR_LINE_COMMENT.lastIndex = i;
+    const match = SQL_LITERAL_OR_LINE_COMMENT.exec(text);
+    if (match) {
+      out += " ";
+      i += match[0].length;
+      continue;
+    }
+    out += text[i];
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Whether *filter*'s parentheses don't pair up: one closed that was never opened
+ * (e.g. `1=1) OR (1=1`) or one left open (e.g. `(a > 0`). The task runner parses a
+ * filter as one expression, so such a filter always fails its run. Parentheses in
+ * literals, quoted identifiers and comments are ignored.
+ */
+export function hasUnbalancedParentheses(filter: string): boolean {
   let depth = 0;
-  for (const char of filter.replace(SQL_LITERAL_OR_COMMENT, " ")) {
+  for (const char of sqlStructure(filter)) {
     if (char === "(") depth++;
     else if (char === ")" && --depth < 0) return true;
   }
-  return false;
+  return depth !== 0;
 }
 
 /**
@@ -42,7 +80,7 @@ export function ruleFilterBlockingReason(
   filter: string,
   analysis: RuleFilterAnalysis | null,
 ): "unbalanced_parentheses" | null {
-  if (closesUnopenedParenthesis(filter)) return "unbalanced_parentheses";
+  if (hasUnbalancedParentheses(filter)) return "unbalanced_parentheses";
   if (analysis?.status === "invalid" && (analysis as RowFilterValidationOut).reason === "unbalanced_parentheses") {
     return "unbalanced_parentheses";
   }

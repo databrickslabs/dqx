@@ -8,7 +8,7 @@ import de from "@/lib/i18n/locales/de.json";
 import en from "@/lib/i18n/locales/en.json";
 import {
   RuleFilterAnalysisWarning,
-  closesUnopenedParenthesis,
+  hasUnbalancedParentheses,
   ruleFilterAnalysisKey,
   ruleFilterBlockingReason,
   type RuleFilterAnalysis,
@@ -87,6 +87,13 @@ describe("ruleFilterBlockingReason", () => {
     expect(ruleFilterBlockingReason("{{c}} = 1) OR (1=1", null)).toBe("unbalanced_parentheses");
   });
 
+  test("a filter leaving a parenthesis open blocks, even when Spark only reported a parse failure", () => {
+    const parseFailure = { status: "invalid", reason: "analysis_error", error_class: "PARSE_SYNTAX_ERROR", message: "" };
+    expect(ruleFilterBlockingReason("({{col}} > 0", parseFailure as RowFilterValidationOut)).toBe(
+      "unbalanced_parentheses",
+    );
+  });
+
   test("the backend reporting unbalanced parentheses blocks", () => {
     expect(
       ruleFilterBlockingReason("{{c}} = 1", { status: "invalid", reason: "unbalanced_parentheses", message: "" }),
@@ -106,7 +113,7 @@ describe("ruleFilterBlockingReason", () => {
   });
 });
 
-describe("closesUnopenedParenthesis", () => {
+describe("hasUnbalancedParentheses", () => {
   test.each([
     "1=1) OR (1=1",
     "a = 1)",
@@ -115,8 +122,14 @@ describe("closesUnopenedParenthesis", () => {
     String.raw`x = r'\' ) OR (1=1 -- '`,
     // Spark ends a line comment at a carriage return.
     "a = 1 -- note\r) OR (1=1",
+    // A parenthesis left open can't parse either.
+    "({{col}} > 0",
+    "(a = 1",
+    "((a = 1)",
+    // The ")" sits inside a nested block comment, so the "(" stays open.
+    "(a = 1 /* /* */ ) */",
   ])("detects %s", (filter) => {
-    expect(closesUnopenedParenthesis(filter)).toBe(true);
+    expect(hasUnbalancedParentheses(filter)).toBe(true);
   });
 
   test.each([
@@ -126,8 +139,11 @@ describe("closesUnopenedParenthesis", () => {
     "region = 'EU' -- closes ) in a comment",
     "region = 'EU' /* ) */",
     "(a = 1) AND (b = 2)",
+    "(region = '(open') AND coalesce(a, 0) > 1",
+    // Spark nests block comments, so all of this after "a = 1" is one comment.
+    "a = 1 /* /* */ ) OR (1=1 */",
   ])("ignores parentheses in literals, quoted names and comments: %s", (filter) => {
-    expect(closesUnopenedParenthesis(filter)).toBe(false);
+    expect(hasUnbalancedParentheses(filter)).toBe(false);
   });
 });
 

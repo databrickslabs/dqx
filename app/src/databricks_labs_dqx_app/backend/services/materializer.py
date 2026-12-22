@@ -297,6 +297,19 @@ def _suffix_check_name_with_columns(check: dict[str, Any], group: ColumnMappingG
     check["name"] = f"{name} ({', '.join(columns)})"
 
 
+def applied_version_number(pinned_version: int | None, registry_rule: RegistryRule | None) -> int:
+    """Return the rule version an application runs: its pin, else the rule's current published version.
+
+    Args:
+        pinned_version: The application's pinned version, or None to follow the rule's latest.
+        registry_rule: The live registry rule, or None when it is gone.
+
+    Returns:
+        The version number, or 0 when there is none to run.
+    """
+    return pinned_version or (registry_rule.version if registry_rule else 0)
+
+
 def render_check(
     *,
     mode: RuleMode,
@@ -605,7 +618,7 @@ class Materializer:
             logger.warning("Skipping applied rule %s: registry rule %s not found", applied.id, applied.rule_id)
             return None
 
-        version_number = applied.pinned_version or (registry_rule.version if registry_rule else 0)
+        version_number = applied_version_number(applied.pinned_version, registry_rule)
         if version_number <= 0:
             logger.warning("Skipping applied rule %s: rule %s has no published version", applied.id, applied.rule_id)
             return None
@@ -1034,7 +1047,7 @@ class Materializer:
         version_pairs: set[tuple[str, int]] = set()
         for applied in resolvable:
             registry_rule = rules.get(applied.rule_id)
-            version_number = applied.pinned_version or (registry_rule.version if registry_rule else 0)
+            version_number = applied_version_number(applied.pinned_version, registry_rule)
             if version_number > 0:
                 version_pairs.add((applied.rule_id, version_number))
         versions = self._registry.get_versions_many(version_pairs)
@@ -1093,7 +1106,7 @@ class Materializer:
                 registry_rule = rules.get(applied.rule_id)
                 if registry_rule is None:
                     continue
-                version_number = applied.pinned_version or registry_rule.version
+                version_number = applied_version_number(applied.pinned_version, registry_rule)
                 if version_number > 0:
                     version_pairs.add((applied.rule_id, version_number))
         versions = self._registry.get_versions_many(version_pairs)
