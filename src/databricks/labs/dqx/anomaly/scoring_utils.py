@@ -23,6 +23,7 @@ from databricks.labs.dqx.anomaly.scoring_config import (
     TAIL_ANCHOR_PERCENTILE,
     TAIL_RATE_PERCENTILE,
     ScoringOutputColumns,
+    group_severity_knots,
 )
 from databricks.labs.dqx.anomaly.segment_utils import baseline_key_column
 from databricks.labs.dqx.anomaly.temporal_axis import temporal_axis_seconds, time_column_type
@@ -435,8 +436,8 @@ def add_baseline_severity_percentile_column(
             df, score_col=score_col, severity_col=severity_col, quantile_points=fallback_quantile_points
         )
 
-    percentiles = [p for p, _ in sorted(fallback_quantile_points, key=lambda point: point[0])]
-    fallback_by_percentile = dict(fallback_quantile_points)
+    knots = group_severity_knots(group_quantile_points, fallback_quantile_points)
+    percentiles = knots.percentiles
     occupied_names = set(df.columns)
 
     owns_group_key = group_key_col is None
@@ -452,15 +453,16 @@ def add_baseline_severity_percentile_column(
         [StructField(group_key_col, StringType(), False)]
         + [StructField(quantile_cols[p], DoubleType(), True) for p in percentiles]
     )
-    rows = []
-    for key, points in group_quantile_points.items():
-        by_percentile = dict(points)
-        rows.append((key, *[by_percentile.get(p) for p in percentiles]))
+    # Gaps are already filled from the global curve, so the coalesce below only covers rows whose group has
+    # no curve at all. The attribution gate resolves curves through the same helper.
+    rows = [(key, *bounds) for key, bounds in knots.groups.items()]
     lookup_df = df.sparkSession.createDataFrame(rows, schema=schema)
 
     df = df.join(F.broadcast(lookup_df), on=group_key_col, how="left")
 
-    bounds = [(p, F.coalesce(F.col(quantile_cols[p]), F.lit(float(fallback_by_percentile[p])))) for p in percentiles]
+    bounds = [
+        (p, F.coalesce(F.col(quantile_cols[p]), F.lit(fallback))) for p, fallback in zip(percentiles, knots.fallback)
+    ]
     df = df.withColumn(severity_col, _piecewise_severity_expr(F.col(score_col), bounds))
 
     temporary_columns = [*quantile_cols.values()]
@@ -603,6 +605,9 @@ def null_out_unseen_baseline_scores(
     struct as ``lit(None).cast(schema)``, a wholly null struct, which cannot carry
     ``is_new_baseline``. Overwriting the individual columns keeps the struct intact so the flag
     survives to the caller.
+
+    The attribution gate (*AttributionGate* in explainability.py) relies on this: it never computes
+    contributions for an unseen group's rows, because they are nulled here whatever the configuration.
     """
     unseen = F.col(unseen_col)
     df = df.withColumn(score_col, F.when(unseen, F.lit(None).cast(DoubleType())).otherwise(F.col(score_col)))

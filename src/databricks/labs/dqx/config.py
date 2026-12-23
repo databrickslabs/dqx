@@ -374,7 +374,7 @@ class LLMModelConfig:
 
     # The model to use. For AI explanations this resolves to a Databricks Model Serving endpoint
     # name (the ``databricks/`` provider prefix, if present, is stripped before the ai_query call).
-    model_name: str = "databricks/databricks-claude-sonnet-4-5"
+    model_name: str = "databricks/databricks-claude-sonnet-5-5"
     # Optional API key for the model, as plain text or as a *DQSecret* reference (recommended). A
     # reference is resolved by *DQGenerator* / *DQProfiler* when they are created with the *llm*
     # extra installed. Not required by foundational models. Left out of the repr (as is *api_base*), so
@@ -395,8 +395,10 @@ class LLMModelConfig:
     api_base: str | DQSecret = field(default="", repr=False)
     # Per-call output token cap. Bounds cost and latency for pathological prompts (OWASP LLM04).
     max_tokens: int = 1000
-    # Sampling temperature. 0.0 is deterministic; raise for more creative narratives.
-    temperature: float = 0.0
+    # Sampling temperature, or None (the default) to leave it out of the request and use the model's own
+    # default. Some models reject the parameter outright, including the default Claude Sonnet 5.5, so set
+    # it only for a model that accepts it (0.0 for the most repeatable output).
+    temperature: float | None = None
     # Per-call wall-clock timeout in seconds.
     timeout: float = 30.0
     # Number of retries on transient LLM-call failures (used by the LLM rule-generation path). The
@@ -409,8 +411,10 @@ class LLMModelConfig:
             raise InvalidParameterError(f"max_retries must be a non-negative integer, got {self.max_retries!r}")
         if not isinstance(self.max_tokens, int) or isinstance(self.max_tokens, bool) or self.max_tokens <= 0:
             raise InvalidParameterError(f"max_tokens must be a positive integer, got {self.max_tokens!r}")
-        if not isinstance(self.temperature, (int, float)) or isinstance(self.temperature, bool) or self.temperature < 0:
-            raise InvalidParameterError(f"temperature must be a non-negative number, got {self.temperature!r}")
+        if self.temperature is not None and (
+            not isinstance(self.temperature, (int, float)) or isinstance(self.temperature, bool) or self.temperature < 0
+        ):
+            raise InvalidParameterError(f"temperature must be a non-negative number or None, got {self.temperature!r}")
 
     def with_resolved_secrets(self, resolve: Callable[[str | DQSecret], str]) -> "LLMModelConfig":
         """Return a copy with *api_key* and *api_base* resolved to plain text.
