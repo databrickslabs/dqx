@@ -1554,7 +1554,13 @@
     "runSetFilterChip": "Przefiltrowano do zestawu uruchomień {{runSetId}}…",
     "failureToastTitle": "Uruchomienie nie powiodło się: {{table}}",
     "failureToastAction": "Wyświetl w historii",
-    "refresh": "Odśwież"
+    "refresh": "Odśwież",
+    "canceledOption": "Anulowano",
+    "cancelRun": "Anuluj uruchomienie",
+    "cancelRunButton": "Anuluj",
+    "runCanceled": "Uruchomienie anulowane",
+    "failedCancelRun": "Nie udało się anulować uruchomienia",
+    "canceledBy": "przez {{user}}"
   },
   "aiAssistant": {
     "title": "Generuj reguły",
