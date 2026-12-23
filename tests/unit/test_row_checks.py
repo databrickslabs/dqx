@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import cast
 
 import pytest
-from pyspark.sql import Column
+from pyspark.sql import Column, types as T
 from pyspark.sql import functions as F
 
 from databricks.labs.dqx.utils import get_column_name_or_alias, is_spark_column
@@ -29,6 +29,8 @@ from databricks.labs.dqx.check_funcs import (
     is_aggr_not_greater_than,
     has_valid_string_case,
     has_json_keys,
+    has_valid_json_schema,
+    is_valid_json,
     is_ipv4_address_in_cidr,
     is_ipv6_address_in_cidr,
     is_valid_national_id,
@@ -686,3 +688,51 @@ def test_get_limit_expr_reads_sql_literal_strings_as_sql(limit: str):
     rendered from parsed values.
     """
     assert str(get_limit_expr(limit)) == str(F.expr(limit))
+
+
+def _column_expr_text(column: Column) -> str:
+    return str(column).removeprefix("Column<'").removesuffix("'>")
+
+
+@pytest.mark.parametrize(
+    "check_func, extra_kwargs, expected_suffix",
+    [
+        (is_valid_json, {}, "is_not_valid_json"),
+        (has_json_keys, {"keys": ["id"]}, "does_not_have_json_keys"),
+        (
+            has_valid_json_schema,
+            {"schema": T.StructType([T.StructField("id", T.IntegerType(), nullable=False)])},
+            "has_invalid_json_schema",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "column, expected_parse_expr, expected_display, expected_norm",
+    [
+        (F.col("b").alias("a"), F.col("b").alias("a"), "a", "a"),
+        (F.trim(F.col("payload")), F.trim(F.col("payload")), "trim(payload)", "trim_payload"),
+        ("trim(payload)", F.expr("trim(payload)"), "trim(payload)", "trim_payload"),
+        ("event.raw", F.expr("event.raw"), "event.raw", "event_raw"),
+        ("Payload", F.expr("Payload"), "Payload", "payload"),
+        ("`user.payload`", F.expr("`user.payload`"), "user.payload", "user_payload"),
+        ("raw-json", F.expr("`raw-json`"), "raw-json", "raw_json"),
+        ("Customer Payload", F.expr("`Customer Payload`"), "Customer Payload", "customer_payload"),
+    ],
+)
+def test_json_checks_parse_target_column_expr(
+    check_func: Callable[..., Column],
+    extra_kwargs: dict[str, object],
+    expected_suffix: str,
+    column: str | Column,
+    expected_parse_expr: Column,
+    expected_display: str,
+    expected_norm: str,
+) -> None:
+    """All three JSON checks must pass the resolved column expression to try_parse_json and keep consistent names."""
+    actual = check_func(column, **extra_kwargs)
+    actual_text = str(actual)
+    expected_try_parse = _column_expr_text(F.try_parse_json(expected_parse_expr))
+
+    assert expected_try_parse in actual_text
+    assert f"in Column '{expected_display}' is not a valid JSON string" in actual_text
+    assert get_column_name_or_alias(actual) == f"{expected_norm}_{expected_suffix}"

@@ -4583,6 +4583,25 @@ def has_valid_schema(
     return condition, apply
 
 
+def _build_is_valid_json_condition(col_str_norm: str, col_expr_str: str, col_expr: Column) -> Column:
+    """Build the JSON syntax check condition directly against *col_expr*.
+
+    Shared by *is_valid_json*, *has_json_keys*, and *has_valid_json_schema* so all three evaluate
+    *try_parse_json* on the already-resolved column expression rather than re-resolving a stringified
+    or normalized name, while keeping the display name and alias consistent across messages.
+    """
+    return make_condition(
+        ~F.when(col_expr.isNotNull(), F.try_parse_json(col_expr).isNotNull()),
+        F.concat_ws(
+            "",
+            F.lit("Value '"),
+            col_expr.cast("string"),
+            F.lit(f"' in Column '{col_expr_str}' is not a valid JSON string"),
+        ),
+        f"{col_str_norm}_is_not_valid_json",
+    )
+
+
 @not_for_array_paths
 @register_rule("row")
 def is_valid_json(column: str | Column) -> Column:
@@ -4596,16 +4615,7 @@ def is_valid_json(column: str | Column) -> Column:
         A Spark Column representing the condition for invalid JSON strings.
     """
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
-    return make_condition(
-        ~F.when(col_expr.isNotNull(), F.try_parse_json(col_expr_str).isNotNull()),
-        F.concat_ws(
-            "",
-            F.lit("Value '"),
-            col_expr.cast("string"),
-            F.lit(f"' in Column '{col_expr_str}' is not a valid JSON string"),
-        ),
-        f"{col_str_norm}_is_not_valid_json",
-    )
+    return _build_is_valid_json_condition(col_str_norm, col_expr_str, col_expr)
 
 
 @not_for_array_paths
@@ -4635,7 +4645,7 @@ def has_json_keys(column: str | Column, keys: list[str], require_all: bool = Tru
     json_keys_array = F.json_object_keys(col_expr)
     required_keys = F.array_distinct(F.array(*[F.lit(k) for k in keys]))
 
-    json_validation_error = is_valid_json(col_expr_str)
+    json_validation_error = _build_is_valid_json_condition(col_str_norm, col_expr_str, col_expr)
     is_invalid_json = json_validation_error.isNotNull()
 
     has_json_keys_msg = F.concat_ws(
@@ -4709,7 +4719,7 @@ def has_valid_json_schema(column: str | Column, schema: str | types.StructType) 
     schema_str = _expected_schema.simpleString()
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
 
-    json_validation_error = is_valid_json(col_str_norm)
+    json_validation_error = _build_is_valid_json_condition(col_str_norm, col_expr_str, col_expr)
 
     is_invalid_json = json_validation_error.isNotNull()
 
