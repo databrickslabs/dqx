@@ -10,6 +10,10 @@ from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 from databricks.labs.dqx.rule import DQDatasetRule, DQRowRule
 from databricks.labs.dqx.reporting_columns import DefaultColumnNames
 
+# A rule's match on each result column appears in its own count (error_count or warning_count) and in
+# violation_rate, so a rule without severity thresholds matches 2 times per column.
+_MATCHES_PER_RULE = 4
+
 
 def test_dq_observer_default_initialization():
     observer = DQMetricsObserver()
@@ -139,7 +143,7 @@ def test_check_metrics_expr_includes_rule_fingerprint():
     expr = DQMetricsObserver().get_metrics([check])[-1]
 
     assert f'"rule_fingerprint":"{check.rule_fingerprint}"' in expr
-    assert expr.count(f"x.rule_fingerprint = '{check.rule_fingerprint}'") == 2
+    assert expr.count(f"x.rule_fingerprint = '{check.rule_fingerprint}'") == _MATCHES_PER_RULE
 
 
 def test_check_metrics_expr_distinguishes_duplicate_check_names():
@@ -149,8 +153,8 @@ def test_check_metrics_expr_distinguishes_duplicate_check_names():
 
     assert error_check.rule_fingerprint != warn_check.rule_fingerprint
     assert expr.count('"check_name":"dup_check"') == 2
-    assert expr.count(f"x.rule_fingerprint = '{error_check.rule_fingerprint}'") == 2
-    assert expr.count(f"x.rule_fingerprint = '{warn_check.rule_fingerprint}'") == 2
+    assert expr.count(f"x.rule_fingerprint = '{error_check.rule_fingerprint}'") == _MATCHES_PER_RULE
+    assert expr.count(f"x.rule_fingerprint = '{warn_check.rule_fingerprint}'") == _MATCHES_PER_RULE
 
 
 def test_check_metrics_expr_checked_count_without_filter():
@@ -208,7 +212,7 @@ def test_check_metrics_expr_matches_on_rule_fingerprint_when_present_in_results(
     check = _rule("id_is_not_null")
     expr = DQMetricsObserver().get_metrics([check], _df_with_result_fields(["name", "rule_fingerprint"]))[-1]
 
-    assert expr.count(f"x.rule_fingerprint = '{check.rule_fingerprint}'") == 2
+    assert expr.count(f"x.rule_fingerprint = '{check.rule_fingerprint}'") == _MATCHES_PER_RULE
     assert "x.name" not in expr
 
 
@@ -216,7 +220,7 @@ def test_check_metrics_expr_matches_on_name_when_results_lack_rule_fingerprint()
     check = _rule("id_is_not_null")
     expr = DQMetricsObserver().get_metrics([check], _df_with_result_fields(["name"]))[-1]
 
-    assert expr.count("x.name = 'id_is_not_null'") == 2
+    assert expr.count("x.name = 'id_is_not_null'") == _MATCHES_PER_RULE
     assert "x.rule_fingerprint" not in expr
     assert f'"rule_fingerprint":"{check.rule_fingerprint}"' in expr
 
@@ -254,6 +258,108 @@ def test_check_metrics_expr_omits_user_metadata_when_not_set():
     expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null")])[-1]
 
     assert "user_metadata" not in expr
+
+
+def _fingerprint_violating_row_count(fingerprint: str) -> str:
+    # Matched by fingerprint, a check is reported in one result column only, so its violations are the sum of
+    # the error and warning counts (the same aggregates as error_count and warning_count).
+    return (
+        f"(count(case when exists(_errors, x -> x.rule_fingerprint = '{fingerprint}') then 1 end) + "
+        f"count(case when exists(_warnings, x -> x.rule_fingerprint = '{fingerprint}') then 1 end))"
+    )
+
+
+def test_check_metrics_expr_does_not_emit_violation_count():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null")])[-1]
+
+    assert "violation_count" not in expr
+
+
+def test_check_metrics_expr_counts_violations_once_per_row_when_matching_on_name():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null")], _df_with_result_fields(["name"]))[-1]
+
+    # Checks of both criticalities can share a name, so a row reported in both columns is counted once.
+    assert (
+        "try_divide(cast(count(case when exists(_errors, x -> x.name = 'id_is_not_null') or "
+        "exists(_warnings, x -> x.name = 'id_is_not_null') then 1 end) as double) * 100"
+    ) in expr
+
+
+def test_check_metrics_expr_includes_violation_rate_rounded_with_null_fallback():
+    check = _rule("id_is_not_null")
+    expr = DQMetricsObserver().get_metrics([check])[-1]
+    violating_row_count = _fingerprint_violating_row_count(check.rule_fingerprint)
+
+    assert (
+        f"',\"violation_rate\":', coalesce(cast(round(try_divide(cast({violating_row_count} as double) * 100, "
+        "count(1)), 2) as string), 'null')"
+    ) in expr
+
+
+def test_check_metrics_expr_violation_rate_uses_filtered_checked_count():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", filter="age > 30")])[-1]
+
+    assert "as double) * 100, count(case when (\nage > 30\n) then 1 end)), 2)" in expr
+
+
+def test_check_metrics_expr_violation_rate_is_null_for_skipped_check():
+    check = _rule("id_is_not_null", filter="age > 30", severity_warn_if=">= 5")
+    expr = DQMetricsObserver().get_metrics([check], skipped_checks={check.rule_fingerprint})[-1]
+
+    assert "',\"violation_rate\":', 'null'" in expr
+    assert "',\"severity\":', 'null'" in expr
+    assert "try_divide" not in expr
+    assert "age > 30" not in expr
+
+
+def test_check_metrics_expr_omits_severity_without_thresholds():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null")])[-1]
+
+    assert "severity" not in expr
+
+
+def test_check_metrics_expr_grades_severity_error_before_warn():
+    check = _rule("id_is_not_null", severity_warn_if=">= 10", severity_error_if=" > 50.5 ")
+    expr = DQMetricsObserver().get_metrics([check])[-1]
+    rate = f"try_divide(cast({_fingerprint_violating_row_count(check.rule_fingerprint)} as double) * 100, count(1))"
+
+    assert (
+        f"',\"severity\":', case when {rate} is null then 'null' "
+        f"when {rate} > 50.5 then '\"error\"' "
+        f"when {rate} >= 10 then '\"warn\"' "
+        "else '\"pass\"' end"
+    ) in expr
+
+
+def test_check_metrics_expr_grades_severity_with_warn_threshold_only():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", severity_warn_if=">= 2")])[-1]
+
+    assert ">= 2 then '\"warn\"' else '\"pass\"' end" in expr
+    assert '"error"' not in expr
+
+
+def test_check_metrics_expr_grades_severity_with_error_threshold_only():
+    expr = DQMetricsObserver().get_metrics([_rule("id_is_not_null", severity_error_if="> 1")])[-1]
+
+    assert "> 1 then '\"error\"' else '\"pass\"' end" in expr
+    assert '"warn"' not in expr
+
+
+def test_check_metrics_expr_orders_new_fields_before_user_metadata():
+    check = _rule("id_is_not_null", severity_warn_if=">= 1", user_metadata={"owner": "data-eng"})
+    expr = DQMetricsObserver().get_metrics([check])[-1]
+
+    positions = [
+        expr.index(f"',\"{field}\":'") for field in ("checked_count", "violation_rate", "severity", "user_metadata")
+    ]
+    assert positions == sorted(positions)
+
+
+def test_get_metrics_with_check_names_omits_violation_fields():
+    expr = DQMetricsObserver().get_metrics(["id_is_not_null"])[-1]
+
+    assert "violation" not in expr
+    assert "severity" not in expr
 
 
 def test_get_metrics_with_checks_empty_list():

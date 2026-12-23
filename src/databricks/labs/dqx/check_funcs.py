@@ -1,6 +1,7 @@
 import datetime
 import math
 import re
+import sys
 import warnings
 import ipaddress
 import uuid
@@ -38,6 +39,7 @@ from databricks.labs.dqx.rule import (
 )
 from databricks.labs.dqx.utils import (
     get_column_name_or_alias,
+    is_spark_column,
     is_sql_query_safe,
     safe_filter_expr,
     normalize_col_str,
@@ -292,6 +294,7 @@ def _make_condition_handling_nulls(
     col_expr_str: str,
     col_str_norm: str,
     alias_suffix: str,
+    priority_failures: list[tuple[Column, Column]] | None = None,
 ) -> Column:
     """Build a check condition column, optionally failing on null values.
 
@@ -308,18 +311,24 @@ def _make_condition_handling_nulls(
         col_expr_str: string representation of the column expression, used in messages
         col_str_norm: normalized column name, used to build the result alias
         alias_suffix: suffix describing the failure, used to build the result alias
+        priority_failures: optional *(condition, message)* pairs that fail the row whatever *allow_nulls* is,
+            and whose message is reported before the null value message; the first matching pair wins
 
     Returns:
         Column object for condition
     """
     if allow_nulls:
-        return make_condition(condition, message, f"{col_str_norm}_{alias_suffix}")
+        alias = f"{col_str_norm}_{alias_suffix}"
+    else:
+        condition = col_expr.isNull() | condition
+        message = F.when(col_expr.isNull(), F.lit(f"Column '{col_expr_str}' value is null")).otherwise(message)
+        alias = f"{col_str_norm}_is_null_or_{alias_suffix}"
 
-    return make_condition(
-        col_expr.isNull() | condition,
-        F.when(col_expr.isNull(), F.lit(f"Column '{col_expr_str}' value is null")).otherwise(message),
-        f"{col_str_norm}_is_null_or_{alias_suffix}",
-    )
+    for failure_condition, failure_message in reversed(priority_failures or []):
+        condition = failure_condition | condition
+        message = F.when(failure_condition, failure_message).otherwise(message)
+
+    return make_condition(condition, message, alias)
 
 
 def _matches_pattern(column: str | Column, pattern: DQPattern) -> Column:
@@ -1281,8 +1290,8 @@ def is_not_in_near_future(column: str | Column, offset: int = 0, curr_timestamp:
 def is_equal_to(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None = None,
-    abs_tolerance: float | None = None,
-    rel_tolerance: float | None = None,
+    abs_tolerance: float | Decimal | str | Column | None = None,
+    rel_tolerance: float | Decimal | str | Column | None = None,
     allow_nulls: bool = True,
 ) -> Column:
     """Check whether the values in the input column are equal to the given value.
@@ -1290,61 +1299,43 @@ def is_equal_to(
     Args:
         column (str | Column): Column to check. Can be a string column name or a column expression.
         value: The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None.
-        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns.
-            For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
-        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale.
-            For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance.
+            This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
+            values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
+            Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
+            dotted name such as *limits.tol* refers to a struct field, as for *column*; wrap a name that itself
+            contains a dot in backticks. A row fails the check when its tolerance is
+            null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
+            15 significant digits (e.g. integers above 2^53) may not be compared exactly.
+        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
+            ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
+            With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+            Accepts the same types as *abs_tolerance*, with the same per-row validation and precision.
         allow_nulls: If True (default), null values pass the check, following Spark's null comparison
             semantics. If False, null values fail the check.
+
     Returns:
         Column: A Spark Column condition that fails if the column value is not equal to the given value.
 
     Raises:
-        InvalidParameterError: If absolute or relative tolerances are negative.
+        InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
+            is empty, if a tolerance has an unsupported type, or if a column tolerance is given when *value*
+            is not a number.
 
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
+        Tolerances only apply when *value* is a number. A numeric tolerance is ignored for any other *value*.
     """
-    # Validate tolerance parameters
-    abs_tolerance = 0.0 if abs_tolerance is None else abs_tolerance
-    rel_tolerance = 0.0 if rel_tolerance is None else rel_tolerance
-    if abs_tolerance < 0 or rel_tolerance < 0:
-        raise InvalidParameterError("Absolute and/or relative tolerances if provided must be non-negative")
-
-    col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
-    value_expr = get_limit_expr(value)
-
-    if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and isinstance(value, (int, float, Decimal)):
-        # Use tolerance-based comparison for numeric columns
-        tolerance_match = _match_values_with_tolerance(col_expr, value_expr, abs_tolerance, rel_tolerance)
-        condition = ~tolerance_match
-    else:
-        # Exact equality comparison
-        condition = col_expr != value_expr
-
-    return _make_condition_handling_nulls(
-        allow_nulls,
-        condition,
-        F.concat_ws(
-            "",
-            F.lit("Value '"),
-            col_expr.cast("string"),
-            F.lit(f"' in Column '{col_expr_str}' is not equal to value: "),
-            value_expr.cast("string"),
-        ),
-        col_expr,
-        col_expr_str,
-        col_str_norm,
-        "not_equal_to_value",
-    )
+    return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=False)
 
 
 @register_rule("row")
 def is_not_equal_to(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None = None,
-    abs_tolerance: float | None = None,
-    rel_tolerance: float | None = None,
+    abs_tolerance: float | Decimal | str | Column | None = None,
+    rel_tolerance: float | Decimal | str | Column | None = None,
     allow_nulls: bool = True,
 ) -> Column:
     """Check whether the values in the input column are not equal to the given value.
@@ -1352,10 +1343,19 @@ def is_not_equal_to(
     Args:
         column (str | Column): Column to check. Can be a string column name or a column expression.
         value: The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None.
-        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns.
-            For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
-        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale.
-            For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance.
+            This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
+            values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
+            Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
+            dotted name such as *limits.tol* refers to a struct field, as for *column*; wrap a name that itself
+            contains a dot in backticks. A row fails the check when its tolerance is
+            null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
+            15 significant digits (e.g. integers above 2^53) may not be compared exactly.
+        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
+            ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
+            With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+            Accepts the same types as *abs_tolerance*, with the same per-row validation and precision.
         allow_nulls: If True (default), null values pass the check, following Spark's null comparison
             semantics. If False, null values fail the check.
 
@@ -1363,42 +1363,134 @@ def is_not_equal_to(
         Column: A Spark Column condition that fails if the column value is equal to the given value.
 
     Raises:
-        InvalidParameterError: If absolute or relative tolerances are negative.
+        InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
+            is empty, if a tolerance has an unsupported type, or if a column tolerance is given when *value*
+            is not a number.
 
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
+        Tolerances only apply when *value* is a number. A numeric tolerance is ignored for any other *value*.
     """
-    # Validate tolerance parameters
-    abs_tolerance = 0.0 if abs_tolerance is None else abs_tolerance
-    rel_tolerance = 0.0 if rel_tolerance is None else rel_tolerance
-    if abs_tolerance < 0 or rel_tolerance < 0:
-        raise InvalidParameterError("Absolute and/or relative tolerances if provided must be non-negative")
+    return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=True)
 
+
+def _resolve_tolerance(
+    tolerance: float | Decimal | str | Column | None, name: str, col_expr_str: str
+) -> tuple[Column | None, tuple[Column, Column] | None]:
+    """Resolve and validate a tolerance argument of *is_equal_to* / *is_not_equal_to*.
+
+    Args:
+        tolerance: the tolerance as a number, a column name or a Spark Column
+        name: the argument name, used in error messages
+        col_expr_str: the checked column, used in the per-row failure message
+
+    Returns:
+        A pair *(expr, invalid)*. *expr* is the tolerance expression, or None when the tolerance is disabled
+        (not provided or a literal 0). For a per-row tolerance, *invalid* is the condition that is True when the
+        row's tolerance is null, NaN, negative or infinite, paired with the message reported for such rows; it
+        is None for a literal tolerance.
+
+    Raises:
+        InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
+            is empty, or if the tolerance has an unsupported type.
+    """
+    if tolerance is None:
+        return None, None
+
+    # bool is a subclass of int, so reject it before the numeric branch
+    # is_spark_column also accepts the Spark Connect Column, which F.col() returns on Spark Connect
+    if isinstance(tolerance, bool) or not (
+        isinstance(tolerance, (int, float, Decimal, str)) or is_spark_column(tolerance)
+    ):
+        raise InvalidParameterError(
+            f"'{name}' must be a number, a column name or a Column, got {type(tolerance).__name__}"
+        )
+
+    if isinstance(tolerance, (int, float, Decimal)):
+        # check Decimal directly, as float() and comparisons raise on a signaling NaN
+        is_finite = tolerance.is_finite() if isinstance(tolerance, Decimal) else math.isfinite(tolerance)
+        if not is_finite or tolerance < 0:
+            raise InvalidParameterError(
+                f"Absolute and/or relative tolerances if provided must be non-negative and finite: "
+                f"'{name}' is {tolerance}"
+            )
+        return (F.lit(tolerance) if tolerance > 0 else None), None
+
+    if isinstance(tolerance, str) and not tolerance.strip():
+        raise InvalidParameterError(f"'{name}' must not be an empty string")
+
+    # a string tolerance is only ever a column name; SQL expressions are not supported for tolerances
+    tol_expr = F.col(tolerance.strip()) if isinstance(tolerance, str) else tolerance
+    # try_cast, so a value that is not a number counts as null instead of failing the query under ANSI mode
+    tol_double = tol_expr.try_cast("double")
+    # A single reference to the tolerance: between() excludes negatives, infinity and NaN (Spark orders NaN above
+    # +Infinity), and coalesce() turns a null or non-numeric tolerance into an invalid one, so this is never null.
+    is_invalid = ~F.coalesce(tol_double.between(F.lit(0.0), F.lit(sys.float_info.max)), F.lit(False))
+    invalid_message = F.concat_ws(
+        "",
+        F.lit(f"Tolerance '{name}' value '"),
+        F.coalesce(tol_expr.cast("string"), F.lit("null")),
+        F.lit(f"' for Column '{col_expr_str}' is null, NaN, negative or infinite"),
+    )
+    return tol_double, (is_invalid, invalid_message)
+
+
+def _equality_check(
+    column: str | Column,
+    value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None,
+    abs_tolerance: float | Decimal | str | Column | None,
+    rel_tolerance: float | Decimal | str | Column | None,
+    allow_nulls: bool,
+    negate: bool,
+) -> Column:
+    """Build the condition shared by *is_equal_to* (negate=False) and *is_not_equal_to* (negate=True).
+
+    A row whose dynamic tolerance is null, NaN, negative or infinite always fails, regardless of *allow_nulls*
+    and of the compared values, so that bad tolerance data is reported rather than silently passing.
+    """
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
+    abs_expr, abs_invalid = _resolve_tolerance(abs_tolerance, "abs_tolerance", col_expr_str)
+    rel_expr, rel_invalid = _resolve_tolerance(rel_tolerance, "rel_tolerance", col_expr_str)
+    invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None]
+    # Tolerances only apply to a numeric literal value. A numeric tolerance is ignored for any other value,
+    # as before, while a per-row tolerance is rejected so that it is never silently ignored.
+    # bool is a subclass of int, so exclude it explicitly
+    tolerances_apply = isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+    if invalid_checks and not tolerances_apply:
+        raise InvalidParameterError(
+            "Column tolerances for 'abs_tolerance' or 'rel_tolerance' are only supported when 'value' is a number"
+        )
     value_expr = get_limit_expr(value)
 
-    if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and isinstance(value, (int, float, Decimal)):
-        # Use tolerance-based comparison for numeric columns
-        tolerance_match = _match_values_with_tolerance(col_expr, value_expr, abs_tolerance, rel_tolerance)
-        condition = tolerance_match
+    if tolerances_apply and (abs_expr is not None or rel_expr is not None):
+        values_match = _match_values_with_tolerance(
+            col_expr,
+            value_expr,
+            abs_expr if abs_expr is not None else 0.0,
+            rel_expr if rel_expr is not None else 0.0,
+        )
     else:
-        # Exact equality comparison (backwards compatible)
-        condition = col_expr == value_expr
+        values_match = col_expr == value_expr
 
+    condition = values_match if negate else ~values_match
+    relation = "equal" if negate else "not equal"
+    message: Column = F.concat_ws(
+        "",
+        F.lit("Value '"),
+        col_expr.cast("string"),
+        F.lit(f"' in Column '{col_expr_str}' is {relation} to value: "),
+        value_expr.cast("string"),
+    )
     return _make_condition_handling_nulls(
         allow_nulls,
         condition,
-        F.concat_ws(
-            "",
-            F.lit("Value '"),
-            col_expr.cast("string"),
-            F.lit(f"' in Column '{col_expr_str}' is equal to value: "),
-            value_expr.cast("string"),
-        ),
+        message,
         col_expr,
         col_expr_str,
         col_str_norm,
-        "equal_to_value",
+        "equal_to_value" if negate else "not_equal_to_value",
+        # an invalid tolerance is reported even for a null column value; abs_tolerance first when both are invalid
+        priority_failures=invalid_checks,
     )
 
 
@@ -5627,7 +5719,12 @@ def _add_numeric_tolerance_condition(
     return ~values_match
 
 
-def _match_values_with_tolerance(df_col: Column, ref_col: Column, abs_tolerance: float, rel_tolerance: float) -> Column:
+def _match_values_with_tolerance(
+    df_col: Column,
+    ref_col: Column,
+    abs_tolerance: float | Column,
+    rel_tolerance: float | Column,
+) -> Column:
     """
     Check if two numeric column values match within specified absolute and/or relative tolerance.
 
@@ -5639,11 +5736,10 @@ def _match_values_with_tolerance(df_col: Column, ref_col: Column, abs_tolerance:
     Args:
         df_col: First column to compare (typically the data column).
         ref_col: Second column to compare (typically the reference/limit column).
-        abs_tolerance: Absolute tolerance threshold. Values match if abs(a - b) <= abs_tolerance.
-            Use 0.0 to disable absolute tolerance checking.
-        rel_tolerance: Relative tolerance threshold. Values match if
-            abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
-            Use 0.0 to disable relative tolerance checking.
+        abs_tolerance: Absolute tolerance threshold, as a number or a per-row Column expression.
+            Values match if abs(a - b) <= abs_tolerance. Use 0.0 to disable absolute tolerance checking.
+        rel_tolerance: Relative tolerance threshold, as a number or a per-row Column expression. Values match if
+            abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). Use 0.0 to disable relative tolerance checking.
 
     Returns:
         A Spark Column expression that evaluates to True if the values match within tolerance,
