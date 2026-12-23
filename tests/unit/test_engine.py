@@ -366,9 +366,11 @@ def _save_engine(mock_workspace_client, mock_spark, monkeypatch, save_dataframe:
     mock_spark.conf.get.return_value = None
     checked_df = create_autospec(engine_module.DataFrame)
     checked_df.isStreaming = False
-    engine = DQEngine(mock_workspace_client, mock_spark)
-    unobserved = engine_module.UnobservedChecks(df=checked_df, checks=None, skipped_checks=None)
-    monkeypatch.setattr(engine._engine, "apply_checks_unobserved", Mock(return_value=unobserved))
+    engine = DQEngine(
+        mock_workspace_client,
+        mock_spark,
+        engine=_CheckedDataCore(mock_workspace_client, mock_spark, checked_df),
+    )
     monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
     input_df = create_autospec(engine_module.DataFrame)
     monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
