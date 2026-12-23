@@ -49,13 +49,13 @@ class TestStartsWhenAiEnabled:
             lambda **_kwargs: bootstrap,
         )
 
-        _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
+        await _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
 
         assert hasattr(app.state, "ai_bootstrap_startup_task")
         await asyncio.wait_for(done.wait(), timeout=2)
         bootstrap.ensure_ai_ready.assert_called_once()
         # The task was stashed on app.state and doesn't block the caller —
-        # `_maybe_start_ai_bootstrap` itself is synchronous.
+        # `_maybe_start_ai_bootstrap` only awaits the AI-enabled settings read.
         await app.state.ai_bootstrap_startup_task
 
     async def test_prefers_pg_executor_over_delta_when_provided(self, app, sp_ws, sql_executor_mock, monkeypatch):
@@ -76,7 +76,7 @@ class TestStartsWhenAiEnabled:
             lambda **_kwargs: bootstrap,
         )
 
-        _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, pg_executor)
+        await _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, pg_executor)
 
         assert hasattr(app.state, "ai_bootstrap_startup_task")
         await app.state.ai_bootstrap_startup_task
@@ -93,7 +93,7 @@ class TestSkipsWhenAiDisabled:
             lambda **_kwargs: bootstrap,
         )
 
-        _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
+        await _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
 
         assert not hasattr(app.state, "ai_bootstrap_startup_task")
         bootstrap.ensure_ai_ready.assert_not_called()
@@ -106,7 +106,7 @@ class TestNeverRaisesOrBlocksStartup:
         sql_executor_mock.query.side_effect = RuntimeError("warehouse unreachable")
 
         # Must not raise — startup has to continue regardless.
-        _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
+        await _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
 
         assert not hasattr(app.state, "ai_bootstrap_startup_task")
 
@@ -124,9 +124,9 @@ class TestNeverRaisesOrBlocksStartup:
             lambda **_kwargs: bootstrap,
         )
 
-        # Synchronous call returns cleanly even though the task it kicked
+        # The call returns cleanly even though the task it kicked
         # off will fail once the event loop gets around to it.
-        _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
+        await _maybe_start_ai_bootstrap(app, sp_ws, sql_executor_mock, sql_executor_mock)
 
         with pytest.raises(RuntimeError, match="Serving control plane unreachable"):
             await app.state.ai_bootstrap_startup_task
