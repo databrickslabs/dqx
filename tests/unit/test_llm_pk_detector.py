@@ -345,7 +345,7 @@ class FailingQueryTableManager(MockTableManager):
         raise RuntimeError("PERMISSION_DENIED")
 
 
-def test_duplicate_validator_reports_a_failed_uniqueness_query():
+def test_duplicate_validator_reports_a_failed_uniqueness_query() -> None:
     spark = create_autospec(SparkSession)
     spark.sql.side_effect = RuntimeError("PERMISSION_DENIED")
     result: dict = {}

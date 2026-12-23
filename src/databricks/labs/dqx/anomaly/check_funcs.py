@@ -200,7 +200,7 @@ def has_no_row_anomalies(
             names + contributions + severity), not grounded in catalog metadata.
         ai_explanation_llm_model_config: LLM model configuration for AI explanations (named
             distinctly from the check's *model_name* to avoid confusion). Defaults to
-            LLMModelConfig() (model_name='databricks/databricks-claude-sonnet-4-5'). Its *model_name*
+            LLMModelConfig() (model_name='databricks/databricks-claude-sonnet-5-5'). Its *model_name*
             must resolve to a Databricks Model Serving endpoint (with or without the ``databricks/``
             prefix); the ``ai_query`` call uses the bare endpoint name.
 

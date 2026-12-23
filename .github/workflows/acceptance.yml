@@ -79,7 +79,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
           ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
           COVERAGE_FILE: ${{ github.workspace }}/.coverage  # make sure the coverage report is preserved
+
+      # The action stops the session at a one-hour deadline and drops unfinished tests without failing;
+      # report them here. Warning only until this suite is split to fit (see #1851).
+      - name: Report tests the session did not finish
+        if: ${{ !cancelled() }}
+        env:
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
+        run: make check-session-ledger LEDGER_FLAGS=--warn-only
       - name: Merge coverage reports and convert them to XML
         if: ${{ always() && (steps.integration.outcome == 'success' || steps.integration.outcome == 'failure') }}
         run: make combine-coverage
@@ -139,8 +148,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
           ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
           DATABRICKS_SERVERLESS_COMPUTE_ID: ${{ env.DATABRICKS_SERVERLESS_COMPUTE_ID }}
           COVERAGE_FILE: ${{ github.workspace }}/.coverage  # make sure the coverage report is preserved
+
+      # The action stops the session at a one-hour deadline and drops unfinished tests without failing;
+      # report them here. Warning only until this suite is split to fit (see #1851).
+      - name: Report tests the session did not finish
+        if: ${{ !cancelled() }}
+        env:
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
+        run: make check-session-ledger LEDGER_FLAGS=--warn-only
       - name: Merge coverage reports and convert them to XML
         if: ${{ always() && (steps.integration.outcome == 'success' || steps.integration.outcome == 'failure') }}
         run: make combine-coverage
@@ -192,6 +210,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
           ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
+
+      # The action stops the session at a one-hour deadline and drops unfinished tests without failing;
+      # report them here. Warning only until this suite is split to fit (see #1851).
+      - name: Report tests the session did not finish
+        if: ${{ !cancelled() }}
+        env:
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
+        run: make check-session-ledger LEDGER_FLAGS=--warn-only
 
   e2e_serverless:
     needs: [not-a-fork, changes]
@@ -232,7 +259,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
           ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
           DATABRICKS_SERVERLESS_COMPUTE_ID: ${{ env.DATABRICKS_SERVERLESS_COMPUTE_ID }}
+
+      # The action stops the session at a one-hour deadline and drops unfinished tests without failing;
+      # report them here. Warning only until this suite is split to fit (see #1851).
+      - name: Report tests the session did not finish
+        if: ${{ !cancelled() }}
+        env:
+          DQX_TEST_LEDGER_DIR: ${{ github.workspace }}/.test-ledger
+        run: make check-session-ledger LEDGER_FLAGS=--warn-only
 
   # DQX Studio backend integration tests (app/tests/integration/backend), run in the app's own env.
   app_integration:

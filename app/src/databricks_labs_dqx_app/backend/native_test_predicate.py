@@ -11,6 +11,7 @@ checks that rely on UDFs / geospatial builtins are rejected with
 :class:`NativeTestNotSupportedError`.
 """
 
+import math
 import re
 from typing import Any
 
@@ -20,6 +21,7 @@ from databricks.labs.dqx.check_funcs import DQPattern
 from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY
 
 _SLOT_RE = re.compile(r"^\{\{\s*(.+?)\s*\}\}$")
+_MAX_FINITE_DOUBLE = "1.7976931348623157E308"
 
 # Row checks that cannot be faithfully row-tested via warehouse SQL today.
 _ROW_UNSUPPORTED: frozenset[str] = frozenset(
@@ -249,17 +251,74 @@ def _compile_is_less_than(args: dict[str, Any]) -> str:
     return f"({col} < {_sql_scalar(limit)})"
 
 
-def _tolerance_pass(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> str:
-    abs_tol = 0.0 if abs_tol is None else float(abs_tol)
-    rel_tol = 0.0 if rel_tol is None else float(rel_tol)
-    val_sql = _sql_scalar(value)
-    if abs_tol > 0 or rel_tol > 0:
-        abs_part = f"ABS({col} - {val_sql}) <= {abs_tol}"
-        rel_part = f"ABS({col} - {val_sql}) <= {rel_tol} * GREATEST(ABS({col}), ABS({val_sql}))"
-        if abs_tol > 0 and rel_tol > 0:
-            return f"(({abs_part}) OR ({rel_part}))"
-        return f"({abs_part if abs_tol > 0 else rel_part})"
-    return f"({col} = {val_sql})"
+def _is_slot(value: Any) -> bool:
+    return isinstance(value, str) and _SLOT_RE.match(value.strip()) is not None
+
+
+def _sql_operand(value: Any) -> str:
+    """Render a comparison operand: a ``{{slot}}`` placeholder verbatim, anything else as a SQL scalar."""
+    return value.strip() if _is_slot(value) else _sql_scalar(value)
+
+
+def _tolerance_operand(tolerance: Any, *, param: str) -> tuple[str | None, str | None]:
+    """Resolve a tolerance argument to ``(sql, validity_guard)``.
+
+    A ``{{slot}}`` tolerance is evaluated per row; its guard is FALSE when the row's tolerance is null, NaN,
+    negative, infinite or not a number, so such rows fail the rule as they do in DQX. A numeric tolerance has no
+    guard and returns no SQL when it is 0 (tolerance disabled).
+    """
+    if tolerance is None:
+        return None, None
+    if _is_slot(tolerance):
+        # TRY_CAST, so a value that is not a number fails the row instead of the query under ANSI mode
+        as_double = f"TRY_CAST({tolerance.strip()} AS DOUBLE)"
+        # One TRY_CAST: BETWEEN excludes negatives, infinity and NaN (Spark orders NaN above +Infinity), and
+        # COALESCE turns a null or non-numeric tolerance into FALSE.
+        guard = f"COALESCE({as_double} BETWEEN 0 AND {_MAX_FINITE_DOUBLE}, FALSE)"
+        return as_double, guard
+    # DQX reads any other string tolerance, numeric-looking or not, as a column name. Column-bearing arguments
+    # reach the Test tab as {{slot}} placeholders, so a bare name here is rejected rather than read as a literal.
+    if isinstance(tolerance, str):
+        raise NativeTestCompileError(
+            f"A column name for '{param}' must be passed as a {{{{slot}}}} placeholder, e.g. '{{{{tol}}}}'."
+        )
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
+        raise NativeTestCompileError(f"Expected a number or a {{{{slot}}}} placeholder for '{param}'.")
+    value = float(tolerance)
+    if not math.isfinite(value) or value < 0:
+        raise NativeTestCompileError(f"'{param}' must be a non-negative, finite number.")
+    return (str(value) if value > 0 else None), None
+
+
+def _equality_parts(col: str, value: Any, abs_tol: Any, rel_tol: Any) -> tuple[str, str | None]:
+    """Return ``(match, guard)``: *match* is TRUE when *col* equals *value* within tolerance, and *guard*
+    (when not None) is TRUE only for rows whose per-row tolerances are valid.
+
+    As in DQX, tolerances only apply when *value* is a number: a numeric tolerance is ignored for any other
+    value, and a ``{{slot}}`` tolerance is rejected.
+    """
+    val_sql = _sql_operand(value)
+    numeric_value = isinstance(value, (int, float)) and not isinstance(value, bool)
+    # Check the value first, so a column tolerance with a non-numeric value fails for the same reason as in DQX.
+    if not numeric_value and any(isinstance(tol, str) for tol in (abs_tol, rel_tol)):
+        raise NativeTestCompileError("Column tolerances are only supported when 'value' is a number.")
+    abs_sql, abs_guard = _tolerance_operand(abs_tol, param="abs_tolerance")
+    rel_sql, rel_guard = _tolerance_operand(rel_tol, param="rel_tolerance")
+    guards = [g for g in (abs_guard, rel_guard) if g is not None]
+    if not numeric_value:
+        return f"({col} = {val_sql})", None
+    parts: list[str] = []
+    if abs_sql is not None:
+        parts.append(f"ABS({col} - {val_sql}) <= {abs_sql}")
+    if rel_sql is not None:
+        parts.append(f"ABS({col} - {val_sql}) <= {rel_sql} * GREATEST(ABS({col}), ABS({val_sql}))")
+    if not parts:
+        match = f"({col} = {val_sql})"
+    elif len(parts) == 1:
+        match = f"({parts[0]})"
+    else:
+        match = "(" + " OR ".join(f"({p})" for p in parts) + ")"
+    return match, (" AND ".join(guards) if guards else None)
 
 
 def _compile_is_equal_to(args: dict[str, Any]) -> str:
@@ -267,7 +326,8 @@ def _compile_is_equal_to(args: dict[str, Any]) -> str:
     value = args.get("value")
     if value is None:
         raise NativeTestCompileError("is_equal_to requires value.")
-    return _tolerance_pass(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
+    match, guard = _equality_parts(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
+    return match if guard is None else f"({guard} AND {match})"
 
 
 def _compile_is_not_equal_to(args: dict[str, Any]) -> str:
@@ -275,8 +335,9 @@ def _compile_is_not_equal_to(args: dict[str, Any]) -> str:
     value = args.get("value")
     if value is None:
         raise NativeTestCompileError("is_not_equal_to requires value.")
-    inner = _tolerance_pass(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
-    return f"(NOT {inner})"
+    match, guard = _equality_parts(col, value, args.get("abs_tolerance"), args.get("rel_tolerance"))
+    # An invalid per-row tolerance fails the row for both checks, so the guard is not negated.
+    return f"(NOT {match})" if guard is None else f"({guard} AND NOT {match})"
 
 
 def _compile_is_in_list(args: dict[str, Any]) -> str:

@@ -11,18 +11,18 @@ from tests.llm_endpoints import (
 
 
 def test_resolve_ai_query_test_endpoint_strips_databricks_prefix():
-    assert resolve_ai_query_test_endpoint("databricks/databricks-claude-sonnet-4-5", env={}) == (
-        "databricks-claude-sonnet-4-5"
+    assert resolve_ai_query_test_endpoint("databricks/databricks-claude-sonnet-5-5", env={}) == (
+        "databricks-claude-sonnet-5-5"
     )
 
 
 def test_resolve_ai_query_test_endpoint_keeps_bare_endpoint_name():
-    assert resolve_ai_query_test_endpoint("databricks-claude-sonnet-4-5", env={}) == "databricks-claude-sonnet-4-5"
+    assert resolve_ai_query_test_endpoint("databricks-claude-sonnet-5-5", env={}) == "databricks-claude-sonnet-5-5"
 
 
 def test_resolve_ai_query_test_endpoint_env_override_wins():
     env = {AI_QUERY_TEST_ENDPOINT_ENV_VAR: "databricks-llama-4-maverick"}
-    assert resolve_ai_query_test_endpoint("databricks/databricks-claude-sonnet-4-5", env=env) == (
+    assert resolve_ai_query_test_endpoint("databricks/databricks-claude-sonnet-5-5", env=env) == (
         "databricks-llama-4-maverick"
     )
 
@@ -30,8 +30,8 @@ def test_resolve_ai_query_test_endpoint_env_override_wins():
 @pytest.mark.parametrize("blank", ["", "   "])
 def test_resolve_ai_query_test_endpoint_blank_override_falls_back_to_model(blank: str):
     env = {AI_QUERY_TEST_ENDPOINT_ENV_VAR: blank}
-    assert resolve_ai_query_test_endpoint("databricks/databricks-claude-sonnet-4-5", env=env) == (
-        "databricks-claude-sonnet-4-5"
+    assert resolve_ai_query_test_endpoint("databricks/databricks-claude-sonnet-5-5", env=env) == (
+        "databricks-claude-sonnet-5-5"
     )
 
 

@@ -105,6 +105,8 @@ When storing checks in Delta or Lakebase tables (see [Loading and Storing Qualit
 | `rule_fingerprint`     | STRING                                                       | SHA-256 hash of the single rule.                                            |
 | `rule_set_fingerprint` | STRING                                                       | SHA-256 hash of the complete rule set.                                      |
 | `expanded_rule_fingerprints` | ARRAY&lt;STRING&gt;                                    | `rule_fingerprint`s of the rules the check expands into when applied, in `for_each_column` order. A check without `for_each_column` has a single element. Use it to join result columns and summary metrics to the stored check. NULL for rows saved before the column existed, unless backfilled. Stored as JSONB in Lakebase. |
+| `severity_warn_if`     | STRING                                                       | Optional violation rate condition (e.g. `>= 5`) that grades the check as `warn` in the summary metrics. Stored as TEXT in Lakebase. |
+| `severity_error_if`    | STRING                                                       | Optional violation rate condition (e.g. `> 20`) that grades the check as `error` in the summary metrics. Stored as TEXT in Lakebase. |
 
 ## Summary metrics table schema
 
@@ -120,7 +122,7 @@ Summary metrics are optional. When enabled (see [Summary Metrics](/docs/guide/su
 | `checks_location`      | STRING               | Where checks were loaded from (table or file).                              |
 | `rule_set_fingerprint` | STRING               | SHA-256 hash of the rule set; links to checks table.                        |
 | `metric_name`          | STRING               | Metric name (e.g. `input_row_count`, `error_row_count`, `check_metrics`).   |
-| `metric_value`         | STRING               | All values are stored as strings. Numeric metrics are string-encoded integers (cast with `CAST(metric_value AS INT)`). For `check_metrics`, this is a JSON string: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "user_metadata": {...}}, ...]` (`user_metadata` only when set on the check). See [Per-Check Metrics](/docs/guide/summary_metrics#per-check-metrics). |
+| `metric_value`         | STRING               | All values are stored as strings. Numeric metrics are string-encoded integers (cast with `CAST(metric_value AS INT)`). For `check_metrics`, this is a JSON string: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "violation_rate": R, "severity": "...", "user_metadata": {...}}, ...]` (`severity` only when the check sets a severity threshold, `user_metadata` only when set on the check). See [Per-Check Metrics](/docs/guide/summary_metrics#per-check-metrics). |
 | `run_time`             | TIMESTAMP            | When the run completed / check applied.                                     |
 | `error_column_name`    | STRING               | Name of the error column (default: `_errors`).                              |
 | `warning_column_name`  | STRING               | Name of the warning column (default: `_warnings`).                          |
