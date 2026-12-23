@@ -1,6 +1,6 @@
 # DQX Studio changelog
 
-## 0.1.4
+## 0.1.4 (unreleased)
 
 Pins DQX Core 0.17.2 for the app and the task runner, on both DAB and Marketplace (unchanged from 0.1.3).
 
