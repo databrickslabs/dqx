@@ -1022,22 +1022,6 @@ def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:
     return True
 
 
-def _is_core_method_overridden(core: DQEngineCoreBase, method_name: str) -> bool:
-    """
-    Check whether a core engine provides its own version of a *DQEngineCore* method.
-
-    The method itself is compared, because a subclass that overrides it is still an instance of *DQEngineCore*.
-
-    Args:
-        core: The core engine used by *DQEngine*.
-        method_name: Name of the *DQEngineCore* method.
-
-    Returns:
-        True if calling the method on *core* runs something other than the *DQEngineCore* implementation.
-    """
-    return getattr(getattr(core, method_name), "__func__", None) is not getattr(DQEngineCore, method_name)
-
-
 def _populate_batch_observation(
     metrics_config: OutputConfig | None,
     batch_observation: Observation | None,
@@ -1058,6 +1042,8 @@ class DQEngine(DQEngineBase):
         workspace_client: WorkspaceClient instance used to access the Databricks workspace.
         spark: Optional SparkSession to use. If not provided, the active session is used.
         engine: Optional DQEngineCore instance to use. If not provided, a new instance is created.
+            A custom core must provide *apply_checks_unobserved*: saves with a *quarantine_config* call it instead of
+            *apply_checks* and *apply_checks_by_metadata*, so overriding only those two has no effect on these saves.
         extra_params: Optional extra parameters for the engine, such as result column names and run metadata.
         checks_handler_factory: Optional factory to create checks storage handlers. If not provided,
             a default factory is created.
@@ -1216,11 +1202,8 @@ class DQEngine(DQEngineBase):
     @telemetry_logger("engine", "apply_checks_and_split")
     def _apply_checks_for_split(
         self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None = None
-    ) -> UnobservedChecks | DataFrame | tuple[DataFrame, Observation]:
+    ) -> UnobservedChecks:
         log_dataframe_telemetry(self.ws, self.spark, df)
-        # A custom core may apply the checks in its own way, so its override must not be bypassed.
-        if _is_core_method_overridden(self._engine, "apply_checks"):
-            return self._engine.apply_checks(df, checks, ref_dfs)
         return self._engine.apply_checks_unobserved(df, checks, ref_dfs)
 
     @telemetry_logger("engine", "apply_checks_by_metadata_and_split")
@@ -1230,13 +1213,8 @@ class DQEngine(DQEngineBase):
         checks: list[dict],
         custom_check_functions: dict[str, Callable] | None = None,
         ref_dfs: dict[str, DataFrame] | None = None,
-    ) -> UnobservedChecks | DataFrame | tuple[DataFrame, Observation]:
+    ) -> UnobservedChecks:
         log_dataframe_telemetry(self.ws, self.spark, df)
-        # DQEngineCore.apply_checks_by_metadata delegates to apply_checks, so calling it runs an override of either.
-        if _is_core_method_overridden(self._engine, "apply_checks_by_metadata") or _is_core_method_overridden(
-            self._engine, "apply_checks"
-        ):
-            return self._engine.apply_checks_by_metadata(df, checks, custom_check_functions, ref_dfs)
         dq_rule_checks = deserialize_checks(checks, custom_check_functions)
         return self._engine.apply_checks_unobserved(df, dq_rule_checks, ref_dfs)
 
@@ -1463,10 +1441,9 @@ class DQEngine(DQEngineBase):
 
     def _save_valid_and_invalid(
         self,
-        check_result: UnobservedChecks | DataFrame | tuple[DataFrame, Observation],
+        unobserved: UnobservedChecks,
         output_config: OutputConfig | None,
         quarantine_config: OutputConfig,
-        metrics_config: OutputConfig | None,
         use_cached_result: bool,
     ) -> tuple[Observation | None, StreamingQuery | None, StreamingQuery | None]:
         """
@@ -1476,17 +1453,10 @@ class DQEngine(DQEngineBase):
         observation is attached on top of the cache, so the writes compute and report the metrics. Both writes read
         the full checked data, because the valid and invalid rows are split after the observation.
 
-        A core engine that overrides the methods applying the checks returns its own DataFrame, which is not observed
-        again. If it is already observed, it is not cached, because metrics observed below a cache are not reported.
-        Each write then computes the checks.
-
         Args:
-            check_result: The checked DataFrame, whose summary metrics are not observed yet, or the result of a core
-                engine that overrides the methods applying the checks: a DataFrame, optionally with its Observation.
+            unobserved: The checked DataFrame, whose summary metrics are not observed yet.
             output_config: Optional configuration for writing valid records.
             quarantine_config: Configuration for writing invalid records.
-            metrics_config: Optional configuration for writing summary metrics, used to warn when a custom core engine
-                returned no Observation to collect them from.
             use_cached_result: Whether to cache the checked data while both outputs are written
                 (see *persist_if_supported*).
 
@@ -1494,50 +1464,20 @@ class DQEngine(DQEngineBase):
             The Spark Observation of the summary metrics (None without an observer), and the output and quarantine
             streaming queries (None for batch writes or when not written).
         """
-        observation: Observation | None = None
-        if isinstance(check_result, UnobservedChecks):
-            checked_df = check_result.df
-        elif isinstance(check_result, tuple):
-            checked_df, observation = check_result
-        else:
-            checked_df = check_result
-
-        # Streaming is included: the listener finds no metrics in the query progress if the DataFrame is not observed.
-        # In a Spark Declarative Pipeline metrics are never observed, and observe_checked_df logs its own warning.
-        if (
-            metrics_config is not None
-            and observation is None
-            and not isinstance(check_result, UnobservedChecks)
-            and not is_dlt_pipeline(self.spark)
-        ):
-            logger.warning("No summary metrics are saved, because the custom core engine returned no Observation.")
-
-        use_cache = use_cached_result and output_config is not None
-        # Metrics observed below a cache are not reported, so data that is already observed is left uncached.
-        already_observed = observation is not None
-        if use_cache and already_observed and not checked_df.isStreaming:
-            logger.info(
-                "The checked data is not cached, because the custom core engine already observed its summary metrics. "
-                "The checks are computed for each output. To cache the data, override only "
-                "'apply_checks_unobserved' of 'DQEngineCore': overrides of 'apply_checks' and "
-                "'apply_checks_by_metadata' take precedence over it."
-            )
         # Caching only takes effect on serverless environment version 5+ and classic compute, so observe on top of it.
-        persisted = use_cache and not already_observed and persist_if_supported(checked_df, self.spark)
-        cached_df = checked_df if persisted else None
+        persisted = use_cached_result and output_config is not None and persist_if_supported(unobserved.df, self.spark)
         try:
-            if isinstance(check_result, UnobservedChecks):
-                observed = observe_checked_df(
-                    self._engine.observer, self.spark, checked_df, check_result.checks, check_result.skipped_checks
-                )
-                checked_df, observation = observed if isinstance(observed, tuple) else (observed, None)
+            observed = observe_checked_df(
+                self._engine.observer, self.spark, unobserved.df, unobserved.checks, unobserved.skipped_checks
+            )
+            checked_df, observation = observed if isinstance(observed, tuple) else (observed, None)
             output_query = None
             if output_config is not None:
                 output_query = save_dataframe_as_table(self.get_valid(checked_df), output_config)
             quarantine_query = save_dataframe_as_table(self.get_invalid(checked_df), quarantine_config)
         finally:
-            if cached_df is not None:
-                cached_df.unpersist()
+            if persisted:
+                unobserved.df.unpersist()
         return observation, output_query, quarantine_query
 
     @telemetry_logger("engine", "apply_checks_and_save_in_table")
@@ -1582,8 +1522,7 @@ class DQEngine(DQEngineBase):
             use_cached_result: Whether to cache the checked data while the valid and invalid records are written.
                 Applies only when both *output_config* and *quarantine_config* are provided. Set to False to skip
                 caching, e.g. to avoid the memory and disk use on large inputs. Caching is skipped for streaming
-                input, in Spark Declarative Pipelines, and where it is not supported (e.g. serverless). It is also
-                skipped when a custom core engine overrides *apply_checks* and returns an Observation.
+                input, in Spark Declarative Pipelines, and where it is not supported (e.g. serverless).
                 Defaults to True.
 
         Raises:
@@ -1617,9 +1556,9 @@ class DQEngine(DQEngineBase):
         metrics_only_df: DataFrame | None = None
 
         if quarantine_config:
-            split_result = self._apply_checks_for_split(df, checks, ref_dfs)
+            unobserved = self._apply_checks_for_split(df, checks, ref_dfs)
             batch_observation, output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                split_result, output_config, quarantine_config, metrics_config, use_cached_result
+                unobserved, output_config, quarantine_config, use_cached_result
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1718,9 +1657,7 @@ class DQEngine(DQEngineBase):
             use_cached_result: Whether to cache the checked data while the valid and invalid records are written.
                 Applies only when both *output_config* and *quarantine_config* are provided. Set to False to skip
                 caching, e.g. to avoid the memory and disk use on large inputs. Caching is skipped for streaming
-                input, in Spark Declarative Pipelines, and where it is not supported (e.g. serverless). It is also
-                skipped when a custom core engine overrides *apply_checks_by_metadata* or *apply_checks* and returns
-                an Observation.
+                input, in Spark Declarative Pipelines, and where it is not supported (e.g. serverless).
                 Defaults to True.
 
         Raises:
@@ -1753,11 +1690,11 @@ class DQEngine(DQEngineBase):
         metrics_only_df: DataFrame | None = None
 
         if quarantine_config:
-            split_result = self._apply_checks_by_metadata_for_split(
+            unobserved = self._apply_checks_by_metadata_for_split(
                 df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
             )
             batch_observation, output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                split_result, output_config, quarantine_config, metrics_config, use_cached_result
+                unobserved, output_config, quarantine_config, use_cached_result
             )
             target_streaming_query = quarantine_streaming_query
         else:
