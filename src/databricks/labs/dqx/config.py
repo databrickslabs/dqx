@@ -1,7 +1,8 @@
 import logging
 import re
 from abc import ABC
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from pydantic import (
@@ -17,6 +18,7 @@ from pydantic_core import core_schema
 
 from databricks.labs.dqx.checks_serializer import SerializerFactory
 from databricks.labs.dqx.errors import InvalidConfigError, InvalidParameterError
+from databricks.labs.dqx.sql_utils import TABLE_NAME_PART
 from databricks.labs.dqx.utils import VariableValue
 
 logger = logging.getLogger(__name__)
@@ -372,13 +374,17 @@ class LLMModelConfig:
 
     # The model to use. For AI explanations this resolves to a Databricks Model Serving endpoint
     # name (the ``databricks/`` provider prefix, if present, is stripped before the ai_query call).
-    model_name: str = "databricks/databricks-claude-sonnet-4-5"
-    # Optional API key for the model as text or secret scope/key. Not required by foundational models.
-    api_key: str = ""  # when used with Profiler Workflow, this should be a secret: secret_scope/secret_key
-    # Optional API base URL for the model. Not required by foundational models. Used by the LLM
-    # rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
-    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does
-    # not use *api_base*. When used with Profiler Workflow, this can be a secret scope/key reference.
+    model_name: str = "databricks/databricks-claude-sonnet-5-5"
+    # Optional API key for the model, as plain text or as a *DQSecret* reference (recommended). A
+    # reference is resolved by *DQGenerator* / *DQProfiler* when they are created with the *llm*
+    # extra installed. Not required by foundational models. Left out of the repr (as is *api_base*), so
+    # a resolved value is never printed.
+    api_key: str | DQSecret = field(default="", repr=False)
+    # Optional API base URL for the model, as plain text or as a *DQSecret* reference. Not required
+    # by foundational models. Left out of the repr, as the resolved URL may come from a secret. Used by
+    # the LLM rule-generation / profiler path; the anomaly AI-explanation path runs via Spark SQL
+    # ``ai_query`` against a Databricks Model Serving endpoint resolved from *model_name* and does not
+    # use *api_base*.
     #
     # This URL is passed to the outbound LLM client (litellm via DSPy) on
     # the rule-generation path, so it must be a trusted, admin-controlled endpoint — a Databricks
@@ -386,11 +392,13 @@ class LLMModelConfig:
     # config or a secret reference. Do NOT populate it from untrusted or end-user input, and do not
     # point it at arbitrary internal hosts; doing so lets the profiler job issue requests to that
     # target. Prefer HTTPS endpoints.
-    api_base: str = ""
+    api_base: str | DQSecret = field(default="", repr=False)
     # Per-call output token cap. Bounds cost and latency for pathological prompts (OWASP LLM04).
     max_tokens: int = 1000
-    # Sampling temperature. 0.0 is deterministic; raise for more creative narratives.
-    temperature: float = 0.0
+    # Sampling temperature, or None (the default) to leave it out of the request and use the model's own
+    # default. Some models reject the parameter outright, including the default Claude Sonnet 5.5, so set
+    # it only for a model that accepts it (0.0 for the most repeatable output).
+    temperature: float | None = None
     # Per-call wall-clock timeout in seconds.
     timeout: float = 30.0
     # Number of retries on transient LLM-call failures (used by the LLM rule-generation path). The
@@ -403,8 +411,22 @@ class LLMModelConfig:
             raise InvalidParameterError(f"max_retries must be a non-negative integer, got {self.max_retries!r}")
         if not isinstance(self.max_tokens, int) or isinstance(self.max_tokens, bool) or self.max_tokens <= 0:
             raise InvalidParameterError(f"max_tokens must be a positive integer, got {self.max_tokens!r}")
-        if not isinstance(self.temperature, (int, float)) or isinstance(self.temperature, bool) or self.temperature < 0:
-            raise InvalidParameterError(f"temperature must be a non-negative number, got {self.temperature!r}")
+        if self.temperature is not None and (
+            not isinstance(self.temperature, (int, float)) or isinstance(self.temperature, bool) or self.temperature < 0
+        ):
+            raise InvalidParameterError(f"temperature must be a non-negative number or None, got {self.temperature!r}")
+
+    def with_resolved_secrets(self, resolve: Callable[[str | DQSecret], str]) -> "LLMModelConfig":
+        """Return a copy with *api_key* and *api_base* resolved to plain text.
+
+        Args:
+            resolve: Maps a plain string or a *DQSecret* reference to its plain-text value,
+                e.g. *SecretResolver.resolve*.
+
+        Returns:
+            A new *LLMModelConfig*; this instance is left unchanged.
+        """
+        return replace(self, api_key=resolve(self.api_key), api_base=resolve(self.api_base))
 
 
 @dataclass(frozen=True)
@@ -510,6 +532,7 @@ class ExtraParams:
     run_time_overwrite: str | None = None
     run_id_overwrite: str | None = None
     suppress_skipped: bool = False
+    eagerly_validate_checks: bool = True
     variables: dict[str, VariableValue] = field(default_factory=dict)
     # When True, a check's *ref_table* is read from the DataFrame supplied in *ref_dfs* under that
     # table name, if there is one, instead of from the catalog. The check is unchanged, so its
@@ -600,14 +623,14 @@ class WorkspaceConfig:
 
 # Matches a two- or three-part table identifier (optional catalog), each part a bare or
 # backtick-quoted name: e.g. catalog.schema.table, schema.table, cat.sch.`weird.name`.
-# Databricks permits leading digits in unquoted identifiers (e.g. `1abc` is a valid table name;
-# verified against a live workspace), so a bare part is [a-zA-Z0-9_]+; special characters must be
-# backtick-quoted.
-_IDENT = r"(?:`[^`]+`|[a-zA-Z0-9_]+)"
-TABLE_PATTERN = re.compile(rf"^(?:{_IDENT}\.)?{_IDENT}\.{_IDENT}$")
+# The part grammar is shared with *quote_table_name* (see *TABLE_NAME_PART*). The patterns end with \Z, not $:
+# re.match with $ also accepts a trailing newline, which quote_table_name rejects, so a location could be
+# routed as a table and then fail when its name is quoted.
+_IDENT = TABLE_NAME_PART
+TABLE_PATTERN = re.compile(rf"^(?:{_IDENT}\.)?{_IDENT}\.{_IDENT}\Z")
 # A three-part table identifier only (catalog.schema.table), i.e. a namespace resolvable through the
 # Unity Catalog tables API. Unlike TABLE_PATTERN, the catalog part is required.
-UC_TABLE_PATTERN = re.compile(rf"^{_IDENT}\.{_IDENT}\.{_IDENT}$")
+UC_TABLE_PATTERN = re.compile(rf"^{_IDENT}\.{_IDENT}\.{_IDENT}\Z")
 
 
 def is_table_location(location: str) -> bool:

@@ -1,6 +1,7 @@
 import datetime
 import math
 import re
+import sys
 import warnings
 import ipaddress
 import uuid
@@ -19,20 +20,39 @@ from pyspark.sql import types
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql.window import Window
 
+from databricks.labs.dqx.fuzzy_matching import (
+    VECTOR_MATCH_MIN_DBR_VERSION,
+    FuzzyMatcher,
+    FuzzyMatchOptions,
+    build_fuzzy_matcher,
+    match_best_reference_rows,
+    uses_vector_matching,
+)
 from databricks.labs.dqx.profiling_utils import median_absolute_deviation_bounds_df
-from databricks.labs.dqx.rule import register_rule, register_for_original_columns_preselection, row_preserving
+from databricks.labs.dqx.rule import (
+    not_for_array_paths,
+    not_supported_in_streaming,
+    register_for_original_columns_preselection,
+    register_rule,
+    requires_dbr_version,
+    row_preserving,
+)
 from databricks.labs.dqx.utils import (
     get_column_name_or_alias,
+    is_spark_column,
     is_sql_query_safe,
     safe_filter_expr,
     normalize_col_str,
     normalize_column_expr,
+    quote_column_name,
+    unquote_column_name,
     get_columns_as_strings,
     get_template_placeholders,
     replace_template,
     to_lowercase,
 )
 from databricks.labs.dqx.errors import (
+    InvalidCheckError,
     MissingParameterError,
     MissingResourceError,
     InvalidParameterError,
@@ -274,6 +294,7 @@ def _make_condition_handling_nulls(
     col_expr_str: str,
     col_str_norm: str,
     alias_suffix: str,
+    priority_failures: list[tuple[Column, Column]] | None = None,
 ) -> Column:
     """Build a check condition column, optionally failing on null values.
 
@@ -290,18 +311,24 @@ def _make_condition_handling_nulls(
         col_expr_str: string representation of the column expression, used in messages
         col_str_norm: normalized column name, used to build the result alias
         alias_suffix: suffix describing the failure, used to build the result alias
+        priority_failures: optional *(condition, message)* pairs that fail the row whatever *allow_nulls* is,
+            and whose message is reported before the null value message; the first matching pair wins
 
     Returns:
         Column object for condition
     """
     if allow_nulls:
-        return make_condition(condition, message, f"{col_str_norm}_{alias_suffix}")
+        alias = f"{col_str_norm}_{alias_suffix}"
+    else:
+        condition = col_expr.isNull() | condition
+        message = F.when(col_expr.isNull(), F.lit(f"Column '{col_expr_str}' value is null")).otherwise(message)
+        alias = f"{col_str_norm}_is_null_or_{alias_suffix}"
 
-    return make_condition(
-        col_expr.isNull() | condition,
-        F.when(col_expr.isNull(), F.lit(f"Column '{col_expr_str}' value is null")).otherwise(message),
-        f"{col_str_norm}_is_null_or_{alias_suffix}",
-    )
+    for failure_condition, failure_message in reversed(priority_failures or []):
+        condition = failure_condition | condition
+        message = F.when(failure_condition, failure_message).otherwise(message)
+
+    return make_condition(condition, message, alias)
 
 
 def _matches_pattern(column: str | Column, pattern: DQPattern) -> Column:
@@ -640,6 +667,7 @@ def is_in_list(column: str | Column, allowed: list, case_sensitive: bool = True)
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_in_distribution(
     column: str | Column,
@@ -1262,8 +1290,8 @@ def is_not_in_near_future(column: str | Column, offset: int = 0, curr_timestamp:
 def is_equal_to(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None = None,
-    abs_tolerance: float | None = None,
-    rel_tolerance: float | None = None,
+    abs_tolerance: float | Decimal | str | Column | None = None,
+    rel_tolerance: float | Decimal | str | Column | None = None,
     allow_nulls: bool = True,
 ) -> Column:
     """Check whether the values in the input column are equal to the given value.
@@ -1271,61 +1299,43 @@ def is_equal_to(
     Args:
         column (str | Column): Column to check. Can be a string column name or a column expression.
         value: The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None.
-        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns.
-            For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
-        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale.
-            For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance.
+            This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
+            values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
+            Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
+            dotted name such as *limits.tol* refers to a struct field, as for *column*; wrap a name that itself
+            contains a dot in backticks. A row fails the check when its tolerance is
+            null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
+            15 significant digits (e.g. integers above 2^53) may not be compared exactly.
+        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
+            ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
+            With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+            Accepts the same types as *abs_tolerance*, with the same per-row validation and precision.
         allow_nulls: If True (default), null values pass the check, following Spark's null comparison
             semantics. If False, null values fail the check.
+
     Returns:
         Column: A Spark Column condition that fails if the column value is not equal to the given value.
 
     Raises:
-        InvalidParameterError: If absolute or relative tolerances are negative.
+        InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
+            is empty, if a tolerance has an unsupported type, or if a column tolerance is given when *value*
+            is not a number.
 
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
+        Tolerances only apply when *value* is a number. A numeric tolerance is ignored for any other *value*.
     """
-    # Validate tolerance parameters
-    abs_tolerance = 0.0 if abs_tolerance is None else abs_tolerance
-    rel_tolerance = 0.0 if rel_tolerance is None else rel_tolerance
-    if abs_tolerance < 0 or rel_tolerance < 0:
-        raise InvalidParameterError("Absolute and/or relative tolerances if provided must be non-negative")
-
-    col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
-    value_expr = get_limit_expr(value)
-
-    if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and isinstance(value, (int, float, Decimal)):
-        # Use tolerance-based comparison for numeric columns
-        tolerance_match = _match_values_with_tolerance(col_expr, value_expr, abs_tolerance, rel_tolerance)
-        condition = ~tolerance_match
-    else:
-        # Exact equality comparison
-        condition = col_expr != value_expr
-
-    return _make_condition_handling_nulls(
-        allow_nulls,
-        condition,
-        F.concat_ws(
-            "",
-            F.lit("Value '"),
-            col_expr.cast("string"),
-            F.lit(f"' in Column '{col_expr_str}' is not equal to value: "),
-            value_expr.cast("string"),
-        ),
-        col_expr,
-        col_expr_str,
-        col_str_norm,
-        "not_equal_to_value",
-    )
+    return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=False)
 
 
 @register_rule("row")
 def is_not_equal_to(
     column: str | Column,
     value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None = None,
-    abs_tolerance: float | None = None,
-    rel_tolerance: float | None = None,
+    abs_tolerance: float | Decimal | str | Column | None = None,
+    rel_tolerance: float | Decimal | str | Column | None = None,
     allow_nulls: bool = True,
 ) -> Column:
     """Check whether the values in the input column are not equal to the given value.
@@ -1333,10 +1343,19 @@ def is_not_equal_to(
     Args:
         column (str | Column): Column to check. Can be a string column name or a column expression.
         value: The value to compare with. Can be a number, date, timestamp literal or a Spark Column. Defaults to None.
-        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance. This is applicable to numeric columns.
-            For example, abs(a - b) <= tolerance. With abs_tolerance=0.01, values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
-        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are ignored. Useful if numbers vary in scale.
-            For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+        abs_tolerance: Values are considered equal if the absolute difference is less than or equal to the tolerance.
+            This is applicable to numeric columns. For example, abs(a - b) <= tolerance. With abs_tolerance=0.01,
+            values 2.001 and 2.0099 are equal (diff=0.0089), but 2.001 and 2.02 are not (diff=0.019).
+            Can be a non-negative number or, when *value* is a number, a column name or a Spark Column, so the
+            tolerance can vary per row. A string is always read as a column name, not as a SQL expression; a
+            dotted name such as *limits.tol* refers to a struct field, as for *column*; wrap a name that itself
+            contains a dot in backticks. A row fails the check when its tolerance is
+            null, NaN, negative or infinite. A column tolerance is compared as a double, so differences beyond about
+            15 significant digits (e.g. integers above 2^53) may not be compared exactly.
+        rel_tolerance: Relative tolerance for numeric comparisons. Differences within this relative tolerance are
+            ignored. Useful if numbers vary in scale. For example, abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
+            With rel_tolerance=0.01 (1%), values 100 and 101 are equal (diff=1), but 100 and 102 are not (diff=2).
+            Accepts the same types as *abs_tolerance*, with the same per-row validation and precision.
         allow_nulls: If True (default), null values pass the check, following Spark's null comparison
             semantics. If False, null values fail the check.
 
@@ -1344,42 +1363,202 @@ def is_not_equal_to(
         Column: A Spark Column condition that fails if the column value is equal to the given value.
 
     Raises:
-        InvalidParameterError: If absolute or relative tolerances are negative.
+        InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
+            is empty, if a tolerance has an unsupported type, or if a column tolerance is given when *value*
+            is not a number.
 
     Note:
         If both tolerances are provided, the value is considered equal if it meets either tolerance condition.
+        Tolerances only apply when *value* is a number. A numeric tolerance is ignored for any other *value*.
     """
-    # Validate tolerance parameters
-    abs_tolerance = 0.0 if abs_tolerance is None else abs_tolerance
-    rel_tolerance = 0.0 if rel_tolerance is None else rel_tolerance
-    if abs_tolerance < 0 or rel_tolerance < 0:
-        raise InvalidParameterError("Absolute and/or relative tolerances if provided must be non-negative")
+    return _equality_check(column, value, abs_tolerance, rel_tolerance, allow_nulls, negate=True)
 
+
+def _resolve_tolerance(
+    tolerance: float | Decimal | str | Column | None, name: str, col_expr_str: str
+) -> tuple[Column | None, tuple[Column, Column] | None]:
+    """Resolve and validate a tolerance argument of *is_equal_to* / *is_not_equal_to*.
+
+    Args:
+        tolerance: the tolerance as a number, a column name or a Spark Column
+        name: the argument name, used in error messages
+        col_expr_str: the checked column, used in the per-row failure message
+
+    Returns:
+        A pair *(expr, invalid)*. *expr* is the tolerance expression, or None when the tolerance is disabled
+        (not provided or a literal 0). For a per-row tolerance, *invalid* is the condition that is True when the
+        row's tolerance is null, NaN, negative or infinite, paired with the message reported for such rows; it
+        is None for a literal tolerance.
+
+    Raises:
+        InvalidParameterError: If a numeric tolerance is negative, NaN or infinite, if a string tolerance
+            is empty, or if the tolerance has an unsupported type.
+    """
+    if tolerance is None:
+        return None, None
+
+    # bool is a subclass of int, so reject it before the numeric branch
+    # is_spark_column also accepts the Spark Connect Column, which F.col() returns on Spark Connect
+    if isinstance(tolerance, bool) or not (
+        isinstance(tolerance, (int, float, Decimal, str)) or is_spark_column(tolerance)
+    ):
+        raise InvalidParameterError(
+            f"'{name}' must be a number, a column name or a Column, got {type(tolerance).__name__}"
+        )
+
+    if isinstance(tolerance, (int, float, Decimal)):
+        # check Decimal directly, as float() and comparisons raise on a signaling NaN
+        is_finite = tolerance.is_finite() if isinstance(tolerance, Decimal) else math.isfinite(tolerance)
+        if not is_finite or tolerance < 0:
+            raise InvalidParameterError(
+                f"Absolute and/or relative tolerances if provided must be non-negative and finite: "
+                f"'{name}' is {tolerance}"
+            )
+        return (F.lit(tolerance) if tolerance > 0 else None), None
+
+    if isinstance(tolerance, str) and not tolerance.strip():
+        raise InvalidParameterError(f"'{name}' must not be an empty string")
+
+    # a string tolerance is only ever a column name; SQL expressions are not supported for tolerances
+    tol_expr = F.col(tolerance.strip()) if isinstance(tolerance, str) else tolerance
+    # try_cast, so a value that is not a number counts as null instead of failing the query under ANSI mode
+    tol_double = tol_expr.try_cast("double")
+    # A single reference to the tolerance: between() excludes negatives, infinity and NaN (Spark orders NaN above
+    # +Infinity), and coalesce() turns a null or non-numeric tolerance into an invalid one, so this is never null.
+    is_invalid = ~F.coalesce(tol_double.between(F.lit(0.0), F.lit(sys.float_info.max)), F.lit(False))
+    invalid_message = F.concat_ws(
+        "",
+        F.lit(f"Tolerance '{name}' value '"),
+        F.coalesce(tol_expr.cast("string"), F.lit("null")),
+        F.lit(f"' for Column '{col_expr_str}' is null, NaN, negative or infinite"),
+    )
+    return tol_double, (is_invalid, invalid_message)
+
+
+def _equality_check(
+    column: str | Column,
+    value: int | float | Decimal | str | datetime.date | datetime.datetime | Column | None,
+    abs_tolerance: float | Decimal | str | Column | None,
+    rel_tolerance: float | Decimal | str | Column | None,
+    allow_nulls: bool,
+    negate: bool,
+) -> Column:
+    """Build the condition shared by *is_equal_to* (negate=False) and *is_not_equal_to* (negate=True).
+
+    A row whose dynamic tolerance is null, NaN, negative or infinite always fails, regardless of *allow_nulls*
+    and of the compared values, so that bad tolerance data is reported rather than silently passing.
+    """
     col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
+    abs_expr, abs_invalid = _resolve_tolerance(abs_tolerance, "abs_tolerance", col_expr_str)
+    rel_expr, rel_invalid = _resolve_tolerance(rel_tolerance, "rel_tolerance", col_expr_str)
+    invalid_checks = [inv for inv in (abs_invalid, rel_invalid) if inv is not None]
+    # Tolerances only apply to a numeric literal value. A numeric tolerance is ignored for any other value,
+    # as before, while a per-row tolerance is rejected so that it is never silently ignored.
+    # bool is a subclass of int, so exclude it explicitly
+    tolerances_apply = isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+    if invalid_checks and not tolerances_apply:
+        raise InvalidParameterError(
+            "Column tolerances for 'abs_tolerance' or 'rel_tolerance' are only supported when 'value' is a number"
+        )
     value_expr = get_limit_expr(value)
 
-    if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and isinstance(value, (int, float, Decimal)):
-        # Use tolerance-based comparison for numeric columns
-        tolerance_match = _match_values_with_tolerance(col_expr, value_expr, abs_tolerance, rel_tolerance)
-        condition = tolerance_match
+    if tolerances_apply and (abs_expr is not None or rel_expr is not None):
+        values_match = _match_values_with_tolerance(
+            col_expr,
+            value_expr,
+            abs_expr if abs_expr is not None else 0.0,
+            rel_expr if rel_expr is not None else 0.0,
+        )
     else:
-        # Exact equality comparison (backwards compatible)
-        condition = col_expr == value_expr
+        values_match = col_expr == value_expr
 
+    condition = values_match if negate else ~values_match
+    relation = "equal" if negate else "not equal"
+    message: Column = F.concat_ws(
+        "",
+        F.lit("Value '"),
+        col_expr.cast("string"),
+        F.lit(f"' in Column '{col_expr_str}' is {relation} to value: "),
+        value_expr.cast("string"),
+    )
     return _make_condition_handling_nulls(
         allow_nulls,
         condition,
+        message,
+        col_expr,
+        col_expr_str,
+        col_str_norm,
+        "equal_to_value" if negate else "not_equal_to_value",
+        # an invalid tolerance is reported even for a null column value; abs_tolerance first when both are invalid
+        priority_failures=invalid_checks,
+    )
+
+
+@requires_dbr_version(VECTOR_MATCH_MIN_DBR_VERSION, when=uses_vector_matching)
+@register_rule("row")
+def is_similar_to(
+    column: str | Column,
+    value: int | float | str | list[float] | Column,
+    fuzzy_matching_options: FuzzyMatchOptions,
+) -> Column:
+    """Checks whether the values in the input column are similar to the given value. Each row is compared with
+    the input *value*. Rows where the column or *value* is NULL pass the check. A distance that is undefined
+    for non-NULL values, such as the cosine similarity of a zero vector, fails the check.
+
+    The following matching methods are supported:
+        - *levenshtein*: string edit distance computed with Spark's *levenshtein*. Atomic values such as numbers
+          and dates are cast to string; array columns such as embeddings raise Spark's *DATATYPE_MISMATCH* error,
+          use a vector method for them.
+          Similarity is *1 - distance / max(length)*.
+        - *vector_cosine* and *vector_l2*: distance between *array<float>* embeddings computed with the
+          Databricks SQL *vector_cosine_similarity* and *vector_l2_distance* functions. Embeddings must be
+          computed beforehand, for example with *ai_query*. Requires Databricks Runtime 18.1 or above; *DQEngine*
+          raises *InvalidCheckError* when applying the check on older runtimes. Embeddings of different lengths
+          raise Spark's *VECTOR_DIMENSION_MISMATCH* error.
+
+    Args:
+        column: Column to check. Can be a string column name or a column expression.
+        value: Value to compare with. Can be a number, a string literal in single quotes (e.g. *"'apple'"*),
+               a column name or SQL expression, a Spark Column, or for vector methods a list of floats.
+        fuzzy_matching_options: Fuzzy matching options:
+            - *method*: *levenshtein* (default), *vector_cosine* or *vector_l2*.
+            - *max_distance*: maximum distance of a match: edit distance for *levenshtein*,
+              *1 - cosine similarity* for *vector_cosine*, L2 distance for *vector_l2*.
+            - *min_similarity*: minimum similarity of a match, between 0 and 1. Not supported for *vector_l2*.
+              Exactly one of *max_distance* and *min_similarity* is required.
+            - *case_sensitive*: whether *levenshtein* matching is case-sensitive (default True).
+            - *trim_strings*: whether *levenshtein* matching trims leading and trailing whitespace (default False).
+
+    Returns:
+        Column: A Spark Column condition that fails if the column value is not similar to the given value.
+
+    Raises:
+        MissingParameterError: If *value* or *fuzzy_matching_options* is None.
+        InvalidParameterError: If *fuzzy_matching_options* is invalid, or *value* does not suit the method.
+    """
+    matcher = build_fuzzy_matcher(fuzzy_matching_options, 1)
+    if matcher is None:
+        raise MissingParameterError("'fuzzy_matching_options' is required; use 'is_equal_to' for exact matching.")
+    col_str_norm, col_expr_str, col_expr = get_normalized_column_and_expr(column)
+    value_expr = _similarity_value_expr(value, matcher)
+    left, right = matcher.normalize(col_expr), matcher.normalize(value_expr)
+    distance = matcher.method.distance(left, right)
+    max_length = None if matcher.is_vector else F.greatest(F.length(left), F.length(right))
+    within_threshold = F.coalesce(matcher.within_threshold(distance, max_length), F.lit(False))
+
+    return make_condition(
+        col_expr.isNotNull() & value_expr.isNotNull() & ~within_threshold,
         F.concat_ws(
             "",
             F.lit("Value '"),
             col_expr.cast("string"),
-            F.lit(f"' in Column '{col_expr_str}' is equal to value: "),
+            F.lit(f"' in column '{col_expr_str}' is not similar to value '"),
             value_expr.cast("string"),
+            F.lit(f"' ({matcher.method.value}"),
+            F.concat(F.lit(", distance "), distance.cast("string")),
+            F.lit(")"),
         ),
-        col_expr,
-        col_expr_str,
-        col_str_norm,
-        "equal_to_value",
+        f"{col_str_norm}_not_similar_to_value",
     )
 
 
@@ -2391,6 +2570,7 @@ def is_ipv4_address_in_cidr(column: str | Column, cidr_block: str) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_valid_ipv6_address(column: str | Column) -> Column:
     """
@@ -2422,6 +2602,7 @@ def is_valid_ipv6_address(column: str | Column) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_ipv6_address_in_cidr(column: str | Column, cidr_block: str) -> Column:
     """
@@ -2525,6 +2706,7 @@ def is_data_fresh(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def has_no_outliers(column: str | Column, row_filter: str | None = None) -> tuple[Column, Callable]:
     """
@@ -2602,6 +2784,7 @@ def has_no_outliers(column: str | Column, row_filter: str | None = None) -> tupl
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_unique(
     columns: list[str | Column],
@@ -2617,7 +2800,8 @@ def is_unique(
     is True (default), rows with NULLs are treated as distinct (SQL ANSI behavior); otherwise,
     NULLs are treated as equal when checking for duplicates.
 
-    In streaming, uniqueness is validated within individual micro-batches only.
+    Not supported on streaming DataFrames. Apply it to each micro-batch inside foreachBatch instead,
+    where uniqueness is validated within that micro-batch only.
 
     Args:
         columns: List of column names (str) or Spark Column expressions to validate for uniqueness.
@@ -2845,6 +3029,79 @@ def foreign_key(
     return condition, apply
 
 
+@not_supported_in_streaming
+@requires_dbr_version(VECTOR_MATCH_MIN_DBR_VERSION, when=uses_vector_matching)
+@row_preserving
+@register_rule("dataset")
+def has_fuzzy_match(
+    columns: list[str | Column],
+    ref_columns: list[str | Column],
+    fuzzy_matching_options: FuzzyMatchOptions,
+    ref_df_name: str | None = None,
+    ref_table: str | None = None,
+    negate: bool = False,
+    row_filter: str | None = None,
+    broadcast_ref: bool = False,
+) -> tuple[Column, Callable]:
+    """
+    Build a fuzzy reference check condition and closure for dataset-level validation. Flags rows whose key values
+    have no sufficiently similar value (or, if *negate=True*, have a similar value) in the reference columns of
+    another DataFrame or table. Each row is compared with its single best-matching reference value, and the row
+    count is unchanged. NULL keys are skipped.
+
+    Supported match methods:
+        - *levenshtein*: string edit distance. Atomic values such as numbers and dates are cast to string; array
+          columns such as embeddings raise Spark's *DATATYPE_MISMATCH* error, use a vector method for them. For
+          composite keys, distances are summed and similarity is *1 - distance / max(length)* over all key
+          columns. Every distinct source key is
+          compared with every distinct reference key, so the cost is quadratic; keep the reference small and
+          consider enabling *broadcast_ref* for better performance.
+        - *vector_cosine* and *vector_l2*: nearest-neighbor search with the Databricks SQL *NEAREST BY* join over a
+          single *array<float>* embedding column. Embeddings must be computed beforehand. Requires Databricks
+          Runtime 18.1 or above; *DQEngine* raises *InvalidCheckError* when applying the check on older runtimes.
+
+    Args:
+        columns: List of column names (str) or Column expressions in the dataset.
+        ref_columns: List of column names (str) or Column expressions in the reference dataset.
+        fuzzy_matching_options: Fuzzy matching options:
+            - *method*: *levenshtein* (default), *vector_cosine* or *vector_l2*.
+            - *max_distance*: maximum distance of a match: total edit distance for *levenshtein*,
+              *1 - cosine similarity* for *vector_cosine*, L2 distance for *vector_l2*.
+            - *min_similarity*: minimum similarity of a match, between 0 and 1. Not supported for *vector_l2*.
+              Exactly one of *max_distance* and *min_similarity* is required.
+            - *case_sensitive*: whether *levenshtein* matching is case-sensitive (default True).
+            - *trim_strings*: whether *levenshtein* matching trims leading and trailing whitespace (default False).
+        ref_df_name: Name of the reference DataFrame (used when passing DataFrames directly).
+        ref_table: Name of the reference table (used when reading from catalog).
+        negate: If True, the check fails when a similar value exists in the reference.
+        row_filter: Optional SQL expression for filtering rows before checking. Auto-injected from the check filter.
+        broadcast_ref: If True, adds a broadcast hint to the distinct reference values. False is a default.
+
+    Returns:
+        A tuple of:
+            - A Spark Column representing the condition for violations.
+            - A closure that applies the check by matching against the reference.
+
+    Raises:
+        MissingParameterError:
+            - if neither *ref_df_name* nor *ref_table* is provided.
+            - if *fuzzy_matching_options* is None.
+        InvalidParameterError:
+            - if both *ref_df_name* and *ref_table* are provided.
+            - if the number of *columns* and *ref_columns* do not match.
+            - if *fuzzy_matching_options* is invalid.
+            - if either DataFrame is streaming.
+
+    Note:
+        Fuzzy matching requires batch DataFrames. To check a stream, apply the check inside *foreachBatch*.
+    """
+    _validate_ref_params(columns, ref_columns, ref_df_name, ref_table)
+    matcher = build_fuzzy_matcher(fuzzy_matching_options, len(columns))
+    if matcher is None:
+        raise MissingParameterError("'fuzzy_matching_options' is required; use 'foreign_key' for exact matching.")
+    return _fuzzy_match_check(columns, ref_columns, ref_df_name, ref_table, matcher, negate, row_filter, broadcast_ref)
+
+
 @row_preserving
 @register_rule("dataset")
 def sql_query(
@@ -2943,6 +3200,18 @@ def sql_query(
                 "Resolved SQL query is not safe for execution. Please ensure it does not contain any unsafe operations."
             )
 
+        # A query that reads the streaming input returns a streaming result, which the aggregation and join below
+        # cannot run on in Structured Streaming. A query over static reference data only is a supported stream-static
+        # plan. Building the query plan reads no data, so this fails before the streaming query starts. The untouched
+        # input is tested rather than df, whose plan grows with every previous check and costs more to analyze on
+        # Spark Connect; df is streaming exactly when the input is.
+        if (input_df if input_df is not None else df).isStreaming and spark.sql(query_resolved).isStreaming:
+            raise InvalidCheckError(
+                "sql_query reads the streaming input DataFrame, which Structured Streaming cannot aggregate or join "
+                "back to the input. Apply it to a batch DataFrame, or to each micro-batch inside foreachBatch. "
+                "A query that reads only static reference data runs on streaming input."
+            )
+
         # When merge_columns is None, the check applies to all rows (dataset-level check)
         if merge_columns is None:
             return _apply_dataset_level_sql_check(
@@ -2977,6 +3246,7 @@ def sql_query(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_not_greater_than(
     column: str | Column,
@@ -3027,6 +3297,7 @@ def is_aggr_not_greater_than(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_not_less_than(
     column: str | Column,
@@ -3077,6 +3348,7 @@ def is_aggr_not_less_than(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_equal(
     column: str | Column,
@@ -3133,6 +3405,7 @@ def is_aggr_equal(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_aggr_not_equal(
     column: str | Column,
@@ -3192,6 +3465,7 @@ _VALID_TIME_TRUNCATIONS: frozenset[str] = frozenset({"minute", "hour", "day", "w
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def has_no_aggr_outliers(
     column: str | Column,
@@ -3434,6 +3708,7 @@ def has_no_aggr_outliers(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def aggr_matches_dataset(
     column: str | Column,
@@ -3621,6 +3896,21 @@ def aggr_matches_dataset(
     return condition, apply
 
 
+def _compare_datasets_keeps_rows(arguments: dict[str, object]) -> bool:
+    """
+    Returns whether *compare_datasets* keeps the input rows: it adds reference-only rows with *check_missing_records*.
+
+    Args:
+        arguments: Check function arguments by parameter name.
+
+    Returns:
+        True unless *check_missing_records* is set.
+    """
+    return not arguments.get("check_missing_records")
+
+
+@requires_dbr_version(VECTOR_MATCH_MIN_DBR_VERSION, when=uses_vector_matching)
+@row_preserving(when=_compare_datasets_keeps_rows)
 @register_rule("dataset")
 def compare_datasets(
     columns: list[str | Column],
@@ -3635,6 +3925,8 @@ def compare_datasets(
     abs_tolerance: float | None = None,
     rel_tolerance: float | None = None,
     raise_on_duplicate_keys: bool = False,
+    *,
+    fuzzy_matching_options: FuzzyMatchOptions | None = None,
 ) -> tuple[Column, Callable]:
     """
     Dataset-level check that compares two datasets and returns a condition for changed rows,
@@ -3667,6 +3959,12 @@ def compare_datasets(
     *raise_on_duplicate_keys* to True to skip this pairing work and use a single join instead; this
     is the more efficient option on large datasets, at the cost of an eager uniqueness check that
     raises if duplicates are present.
+
+    With *fuzzy_matching_options*, each source row is paired with its single best-matching reference row on the
+    matching columns, and then compared as usual. Several source rows can pair with the same reference row,
+    a source row with no reference row within the threshold is reported as *row_extra*, and NULL keys never
+    match. Fuzzy matching cannot be combined with *check_missing_records* or *raise_on_duplicate_keys*. See
+    *has_fuzzy_match* for the match methods, their quadratic cost and runtime requirements.
 
     The log containing detailed differences is written to the message field of the check result as a JSON string.
 
@@ -3704,7 +4002,8 @@ def compare_datasets(
         skipped during the column value comparison.
       null_safe_row_matching: If True, treats nulls as equal when matching rows.
         If False, rows containing nulls in a matching column cannot match and are excluded
-        from matching-key uniqueness validation.
+        from matching-key uniqueness validation. Ignored with *fuzzy_matching_options*, where rows
+        with a NULL matching key never match and are reported as extra.
       null_safe_column_value_matching: If True, treats nulls as equal when matching column values.
         If enabled, (NULL, NULL) column values are equal and matching.
       row_filter: Optional SQL expression to filter rows in the input DataFrame. Auto-injected from the check filter.
@@ -3720,7 +4019,10 @@ def compare_datasets(
         *InvalidParameterError* if duplicates are present. If False (default), pair duplicate-key rows lazily
         by compared values using per-group row-number windows; this is robust to duplicates but sorts both
         datasets on the compared columns.
-
+      fuzzy_matching_options: Optional fuzzy row matching options. When None (default), rows match on equal keys. Otherwise
+        each source row is paired with its most similar reference row. Keys: *method* (*levenshtein* (default),
+        *vector_cosine* or *vector_l2*), exactly one of *max_distance* or *min_similarity*, and for *levenshtein*
+        the flags *case_sensitive* (default True) and *trim_strings* (default False).
 
     Returns:
       Tuple[Column, Callable]:
@@ -3737,8 +4039,16 @@ def compare_datasets(
             - if either DataFrame is streaming; dataset comparison requires bounded inputs.
             - if *raise_on_duplicate_keys* is True and the matching columns do not uniquely identify
               rows in either dataset.
+            - if *fuzzy_matching_options* is invalid, or combined with *check_missing_records* or
+              *raise_on_duplicate_keys*.
     """
     _validate_ref_params(columns, ref_columns, ref_df_name, ref_table)
+
+    matcher = build_fuzzy_matcher(fuzzy_matching_options, len(columns))
+    if matcher is not None and (check_missing_records or raise_on_duplicate_keys):
+        raise InvalidParameterError(
+            "Fuzzy matching cannot be combined with 'check_missing_records' or 'raise_on_duplicate_keys'."
+        )
 
     abs_tolerance = 0.0 if abs_tolerance is None else abs_tolerance
     rel_tolerance = 0.0 if rel_tolerance is None else rel_tolerance
@@ -3748,19 +4058,26 @@ def compare_datasets(
     # convert all input columns to strings
     pk_column_names = get_columns_as_strings(columns, allow_simple_expressions_only=True)
     ref_pk_column_names = get_columns_as_strings(ref_columns, allow_simple_expressions_only=True)
+    # Excluded names are matched against df.columns, so unwrap a back-quoted entry (e.g. "`x.y`") to its plain name.
     exclude_column_names = (
-        get_columns_as_strings(exclude_columns, allow_simple_expressions_only=True) if exclude_columns else []
+        [
+            unquote_column_name(col)
+            for col in get_columns_as_strings(exclude_columns, allow_simple_expressions_only=True)
+        ]
+        if exclude_columns
+        else []
     )
     check_alias = normalize_col_str(f"datasets_diff_pk_{'_'.join(pk_column_names)}_ref_{'_'.join(ref_pk_column_names)}")
 
     unique_id = uuid.uuid4().hex
     condition_col = f"__compare_status_{unique_id}"
-    row_missing_col = f"__row_missing_{unique_id}"
-    row_extra_col = f"__row_extra_{unique_id}"
-    columns_changed_col = f"__columns_changed_{unique_id}"
     filter_col = f"__filter_{uuid.uuid4().hex}"
 
-    def apply(df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame]) -> DataFrame:
+    def apply(
+        df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame], input_df: DataFrame | None = None
+    ) -> DataFrame:
+        # With fuzzy matching, the distinct keys are matched on input_df (the untouched input, defaults to df),
+        # so the earlier checks held in df are not computed twice.
         ref_df = _get_ref_df(ref_df_name, ref_table, ref_dfs, spark)
 
         if df.isStreaming or ref_df.isStreaming:
@@ -3789,85 +4106,39 @@ def compare_datasets(
             )
         ]
 
-        # determine skipped columns: present in df, not compared, and not PK
-        skipped_columns = [col for col in df.columns if col not in compare_columns and col not in pk_column_names]
+        output_columns = df.columns
 
-        # Keep rows outside the check filter in the output while giving in-scope rows priority for reference
-        # pairing, so an excluded row cannot consume the reference slot that an in-scope row needs (issue
-        # #1504). Coalesce NULL to false to match Spark filter semantics. The scope controls pairing
-        # below. An out-of-scope row can pair with a reference only when its key has no
-        # in-scope source rows, preserving the existing behavior for wholly excluded key groups.
+        row_missing_col = f"__row_missing_{unique_id}"
+        row_extra_col = f"__row_extra_{unique_id}"
+        columns_changed_col = f"__columns_changed_{unique_id}"
         df = df.withColumn(filter_col, safe_filter_expr(row_filter))
-        pairing_scope_col = f"__match_scope_{unique_id}"
-        df, ref_df = (
-            df.withColumn(pairing_scope_col, F.coalesce(F.col(filter_col), F.lit(False))),
-            ref_df.withColumn(pairing_scope_col, F.lit(True)),
-        )
-
-        # A per-group sequence number is appended to the join keys so that _add_row_diffs can tell a
-        # present row whose matching-key value is null (matched via null-safe equality) apart from a
-        # missing side of the join. Without it, both look "null" and the row is wrongly flagged as both
-        # missing and extra. Both the lazy and eager paths need this signal.
-        row_number_col = f"__match_row_number_{unique_id}"
-        pairing_phase_col = None
-        in_scope_key_col = None
-        if not raise_on_duplicate_keys:
-            df, ref_df, pairing_phase_col, in_scope_key_col = _add_lazy_pairing_columns(
+        if matcher is None:
+            results, join_columns, ref_join_columns = _pair_rows_exactly(
                 df,
                 ref_df,
                 pk_column_names,
                 ref_pk_column_names,
                 compare_columns,
-                pairing_scope_col,
-                row_number_col,
+                filter_col,
                 unique_id,
                 null_safe_row_matching,
+                check_missing_records,
+                raise_on_duplicate_keys,
                 row_filter_active=bool(row_filter),
             )
         else:
-            match_count_col = f"__match_count_{unique_id}"
-            for dataset_name, dataset, matching_columns in (
-                ("source", df, pk_column_names),
-                ("reference", ref_df, ref_pk_column_names),
-            ):
-                matchable_rows = dataset.where(F.col(pairing_scope_col)) if dataset_name == "source" else dataset
-                if not null_safe_row_matching:
-                    matchable_rows = matchable_rows.dropna(subset=matching_columns)
-                duplicate_keys = matchable_rows.groupBy(*matching_columns).agg(F.count("*").alias(match_count_col))
-                if not duplicate_keys.where(F.col(match_count_col) > 1).isEmpty():
-                    raise InvalidParameterError(
-                        f"The {dataset_name} dataset contains duplicate matching keys for columns: "
-                        f"{', '.join(matching_columns)}."
-                    )
-            # In-scope source keys and all reference keys are unique here (the checks above raised
-            # otherwise), so a constant sequence number of 1 pairs them one-to-one without a window
-            # shuffle. Out-of-scope source rows are intentionally excluded from the uniqueness check
-            # and may still share a key and take the same 1: they are kept in the output but suppressed
-            # by _add_compare_condition (filter is false and they are not missing), so their pairing
-            # with a reference row never surfaces a violation.
-            df = df.withColumn(row_number_col, F.lit(1))
-            ref_df = ref_df.withColumn(row_number_col, F.lit(1))
+            results, join_columns, ref_join_columns = _pair_rows_fuzzily(
+                df,
+                ref_df,
+                pk_column_names,
+                ref_pk_column_names,
+                matcher,
+                safe_filter_expr(row_filter),
+                unique_id,
+                spark,
+                input_df,
+            )
 
-        # The source and reference key lists stay symmetric so the join keys line up.
-        join_columns = [*pk_column_names, row_number_col]
-        ref_join_columns = [*ref_pk_column_names, row_number_col]
-
-        df = df.alias("df")
-        ref_df = ref_df.alias("ref_df")
-
-        results = _match_paired_rows(
-            df,
-            ref_df,
-            pk_column_names,
-            ref_pk_column_names,
-            compare_columns,
-            pairing_scope_col,
-            in_scope_key_col,
-            row_number_col,
-            pairing_phase_col,
-            check_missing_records,
-            null_safe_row_matching,
-        )
         results = _add_row_diffs(results, join_columns, ref_join_columns, row_missing_col, row_extra_col)
         results = _add_column_diffs(
             results, compare_columns, columns_changed_col, null_safe_column_value_matching, abs_tolerance, rel_tolerance
@@ -3877,16 +4148,18 @@ def compare_datasets(
         )
 
         # in a full outer join, rows may be missing from either side, we take the first non-null value
-        coalesced_pk_columns = [
-            F.coalesce(F.col(f"df.{col}"), F.col(f"ref_df.{ref_col}")).alias(col)
+        coalesced_pk_columns = {
+            col: F.coalesce(F.col(f"df.{col}"), F.col(f"ref_df.{ref_col}")).alias(col)
             for col, ref_col in zip(pk_column_names, ref_pk_column_names)
-        ]
+        }
 
-        # make sure original columns + condition column are present in the output
+        # Output columns are exact top-level names, so quote them to keep a dot in a name from being read as a
+        # field path. Matching keys come from the coalesced columns above.
         return results.select(
-            *coalesced_pk_columns,
-            *[F.col(f"df.{col}").alias(col) for col in compare_columns],
-            *[F.col(f"df.{col}").alias(col) for col in skipped_columns],
+            *[
+                coalesced_pk_columns.get(col, F.col(f"df.{quote_column_name(col)}").alias(col))
+                for col in output_columns
+            ],
             F.col(condition_col),
         )
 
@@ -3901,6 +4174,7 @@ def compare_datasets(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def is_data_fresh_per_time_window(
     column: str | Column,
@@ -4016,6 +4290,7 @@ def is_data_fresh_per_time_window(
 
 
 @row_preserving
+@not_supported_in_streaming
 @register_rule("dataset")
 def has_no_gaps_per_time_window(
     column: str | Column,
@@ -4046,7 +4321,8 @@ def has_no_gaps_per_time_window(
     is caught even at the tail of the series. Null values are ignored and pass with no violation
     reported.
 
-    In streaming, gaps are detected within individual micro-batches only.
+    Not supported on streaming DataFrames. Apply it to each micro-batch inside foreachBatch instead,
+    where gaps are detected within that micro-batch only.
 
     Args:
         column: timestamp or date column to check; can be a string column name or a column expression
@@ -4279,7 +4555,11 @@ def has_valid_schema(
         if exclude_column_names:
             ignore_set = set(exclude_column_names)
             selected_column_names = [col for col in selected_column_names if col not in ignore_set]
-        actual_schema = source_df.select(*selected_column_names).schema
+        # Quote exact column names so a dot in a name is not read as a field path; leave anything else as given.
+        source_columns = set(source_df.columns)
+        actual_schema = source_df.select(
+            *[quote_column_name(col) if col in source_columns else col for col in selected_column_names]
+        ).schema
 
         if strict:
             errors = _get_strict_schema_comparison(actual_schema, _expected_schema)
@@ -4303,6 +4583,7 @@ def has_valid_schema(
     return condition, apply
 
 
+@not_for_array_paths
 @register_rule("row")
 def is_valid_json(column: str | Column) -> Column:
     """
@@ -4327,6 +4608,7 @@ def is_valid_json(column: str | Column) -> Column:
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def has_json_keys(column: str | Column, keys: list[str], require_all: bool = True) -> Column:
     """
@@ -4393,6 +4675,7 @@ def has_json_keys(column: str | Column, keys: list[str], require_all: bool = Tru
     )
 
 
+@not_for_array_paths
 @register_rule("row")
 def has_valid_json_schema(column: str | Column, schema: str | types.StructType) -> Column:
     """
@@ -4737,6 +5020,271 @@ def _generate_field_presence_checks(
     return validations
 
 
+def _similarity_value_expr(value: int | float | str | list[float] | Column, matcher: FuzzyMatcher) -> Column:
+    """
+    Resolves the *value* argument of *is_similar_to*.
+
+    Args:
+        value: A number, string or Column, resolved like *is_equal_to* resolves its value, or for vector methods
+            a list of floats.
+        matcher: The matcher configuration.
+
+    Returns:
+        The value expression; a list becomes an *array<float>* literal.
+
+    Raises:
+        MissingParameterError: If *value* is None.
+        InvalidParameterError: If *value* is a list for *levenshtein*, an empty or non-numeric list, or a
+            number for a vector method.
+    """
+    if value is None:
+        raise MissingParameterError("'value' is required.")
+    if isinstance(value, list):
+        if not matcher.is_vector:
+            raise InvalidParameterError(f"A list 'value' requires a vector method, not '{matcher.method.value}'.")
+        if not value or any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in value):
+            raise InvalidParameterError("A list 'value' must be a non-empty list of numbers.")
+        return F.array(*[F.lit(float(item)) for item in value]).cast("array<float>")
+    if matcher.is_vector and isinstance(value, (int, float)):
+        raise InvalidParameterError(
+            f"'{matcher.method.value}' requires an embedding 'value': a list of floats, a column or an expression."
+        )
+    return get_limit_expr(value)
+
+
+def _fuzzy_match_check(
+    columns: list[str | Column],
+    ref_columns: list[str | Column],
+    ref_df_name: str | None,
+    ref_table: str | None,
+    matcher: FuzzyMatcher,
+    negate: bool,
+    row_filter: str | None,
+    broadcast_ref: bool,
+) -> tuple[Column, Callable]:
+    """
+    Builds the condition and closure of the *has_fuzzy_match* check.
+
+    Args:
+        columns: Source key columns (names or expressions).
+        ref_columns: Reference key columns, matched to *columns* by position.
+        ref_df_name: Name of the reference DataFrame.
+        ref_table: Name of the reference table.
+        matcher: The matcher configuration.
+        negate: Whether a row fails when a similar reference value exists, rather than when none exists.
+        row_filter: Optional SQL expression selecting the rows to check.
+        broadcast_ref: Whether to add a broadcast hint to the distinct reference keys.
+
+    Returns:
+        A tuple of the violation condition and the closure that applies the check.
+    """
+    key = _resolve_foreign_key_columns(columns, ref_columns, null_safe=False)
+    unique_str = uuid.uuid4().hex
+    condition_col = f"__{key.source_name}_{unique_str}"
+    distance_col = f"__distance_{key.source_name}_{unique_str}"
+    ref_key_names = [f"__ref_key_{index}_{unique_str}" for index in range(len(ref_columns))]
+
+    def apply(
+        df: DataFrame, spark: SparkSession, ref_dfs: dict[str, DataFrame], input_df: DataFrame | None = None
+    ) -> DataFrame:
+        """
+        Apply the fuzzy reference check logic to the DataFrame.
+
+        The distinct keys are matched on *input_df*, and only the best matches are joined onto *df*, so the
+        earlier checks held in *df* are not computed twice.
+
+        Args:
+            df: The input DataFrame to validate.
+            spark: SparkSession used if reading a reference table and for vector matching.
+            ref_dfs: Dictionary of reference DataFrames (by name).
+            input_df: Optional untouched input DataFrame to take the distinct keys from. Defaults to *df*.
+
+        Returns:
+            The DataFrame with additional condition and distance columns.
+        """
+        ref_df = _get_ref_df(ref_df_name, ref_table, ref_dfs, spark)
+        ref_keys = ref_df.select(
+            *[_get_column_expr(column).alias(name) for column, name in zip(ref_columns, ref_key_names)]
+        ).distinct()
+        filter_expr = safe_filter_expr(row_filter)
+        matched = match_best_reference_rows(
+            df, ref_keys, columns, ref_key_names, matcher, distance_col, spark, broadcast_ref, filter_expr, input_df
+        )
+        in_scope = reduce(
+            py_operator.and_,
+            [_get_column_expr(column).isNotNull() for column in columns],
+            filter_expr,
+        )
+        has_match = F.col(distance_col).isNotNull()
+        return matched.withColumn(condition_col, in_scope & (has_match if negate else ~has_match))
+
+    alias = f"{key.source_name}_{'has_fuzzy_match' if negate else 'has_no_fuzzy_match'}_in_ref_{key.reference_name}"
+
+    condition = make_condition(
+        condition=F.col(condition_col),
+        message=F.concat_ws(
+            "",
+            F.lit("Value '"),
+            F.when(key.source_display_expression.isNull(), F.lit("null")).otherwise(
+                key.source_display_expression.cast("string")
+            ),
+            F.lit(
+                f"' in column '{key.source_display}' has {'a' if negate else 'no'} similar value in reference column '"
+            ),
+            F.lit(key.reference_display),
+            F.lit(f"' ({matcher.method.value}"),
+            F.concat(F.lit(", distance "), F.col(distance_col).cast("string")),
+            F.lit(")"),
+        ),
+        alias=alias,
+    )
+
+    return condition, apply
+
+
+def _pair_rows_exactly(
+    df: DataFrame,
+    ref_df: DataFrame,
+    pk_column_names: list[str],
+    ref_pk_column_names: list[str],
+    compare_columns: list[str],
+    filter_col: str,
+    unique_id: str,
+    null_safe_row_matching: bool | None,
+    check_missing_records: bool | None,
+    raise_on_duplicate_keys: bool,
+    *,
+    row_filter_active: bool,
+) -> tuple[DataFrame, list[str], list[str]]:
+    """
+    Joins source rows to reference rows on equal matching keys, pairing duplicate keys one-to-one.
+
+    Args:
+        df: The source DataFrame with *filter_col*.
+        ref_df: The reference DataFrame.
+        pk_column_names: Source matching-key columns.
+        ref_pk_column_names: Reference matching-key columns, matched to *pk_column_names* by position.
+        compare_columns: Columns compared for value equality.
+        filter_col: Boolean column marking in-scope source rows.
+        unique_id: Run-unique suffix for helper column names.
+        null_safe_row_matching: Whether matching keys treat nulls as equal.
+        check_missing_records: Whether to use a full outer join so reference-only rows are reported.
+        raise_on_duplicate_keys: Whether to require unique matching keys and pair rows with a single join.
+        row_filter_active: Whether a row filter is set, which selects exact-value pairing.
+
+    Returns:
+        The joined DataFrame (aliased "df" and "ref_df") and the source and reference join-key columns.
+
+    Raises:
+        InvalidParameterError: If *raise_on_duplicate_keys* is True and either dataset has duplicate keys.
+    """
+    pairing_scope_col = f"__match_scope_{unique_id}"
+    df, ref_df = (
+        df.withColumn(pairing_scope_col, F.coalesce(F.col(filter_col), F.lit(False))),
+        ref_df.withColumn(pairing_scope_col, F.lit(True)),
+    )
+    row_number_col = f"__match_row_number_{unique_id}"
+    pairing_phase_col = None
+    in_scope_key_col = None
+    if not raise_on_duplicate_keys:
+        df, ref_df, pairing_phase_col, in_scope_key_col = _add_lazy_pairing_columns(
+            df,
+            ref_df,
+            pk_column_names,
+            ref_pk_column_names,
+            compare_columns,
+            pairing_scope_col,
+            row_number_col,
+            unique_id,
+            null_safe_row_matching,
+            row_filter_active=row_filter_active,
+        )
+    else:
+        match_count_col = f"__match_count_{unique_id}"
+        for dataset_name, dataset, matching_columns in (
+            ("source", df, pk_column_names),
+            ("reference", ref_df, ref_pk_column_names),
+        ):
+            matchable_rows = dataset.where(F.col(pairing_scope_col)) if dataset_name == "source" else dataset
+            if not null_safe_row_matching:
+                matchable_rows = matchable_rows.dropna(subset=matching_columns)
+            duplicate_keys = matchable_rows.groupBy(*matching_columns).agg(F.count("*").alias(match_count_col))
+            if not duplicate_keys.where(F.col(match_count_col) > 1).isEmpty():
+                raise InvalidParameterError(
+                    f"The {dataset_name} dataset contains duplicate matching keys for columns: "
+                    f"{', '.join(matching_columns)}."
+                )
+        df = df.withColumn(row_number_col, F.lit(1))
+        ref_df = ref_df.withColumn(row_number_col, F.lit(1))
+
+    # The source and reference key lists stay symmetric so the join keys line up.
+    join_columns = [*pk_column_names, row_number_col]
+    ref_join_columns = [*ref_pk_column_names, row_number_col]
+
+    results = _match_paired_rows(
+        df.alias("df"),
+        ref_df.alias("ref_df"),
+        pk_column_names,
+        ref_pk_column_names,
+        compare_columns,
+        pairing_scope_col,
+        in_scope_key_col,
+        row_number_col,
+        pairing_phase_col,
+        check_missing_records,
+        null_safe_row_matching,
+    )
+    return results, join_columns, ref_join_columns
+
+
+def _pair_rows_fuzzily(
+    df: DataFrame,
+    ref_df: DataFrame,
+    pk_column_names: list[str],
+    ref_pk_column_names: list[str],
+    matcher: FuzzyMatcher,
+    filter_expr: Column,
+    unique_id: str,
+    spark: SparkSession,
+    input_df: DataFrame | None = None,
+) -> tuple[DataFrame, list[str], list[str]]:
+    """
+    Joins every in-scope source row to its best fuzzy-matching reference row. Rows outside the row filter are
+    not compared with the reference.
+
+    A constant source column and the match distance serve as the non-null join sentinels used by
+    *_add_row_diffs*, so unmatched source rows are reported as extra and no row is reported as missing.
+
+    Args:
+        df: The source DataFrame.
+        ref_df: The reference DataFrame.
+        pk_column_names: Source matching-key columns.
+        ref_pk_column_names: Reference matching-key columns, matched to *pk_column_names* by position.
+        matcher: The matcher configuration.
+        filter_expr: Condition selecting the in-scope source rows.
+        unique_id: Run-unique suffix for helper column names.
+        spark: The active SparkSession.
+        input_df: Optional untouched input DataFrame with the same rows as *df*, to take the distinct keys from.
+
+    Returns:
+        The joined DataFrame (aliased "df" and "ref_df") and the source and reference join-key columns.
+    """
+    present_col = f"__row_present_{unique_id}"
+    distance_col = f"__match_distance_{unique_id}"
+    results = match_best_reference_rows(
+        df.withColumn(present_col, F.lit(1)),
+        ref_df,
+        pk_column_names,
+        ref_pk_column_names,
+        matcher,
+        distance_col,
+        spark,
+        source_filter=filter_expr,
+        keys_df=input_df,
+    )
+    return results, [*pk_column_names, present_col], [*ref_pk_column_names, distance_col]
+
+
 def _pairing_value_order(df: DataFrame, ref_df: DataFrame, compare_columns: list[str]) -> list[Column]:
     """Build the ascending sort key over compared values used to rank rows for per-key pairing.
 
@@ -4753,10 +5301,10 @@ def _pairing_value_order(df: DataFrame, ref_df: DataFrame, compare_columns: list
     """
     order = [
         (
-            F.col(col).asc_nulls_first()
+            F.col(quote_column_name(col)).asc_nulls_first()
             if isinstance(df.schema[col].dataType, types.NumericType)
             and isinstance(ref_df.schema[col].dataType, types.NumericType)
-            else F.col(col).cast("string").asc_nulls_first()
+            else F.col(quote_column_name(col)).cast("string").asc_nulls_first()
         )
         for col in compare_columns
     ]
@@ -4859,28 +5407,33 @@ def _add_exact_value_pairing_columns(
     name, and the in-scope-key column name (flagging keys with at least one in-scope source row). The
     caller threads both names into _match_paired_rows rather than reconstructing them.
     """
-    source_value_columns = [*pk_column_names, *compare_columns]
-    ref_value_columns = [*ref_pk_column_names, *compare_columns]
+    # Compared columns are exact top-level names, so quote them to keep a dot in a name from being read as a
+    # field path. Matching keys are left as given because they may be nested paths such as "struct.field".
+    quoted_compare_columns = [quote_column_name(col) for col in compare_columns]
+    source_value_columns = [*pk_column_names, *quoted_compare_columns]
+    ref_value_columns = [*ref_pk_column_names, *quoted_compare_columns]
     source_count_col = f"__source_value_count_{unique_id}"
     ref_count_col = f"__ref_value_count_{unique_id}"
     opposite_count_col = f"__opposite_value_count_{unique_id}"
 
-    source_count_input = df.where(F.col(pairing_scope_col))
-    ref_count_input = ref_df
-    if not null_safe_row_matching:
-        source_count_input = source_count_input.dropna(subset=pk_column_names)
-        ref_count_input = ref_count_input.dropna(subset=ref_pk_column_names)
-
-    source_counts = source_count_input.groupBy(*dict.fromkeys(source_value_columns)).agg(
-        F.count("*").alias(source_count_col)
+    # Rows with a null key are only counted when null keys are allowed to match.
+    source_in_scope = df.where(F.col(pairing_scope_col))
+    source_counts = (
+        (source_in_scope if null_safe_row_matching else source_in_scope.dropna(subset=pk_column_names))
+        .groupBy(*dict.fromkeys(source_value_columns))
+        .agg(F.count("*").alias(source_count_col))
     )
-    ref_counts = ref_count_input.groupBy(*dict.fromkeys(ref_value_columns)).agg(F.count("*").alias(ref_count_col))
+    ref_counts = (
+        (ref_df if null_safe_row_matching else ref_df.dropna(subset=ref_pk_column_names))
+        .groupBy(*dict.fromkeys(ref_value_columns))
+        .agg(F.count("*").alias(ref_count_col))
+    )
     df = (
         df.alias("df")
         .join(
             ref_counts.alias("ref_df"),
             on=_build_join_condition(pk_column_names, ref_pk_column_names, null_safe_row_matching)
-            & _build_join_condition(compare_columns, compare_columns, True),
+            & _build_join_condition(quoted_compare_columns, quoted_compare_columns, True),
             how="left_outer",
         )
         .select(
@@ -4893,7 +5446,7 @@ def _add_exact_value_pairing_columns(
         .join(
             source_counts.alias("ref_df"),
             on=_build_join_condition(ref_pk_column_names, pk_column_names, null_safe_row_matching)
-            & _build_join_condition(compare_columns, compare_columns, True),
+            & _build_join_condition(quoted_compare_columns, quoted_compare_columns, True),
             how="left_outer",
         )
         .select(
@@ -4997,8 +5550,8 @@ def _match_paired_rows(
     # Excluded rows may absorb references only for keys with no in-scope source rows.
     join_condition &= F.col(f"df.{pairing_scope_col}") | (F.col(f"df.{in_scope_key_col}") == 0)
     for column in compare_columns:
-        join_condition &= (F.col(f"df.{pairing_phase_col}") == 0) | F.col(f"df.{column}").eqNullSafe(
-            F.col(f"ref_df.{column}")
+        join_condition &= (F.col(f"df.{pairing_phase_col}") == 0) | F.col(f"df.{quote_column_name(column)}").eqNullSafe(
+            F.col(f"ref_df.{quote_column_name(column)}")
         )
     return df.join(ref_df, on=join_condition, how="full_outer" if check_missing_records else "left_outer")
 
@@ -5137,8 +5690,8 @@ def _add_row_diffs(
 def _add_numeric_tolerance_condition(
     col_name: str, abs_tolerance: float, rel_tolerance: float, null_safe_column_value_matching: bool | None = None
 ) -> Column:
-    df_col = F.col(f"df.{col_name}")
-    ref_col = F.col(f"ref_df.{col_name}")
+    df_col = F.col(f"df.{quote_column_name(col_name)}")
+    ref_col = F.col(f"ref_df.{quote_column_name(col_name)}")
 
     # Handle NULL cases explicitly based on null_safe_column_value_matching
     if null_safe_column_value_matching:
@@ -5166,7 +5719,12 @@ def _add_numeric_tolerance_condition(
     return ~values_match
 
 
-def _match_values_with_tolerance(df_col: Column, ref_col: Column, abs_tolerance: float, rel_tolerance: float) -> Column:
+def _match_values_with_tolerance(
+    df_col: Column,
+    ref_col: Column,
+    abs_tolerance: float | Column,
+    rel_tolerance: float | Column,
+) -> Column:
     """
     Check if two numeric column values match within specified absolute and/or relative tolerance.
 
@@ -5178,11 +5736,10 @@ def _match_values_with_tolerance(df_col: Column, ref_col: Column, abs_tolerance:
     Args:
         df_col: First column to compare (typically the data column).
         ref_col: Second column to compare (typically the reference/limit column).
-        abs_tolerance: Absolute tolerance threshold. Values match if abs(a - b) <= abs_tolerance.
-            Use 0.0 to disable absolute tolerance checking.
-        rel_tolerance: Relative tolerance threshold. Values match if
-            abs(a - b) <= rel_tolerance * max(abs(a), abs(b)).
-            Use 0.0 to disable relative tolerance checking.
+        abs_tolerance: Absolute tolerance threshold, as a number or a per-row Column expression.
+            Values match if abs(a - b) <= abs_tolerance. Use 0.0 to disable absolute tolerance checking.
+        rel_tolerance: Relative tolerance threshold, as a number or a per-row Column expression. Values match if
+            abs(a - b) <= rel_tolerance * max(abs(a), abs(b)). Use 0.0 to disable relative tolerance checking.
 
     Returns:
         A Spark Column expression that evaluates to True if the values match within tolerance,
@@ -5252,6 +5809,8 @@ def _add_column_diffs(
     if compare_columns:
         for col_name in compare_columns:
             is_numeric = isinstance(df.schema[col_name].dataType, types.NumericType)
+            df_col = F.col(f"df.{quote_column_name(col_name)}")
+            ref_col = F.col(f"ref_df.{quote_column_name(col_name)}")
 
             if (abs_tolerance > 0.0 or rel_tolerance > 0.0) and is_numeric:
                 # Absolute and relative difference
@@ -5259,11 +5818,7 @@ def _add_column_diffs(
                     col_name, abs_tolerance, rel_tolerance, null_safe_column_value_matching
                 )
             else:
-                condition = (
-                    ~F.col(f"df.{col_name}").eqNullSafe(F.col(f"ref_df.{col_name}"))
-                    if null_safe_column_value_matching
-                    else F.col(f"df.{col_name}") != F.col(f"ref_df.{col_name}")
-                )
+                condition = ~df_col.eqNullSafe(ref_col) if null_safe_column_value_matching else df_col != ref_col
 
             columns_changed.append(
                 F.when(
@@ -5271,8 +5826,8 @@ def _add_column_diffs(
                     F.struct(
                         F.lit(col_name).alias("col_changed"),
                         F.struct(
-                            F.col(f"df.{col_name}").cast("string").alias("df"),
-                            F.col(f"ref_df.{col_name}").cast("string").alias("ref"),
+                            df_col.cast("string").alias("df"),
+                            ref_col.cast("string").alias("ref"),
                         ).alias("diff"),
                     ),
                 ).otherwise(None)
@@ -5900,6 +6455,10 @@ def get_limit_expr(
     This helper converts the provided limit (literal, string expression, or Column)
     into a Spark Column expression suitable for use in conditions.
 
+    A timestamp, given as a datetime or an ISO string, is read in the Spark session time zone when it has no
+    offset, as a SQL *TIMESTAMP* literal is, so a check flags the same rows wherever it runs. A timestamp with an
+    offset is an exact instant.
+
     Args:
         limit: The limit to use in the condition. Can be a literal (int, float, date, datetime),
             a string SQL expression, or a Spark Column.
@@ -5925,7 +6484,7 @@ def get_limit_expr(
             has_time = any(sep in clean_limit for sep in (":", "T", "t", " "))
 
             if has_time:
-                return F.to_timestamp(F.lit(parsed_dt))
+                return _get_timestamp_limit_expr(parsed_dt)
             return F.to_date(F.lit(parsed_dt.date()))
         except ValueError:
             # If parsing fails, treat as an expression
@@ -5934,7 +6493,40 @@ def get_limit_expr(
         return F.expr(limit)
     if isinstance(limit, Column):
         return limit
+    if isinstance(limit, datetime.datetime):
+        return _get_timestamp_limit_expr(limit)
     return F.lit(limit)
+
+
+def _get_timestamp_limit_expr(value: datetime.datetime) -> Column:
+    """
+    Generate a Spark Column expression for a timestamp limit, read in the Spark session time zone if it has no offset.
+
+    *F.lit* of a datetime without an offset converts it in the Python client's time zone, which can differ from the
+    session time zone (e.g. over Databricks Connect), so the same check would flag different rows. Spark parses the
+    ISO text in the session time zone instead, as a SQL *TIMESTAMP* literal is, so a *TIMESTAMP_NTZ* column is also
+    compared as wall-clock time. A datetime with a time zone stays an exact instant: it is passed in UTC, because
+    Spark only parses offsets of whole seconds up to +/-18:00, while Python allows any offset under a day. An instant
+    beyond the datetime range in UTC (within a day of *datetime.min* / *datetime.max*) is clamped to the nearest end
+    of the range, which compares the same against every timestamp a column can hold.
+    *to_timestamp_ltz* keeps the offset even when *spark.sql.timestampType* is *TIMESTAMP_NTZ*.
+
+    Args:
+        value: The timestamp limit.
+
+    Returns:
+        A Spark Column expression representing the timestamp.
+    """
+    offset = value.utcoffset()
+    if offset is not None:
+        try:
+            value = value.astimezone(datetime.timezone.utc)
+        except OverflowError:
+            # Its own offset may be one Spark can't parse, which would make the limit NULL. A negative offset
+            # overflows past datetime.max (UTC is later than local time), a positive one past datetime.min.
+            edge = datetime.datetime.max if offset < datetime.timedelta(0) else datetime.datetime.min
+            value = edge.replace(tzinfo=datetime.timezone.utc)
+    return F.to_timestamp_ltz(F.lit(value.isoformat(sep=" ")))
 
 
 def get_normalized_column_and_expr(column: str | Column) -> tuple[str, str, Column]:

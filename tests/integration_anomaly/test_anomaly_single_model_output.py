@@ -7,7 +7,7 @@ from databricks.labs.dqx.engine import DQEngine
 from tests.integration_anomaly.conftest import create_anomaly_check_rule
 
 
-@pytest.mark.parametrize("profile", ["distribution", "correlation"])
+@pytest.mark.parametrize("profile", [pytest.param("distribution", marks=pytest.mark.anomaly_core), "correlation"])
 def test_a_single_model_reports_no_confidence_spread(ws, spark, quick_model_factory, profile):
     """With no ensemble there are no members to disagree: the spread is null, not a reassuring 0.0."""
     model, registry, _ = quick_model_factory(

@@ -5,6 +5,7 @@ import os
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 
@@ -16,7 +17,9 @@ from pyspark.errors import PySparkException
 from pyspark.sql import DataFrame, SparkSession
 
 
+from databricks.labs.dqx.ai_endpoint import is_response_format_rejection
 from databricks.labs.dqx.anomaly.anomaly_engine import AnomalyEngine
+from databricks.labs.dqx.anomaly.anomaly_llm_explainer import ai_query_request_arguments
 from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
 from databricks.labs.dqx.anomaly.core import fit_isolation_forest
 from databricks.labs.dqx.config import (
@@ -30,10 +33,11 @@ from databricks.labs.dqx.rule import DQDatasetRule
 from databricks.labs.pytester.fixtures.baseline import factory
 from tests.anomaly_diagnostics import endpoint_unavailable_reason
 from tests import anomaly_resources
+from tests.anomaly_suites import apply_suite_selection
 from tests.anomaly_resources import drop_registered_models_in_schemas
 from tests.constants import TEST_CATALOG
+from tests.llm_endpoints import AI_QUERY_TEST_ENDPOINT
 from tests.integration_anomaly.constants import (
-    DEFAULT_AI_QUERY_ENDPOINT,
     DEFAULT_SCORE_THRESHOLD,
     OUTLIER_AMOUNT,
     OUTLIER_QUANTITY,
@@ -51,6 +55,11 @@ logger = logging.getLogger(__name__)
 # Bind the shared fixtures into this conftest module so pytest discovers them here.
 fixture_make_mlflow_experiment_resource = anomaly_resources.fixture_make_mlflow_experiment_resource
 fixture_mlflow_worker_experiment = anomaly_resources.fixture_mlflow_worker_experiment
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep only the anomaly suite and shard this CI job runs; see *tests.anomaly_suites*."""
+    apply_suite_selection(config, items, Path(__file__).parent)
 
 
 @pytest.fixture
@@ -143,31 +152,44 @@ def grouped_categorical_model(spark):
 # ai_query (LLM) endpoint probing — shared by every test that needs a live endpoint
 # -----------------------------------------------------------------------------
 
-AI_QUERY_TEST_ENDPOINT = os.environ.get("DQX_AI_QUERY_TEST_ENDPOINT", DEFAULT_AI_QUERY_ENDPOINT)
-
 
 def ai_query_llm_config(endpoint: str) -> LLMModelConfig:
     """LLMModelConfig pointing at a Model Serving endpoint reached through SQL ``ai_query``."""
     return LLMModelConfig(model_name=endpoint)
 
 
-def ai_query_endpoint_available(session: SparkSession) -> tuple[bool, str | None]:
-    """Cheap probe — does ai_query against the configured endpoint succeed?
+def ai_query_unavailable_reason(session: SparkSession, endpoint: str) -> str | None:
+    """Send *endpoint* the request the explainer sends, with errors raised, and say why it can't serve it.
 
-    Known missing, denied, or temporarily unavailable endpoints produce a safe skip
-    reason. Unexpected SQL, schema, and execution failures propagate as test failures.
+    The explainer runs ``ai_query`` with ``failOnError => false``, so a rejected request only shows up as null
+    explanations. This sends the same *modelParameters* and response schema, dropping the schema only for a
+    model that refuses it as the explainer does, with errors raised, so a rejection fails the test with the
+    model's own message. Known missing, denied, or temporarily unavailable endpoints return a safe skip
+    reason; unexpected SQL, schema, and execution failures propagate as test failures.
+
+    Returns:
+        A skip reason, or None when the endpoint serves the explainer's request.
     """
-    try:
-        session.sql(
-            f"SELECT ai_query('{AI_QUERY_TEST_ENDPOINT}', 'reply with the single word: ok', "
-            f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
-        ).collect()
-        return True, None
-    except PySparkException as exc:
-        reason = endpoint_unavailable_reason(exc.getErrorClass(), str(exc))
-        if reason is None:
-            raise
-        return False, reason
+    config = ai_query_llm_config(endpoint)
+    for structured_output in (True, False):
+        arguments = ai_query_request_arguments(config, structured_output=structured_output)
+        try:
+            session.sql(f"SELECT ai_query('{endpoint}', 'reply with the single word: ok', {arguments}) AS r").collect()
+            return None
+        except PySparkException as exc:
+            if structured_output and is_response_format_rejection(str(exc)):
+                continue
+            reason = endpoint_unavailable_reason(exc.getErrorClass(), str(exc))
+            if reason is None:
+                raise
+            return reason
+    return None
+
+
+def ai_query_endpoint_available(session: SparkSession) -> tuple[bool, str | None]:
+    """Does the configured endpoint serve the explainer's ai_query request? See *ai_query_unavailable_reason*."""
+    reason = ai_query_unavailable_reason(session, AI_QUERY_TEST_ENDPOINT)
+    return reason is None, reason
 
 
 @pytest.fixture

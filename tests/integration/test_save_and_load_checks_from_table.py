@@ -9,7 +9,7 @@ from pyspark.sql import Column, DataFrame
 from pyspark.testing.utils import assertDataFrameEqual
 
 from databricks.labs.dqx.check_funcs import make_condition
-from databricks.labs.dqx.checks_serializer import serialize_checks
+from databricks.labs.dqx.checks_serializer import ChecksNormalizer, serialize_checks
 from databricks.labs.dqx.checks_storage import DataFrameConverter
 from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 from databricks.labs.dqx.config import (
@@ -294,6 +294,36 @@ def test_save_and_load_checks_from_table_preserves_message_expr(ws, make_schema,
 
     assert len(loaded) == 1
     assert loaded[0]["message_expr"] == "'custom message'"
+
+
+def test_save_and_load_checks_from_table_preserves_severity_thresholds(ws, make_schema, make_random, spark):
+    """Severity thresholds round-trip through the Delta table backend; checks without them load without the keys."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+
+    engine = DQEngine(ws, spark)
+    config = TableChecksStorageConfig(location=table_name, run_config_name="default")
+
+    with_thresholds = {
+        "name": "id_is_null",
+        "criticality": "warn",
+        "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+        "severity_warn_if": "> 1",
+        "severity_error_if": ">= 50",
+    }
+    without_thresholds = {
+        "name": "name_is_null",
+        "check": {"function": "is_not_null", "arguments": {"column": "name"}},
+    }
+    engine.save_checks([with_thresholds, without_thresholds], config=config)
+
+    loaded = {check["name"]: check for check in engine.load_checks(config=config)}
+
+    assert loaded["id_is_null"]["severity_warn_if"] == "> 1"
+    assert loaded["id_is_null"]["severity_error_if"] == ">= 50"
+    assert "severity_warn_if" not in loaded["name_is_null"]
+    assert "severity_error_if" not in loaded["name_is_null"]
 
 
 def test_save_and_load_checks_from_table_with_custom_dataset_rule(ws, make_schema, make_random, spark):
@@ -878,6 +908,54 @@ def test_save_to_legacy_delta_table_without_message_expr_adds_column_and_round_t
     assert len(with_message_expr) == 1
 
 
+def test_save_to_legacy_delta_table_without_severity_threshold_columns_adds_them_and_round_trips(
+    ws, make_schema, make_random, spark
+):
+    """Saving to a legacy table lacking the severity threshold columns ALTERs them in and round-trips them."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+
+    legacy_df = spark.createDataFrame(
+        [
+            [
+                "a_is_null",
+                "error",
+                {"function": "is_not_null", "for_each_column": [], "arguments": {}},
+                None,
+                "default",
+                None,
+            ]
+        ],
+        TEST_CHECKS_TABLE_SCHEMA,
+    )
+    legacy_df.write.saveAsTable(table_name)
+    assert "severity_warn_if" not in spark.read.table(table_name).columns
+
+    checks = [
+        {
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": "> 0",
+            "severity_error_if": ">= 10",
+        }
+    ]
+    engine = DQEngine(ws, spark)
+    config = TableChecksStorageConfig(location=table_name, mode="append")
+    # Must not raise a schema-mismatch AnalysisException against the legacy table.
+    engine.save_checks(checks, config=config)
+
+    columns = spark.read.table(table_name).columns
+    assert "severity_warn_if" in columns
+    assert "severity_error_if" in columns
+    loaded = engine.load_checks(
+        config=TableChecksStorageConfig(location=table_name, rule_set_fingerprint=None),
+    )
+    with_thresholds = [check for check in loaded if check.get("severity_warn_if") == "> 0"]
+    assert len(with_thresholds) == 1
+    assert with_thresholds[0]["severity_error_if"] == ">= 10"
+
+
 def test_save_idempotency_overwrite_mode(ws, make_schema, make_random, spark):
     """Same fingerprint: mode=overwrite is skipped (idempotency); no duplicate write."""
     catalog_name = TEST_CATALOG
@@ -947,3 +1025,76 @@ def test_save_and_load_checks_from_table_with_variables(ws, make_schema, make_ra
 
     # Verify the resolved checks are valid and can be applied end-to-end
     assert not engine.validate_checks(loaded).has_errors
+
+
+def _expected_expanded_rule_fingerprints(checks: list[dict]) -> list[list[str]]:
+    return [
+        DataFrameConverter.resolve_stored_fingerprints(check, normalized)[2]
+        for check, normalized in zip(checks, ChecksNormalizer.normalize(checks))
+    ]
+
+
+def test_save_checks_stores_expanded_rule_fingerprints(ws, make_schema, make_random, spark):
+    """Each stored row carries the fingerprints of the rules it expands into; loading is unchanged."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+    engine = DQEngine(ws, spark)
+
+    engine.save_checks(INPUT_CHECKS, config=TableChecksStorageConfig(location=table_name))
+
+    rows = spark.read.table(table_name).collect()
+    by_name = {row.name: row for row in rows}
+    assert len(rows) == len(INPUT_CHECKS)
+    for_each_row = next(row for row in rows if row.check["for_each_column"])
+    assert for_each_row.expanded_rule_fingerprints == _expected_expanded_rule_fingerprints(INPUT_CHECKS[:1])[0]
+    assert len(for_each_row.expanded_rule_fingerprints) == 2
+    plain_row = by_name["column_in_list"]
+    assert plain_row.expanded_rule_fingerprints == [plain_row.rule_fingerprint]
+    assert engine.load_checks(config=TableChecksStorageConfig(location=table_name)) == EXPECTED_CHECKS_FROM_TABLE_LOAD
+
+
+def test_save_backfills_expanded_rule_fingerprints_of_existing_rule_set(ws, make_schema, make_random, spark):
+    """A rule set stored before expanded_rule_fingerprints existed gets the column added and filled on re-save."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+    # versioned table from before the expanded_rule_fingerprints column was added
+    DataFrameConverter.to_dataframe(spark, INPUT_CHECKS).drop("expanded_rule_fingerprints").write.saveAsTable(
+        table_name
+    )
+    engine = DQEngine(ws, spark)
+
+    engine.save_checks(INPUT_CHECKS, config=TableChecksStorageConfig(location=table_name, mode="append"))
+
+    saved_df = spark.read.table(table_name)
+    assert saved_df.count() == len(INPUT_CHECKS)  # the rule set is not written again
+    expected = {
+        row.rule_fingerprint: fingerprints
+        for row, fingerprints in zip(
+            DataFrameConverter.to_dataframe(spark, INPUT_CHECKS).collect(),
+            _expected_expanded_rule_fingerprints(INPUT_CHECKS),
+        )
+    }
+    assert {row.rule_fingerprint: row.expanded_rule_fingerprints for row in saved_df.collect()} == expected
+
+
+def test_save_does_not_rewrite_rows_whose_stored_fingerprint_is_stale(ws, make_schema, make_random, spark):
+    """NULL rows that no saved check matches (e.g. fingerprints from an older DQX) don't cause a write on each save."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+    # versioned table from before the expanded_rule_fingerprints column was added, with rule fingerprints
+    # that no longer match the ones DQX computes for the same checks
+    DataFrameConverter.to_dataframe(spark, INPUT_CHECKS).drop("expanded_rule_fingerprints").withColumn(
+        "rule_fingerprint", F.concat(F.lit("stale-"), F.col("rule_fingerprint"))
+    ).write.saveAsTable(table_name)
+    engine = DQEngine(ws, spark)
+    config = TableChecksStorageConfig(location=table_name, mode="append")
+    engine.save_checks(INPUT_CHECKS, config=config)  # adds the column; no row can be backfilled
+    version_after_first_save = spark.sql(f"DESCRIBE HISTORY {table_name}").agg(F.max("version")).first()[0]
+
+    engine.save_checks(INPUT_CHECKS, config=config)
+
+    assert spark.sql(f"DESCRIBE HISTORY {table_name}").agg(F.max("version")).first()[0] == version_after_first_save
+    assert spark.read.table(table_name).filter(F.col("expanded_rule_fingerprints").isNotNull()).isEmpty()

@@ -18,7 +18,13 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from databricks.labs.dqx.actions.delivery import NoRedirectHandler, WebhookAuth, WebhookClient, validate_webhook_url
+from databricks.labs.dqx.actions.delivery import (
+    NoRedirectHandler,
+    WebhookAuth,
+    WebhookClient,
+    disallowed_host_reasons,
+    validate_webhook_url,
+)
 from databricks.labs.dqx.errors import AlertDeliveryError, UnsafeWebhookUrlError
 
 
@@ -577,3 +583,73 @@ class TestNoRedirectHandlerContract:
             handler.redirect_request(mock_req, io.BytesIO(b""), 301, "Moved", HTTPMessage(), "https://other.com/")
             is None
         )
+
+
+# ---------------------------------------------------------------------------
+# disallowed_host_reasons (shared with email delivery)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["hooks.slack.com", "8.8.8.8", "2001:4860:4860::8888"])
+def test_disallowed_host_reasons_allows_public_hosts(host: str) -> None:
+    assert not disallowed_host_reasons(host)
+
+
+@pytest.mark.parametrize(
+    "host, reason",
+    [
+        ("localhost", "loopback"),
+        ("127.0.0.1", "loopback"),
+        ("10.0.0.1", "private"),
+        ("169.254.169.254", "cloud metadata endpoint"),
+        ("0.0.0.0", "unspecified"),
+        ("100.64.0.10", "shared address space"),
+        ("100.127.255.254", "shared address space"),
+        ("64:ff9b::7f00:1", "reserved"),
+    ],
+)
+def test_disallowed_host_reasons_blocks_internal_addresses(host: str, reason: str) -> None:
+    assert reason in disallowed_host_reasons(host)
+
+
+def test_disallowed_host_reasons_allow_private_relaxes_only_private() -> None:
+    assert not disallowed_host_reasons("10.0.0.1", allow_private=True)
+    assert "loopback" in disallowed_host_reasons("::ffff:127.0.0.1", allow_private=True)
+    assert "link-local" in disallowed_host_reasons("169.254.1.1", allow_private=True)
+    assert not disallowed_host_reasons("100.64.0.10", allow_private=True)
+    assert "loopback" in disallowed_host_reasons("2002:7f00:1::1", allow_private=True)
+
+
+@pytest.mark.parametrize("host", ["::ffff:10.0.0.5", "::ffff:192.168.1.10", "::ffff:100.64.0.10"])
+def test_disallowed_host_reasons_judges_ipv4_mapped_address_by_its_ipv4_form(host: str) -> None:
+    assert "private" in disallowed_host_reasons(host) or "shared address space" in disallowed_host_reasons(host)
+    assert not disallowed_host_reasons(host, allow_private=True)
+
+
+@pytest.mark.parametrize(
+    "host, reason",
+    [
+        ("::ffff:127.0.0.1", "loopback"),
+        ("::ffff:169.254.169.254", "cloud metadata endpoint"),
+        ("::ffff:169.254.1.1", "link-local"),
+        ("::ffff:0.0.0.0", "unspecified"),
+    ],
+)
+def test_disallowed_host_reasons_blocks_ipv4_mapped_internal_addresses_even_on_opt_in(host: str, reason: str) -> None:
+    assert reason in disallowed_host_reasons(host, allow_private=True)
+
+
+def test_disallowed_host_reasons_allows_ipv4_mapped_public_address() -> None:
+    assert not disallowed_host_reasons("::ffff:8.8.8.8")
+
+
+def test_disallowed_host_reasons_reports_each_reason_once_for_6to4() -> None:
+    reasons = disallowed_host_reasons("2002:7f00:1::1")
+
+    assert "loopback" in reasons
+    assert len(reasons) == len(set(reasons))
+
+
+def test_webhook_url_on_shared_address_space_is_rejected() -> None:
+    with pytest.raises(UnsafeWebhookUrlError, match="shared address space"):
+        validate_webhook_url("https://100.64.0.10/hook")

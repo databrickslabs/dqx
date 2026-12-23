@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import pytest
 import pyspark.sql.functions as F
@@ -7,6 +7,7 @@ from pyspark.testing.utils import assertDataFrameEqual
 from pyspark.errors import AnalysisException
 
 from databricks.labs.dqx.check_funcs import (
+    is_similar_to,
     is_equal_to,
     is_not_equal_to,
     is_in_range,
@@ -54,6 +55,8 @@ from databricks.labs.dqx.check_funcs import (
 )
 from databricks.labs.dqx.pii import pii_detection_funcs
 from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.rule import DQRowRule
 
 SCHEMA = "a: string, b: int"
 
@@ -5137,6 +5140,244 @@ def test_col_is_equal_to_with_tolerance(spark, set_utc_timezone):
     assertDataFrameEqual(actual, expected)
 
 
+def test_col_is_equal_to_with_column_tolerance(spark):
+    """Tolerances given as a column name or a Column are evaluated per row against a numeric value."""
+    schema = "a: double, tol: double, rel: double, itol: int, dtol: decimal(10,2), `tol col`: double"
+    test_df = spark.createDataFrame(
+        [
+            [10.4, 0.5, 0.01, 1, Decimal("0.50"), 0.5],
+            [11.0, 0.5, 0.1, 1, Decimal("0.50"), 0.5],
+            [10.0, 0.0, 0.0, 0, Decimal("0.00"), 0.0],
+            [10.1, 0.0, 0.0, 0, Decimal("0.00"), 0.0],
+            [None, 0.5, 0.1, 1, Decimal("0.50"), 0.5],
+        ],
+        schema,
+    )
+    actual = test_df.select(
+        is_equal_to("a", 10.0, abs_tolerance="tol").alias("abs_col_name"),
+        is_equal_to("a", 10.0, rel_tolerance=F.col("rel")).alias("rel_column"),
+        is_equal_to("a", 10.0, abs_tolerance=F.col("tol") * 2).alias("abs_column_expr"),
+        is_equal_to("a", 10, abs_tolerance="itol").alias("abs_int_col"),
+        is_equal_to("a", Decimal("10.0"), abs_tolerance="dtol").alias("abs_decimal_col"),
+        is_equal_to("a", 10.0, abs_tolerance="tol col").alias("abs_quoted_col_name"),
+        is_equal_to("a", 10.0, abs_tolerance="tol", rel_tolerance="rel").alias("abs_or_rel"),
+        is_equal_to("a", 10.0, abs_tolerance=0.5, rel_tolerance="rel").alias("scalar_abs_or_column_rel"),
+    )
+    expected_schema = (
+        "abs_col_name: string, rel_column: string, abs_column_expr: string, abs_int_col: string, "
+        "abs_decimal_col: string, abs_quoted_col_name: string, abs_or_rel: string, scalar_abs_or_column_rel: string"
+    )
+    msg_10_4 = "Value '10.4' in Column 'a' is not equal to value: 10.0"
+    msg_11 = "Value '11.0' in Column 'a' is not equal to value: 10.0"
+    msg_10_1 = "Value '10.1' in Column 'a' is not equal to value: 10.0"
+    msg_10_1_int = "Value '10.1' in Column 'a' is not equal to value: 10"
+    expected = spark.createDataFrame(
+        [
+            # diff=0.4: within tol=0.5, outside rel=0.01*10.4
+            [None, msg_10_4, None, None, None, None, None, None],
+            # diff=1.0: outside tol=0.5, within rel=0.1*11, within tol*2=1 and itol=1
+            [msg_11, None, None, None, msg_11, msg_11, None, None],
+            # exact match passes with zero tolerances
+            [None, None, None, None, None, None, None, None],
+            # diff=0.1: zero tolerances require an exact match; scalar 0.5 passes
+            [msg_10_1, msg_10_1, msg_10_1, msg_10_1_int, msg_10_1, msg_10_1, msg_10_1, None],
+            # null column value passes with allow_nulls=True (default)
+            [None, None, None, None, None, None, None, None],
+        ],
+        expected_schema,
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_not_equal_to_with_column_tolerance(spark):
+    test_df = spark.createDataFrame(
+        [[10.4, 0.5, 0.01], [11.0, 0.5, 0.1], [10.1, 0.0, 0.0], [None, 0.5, 0.1]],
+        "a: double, tol: double, rel: double",
+    )
+    actual = test_df.select(
+        is_not_equal_to("a", 10.0, abs_tolerance="tol").alias("abs_col_name"),
+        is_not_equal_to("a", 10.0, rel_tolerance=F.col("rel")).alias("rel_column"),
+        is_not_equal_to("a", 10.0, abs_tolerance="tol", rel_tolerance="rel").alias("abs_or_rel"),
+    )
+    msg_10_4 = "Value '10.4' in Column 'a' is equal to value: 10.0"
+    msg_11 = "Value '11.0' in Column 'a' is equal to value: 10.0"
+    expected = spark.createDataFrame(
+        [
+            [msg_10_4, None, msg_10_4],
+            [None, msg_11, msg_11],
+            [None, None, None],
+            # null column value passes
+            [None, None, None],
+        ],
+        "abs_col_name: string, rel_column: string, abs_or_rel: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_fails_rows_with_invalid_column_tolerance(spark):
+    """A per-row tolerance that is null, NaN, negative or infinite fails the row, even when the column is null."""
+    test_df = spark.createDataFrame(
+        [
+            [1, 10.0, None],
+            [2, 10.0, float("nan")],
+            [3, 10.0, -1.0],
+            [4, 10.0, float("inf")],
+            [5, 10.0, float("-inf")],
+            [6, None, None],
+            [7, None, 0.5],
+        ],
+        "id: int, a: double, tol: double",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("a", 10.0, abs_tolerance="tol").alias("eq"),
+        is_not_equal_to("a", 10.0, rel_tolerance=F.col("tol")).alias("ne"),
+        is_equal_to("a", 10.0, abs_tolerance="tol", allow_nulls=False).alias("eq_no_nulls"),
+    )
+
+    def abs_msg(tol: str) -> str:
+        return f"Tolerance 'abs_tolerance' value '{tol}' for Column 'a' is null, NaN, negative or infinite"
+
+    def rel_msg(tol: str) -> str:
+        return f"Tolerance 'rel_tolerance' value '{tol}' for Column 'a' is null, NaN, negative or infinite"
+
+    expected = spark.createDataFrame(
+        [
+            [1, abs_msg("null"), rel_msg("null"), abs_msg("null")],
+            [2, abs_msg("NaN"), rel_msg("NaN"), abs_msg("NaN")],
+            [3, abs_msg("-1.0"), rel_msg("-1.0"), abs_msg("-1.0")],
+            [4, abs_msg("Infinity"), rel_msg("Infinity"), abs_msg("Infinity")],
+            [5, abs_msg("-Infinity"), rel_msg("-Infinity"), abs_msg("-Infinity")],
+            # an invalid tolerance is reported before a null column value, even when allow_nulls=False
+            [6, abs_msg("null"), rel_msg("null"), abs_msg("null")],
+            # valid tolerance: nulls follow allow_nulls
+            [7, None, None, "Column 'a' value is null"],
+        ],
+        "id: int, eq: string, ne: string, eq_no_nulls: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_fails_rows_with_non_numeric_string_tolerance(spark):
+    """A string tolerance that is not a number fails the row instead of failing the query under ANSI mode."""
+    test_df = spark.createDataFrame(
+        [[1, 10.0, "0.5"], [2, 10.0, "abc"], [3, 10.0, ""]],
+        "id: int, a: double, tol: string",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("a", 10.2, abs_tolerance="tol").alias("eq"),
+        is_not_equal_to("a", 10.2, rel_tolerance="tol").alias("ne"),
+    )
+
+    def invalid_msg(name: str, tol: str) -> str:
+        return f"Tolerance '{name}' value '{tol}' for Column 'a' is null, NaN, negative or infinite"
+
+    expected = spark.createDataFrame(
+        [
+            # a numeric string tolerance is used as a number: diff=0.2 is within both 0.5 and 0.5 * 10.2
+            [1, None, "Value '10.0' in Column 'a' is equal to value: 10.2"],
+            [2, invalid_msg("abs_tolerance", "abc"), invalid_msg("rel_tolerance", "abc")],
+            [3, invalid_msg("abs_tolerance", ""), invalid_msg("rel_tolerance", "")],
+        ],
+        "id: int, eq: string, ne: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_reports_abs_tolerance_first_when_both_tolerances_are_invalid(spark):
+    test_df = spark.createDataFrame(
+        [[1, 10.0, None, -1.0], [2, 10.0, 0.5, -1.0], [3, 10.0, -2.0, None]],
+        "id: int, a: double, tol: double, rel: double",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("a", 10.0, abs_tolerance="tol", rel_tolerance="rel").alias("eq"),
+        is_not_equal_to("a", 10.0, abs_tolerance="tol", rel_tolerance="rel").alias("ne"),
+    )
+    abs_null = "Tolerance 'abs_tolerance' value 'null' for Column 'a' is null, NaN, negative or infinite"
+    rel_negative = "Tolerance 'rel_tolerance' value '-1.0' for Column 'a' is null, NaN, negative or infinite"
+    abs_negative = "Tolerance 'abs_tolerance' value '-2.0' for Column 'a' is null, NaN, negative or infinite"
+    expected = spark.createDataFrame(
+        [[1, abs_null, abs_null], [2, rel_negative, rel_negative], [3, abs_negative, abs_negative]],
+        "id: int, eq: string, ne: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_resolves_dotted_tolerance_names(spark):
+    """A dotted tolerance name is a struct path, as for the checked column; a back-quoted name is read literally."""
+    test_df = spark.createDataFrame(
+        [[10.4, 0.5, {"tol": 0.1}]], "a: double, `my.tol`: double, limits: struct<tol: double>"
+    )
+    actual = test_df.select(
+        is_equal_to("a", 10.0, abs_tolerance="`my.tol`").alias("quoted_dotted_name"),
+        is_equal_to("a", 10.0, abs_tolerance="limits.tol").alias("struct_field"),
+    )
+    expected = spark.createDataFrame(
+        [[None, "Value '10.4' in Column 'a' is not equal to value: 10.0"]],
+        "quoted_dotted_name: string, struct_field: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_col_is_equal_to_reads_string_tolerance_as_column_name(spark):
+    """A string tolerance is a column name, never a SQL expression."""
+    test_df = spark.createDataFrame([[10.0, 0.5]], "a: double, tol: double")
+    with pytest.raises(AnalysisException, match="UNRESOLVED_COLUMN"):
+        test_df.select(is_equal_to("a", 10.4, abs_tolerance="tol * 2")).collect()
+
+
+def test_col_is_equal_to_ignores_numeric_tolerance_for_non_numeric_value(spark, set_utc_timezone):
+    """A numeric tolerance only applies to a numeric literal value. For any other value, including columns and
+    SQL expressions, the comparison stays exact, whatever the column types."""
+    test_df = spark.createDataFrame(
+        [
+            [1, 10.0, 10.4, date(2025, 1, 1), date(2025, 1, 2), datetime(2025, 1, 1, 1), datetime(2025, 1, 1, 2), "x"],
+            [2, 10.0, 10.0, date(2025, 1, 1), date(2025, 1, 1), datetime(2025, 1, 1, 1), datetime(2025, 1, 1, 1), "y"],
+        ],
+        "id: int, a: double, b: double, d1: date, d2: date, t1: timestamp, t2: timestamp, s: string",
+    )
+    actual = test_df.select(
+        "id",
+        is_equal_to("a", "b", abs_tolerance=0.5).alias("numeric_col_value"),
+        is_not_equal_to("a", F.col("b"), abs_tolerance=0.5).alias("numeric_column_value"),
+        is_equal_to("a", "b + 0", rel_tolerance=0.5).alias("sql_expr_value"),
+        is_equal_to("d1", "d2", abs_tolerance=1).alias("date_col_value"),
+        is_equal_to("t1", F.col("t2"), rel_tolerance=0.5).alias("timestamp_col_value"),
+        is_equal_to("d1", "2025-01-01", abs_tolerance=1).alias("date_literal_value"),
+        is_equal_to("s", "'x'", abs_tolerance=1).alias("string_literal_value"),
+    )
+    expected = spark.createDataFrame(
+        [
+            [
+                1,
+                "Value '10.0' in Column 'a' is not equal to value: 10.4",
+                None,
+                "Value '10.0' in Column 'a' is not equal to value: 10.4",
+                "Value '2025-01-01' in Column 'd1' is not equal to value: 2025-01-02",
+                "Value '2025-01-01 01:00:00' in Column 't1' is not equal to value: 2025-01-01 02:00:00",
+                None,
+                None,
+            ],
+            [
+                2,
+                None,
+                "Value '10.0' in Column 'a' is equal to value: 10.0",
+                None,
+                None,
+                None,
+                None,
+                "Value 'y' in Column 's' is not equal to value: x",
+            ],
+        ],
+        "id: int, numeric_col_value: string, numeric_column_value: string, sql_expr_value: string, "
+        "date_col_value: string, timestamp_col_value: string, date_literal_value: string, "
+        "string_literal_value: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
 def test_is_valid_json(spark):
     schema = "a: string, b: string"
     test_df = spark.createDataFrame(
@@ -5575,6 +5816,123 @@ def test_col_is_in_list_bare_string_resolves_as_column(spark):
         checked_schema,
     )
     assertDataFrameEqual(actual, expected)
+
+
+def test_is_similar_to_levenshtein(spark: SparkSession):
+    test_df = spark.createDataFrame(
+        [
+            ["apple", "apple"],
+            ["aple", "apply"],
+            ["APPLE ", "apple"],
+            ["cherry", "berry"],
+            [None, "apple"],
+            ["kiwi", None],
+        ],
+        "a: string, b: string",
+    )
+
+    actual = test_df.select(
+        is_similar_to("a", "'apple'", {"max_distance": 1}).alias("max_distance"),
+        is_similar_to("a", "'apple'", {"min_similarity": 0.8, "case_sensitive": False, "trim_strings": True}).alias(
+            "normalized"
+        ),
+        is_similar_to("a", "b", {"max_distance": 2}).alias("column_value"),
+    )
+
+    def not_similar(value: str, other: str, distance: float) -> str:
+        return f"Value '{value}' in column 'a' is not similar to value '{other}' (levenshtein, distance {distance})"
+
+    expected = spark.createDataFrame(
+        [
+            [None, None, None],
+            [None, None, None],
+            [not_similar("APPLE ", "apple", 6.0), None, not_similar("APPLE ", "apple", 6.0)],
+            [not_similar("cherry", "apple", 6.0), not_similar("cherry", "apple", 6.0), None],
+            [None, None, None],
+            [not_similar("kiwi", "apple", 5.0), not_similar("kiwi", "apple", 5.0), None],
+        ],
+        "max_distance: string, normalized: string, column_value: string",
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+def test_is_similar_to_levenshtein_similarity_boundary(spark: SparkSession):
+    test_df = spark.createDataFrame([["abcd"], ["abce"], ["abxy"]], "a: string")
+
+    rows = test_df.select("a", is_similar_to("a", "'abcd'", {"min_similarity": 0.75})).collect()
+
+    assert {row["a"] for row in rows if row["a_not_similar_to_value"] is not None} == {"abxy"}
+
+
+def test_is_similar_to_levenshtein_similarity_equal_to_threshold_passes(spark: SparkSession):
+    # 9 edits over 10 characters is a similarity of exactly 0.1, although 1 - 9 / 10 rounds to just below 0.1.
+    test_df = spark.createDataFrame([["axxxxxxxxx"], ["xxxxxxxxxx"]], "a: string")
+
+    rows = test_df.select("a", is_similar_to("a", "'abcdefghij'", {"min_similarity": 0.1})).collect()
+
+    assert {row["a"] for row in rows if row["a_not_similar_to_value"] is not None} == {"xxxxxxxxxx"}
+
+
+def test_is_similar_to_levenshtein_rejects_array_columns(spark: SparkSession):
+    test_df = spark.createDataFrame([[[1.0, 0.0], [1.0, 0.0]]], "embedding: array<float>, ref_embedding: array<float>")
+
+    with pytest.raises(AnalysisException, match="DATATYPE_MISMATCH"):
+        test_df.select(is_similar_to("embedding", "ref_embedding", {"min_similarity": 0.9})).collect()
+
+
+def test_is_similar_to_vector_l2(spark: SparkSession, skip_if_classic_compute):
+    test_df = spark.createDataFrame(
+        [["exact", [0.0, 0.0]], ["boundary", [3.0, 4.0]], ["far", [6.0, 8.0]], ["missing", None]],
+        "a: string, embedding: array<float>",
+    )
+
+    rows = test_df.select(
+        "a", is_similar_to("embedding", [0.0, 0.0], {"method": "vector_l2", "max_distance": 5}).alias("violation")
+    ).collect()
+    violations = {row["a"]: row["violation"] for row in rows}
+
+    assert {name for name, violation in violations.items() if violation is not None} == {"far"}
+    assert violations["far"] == (
+        "Value '[6.0, 8.0]' in column 'embedding' is not similar to value '[0.0, 0.0]' (vector_l2, distance 10.0)"
+    )
+
+
+def test_is_similar_to_vector_cosine_between_columns(spark: SparkSession, skip_if_classic_compute):
+    test_df = spark.createDataFrame(
+        [
+            ["same", [1.0, 0.0], [2.0, 0.0]],
+            ["orthogonal", [1.0, 0.0], [0.0, 1.0]],
+            ["zero", [0.0, 0.0], [1.0, 0.0]],
+            ["missing", [1.0, 0.0], None],
+        ],
+        "a: string, embedding: array<float>, ref_embedding: array<float>",
+    )
+
+    rows = test_df.select(
+        "a",
+        is_similar_to("embedding", "ref_embedding", {"method": "vector_cosine", "min_similarity": 1.0}).alias(
+            "violation"
+        ),
+    ).collect()
+
+    assert {row["a"] for row in rows if row["violation"] is not None} == {"orthogonal", "zero"}
+
+
+def test_is_similar_to_vector_is_supported_on_serverless(ws, spark: SparkSession, skip_if_classic_compute):
+    test_df = spark.createDataFrame([["near", [1.0, 0.0]], ["far", [0.0, 1.0]]], "a: string, embedding: array<float>")
+    rule = DQRowRule(
+        criticality="error",
+        check_func=is_similar_to,
+        column="embedding",
+        check_func_kwargs={
+            "value": [1.0, 0.0],
+            "fuzzy_matching_options": {"method": "vector_cosine", "max_distance": 0.1},
+        },
+    )
+
+    rows = DQEngine(ws).apply_checks(test_df, [rule]).select("a", "_errors").collect()
+
+    assert {row["a"] for row in rows if row["_errors"]} == {"far"}
 
 
 def test_col_is_greater_than_temporal_string_limits(spark, set_utc_timezone):
