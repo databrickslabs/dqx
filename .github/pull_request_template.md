@@ -18,6 +18,7 @@ Resolves #..
 - [ ] manually tested (for Studio changes: by a person in the UI, with a screenshot or short recording below)
 - [ ] added unit tests
 - [ ] added integration tests
+- [ ] (anomaly) new anomaly integration tests are in AnomalyDetection-Extended, or marked `anomaly_core` because they cover a main path Core does not
 - [ ] added end-to-end tests
 - [ ] added performance tests
 - [ ] (Studio) Any Lakebase/Delta schema change is needed (explained above) and adds a new migration step; existing migrations are unchanged

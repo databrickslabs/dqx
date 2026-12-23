@@ -1104,7 +1104,12 @@ class AppSettingsService:
     # ``databricks-*`` pay-per-token serving endpoints are retired on
     # March 30, 2027. Names saved before the migration are mapped onto their
     # model service on read (see :func:`model_service_name`).
-    AI_ENDPOINT_NAME_DEFAULT = "system.ai.claude-sonnet-4-5"
+    #
+    # Claude Sonnet 5.5 replaced Claude Sonnet 4.5, the default of the eval
+    # above: Databricks deprecated Sonnet 4.5 (retired March 15, 2027) and
+    # only workspaces that already used it can still call it. Sonnet 5.5
+    # rejects ``temperature``; :class:`AIGateway` retries without it.
+    AI_ENDPOINT_NAME_DEFAULT = "system.ai.claude-sonnet-5-5"
 
     def get_ai_enabled(self) -> bool:
         """Return whether the AI kill-switch is on; defaults to ``True`` (on) when unset.

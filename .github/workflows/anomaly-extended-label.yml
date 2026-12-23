@@ -1,0 +1,66 @@
+# Starts AnomalyDetection-Extended when the run-anomaly-extended label is added to a pull request, without
+# needing a new push. It is a separate workflow from anomaly.yml on purpose: a label event must not share that
+# workflow's concurrency group (it could replace a pending push run, so the commit would never be tested), and it
+# must not report anomaly.yml's summary check (a skipped or partial run would stand in for the push run's result).
+# Any label other than run-anomaly-extended stops at not-a-fork, and nothing else here is a required check.
+name: anomaly-extended-label
+
+on:
+  pull_request:
+    types: [ labeled ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: false  # don't cancel ongoing runs to ensure fixtures are completed and resources terminated
+
+jobs:
+  not-a-fork:
+    runs-on:
+      group: databrickslabs-protected-runner-group
+      labels: linux-ubuntu-latest
+    if: >-
+      github.event.label.name == 'run-anomaly-extended' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork
+    steps:
+      - run: echo "Trusted pull request, proceeding"
+
+  extended-classic:
+    name: AnomalyDetection-Extended ${{ matrix.shard }}
+    needs: [not-a-fork]
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shard: ["1/2", "2/2"]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    uses: ./.github/workflows/anomaly-suite.yml
+    with:
+      suite: extended
+      shard: ${{ matrix.shard }}
+      coverage_flag: anomaly-extended
+    secrets: inherit
+
+  extended-serverless:
+    name: AnomalyDetection-Extended ${{ matrix.shard }} (serverless)
+    needs: [not-a-fork]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    uses: ./.github/workflows/anomaly-suite.yml
+    with:
+      suite: extended
+      shard: ${{ matrix.shard }}
+      serverless: true
+      coverage_flag: anomaly-extended-serverless
+    secrets: inherit

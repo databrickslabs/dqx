@@ -25,6 +25,24 @@ _MISSING_ENDPOINT_RE = re.compile(r"does not exist or is not accessible", re.IGN
 _MISSING_ENDPOINT_REASON = "Model serving endpoint does not exist or is not accessible"
 
 
+# A model that doesn't support structured output (for example Claude Sonnet 5.5) rejects any ai_query call that
+# sets responseFormat with "The responseFormat is invalid or unsupported by the model." Through Spark Connect the
+# failure carries no error class, so the wording is the only signal.
+_RESPONSE_FORMAT_REJECTED_RE = re.compile(r"responseFormat is invalid or unsupported by the model", re.IGNORECASE)
+
+
+def is_response_format_rejection(message: str) -> bool:
+    """Whether an ai_query failure is the model refusing the *responseFormat* (structured output) argument.
+
+    Args:
+        message: Text of the failure.
+
+    Returns:
+        True when the model doesn't accept a *responseFormat*; the same request without it may succeed.
+    """
+    return _RESPONSE_FORMAT_REJECTED_RE.search(message[:_SCAN_LIMIT]) is not None
+
+
 def _is_tagged(head: str, name: str) -> bool:
     """Whether *head* carries the ``[NAME]`` or ``[NAME.SUBCLASS]`` error tag."""
     return re.search(rf"\[{re.escape(name)}(?:\.[A-Z0-9_]+)?\]", head) is not None
