@@ -16,7 +16,7 @@ import math
 import re
 import zoneinfo
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from enum import Enum
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -45,6 +45,7 @@ from databricks.labs.dqx.datacontract.library_metrics import (
     with_unique_names,
 )
 from databricks.labs.dqx.datacontract.sla_rules import SLA_CHECK_MODES, SlaRulesBuilder
+from databricks.labs.dqx.datacontract.severity import SeverityCriticalityResolver
 from databricks.labs.dqx.datacontract.skip_reason import SkipReason
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
@@ -794,6 +795,7 @@ class DataContractRulesGenerator(DQEngineBase):
         default_criticality: str = "error",
         process_library_rules: bool = True,
         sla_checks_mode: str | None = "incremental",
+        severity_to_criticality: Mapping[str, str] | None = None,
     ) -> list[dict]:
         """
         Generate DQX quality rules from an ODCS v3.x data contract.
@@ -823,20 +825,30 @@ class DataContractRulesGenerator(DQEngineBase):
             process_text_rules: Whether to process text-based expectations using LLM (default True). Requires llm_engine to be provided in __init__. When False, text entries are skipped and one info line is logged.
             generate_schema_validation: Whether to generate dataset-level has_valid_schema rules from the contract schema (default True).
             strict_schema_validation: Passed as the strict argument to has_valid_schema (default True = exact columns, order, types; False = permissive).
-            default_criticality: Default criticality level for generated rules (default is "error").
+            default_criticality: Default criticality level for generated rules (default is "error"). Explicit and
+                library quality entries use it only when they set neither *implementation.criticality* nor *severity*.
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
             sla_checks_mode: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
+            severity_to_criticality: Mapping from the ODCS *severity* of explicit and library quality entries to the
+                rule criticality ("error" or "warn"); keys are matched case-insensitively. None (default) uses
+                DEFAULT_SEVERITY_TO_CRITICALITY (error and critical to "error"; warn, warning and info to "warn").
+                Pass a mapping to replace it, or an empty mapping to turn it off. A quality entry's
+                *implementation.criticality* always wins over its *severity*.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
 
         Raises:
             InvalidParameterError: If neither or both contract parameters are provided, or format not supported.
+            ParameterError: If *severity_to_criticality* has a value other than "error" or "warn".
+            ODCSContractError: If a quality entry has a *severity* that is not in the mapping and no
+                *implementation.criticality*.
 
         Note:
             Exactly one of 'contract' or 'contract_file' must be provided.
         """
         self._validate_inputs(contract, contract_file, contract_format, sla_checks_mode)
+        criticality = SeverityCriticalityResolver(default_criticality, severity_to_criticality)
         odcs = self._load_contract_spec(contract, contract_file)
         self._validate_contract_spec(odcs)
 
@@ -847,7 +859,7 @@ class DataContractRulesGenerator(DQEngineBase):
             process_library_rules,
             generate_schema_validation,
             strict_schema_validation,
-            default_criticality,
+            criticality,
         )
         if sla_checks_mode is not None:
             dq_rules.extend(self._process_sla_rules(odcs, default_criticality, dq_rules, sla_checks_mode))
@@ -986,9 +998,10 @@ class DataContractRulesGenerator(DQEngineBase):
         process_library_rules: bool,
         generate_schema_validation: bool,
         strict_schema_validation: bool,
-        default_criticality: str,
+        criticality: SeverityCriticalityResolver,
     ) -> list[dict]:
         """Generate all rules from ODCS v3.x contract schemas."""
+        default_criticality = criticality.default_criticality
         dq_rules: list[dict] = []
         # Names of the rules generated so far, kept incrementally; library rule names are suffixed to stay unique.
         taken_names: set[str] = set()
@@ -1014,13 +1027,13 @@ class DataContractRulesGenerator(DQEngineBase):
                 text_rules = self._process_text_rules_for_schema(schema_obj, schema_name, odcs)
                 dq_rules.extend(text_rules)
 
-            explicit_rules = self._process_explicit_rules_for_schema(schema_obj, schema_name, odcs, default_criticality)
+            explicit_rules = self._process_explicit_rules_for_schema(schema_obj, schema_name, odcs, criticality)
             dq_rules.extend(explicit_rules)
 
             if process_library_rules:
                 taken_names.update(rule["name"] for rule in dq_rules[schema_start:] if rule.get("name"))
                 library_rules = self._process_library_rules_for_schema(
-                    schema_obj, schema_name, odcs, default_criticality, taken_names
+                    schema_obj, schema_name, odcs, criticality, taken_names
                 )
                 dq_rules.extend(library_rules)
 
@@ -1944,7 +1957,11 @@ class DataContractRulesGenerator(DQEngineBase):
         return json.dumps(schema_info)
 
     def _process_explicit_rules_for_schema(
-        self, schema_obj: SchemaObject, schema_name: str, odcs: OpenDataContractStandard, default_criticality: str
+        self,
+        schema_obj: SchemaObject,
+        schema_name: str,
+        odcs: OpenDataContractStandard,
+        criticality: SeverityCriticalityResolver,
     ) -> list[dict]:
         """Process explicitly defined DQX quality rules from ODCS schema."""
         rules = []
@@ -1952,18 +1969,20 @@ class DataContractRulesGenerator(DQEngineBase):
         # Process property-level explicit rules
         for prop in schema_obj.properties or []:
             if prop.quality:
-                rules.extend(self._extract_property_explicit_rules(prop, schema_name, odcs, default_criticality))
+                rules.extend(self._extract_property_explicit_rules(prop, schema_name, odcs, criticality))
 
         # Process schema-level explicit rules
         if schema_obj.quality:
-            rules.extend(
-                self._extract_schema_explicit_rules(schema_obj.quality, schema_name, odcs, default_criticality)
-            )
+            rules.extend(self._extract_schema_explicit_rules(schema_obj.quality, schema_name, odcs, criticality))
 
         return rules
 
     def _extract_property_explicit_rules(
-        self, prop: SchemaProperty, schema_name: str, odcs: OpenDataContractStandard, default_criticality: str
+        self,
+        prop: SchemaProperty,
+        schema_name: str,
+        odcs: OpenDataContractStandard,
+        criticality: SeverityCriticalityResolver,
     ) -> list[dict]:
         """Extract explicit DQX rules from property quality definitions."""
         rules: list[dict] = []
@@ -1973,9 +1992,7 @@ class DataContractRulesGenerator(DQEngineBase):
 
         for quality_rule in prop.quality:
             if self._is_handled_by(quality_rule, _QualityHandler.EXPLICIT):
-                rule = self._build_explicit_rule_from_quality(
-                    quality_rule, prop.name, schema_name, odcs, default_criticality
-                )
+                rule = self._build_explicit_rule_from_quality(quality_rule, prop.name, schema_name, odcs, criticality)
                 if rule:
                     rules.append(rule)
         return rules
@@ -1985,15 +2002,13 @@ class DataContractRulesGenerator(DQEngineBase):
         quality_list: list[DataQuality],
         schema_name: str,
         odcs: OpenDataContractStandard,
-        default_criticality: str,
+        criticality: SeverityCriticalityResolver,
     ) -> list[dict]:
         """Extract explicit DQX rules from schema quality definitions."""
         rules = []
         for quality_rule in quality_list:
             if self._is_handled_by(quality_rule, _QualityHandler.EXPLICIT):
-                rule = self._build_explicit_rule_from_quality(
-                    quality_rule, None, schema_name, odcs, default_criticality
-                )
+                rule = self._build_explicit_rule_from_quality(quality_rule, None, schema_name, odcs, criticality)
                 if rule:
                     rules.append(rule)
         return rules
@@ -2092,7 +2107,7 @@ class DataContractRulesGenerator(DQEngineBase):
         property_name: str | None,
         schema_name: str,
         odcs: OpenDataContractStandard,
-        default_criticality: str,
+        criticality: SeverityCriticalityResolver,
     ) -> dict | None:
         """Build a DQX rule from a quality rule's implementation."""
         return self._build_explicit_rule_from_implementation(
@@ -2100,7 +2115,7 @@ class DataContractRulesGenerator(DQEngineBase):
             property_name,
             schema_name,
             odcs,
-            default_criticality,
+            criticality,
             quality_rule=quality_rule,
         )
 
@@ -2110,22 +2125,34 @@ class DataContractRulesGenerator(DQEngineBase):
         property_name: str | None,
         schema_name: str,
         odcs: OpenDataContractStandard,
-        default_criticality: str,
+        criticality: SeverityCriticalityResolver,
         quality_rule: DataQuality | None = None,
     ) -> dict | None:
         """Build a DQX rule from an explicit implementation in the contract.
 
-        Raises ODCSContractError if the implementation structure is invalid.
+        The rule's criticality is *implementation.criticality* when set, else the entry's mapped ODCS *severity*,
+        else the default criticality.
+
+        Raises ODCSContractError if the implementation structure is invalid, or if the entry's *severity* is
+        not in the severity mapping and *implementation.criticality* is not set.
         """
         try:
-            check, name, criticality, filter_rule = self._extract_impl_attributes(impl, default_criticality)
+            check, name, impl_criticality, filter_rule = self._extract_impl_attributes(impl)
             if check is None:
                 logger.warning("Implementation missing 'check' attribute, skipping rule")
                 return None
             filter_rule = filter_rule or self._quality_row_filter(quality_rule)
+            severity = quality_rule.severity if quality_rule is not None else None
 
             return self._build_rule_dict(
-                check, name, criticality, filter_rule, schema_name, property_name, odcs, quality_rule
+                check,
+                name,
+                criticality.resolve(severity, name, impl_criticality),
+                filter_rule,
+                schema_name,
+                property_name,
+                odcs,
+                quality_rule,
             )
         except (AttributeError, KeyError, TypeError) as e:
             # Malformed contract structure - fail fast
@@ -2133,8 +2160,8 @@ class DataContractRulesGenerator(DQEngineBase):
                 f"Invalid explicit rule implementation structure in schema '{schema_name}': {e}"
             ) from e
 
-    def _extract_impl_attributes(self, impl: str | dict[str, Any] | None, default_criticality: str):
-        """Extract check, name, and criticality from implementation dict.
+    def _extract_impl_attributes(self, impl: str | dict[str, Any] | None):
+        """Extract check, name, criticality (None when not set) and filter from implementation dict.
 
         In ODCS v3.x, implementation is always a dict when loaded directly.
         """
@@ -2145,7 +2172,7 @@ class DataContractRulesGenerator(DQEngineBase):
             )
         check = impl.get("check")
         name = impl.get("name", "unnamed_rule")
-        criticality = impl.get("criticality", default_criticality)
+        criticality: str | None = impl.get("criticality")
         filter_rule: str | None = impl.get("filter")
         return check, name, criticality, filter_rule
 
@@ -2250,7 +2277,12 @@ class DataContractRulesGenerator(DQEngineBase):
                 continue
             metadata[key.strip()] = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
 
-        for key, value in (("dimension", quality_rule.dimension), ("description", quality_rule.description)):
+        first_class_fields = (
+            ("dimension", quality_rule.dimension),
+            ("description", quality_rule.description),
+            ("severity", quality_rule.severity),
+        )
+        for key, value in first_class_fields:
             if isinstance(value, str) and value.strip():
                 metadata[key] = value.strip()
 
@@ -2308,7 +2340,7 @@ class DataContractRulesGenerator(DQEngineBase):
         schema_obj: SchemaObject,
         schema_name: str,
         odcs: OpenDataContractStandard,
-        default_criticality: str,
+        criticality: SeverityCriticalityResolver,
         taken_names: set[str],
     ) -> list[dict]:
         """Generate rules from the ODCS type: library quality metric entries of a schema.
@@ -2325,7 +2357,7 @@ class DataContractRulesGenerator(DQEngineBase):
             return self._build_rule_dict(
                 check,
                 name,
-                default_criticality,
+                criticality.resolve(entry.severity, name),
                 self._quality_row_filter(entry),
                 schema_name,
                 property_name,

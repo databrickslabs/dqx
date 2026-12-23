@@ -353,10 +353,55 @@ All predefined rules inherit a default criticality level:
     )
 
     # All predefined rules will have criticality: "warn"
-    # Explicit rules can still define their own criticality
+    # Explicit and library rules can still set their own criticality (see below)
     ```
   </TabItem>
 </Tabs>
+
+### Mapping ODCS Severity to Criticality
+
+<FeatureTags>
+  <AvailableSinceVersion productName="DQX" version="0.18.0" heading={false} />
+</FeatureTags>
+
+ODCS quality entries can set a `severity`. DQX uses it to set the `criticality` of rules generated from explicit (`type: custom`, `engine: dqx`) and library (`type: library`) quality entries. The default mapping is case-insensitive:
+
+| ODCS `severity` | DQX `criticality` |
+|-----------------|-------------------|
+| `error`, `critical` | `error` |
+| `warn`, `warning`, `info` | `warn` |
+
+DQX picks the criticality of each rule in this order:
+
+1. `implementation.criticality` of an explicit entry, if set. The DQX setting wins over the ODCS setting.
+2. The entry's `severity`, mapped with `severity_to_criticality`.
+3. `default_criticality`.
+
+`implementation.criticality` exists only on explicit entries, so a library entry gets its criticality from `severity` or `default_criticality`. The mapping does not apply to text-based (`type: text`) entries: the LLM chooses the criticality of those rules, and their `severity` is ignored.
+
+ODCS has no fixed list of severity values, so you can replace the mapping with `severity_to_criticality`:
+
+<Tabs>
+  <TabItem value="Python" label="Python" default>
+    ```python
+    from databricks.labs.dqx.datacontract import DEFAULT_SEVERITY_TO_CRITICALITY
+
+    # Extend the default mapping with your own severity values
+    rules = generator.generate_rules_from_contract(
+        contract_file="contract.yaml",
+        severity_to_criticality={**DEFAULT_SEVERITY_TO_CRITICALITY, "high": "error", "low": "warn"},
+    )
+
+    # Or turn the mapping off: severity is then only recorded in user_metadata
+    rules = generator.generate_rules_from_contract(
+        contract_file="contract.yaml",
+        severity_to_criticality={},
+    )
+    ```
+  </TabItem>
+</Tabs>
+
+If an entry sets a `severity` that is not in the mapping, and has no `implementation.criticality`, rule generation fails with an error that names the rule and the allowed values. Add the value to `severity_to_criticality`, or set `implementation.criticality` on the entry.
 
 ## Explicit Rule Generation
 
@@ -473,15 +518,15 @@ Each explicit DQX rule must follow this structure:
   description: ...         # Optional: human-readable description
   implementation:          # Required: contains the DQX rule (ODCS v3.x)
     name: rule_name        # Required: unique rule name
-    criticality: error     # Required: "error" or "warn"
+    criticality: error     # Optional: "error" or "warn"; wins over the ODCS severity
     check:                 # Required: the actual check definition
       function: check_function_name
       arguments:
         # function-specific arguments
 ```
 
-<Admonition type="warning" title="Explicit Rule Criticality in ODCS v3.x">
-Unlike predefined rules (which use `default_criticality`), explicit rules **must** define their own `criticality` within the `implementation` block. This allows fine-grained control over different business rules.
+<Admonition type="info" title="Explicit Rule Criticality in ODCS v3.x">
+Set the criticality of an explicit rule with `criticality` in the `implementation` block, or with the ODCS `severity` of the quality entry. `implementation.criticality` wins when both are set. When neither is set, the rule uses `default_criticality`. See [Mapping ODCS Severity to Criticality](#mapping-odcs-severity-to-criticality).
 </Admonition>
 
 ## Text-Based Rule Generation
@@ -625,12 +670,12 @@ quality:
     metric: nullValues
     mustBe: 0
     dimension: completeness   # optional; defaults per metric, see below
-    severity: critical        # optional; recorded verbatim, DQX defines no vocabulary for it
+    severity: critical        # optional; mapped to criticality, see "Mapping ODCS Severity to Criticality"
 ```
 
 Contracts written against ODCS 3.0.x may use the deprecated `rule` key instead of `metric`; DQX accepts both.
 
-Every metric shares the same **threshold fields** (one of which must be set) and an optional **`unit`** — see [Threshold Fields and the SQL Fallback](#threshold-fields-and-the-sql-fallback) and [Rows vs. Percent](#rows-vs-percent) below. `dimension` and `severity` are recorded in `user_metadata` for every metric rule; `dimension` falls back to a per-metric ODCS default when the contract omits it, and `severity` is only present when the contract sets it.
+Every metric shares the same **threshold fields** (one of which must be set) and an optional **`unit`** — see [Threshold Fields and the SQL Fallback](#threshold-fields-and-the-sql-fallback) and [Rows vs. Percent](#rows-vs-percent) below. `dimension` and `severity` are recorded in `user_metadata` for every metric rule; `dimension` falls back to a per-metric ODCS default when the contract omits it, and `severity` is only present when the contract sets it. `severity` also sets the rule's `criticality`, see [Mapping ODCS Severity to Criticality](#mapping-odcs-severity-to-criticality).
 
 ### Supported Metrics
 
@@ -1062,7 +1107,7 @@ Here's a complete example showing contract-based rule generation with every rule
         process_library_rules=True,       # Metric (rule_type: metric): ODCS library metrics
         generate_schema_validation=True,  # Schema validation (rule_type: schema_validation): has_valid_schema
         sla_checks_mode="full_table",          # SLA (rule_type: sla): the rules below check the whole table
-        default_criticality="error"       # Default for predefined rules
+        default_criticality="error"       # Default when a rule has no severity or criticality
     )
 
     print(f"Generated {len(rules)} quality rules:")
@@ -1139,7 +1184,7 @@ All generated rules include rich metadata that traces them back to the source co
 | `threshold_field` | ODCS threshold field that produced the check (`rule_type: "metric"` only) | `mustBe`, `mustBeGreaterOrEqualTo`, `mustBeBetween`, etc. |
 | `unit` | Threshold unit for the metric (`rule_type: "metric"` only) | `rows` (default) or `percent` |
 | `dimension` | Data quality dimension — the contract's own `dimension` (whitespace trimmed) if set and not blank, else the metric's ODCS default | `completeness`, `uniqueness`, or `conformity` |
-| `severity` | Contract's own `severity` value, recorded verbatim for audit only (never used to derive `criticality`); present only when the contract sets it | Any contract-defined string |
+| `severity` | Contract's own `severity` value (whitespace trimmed) for explicit and metric rules; present only when the contract sets it. Also used to set `criticality`, see [Mapping ODCS Severity to Criticality](#mapping-odcs-severity-to-criticality) | Any contract-defined string |
 
 This metadata enables:
 - **Traceability**: Link quality check results back to contract specifications
