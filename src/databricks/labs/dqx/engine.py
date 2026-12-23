@@ -1466,6 +1466,7 @@ class DQEngine(DQEngineBase):
         check_result: UnobservedChecks | DataFrame | tuple[DataFrame, Observation],
         output_config: OutputConfig | None,
         quarantine_config: OutputConfig,
+        metrics_config: OutputConfig | None,
         use_cached_result: bool,
     ) -> tuple[Observation | None, StreamingQuery | None, StreamingQuery | None]:
         """
@@ -1484,6 +1485,8 @@ class DQEngine(DQEngineBase):
                 engine that overrides the methods applying the checks: a DataFrame, optionally with its Observation.
             output_config: Optional configuration for writing valid records.
             quarantine_config: Configuration for writing invalid records.
+            metrics_config: Optional configuration for writing summary metrics, used to warn when a custom core engine
+                returned no Observation to collect them from.
             use_cached_result: Whether to cache the checked data while both outputs are written
                 (see *persist_if_supported*).
 
@@ -1499,14 +1502,25 @@ class DQEngine(DQEngineBase):
         else:
             checked_df = check_result
 
+        # Streaming is included: the listener finds no metrics in the query progress if the DataFrame is not observed.
+        # In a Spark Declarative Pipeline metrics are never observed, and observe_checked_df logs its own warning.
+        if (
+            metrics_config is not None
+            and observation is None
+            and not isinstance(check_result, UnobservedChecks)
+            and not is_dlt_pipeline(self.spark)
+        ):
+            logger.warning("No summary metrics are saved, because the custom core engine returned no Observation.")
+
         use_cache = use_cached_result and output_config is not None
         # Metrics observed below a cache are not reported, so data that is already observed is left uncached.
         already_observed = observation is not None
         if use_cache and already_observed and not checked_df.isStreaming:
             logger.info(
                 "The checked data is not cached, because the custom core engine already observed its summary metrics. "
-                "The checks are computed for each output. To cache the data, override 'apply_checks_unobserved' of "
-                "'DQEngineCore' instead of 'apply_checks' or 'apply_checks_by_metadata'."
+                "The checks are computed for each output. To cache the data, override only "
+                "'apply_checks_unobserved' of 'DQEngineCore': overrides of 'apply_checks' and "
+                "'apply_checks_by_metadata' take precedence over it."
             )
         # Caching only takes effect on serverless environment version 5+ and classic compute, so observe on top of it.
         persisted = use_cache and not already_observed and persist_if_supported(checked_df, self.spark)
@@ -1605,7 +1619,7 @@ class DQEngine(DQEngineBase):
         if quarantine_config:
             split_result = self._apply_checks_for_split(df, checks, ref_dfs)
             batch_observation, output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                split_result, output_config, quarantine_config, use_cached_result
+                split_result, output_config, quarantine_config, metrics_config, use_cached_result
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1743,7 +1757,7 @@ class DQEngine(DQEngineBase):
                 df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
             )
             batch_observation, output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                split_result, output_config, quarantine_config, use_cached_result
+                split_result, output_config, quarantine_config, metrics_config, use_cached_result
             )
             target_streaming_query = quarantine_streaming_query
         else:

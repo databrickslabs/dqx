@@ -650,6 +650,127 @@ def test_apply_checks_and_save_in_table_caches_unobserved_result_of_custom_core(
     custom_df.observe.assert_not_called()
 
 
+_MISSING_OBSERVATION_WARNING = "No summary metrics are saved, because the custom core engine returned no Observation."
+
+
+def _logged_warnings(caplog) -> list[str]:
+    return [record.message for record in caplog.records if record.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize(
+    "core_class, save_method_name, is_streaming",
+    [(*save, False) for save in _CUSTOM_CORE_SAVES]
+    # Streaming metrics are not supported for a core that implements only DQEngineCoreBase.
+    + [(*save, True) for save in _CUSTOM_CORE_SAVES if save[0] is not _BaseOnlyCore],
+)
+def test_apply_checks_and_save_in_table_warns_when_custom_core_returns_no_observation(
+    mock_workspace_client,
+    mock_spark,
+    make_dataframe_mock,
+    written_locations,
+    caplog,
+    core_class,
+    save_method_name,
+    is_streaming,
+):
+    """The data is saved, and a single warning tells that the requested metrics are not."""
+    mock_spark.conf.get.return_value = None
+    observer = _metrics_observer()
+    custom_df = make_dataframe_mock(is_streaming=is_streaming)
+    core = core_class(mock_workspace_client, mock_spark, observer, custom_df)
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core, observer=observer)
+
+    with caplog.at_level("WARNING", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(
+            **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+        )
+
+    assert _logged_warnings(caplog) == [_MISSING_OBSERVATION_WARNING]
+    assert written_locations(custom_df) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    assert _metrics_rows(mock_spark) == []
+
+
+@pytest.mark.parametrize(
+    "with_observation, metrics_config",
+    [(False, None), (True, OutputConfig(location="catalog.schema.metrics"))],
+)
+@pytest.mark.parametrize("core_class, save_method_name", _CUSTOM_CORE_SAVES)
+def test_apply_checks_and_save_in_table_does_not_warn_when_custom_core_misses_no_metrics(
+    mock_workspace_client,
+    mock_spark,
+    make_dataframe_mock,
+    caplog,
+    core_class,
+    save_method_name,
+    with_observation,
+    metrics_config,
+):
+    """Without *metrics_config* no metrics are requested, and with an Observation they are saved."""
+    mock_spark.conf.get.return_value = None
+    observer = _metrics_observer()
+    custom_df = make_dataframe_mock()
+    result = (custom_df, observer.observation) if with_observation else custom_df
+    core = core_class(mock_workspace_client, mock_spark, observer, result)
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core, observer=observer)
+
+    with caplog.at_level("WARNING", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(**_SPLIT_SAVE_CONFIGS, metrics_config=metrics_config)
+
+    assert not _logged_warnings(caplog)
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_apply_checks_and_save_in_table_does_not_blame_a_custom_core_when_the_stock_core_observes_nothing(
+    mock_workspace_client, mock_spark, make_dataframe_mock, caplog, save_method_name
+):
+    """The stock core has no Observation when the observer defines no metrics, but no custom core is involved."""
+    mock_spark.conf.get.return_value = None
+    mock_spark.read.options.return_value.table.return_value = make_dataframe_mock()
+    observer = _metrics_observer()
+    observer.get_metrics.return_value = []
+    engine = DQEngine(mock_workspace_client, mock_spark, observer=observer)
+
+    with caplog.at_level("WARNING", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(
+            **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+        )
+
+    assert not _logged_warnings(caplog)
+
+
+class _DelegatingCore(DQEngineCore):
+    """Core engine that overrides *apply_checks* and delegates to *DQEngineCore*."""
+
+    def apply_checks(self, df, checks, ref_dfs=None):
+        return super().apply_checks(df.where("id > 0"), checks, ref_dfs)
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_apply_checks_and_save_in_table_logs_only_the_pipeline_warning_for_custom_core_in_pipeline(
+    mock_workspace_client, mock_spark, make_dataframe_mock, caplog, save_method_name
+):
+    """In a Spark Declarative Pipeline *DQEngineCore* returns no Observation, and logs why."""
+    mock_spark.conf.get.side_effect = lambda key, default=None: "pipeline-id" if key == "pipelines.id" else default
+    mock_spark.read.options.return_value.table.return_value = make_dataframe_mock()
+    observer = _metrics_observer()
+    core = _DelegatingCore(mock_workspace_client, mock_spark, observer=observer)
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core, observer=observer)
+
+    with caplog.at_level("WARNING", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(
+            **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+        )
+
+    (warning,) = _logged_warnings(caplog)
+    assert warning.startswith("Spark Declarative Pipeline detected")
+
+
 class _NonOverridingCore(DQEngineCore):
     """Core engine that inherits everything from *DQEngineCore*."""
 
