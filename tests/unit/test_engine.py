@@ -21,7 +21,7 @@ from databricks.labs.dqx.checks_storage import (
     BaseChecksStorageConfig,
 )
 from databricks.labs.dqx.config import InputConfig, OutputConfig
-from databricks.labs.dqx.base import DQEngineBase
+from databricks.labs.dqx.base import DQEngineBase, DQEngineCoreBase
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.engine import InvalidCheckError, InvalidParameterError
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
@@ -433,32 +433,21 @@ def _metrics_observer(observed_metrics: dict[str, int] | None = None) -> Mock:
     return observer
 
 
-def _core_engine(
-    mock_spark: Mock,
-    observer: Mock | None,
-    checked_df: Mock,
-    *,
-    run_id: str = "run-1",
-    skipped_checks: set[str] | None = None,
-) -> Mock:
-    """Builds a core engine whose checks return *checked_df*, with the attributes *DQEngine* reads from it."""
-    core = create_autospec(DQEngineCore, instance=True)
-    core.spark = mock_spark
-    core.observer = observer
-    core.run_id = run_id
-    core.run_time_overwrite = None
-    core.engine_user_metadata = None
-    core.result_column_names = {ColumnArguments.ERRORS: "_errors", ColumnArguments.WARNINGS: "_warnings"}
-    core.apply_checks_unobserved.side_effect = lambda _df, checks, _ref_dfs=None: engine_module.UnobservedChecks(
-        df=checked_df, checks=checks, skipped_checks=skipped_checks
-    )
-    # Saves without a split apply and observe the checks in one step.
-    core.apply_checks.side_effect = lambda _df, _checks, _ref_dfs=None: (
-        (checked_df, observer.observation) if observer is not None else checked_df
-    )
-    core.get_valid.side_effect = lambda df: df
-    core.get_invalid.side_effect = lambda df: df
-    return core
+class _CheckedDataCore(DQEngineCore):
+    """Core engine that uses *checked_df* as the checked data, and inherits how checks are applied and observed."""
+
+    def __init__(
+        self,
+        workspace_client: WorkspaceClient,
+        spark: SparkSession,
+        checked_df: Mock,
+        observer: DQMetricsObserver | None = None,
+    ):
+        super().__init__(workspace_client, spark, observer=observer)
+        self._checked_df = checked_df
+
+    def apply_checks_unobserved(self, df, checks, ref_dfs=None):
+        return engine_module.UnobservedChecks(df=self._checked_df, checks=checks, skipped_checks=None)
 
 
 def _metrics_rows(mock_spark: Mock) -> list[dict]:
@@ -475,7 +464,7 @@ def _observed_save_engine(mock_workspace_client, mock_spark, checked_df: Mock, o
     return DQEngine(
         mock_workspace_client,
         mock_spark,
-        engine=_core_engine(mock_spark, observer, checked_df),
+        engine=_CheckedDataCore(mock_workspace_client, mock_spark, checked_df, observer),
         observer=observer,
     )
 
@@ -504,6 +493,199 @@ def test_apply_checks_and_save_in_table_observes_metrics_on_top_of_the_cache(
     steps = [name for name, _, _ in checked_df.mock_calls if name in {"persist", "observe"}]
     assert steps == (["persist", "observe"] if use_cached_result else ["observe"])
     # Both writes read the observed data, not the checked data below the observation.
+    assert written_locations(checked_df.observe.return_value) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    assert [row["metric_name"] for row in _metrics_rows(mock_spark)] == ["input_row_count"]
+
+
+class _ApplyChecksOverrideCore(DQEngineCore):
+    """Core engine that overrides *apply_checks* to return *result*."""
+
+    def __init__(self, workspace_client, spark, observer, result):
+        super().__init__(workspace_client, spark, observer=observer)
+        self._result = result
+
+    def apply_checks(self, df, checks, ref_dfs=None):
+        return self._result
+
+
+class _ApplyChecksByMetadataOverrideCore(DQEngineCore):
+    """Core engine that overrides only *apply_checks_by_metadata* to return *result*."""
+
+    def __init__(self, workspace_client, spark, observer, result):
+        super().__init__(workspace_client, spark, observer=observer)
+        self._result = result
+
+    def apply_checks_by_metadata(self, df, checks, custom_check_functions=None, ref_dfs=None):
+        return self._result
+
+
+class _BaseOnlyCore(DQEngineCoreBase):
+    """Core engine that implements only *DQEngineCoreBase*, with the attributes *DQEngine* reads from its core."""
+
+    def __init__(self, workspace_client, spark, observer, result):
+        super().__init__(workspace_client)
+        self.spark = spark
+        self.observer = observer
+        self.run_id = "run-1"
+        self.run_time_overwrite = None
+        self.engine_user_metadata = None
+        self.result_column_names = {ColumnArguments.ERRORS: "_errors", ColumnArguments.WARNINGS: "_warnings"}
+        self._result = result
+
+    def apply_checks(self, df, checks, ref_dfs=None):
+        return self._result
+
+    def apply_checks_by_metadata(self, df, checks, custom_check_functions=None, ref_dfs=None):
+        return self._result
+
+    def apply_checks_and_split(self, df, checks, ref_dfs=None):
+        raise NotImplementedError
+
+    def apply_checks_by_metadata_and_split(self, df, checks, custom_check_functions=None, ref_dfs=None):
+        raise NotImplementedError
+
+    @staticmethod
+    def validate_checks(
+        checks, custom_check_functions=None, validate_custom_check_functions=True, semantic_validation_mode=None
+    ):
+        raise NotImplementedError
+
+    def get_invalid(self, df):
+        return df.where("_errors IS NOT NULL OR _warnings IS NOT NULL")
+
+    def get_valid(self, df):
+        return df.where("_errors IS NULL")
+
+    @staticmethod
+    def load_checks_from_local_file(filepath, variables=None):
+        raise NotImplementedError
+
+    @staticmethod
+    def save_checks_in_local_file(checks, filepath):
+        raise NotImplementedError
+
+
+_CUSTOM_CORE_SAVES = [
+    (_ApplyChecksOverrideCore, "apply_checks_and_save_in_table"),
+    (_ApplyChecksOverrideCore, "apply_checks_by_metadata_and_save_in_table"),
+    (_ApplyChecksByMetadataOverrideCore, "apply_checks_by_metadata_and_save_in_table"),
+    (_BaseOnlyCore, "apply_checks_and_save_in_table"),
+    (_BaseOnlyCore, "apply_checks_by_metadata_and_save_in_table"),
+]
+
+
+@pytest.mark.parametrize("core_class, save_method_name", _CUSTOM_CORE_SAVES)
+def test_apply_checks_and_save_in_table_saves_observed_result_of_custom_core(
+    mock_workspace_client, mock_spark, make_dataframe_mock, written_locations, caplog, core_class, save_method_name
+):
+    """The DataFrame and the Observation returned by a custom core are used as they are. The DataFrame is not cached,
+    because the metrics observed below the cache would not be reported.
+    """
+    mock_spark.conf.get.return_value = None
+    mock_spark.read.options.return_value.table.return_value = make_dataframe_mock()
+    observer = _metrics_observer()
+    custom_df = make_dataframe_mock()
+    custom_observation = Mock(get={"custom_metric": 7})
+    core = core_class(mock_workspace_client, mock_spark, observer, (custom_df, custom_observation))
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core, observer=observer)
+
+    with caplog.at_level("INFO", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(
+            **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+        )
+
+    assert written_locations(custom_df) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    # Only the metrics are written from another DataFrame, so the input was not checked by the default core as well.
+    assert written_locations(mock_spark) == ["catalog.schema.metrics"]
+    metrics = [(row["metric_name"], row["metric_value"]) for row in _metrics_rows(mock_spark)]
+    assert metrics == [("custom_metric", 7)]
+    custom_df.persist.assert_not_called()
+    custom_df.observe.assert_not_called()
+    assert "The checked data is not cached" in caplog.text
+
+
+@pytest.mark.parametrize("core_class, save_method_name", _CUSTOM_CORE_SAVES)
+def test_apply_checks_and_save_in_table_saves_observed_result_of_custom_core_without_observer(
+    mock_workspace_client, mock_spark, make_dataframe_mock, written_locations, core_class, save_method_name
+):
+    """A custom core may return its own Observation although the engine has no observer."""
+    mock_spark.conf.get.return_value = None
+    mock_spark.read.options.return_value.table.return_value = make_dataframe_mock()
+    custom_df = make_dataframe_mock()
+    core = core_class(mock_workspace_client, mock_spark, None, (custom_df, Mock(get={"custom_metric": 7})))
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core)
+
+    getattr(engine, save_method_name)(**_SPLIT_SAVE_CONFIGS)
+
+    assert written_locations(custom_df) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    custom_df.persist.assert_not_called()
+
+
+@pytest.mark.parametrize("use_cached_result", [True, False])
+@pytest.mark.parametrize("with_observer", [True, False])
+@pytest.mark.parametrize("core_class, save_method_name", _CUSTOM_CORE_SAVES)
+def test_apply_checks_and_save_in_table_caches_unobserved_result_of_custom_core(
+    mock_workspace_client,
+    mock_spark,
+    make_dataframe_mock,
+    written_locations,
+    core_class,
+    save_method_name,
+    with_observer,
+    use_cached_result,
+):
+    """A plain DataFrame returned by a custom core is cached as usual, and no metrics are observed on it."""
+    mock_spark.conf.get.return_value = None
+    mock_spark.read.options.return_value.table.return_value = make_dataframe_mock()
+    observer = _metrics_observer() if with_observer else None
+    custom_df = make_dataframe_mock()
+    core = core_class(mock_workspace_client, mock_spark, observer, custom_df)
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core, observer=observer)
+
+    getattr(engine, save_method_name)(**_SPLIT_SAVE_CONFIGS, use_cached_result=use_cached_result)
+
+    assert written_locations(custom_df) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    assert custom_df.persist.call_count == int(use_cached_result)
+    assert custom_df.unpersist.call_count == int(use_cached_result)
+    custom_df.observe.assert_not_called()
+
+
+class _NonOverridingCore(DQEngineCore):
+    """Core engine that inherits everything from *DQEngineCore*."""
+
+
+def _metadata_override_core(workspace_client, spark, observer) -> DQEngineCore:
+    return _ApplyChecksByMetadataOverrideCore(workspace_client, spark, observer, result=None)
+
+
+@pytest.mark.parametrize(
+    "make_core, save_method_name",
+    [
+        (DQEngineCore, "apply_checks_and_save_in_table"),
+        (DQEngineCore, "apply_checks_by_metadata_and_save_in_table"),
+        (_NonOverridingCore, "apply_checks_and_save_in_table"),
+        (_NonOverridingCore, "apply_checks_by_metadata_and_save_in_table"),
+        # The override is not used by this save, so it must not turn the caching off.
+        (_metadata_override_core, "apply_checks_and_save_in_table"),
+    ],
+)
+def test_apply_checks_and_save_in_table_caches_before_observing_unless_core_overrides_the_checks(
+    mock_workspace_client, mock_spark, make_dataframe_mock, written_locations, make_core, save_method_name
+):
+    mock_spark.conf.get.return_value = None
+    input_df = make_dataframe_mock()
+    mock_spark.read.options.return_value.table.return_value = input_df
+    observer = _metrics_observer()
+    core = make_core(mock_workspace_client, mock_spark, observer=observer)
+    engine = DQEngine(mock_workspace_client, mock_spark, engine=core, observer=observer)
+
+    getattr(engine, save_method_name)(
+        **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+    )
+
+    checked_df = input_df.select.return_value
+    steps = [name for name, _, _ in checked_df.mock_calls if name in {"persist", "observe", "unpersist"}]
+    assert steps == ["persist", "observe", "unpersist"]
     assert written_locations(checked_df.observe.return_value) == ["catalog.schema.output", "catalog.schema.quarantine"]
     assert [row["metric_name"] for row in _metrics_rows(mock_spark)] == ["input_row_count"]
 
