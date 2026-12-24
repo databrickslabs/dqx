@@ -4,15 +4,21 @@
 
 Pins DQX Core 0.17.2 for the app and the task runner, on both DAB and Marketplace (unchanged from 0.1.3).
 
+### Upgrade notes
+
+- The default AI model is now Claude Sonnet 5.5 (`system.ai.claude-sonnet-5-5`), replacing the deprecated Claude Sonnet 4.5. Installs that never saved an AI model pick it up. A model saved in **Settings > AI** stays as it is, so change it there if it's still Sonnet 4.5 ([#1892](https://github.com/databrickslabs/dqx/pull/1892), [#1889](https://github.com/databrickslabs/dqx/issues/1889)).
+
 ### Features
 
 - Studio is available in German and Polish. Pick either from the language picker ([#1727](https://github.com/databrickslabs/dqx/pull/1727)).
 - Saving a schedule supports group-based, least-privilege access. `MANAGE` granted on the table's schema or catalog counts, and so does authority held through nested groups. If both Studio service principals can already read the table, the schedule saves without `MANAGE` and Studio issues no grants, so administrators can grant read access once to a group holding both. The "ask one of these people" list now includes schema and catalog `MANAGE` holders ([#1843](https://github.com/databrickslabs/dqx/pull/1843), [#1839](https://github.com/databrickslabs/dqx/issues/1839), [#1840](https://github.com/databrickslabs/dqx/issues/1840), [#1841](https://github.com/databrickslabs/dqx/issues/1841)).
 
+- Running validation and profiling jobs can be canceled from Runs History, a collection's Runs tab and a monitored table's Profile tab. The button shows for administrators and for the user who started the run. Runs History can filter by Canceled and shows who canceled a run ([#1853](https://github.com/databrickslabs/dqx/pull/1853)).
+
 ### Fixes
 
-- After a deploy or restart, Studio answers immediately with its "checking" screen instead of the proxy returning 502 for up to a minute. Startup checks now run in the background after the server starts accepting requests. A failed startup check is retried up to three times (after 10s and 30s) before the Verify again step appears ([#1822](https://github.com/databrickslabs/dqx/pull/1822)).
 - Scheduler privileges that the app or task-runner service principal holds through a group, including nested groups, are no longer reported as missing when saving a schedule ([#1843](https://github.com/databrickslabs/dqx/pull/1843)).
+- AI features that call a deprecated or retired model now say which model and point to **Settings > AI**, instead of failing with "Failed to generate AI rule proposal". When an administrator verifies setup, the AI step sends each configured model a test request and reports a deprecated model as missing ([#1892](https://github.com/databrickslabs/dqx/pull/1892)).
 
 ## 0.1.3
 
