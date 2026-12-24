@@ -1,6 +1,7 @@
 import json
 import logging
 from collections.abc import Callable, Generator, MutableMapping
+from dataclasses import replace
 from io import BytesIO
 import os
 import subprocess
@@ -13,6 +14,7 @@ from databricks.sdk.errors import OperationFailed
 from databricks.sdk.service.workspace import ImportFormat
 from databricks.sdk.service.jobs import (
     Job,
+    JobEnvironment,
     JobSettings,
     NotebookTask,
     PerformanceTarget,
@@ -20,7 +22,7 @@ from databricks.sdk.service.jobs import (
     TerminationTypeType,
     Run,
 )
-from databricks.sdk.service.compute import ClusterSpec, DataSecurityMode, Kind
+from databricks.sdk.service.compute import ClusterSpec, DataSecurityMode, Environment, Kind
 
 from databricks.sdk.service.catalog import SchemaInfo, VolumeInfo
 from databricks.sdk.service.ml import CreateExperimentResponse
@@ -145,7 +147,9 @@ def run_notebook_job(
     task_key="notebook_task",
     ws=None,
     new_cluster=None,
+    environment_version=None,
 ):
+    # environment_version optionally pins the serverless environment version (for example "5") of the task
     if ws is None:
         ws = WorkspaceClient()
     with open(notebook_path, "rb") as f:
@@ -155,7 +159,24 @@ def run_notebook_job(
     if library_reference:
         params.setdefault("test_library_ref", library_reference)
     notebook_task = NotebookTask(notebook_path=notebook_fs_path, base_parameters=params)
-    job = make_job(tasks=[Task(task_key=task_key, notebook_task=notebook_task, new_cluster=new_cluster)])
+    task = Task(task_key=task_key, notebook_task=notebook_task, new_cluster=new_cluster)
+    job = make_job(tasks=[task])
+    if environment_version:
+        # make_job does not accept environments, and the Jobs API rejects an environment_key that is not defined in the
+        # same request. So the key is left out on creation, and set on the task together with its environment here.
+        environment_key = "default"
+        ws.jobs.update(
+            job_id=job.job_id,
+            new_settings=JobSettings(
+                tasks=[replace(task, environment_key=environment_key)],
+                environments=[
+                    JobEnvironment(
+                        environment_key=environment_key,
+                        spec=Environment(environment_version=environment_version),
+                    )
+                ],
+            ),
+        )
     waiter = ws.jobs.run_now_and_wait(job.job_id)
     run = ws.jobs.wait_get_run_job_terminated_or_skipped(
         run_id=waiter.run_id,
