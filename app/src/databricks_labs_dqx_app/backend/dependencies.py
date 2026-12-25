@@ -33,6 +33,7 @@ from .services.app_settings_service import AppSettingsService
 from .services.contract_rules_service import ContractRulesService
 from .services.database_reset_service import DatabaseResetService
 from .services.discovery import DiscoveryService
+from .tag_ids import CurrentTableTags
 from .services.reset_status import ResetStatusStore
 from .services.draft_run_gate_service import DraftRunGateService
 from .services.job_service import JobService
@@ -647,6 +648,71 @@ async def get_discovery_service(
     return DiscoveryService(ws=obo_ws, user_id=user_id, sql=obo_sql)
 
 
+_MONITORED_TABLE_FQNS_TTL = 60
+"""Seconds the list of monitored table FQNs is cached: a table added since appears within a minute."""
+
+
+@app_cache.cached("monitored_tables:fqns", ttl=_MONITORED_TABLE_FQNS_TTL)
+async def _monitored_table_fqns(monitored_tables: MonitoredTableService) -> tuple[str, ...]:
+    """Sorted FQNs of every monitored table, shared by all users (the list is read as the app SP)."""
+    universe = await asyncio.to_thread(monitored_tables.list_table_universe)
+    return tuple(sorted({row.table_fqn for row in universe}))
+
+
+async def get_monitored_table_uc_tags(
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
+    monitored_tables: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
+) -> dict[str, CurrentTableTags]:
+    """Unity Catalog catalog, schema, table and column tags of every monitored table, keyed by table FQN.
+
+    Tag ids are ``catalog:<key>``, ``schema:<key>``, ``table:<key>`` and
+    ``column:<key>`` (see :class:`.tag_ids.CurrentTableTags`). Read on-behalf-of the
+    caller, so only objects they can see have tags, and cached per user for a
+    few minutes. The list of monitored tables is cached for a minute. Best-effort:
+    a failure yields an empty map, so the tag filters show no Unity Catalog tags
+    rather than breaking the page.
+    """
+    try:
+        fqns = await _monitored_table_fqns(monitored_tables)
+        return await discovery.list_object_tags_async(fqns)
+    except Exception:
+        logger.warning("Failed to read Unity Catalog tags for monitored tables", exc_info=True)
+        return {}
+
+
+async def get_table_uc_tags(
+    table_fqn: str,
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
+) -> CurrentTableTags:
+    """Unity Catalog tags of the one table in the route's *table_fqn* path parameter.
+
+    For the single-table Results endpoints, so they read one table's tags rather
+    than every monitored table's. Read on-behalf-of the caller and cached like
+    :func:`get_monitored_table_uc_tags`. Best-effort: a failure, or a table the
+    caller can't see, yields no tags.
+    """
+    try:
+        return (await discovery.list_object_tags_async((table_fqn,))).get(table_fqn, CurrentTableTags())
+    except Exception:
+        logger.warning("Failed to read Unity Catalog tags for one table", exc_info=True)
+        return CurrentTableTags()
+
+
+async def get_table_uc_tags_for_tag_filter(
+    table_fqn: str,
+    request: Request,
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
+) -> CurrentTableTags:
+    """Like :func:`get_table_uc_tags`, but reads nothing when the request sends no ``tag`` filter.
+
+    For endpoints that use the tags only to apply a tag filter, such as the
+    failed-rows listing.
+    """
+    if not request.query_params.getlist("tag"):
+        return CurrentTableTags()
+    return await get_table_uc_tags(table_fqn, discovery)
+
+
 async def get_catalog_discovery_service(
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     user_id: Annotated[str, Depends(get_obo_user_id)],
@@ -1238,6 +1304,7 @@ async def get_demo_seed_service(
             obo_ws=sp_ws, sp_ws=sp_ws, job_id=str(_require_resolved_job_id()), warehouse_id=warehouse_id or ""
         ),
         saved_views=saved_views,
+        app_settings=app_settings,
         catalog=resources.volume.catalog,
         schema=resources.demo_schema,
     )

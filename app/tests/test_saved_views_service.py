@@ -447,8 +447,9 @@ def test_migration_v5_creates_tables_and_seeds_every_page():
     assert "uq_dq_saved_views_name" in flat and "idx_dq_saved_views_page" in flat
     assert "UNIQUE INDEX" in flat and "is_org_default" in flat
     assert "(is_org_default)" not in flat
-    for page in SavedViewPage:
-        assert f"'builtin:{page.value}'" in flat
+    # The pages that existed then; later pages get their built-in view on first use (see builtin healing).
+    for page in ("monitored_tables", "registry_rules", "collections", "schedules", "global_results"):
+        assert f"'builtin:{page}'" in flat
     assert "ON CONFLICT (id) DO NOTHING" in flat
 
 
@@ -463,6 +464,15 @@ def test_list_recreates_missing_builtin_after_reset(sql):
     assert "'builtin:monitored_tables'" in stmt and "ON CONFLICT DO NOTHING" in stmt
     assert out.effective_default_id == "builtin:monitored_tables"
     assert [v.id for v in out.views] == ["builtin:monitored_tables"]
+
+
+@pytest.mark.parametrize(
+    "page", [SavedViewPage.RULE_RESULTS, SavedViewPage.TABLE_RESULTS, SavedViewPage.COLLECTION_RESULTS]
+)
+def test_results_tab_pages_get_their_builtin_view_on_first_list(sql, page):
+    out = make_service(sql, Store([])).list_views(page, user="a@x", is_admin=False)
+    assert f"'builtin:{page.value}'" in sql.execute.call_args_list[0][0][0]
+    assert out.effective_default_id == f"builtin:{page.value}"
 
 
 def test_set_org_default_on_builtin_heals_missing_row(sql):
