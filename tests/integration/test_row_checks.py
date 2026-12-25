@@ -1,8 +1,9 @@
+from collections.abc import Callable
 from datetime import date, datetime
 from decimal import Decimal
 import pytest
 import pyspark.sql.functions as F
-from pyspark.sql import SparkSession
+from pyspark.sql import Column, SparkSession
 from pyspark.testing.utils import assertDataFrameEqual
 from pyspark.errors import AnalysisException
 
@@ -5980,5 +5981,256 @@ def test_col_is_greater_than_temporal_string_limits(spark, set_utc_timezone):
             ],
         ],
         checked_schema,
+    )
+    assertDataFrameEqual(actual, expected)
+
+
+@pytest.mark.parametrize("ansi_enabled", ["true", "false"])
+def test_json_checks_aliased_column_colliding_with_sibling(spark: SparkSession, ansi_enabled: str) -> None:
+    """Aliased column expressions must validate the aliased target, not a sibling matching the alias."""
+    original_ansi = spark.conf.get("spark.sql.ansi.enabled")
+    assert original_ansi is not None
+    try:
+        spark.conf.set("spark.sql.ansi.enabled", ansi_enabled)
+        test_df = spark.createDataFrame(
+            [
+                ('{"id": 1}', "not json"),
+                ("not json", '{"id": 1}'),
+                ("not json", "[]"),
+                ("not json", '{"other": 1}'),
+                ("not json", None),
+            ],
+            "a: string, b: string",
+        )
+        target = F.col("b").alias("a")
+
+        actual = test_df.select(
+            is_valid_json(target),
+            has_json_keys(target, ["id"]),
+            has_json_keys(target, ["id"], require_all=False).alias("keys_any"),
+            has_valid_json_schema(target, "id INT NOT NULL"),
+        )
+        expected = spark.createDataFrame(
+            [
+                (
+                    "Value 'not json' in Column 'a' is not a valid JSON string",
+                    "Value 'not json' in Column 'a' is not a valid JSON string",
+                    "Value 'not json' in Column 'a' is not a valid JSON string",
+                    "Value 'not json' in Column 'a' is not a valid JSON string",
+                ),
+                (None, None, None, None),
+                (
+                    None,
+                    "Value '[]' in Column 'a' is not a JSON object",
+                    "Value '[]' in Column 'a' is not a JSON object",
+                    "Value '[]' in Column 'a' does not conform to expected JSON schema: struct<id:int>",
+                ),
+                (
+                    None,
+                    "Value '{\"other\": 1}' in Column 'a' is missing keys in the list: [id]",
+                    "Value '{\"other\": 1}' in Column 'a' is missing keys in the list: [id]",
+                    "Value '{\"other\": 1}' in Column 'a' does not conform to expected JSON schema: struct<id:int>",
+                ),
+                (None, None, None, None),
+            ],
+            "a_is_not_valid_json: string, a_does_not_have_json_keys: string, keys_any: string, a_has_invalid_json_schema: string",
+        )
+        assertDataFrameEqual(actual, expected)
+    finally:
+        spark.conf.set("spark.sql.ansi.enabled", original_ansi)
+
+
+def test_json_checks_aliased_column_via_engine(ws, spark: SparkSession) -> None:
+    """DQEngine must evaluate JSON checks against the aliased source expression, not a sibling column."""
+    test_df = spark.createDataFrame(
+        [('{"id": 1}', "not json"), ("not json", '{"id": 1}')],
+        "a: string, b: string",
+    )
+    target = F.col("b").alias("a")
+    rules = [
+        DQRowRule(check_func=is_valid_json, column=target),
+        DQRowRule(check_func=has_json_keys, column=target, check_func_kwargs={"keys": ["id"]}),
+        DQRowRule(check_func=has_valid_json_schema, column=target, check_func_kwargs={"schema": "id INT NOT NULL"}),
+    ]
+
+    rows = DQEngine(ws).apply_checks(test_df, rules).select("a", "b", "_errors").collect()
+    errors_by_row = {
+        (row["a"], row["b"]): [err["message"] for err in row["_errors"]] if row["_errors"] else [] for row in rows
+    }
+
+    assert errors_by_row[('{"id": 1}', "not json")] == [
+        "Value 'not json' in Column 'a' is not a valid JSON string",
+        "Value 'not json' in Column 'a' is not a valid JSON string",
+        "Value 'not json' in Column 'a' is not a valid JSON string",
+    ]
+    assert errors_by_row[("not json", '{"id": 1}')] == []
+
+
+def test_has_valid_json_schema_nested_struct_field(ws, spark: SparkSession) -> None:
+    """has_valid_json_schema must inspect the nested struct field rather than a flattened sibling name."""
+    rows = [
+        ({"raw": '{"id": 1}'}, "not json"),
+        ({"raw": "not json"}, '{"id": 1}'),
+        ({"raw": '{"other": 1}'}, "not json"),
+        ({"raw": None}, "not json"),
+        (None, "not json"),
+    ]
+    with_sibling_df = spark.createDataFrame(rows, "event struct<raw: string>, event_raw string")
+    without_sibling_df = spark.createDataFrame([(event,) for event, _ in rows], "event struct<raw: string>")
+
+    expected = spark.createDataFrame(
+        [
+            (None,),
+            ("Value 'not json' in Column 'event.raw' is not a valid JSON string",),
+            ("Value '{\"other\": 1}' in Column 'event.raw' does not conform to expected JSON schema: struct<id:int>",),
+            (None,),
+            (None,),
+        ],
+        "event_raw_has_invalid_json_schema: string",
+    )
+
+    assertDataFrameEqual(with_sibling_df.select(has_valid_json_schema("event.raw", "id INT NOT NULL")), expected)
+    assertDataFrameEqual(without_sibling_df.select(has_valid_json_schema("event.raw", "id INT NOT NULL")), expected)
+
+    engine_rows = (
+        DQEngine(ws)
+        .apply_checks(
+            without_sibling_df,
+            [
+                DQRowRule(
+                    check_func=has_valid_json_schema,
+                    column="event.raw",
+                    check_func_kwargs={"schema": "id INT NOT NULL"},
+                )
+            ],
+        )
+        .select("_errors")
+        .collect()
+    )
+    assert [row["_errors"][0]["message"] if row["_errors"] else None for row in engine_rows] == [
+        None,
+        "Value 'not json' in Column 'event.raw' is not a valid JSON string",
+        "Value '{\"other\": 1}' in Column 'event.raw' does not conform to expected JSON schema: struct<id:int>",
+        None,
+        None,
+    ]
+
+
+def test_has_valid_json_schema_case_sensitive_column(spark: SparkSession) -> None:
+    """Under case-sensitive resolution, has_valid_json_schema must not lowercase the column name."""
+    try:
+        original_case_sensitive = spark.conf.get("spark.sql.caseSensitive")
+        assert original_case_sensitive is not None
+        spark.conf.set("spark.sql.caseSensitive", "true")
+    except AnalysisException as exc:
+        error_class = exc.getCondition() if hasattr(exc, "getCondition") else exc.getErrorClass()
+        if error_class == "CONFIG_NOT_AVAILABLE.WITHOUT_SUGGESTION":
+            pytest.skip(
+                "Serverless Spark does not permit changing spark.sql.caseSensitive; "
+                "this regression must enable and restore that session setting."
+            )
+        raise
+    try:
+        with_sibling_df = spark.createDataFrame(
+            [('{"id": 1}', "not json"), ("not json", '{"id": 1}')],
+            "Payload: string, payload: string",
+        )
+        without_sibling_df = spark.createDataFrame(
+            [('{"id": 1}',), ("not json",)],
+            "Payload: string",
+        )
+        expected = spark.createDataFrame(
+            [
+                (None,),
+                ("Value 'not json' in Column 'Payload' is not a valid JSON string",),
+            ],
+            "payload_has_invalid_json_schema: string",
+        )
+
+        assertDataFrameEqual(with_sibling_df.select(has_valid_json_schema("Payload", "id INT NOT NULL")), expected)
+        assertDataFrameEqual(without_sibling_df.select(has_valid_json_schema("Payload", "id INT NOT NULL")), expected)
+    finally:
+        spark.conf.set("spark.sql.caseSensitive", original_case_sensitive)
+
+
+@pytest.mark.parametrize(
+    "column_factory, schema, expected_display, expected_norm, raw_values",
+    [
+        pytest.param(
+            lambda: "trim(payload)",
+            "payload: string",
+            "trim(payload)",
+            "trim_payload",
+            ['  {"id": 1}  ', "  not json  ", '  {"other": 1}  ', None],
+            id="trim_sql",
+        ),
+        pytest.param(
+            lambda: F.trim(F.col("payload")),
+            "payload: string",
+            "trim(payload)",
+            "trim_payload",
+            ['  {"id": 1}  ', "  not json  ", '  {"other": 1}  ', None],
+            id="trim_col",
+        ),
+        pytest.param(
+            lambda: "`user.payload`",
+            "`user.payload`: string",
+            "user.payload",
+            "user_payload",
+            ['{"id": 1}', "not json", '{"other": 1}', None],
+            id="quoted_dot",
+        ),
+        pytest.param(
+            lambda: "raw-json",
+            "`raw-json`: string",
+            "raw-json",
+            "raw_json",
+            ['{"id": 1}', "not json", '{"other": 1}', None],
+            id="hyphen",
+        ),
+        pytest.param(
+            lambda: "Customer Payload",
+            "`Customer Payload`: string",
+            "Customer Payload",
+            "customer_payload",
+            ['{"id": 1}', "not json", '{"other": 1}', None],
+            id="space",
+        ),
+    ],
+)
+def test_json_checks_expressions_and_special_column_names(
+    spark: SparkSession,
+    column_factory: Callable[[], str | Column],
+    schema: str,
+    expected_display: str,
+    expected_norm: str,
+    raw_values: list[str | None],
+) -> None:
+    """All JSON checks must resolve SQL expressions, Column expressions, dotted names, and special-character names."""
+    column = column_factory()
+    test_df = spark.createDataFrame([(value,) for value in raw_values], schema)
+    actual = test_df.select(
+        is_valid_json(column),
+        has_json_keys(column, ["id"]),
+        has_valid_json_schema(column, "id INT NOT NULL"),
+    )
+    expected = spark.createDataFrame(
+        [
+            (None, None, None),
+            (
+                f"Value 'not json' in Column '{expected_display}' is not a valid JSON string",
+                f"Value 'not json' in Column '{expected_display}' is not a valid JSON string",
+                f"Value 'not json' in Column '{expected_display}' is not a valid JSON string",
+            ),
+            (
+                None,
+                f"Value '{{\"other\": 1}}' in Column '{expected_display}' is missing keys in the list: [id]",
+                f"Value '{{\"other\": 1}}' in Column '{expected_display}' does not conform to expected JSON schema: struct<id:int>",
+            ),
+            (None, None, None),
+        ],
+        f"{expected_norm}_is_not_valid_json: string, "
+        f"{expected_norm}_does_not_have_json_keys: string, "
+        f"{expected_norm}_has_invalid_json_schema: string",
     )
     assertDataFrameEqual(actual, expected)
