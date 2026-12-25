@@ -6118,10 +6118,19 @@ def test_has_valid_json_schema_nested_struct_field(ws, spark: SparkSession) -> N
 
 def test_has_valid_json_schema_case_sensitive_column(spark: SparkSession) -> None:
     """Under case-sensitive resolution, has_valid_json_schema must not lowercase the column name."""
-    original_case_sensitive = spark.conf.get("spark.sql.caseSensitive")
-    assert original_case_sensitive is not None
     try:
+        original_case_sensitive = spark.conf.get("spark.sql.caseSensitive")
+        assert original_case_sensitive is not None
         spark.conf.set("spark.sql.caseSensitive", "true")
+    except AnalysisException as exc:
+        error_class = exc.getCondition() if hasattr(exc, "getCondition") else exc.getErrorClass()
+        if error_class == "CONFIG_NOT_AVAILABLE.WITHOUT_SUGGESTION":
+            pytest.skip(
+                "Serverless Spark does not permit changing spark.sql.caseSensitive; "
+                "this regression must enable and restore that session setting."
+            )
+        raise
+    try:
         with_sibling_df = spark.createDataFrame(
             [('{"id": 1}', "not json"), ("not json", '{"id": 1}')],
             "Payload: string, payload: string",
