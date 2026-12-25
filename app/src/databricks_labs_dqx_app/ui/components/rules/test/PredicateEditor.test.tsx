@@ -3,7 +3,7 @@ import i18next from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { PredicateEditor } from "../PredicateEditor";
+import { PredicateEditor, sqlColumnReference } from "../PredicateEditor";
 import en from "@/lib/i18n/locales/en.json";
 
 const testI18n = i18next.createInstance();
@@ -30,5 +30,33 @@ describe("PredicateEditor", () => {
         </I18nextProvider>,
       );
     expect(render).not.toThrow();
+  });
+
+  test("renders a table-level filter with table columns and an accessible name", () => {
+    const html = renderToStaticMarkup(
+      <I18nextProvider i18n={testI18n}>
+        <PredicateEditor
+          value="ca_state = 'TX'"
+          onChange={() => {}}
+          declaredColumns={[]}
+          tableColumns={[{ name: "ca_state", type: "STRING" }]}
+          ariaLabel="Filter"
+          autoHeight
+        />
+      </I18nextProvider>,
+    );
+    expect(html).toContain("cm-");
+  });
+});
+
+describe("sqlColumnReference", () => {
+  test("keeps a plain identifier bare", () => {
+    expect(sqlColumnReference("ca_state")).toBe("ca_state");
+  });
+
+  test("backtick-quotes a name that isn't a plain identifier, doubling inner backticks", () => {
+    expect(sqlColumnReference("order date")).toBe("`order date`");
+    expect(sqlColumnReference("1st")).toBe("`1st`");
+    expect(sqlColumnReference("a`b")).toBe("`a``b`");
   });
 });

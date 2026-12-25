@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import Disposition, Format, StatementState, StatementStatus
 
+from databricks_labs_dqx_app.backend.spark_error_hints import spark_error_class
 from databricks_labs_dqx_app.backend.sql_utils import escape_json_for_sql_string_literal, escape_sql_string
 
 logger = logging.getLogger(__name__)
@@ -28,15 +29,18 @@ _MAX_RESULT_CHUNKS = 10_000
 class SqlStatementError(RuntimeError):
     """SQL execution failure carrying a validated SQLSTATE diagnostic."""
 
-    def __init__(self, message: str, sqlstate: str | None) -> None:
-        """Preserve the existing error message and a safe structured diagnostic.
+    def __init__(self, message: str, sqlstate: str | None, *, error_class: str | None = None) -> None:
+        """Preserve the existing error message and safe structured diagnostics.
 
         Args:
             message: Existing SQL execution error message.
             sqlstate: SQLSTATE from the SDK statement status.
+            error_class: Spark error class the warehouse message opened with (see
+                *spark_error_class*), or None.
         """
         super().__init__(message)
         self.sqlstate = sqlstate if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate) else None
+        self.error_class = error_class
 
 
 # ---------------------------------------------------------------------------
@@ -719,7 +723,11 @@ class SqlExecutor:
             return
         if state == StatementState.FAILED:
             msg = status.error.message if status.error else "Unknown error"
-            raise SqlStatementError(f"SQL execution failed: {msg}\nSQL: {sql}", getattr(status, "sql_state", None))
+            raise SqlStatementError(
+                f"SQL execution failed: {msg}\nSQL: {sql}",
+                getattr(status, "sql_state", None),
+                error_class=spark_error_class(msg),
+            )
         raise RuntimeError(f"SQL statement ended in unexpected state {state}\nSQL: {sql}")
 
     def execute_no_schema(self, sql: str) -> None:
@@ -751,7 +759,11 @@ class SqlExecutor:
             return
         if state == StatementState.FAILED:
             msg = status.error.message if status.error else "Unknown error"
-            raise SqlStatementError(f"SQL execution failed: {msg}\nSQL: {sql}", getattr(status, "sql_state", None))
+            raise SqlStatementError(
+                f"SQL execution failed: {msg}\nSQL: {sql}",
+                getattr(status, "sql_state", None),
+                error_class=spark_error_class(msg),
+            )
         raise RuntimeError(f"SQL statement ended in unexpected state {state}\nSQL: {sql}")
 
     def _collect_statement_rows(self, resp: Any) -> list[list[str]]:
@@ -820,7 +832,11 @@ class SqlExecutor:
 
         if state == StatementState.FAILED:
             msg = status.error.message if status.error else "Unknown error"
-            raise SqlStatementError(f"SQL query failed: {msg}\nSQL: {sql}", getattr(status, "sql_state", None))
+            raise SqlStatementError(
+                f"SQL query failed: {msg}\nSQL: {sql}",
+                getattr(status, "sql_state", None),
+                error_class=spark_error_class(msg),
+            )
         if state != StatementState.SUCCEEDED:
             raise RuntimeError(f"SQL query ended in unexpected state {state}\nSQL: {sql}")
 
@@ -886,7 +902,11 @@ class SqlExecutor:
 
         if state == StatementState.FAILED:
             msg = status.error.message if status.error else "Unknown error"
-            raise SqlStatementError(f"SQL query failed: {msg}\nSQL: {sql}", getattr(status, "sql_state", None))
+            raise SqlStatementError(
+                f"SQL query failed: {msg}\nSQL: {sql}",
+                getattr(status, "sql_state", None),
+                error_class=spark_error_class(msg),
+            )
         if state != StatementState.SUCCEEDED:
             raise RuntimeError(f"SQL query ended in unexpected state {state}\nSQL: {sql}")
 

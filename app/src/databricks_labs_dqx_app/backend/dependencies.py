@@ -62,6 +62,7 @@ from .services.comments_service import CommentsService
 from .services.saved_views_service import SavedViewsService
 from .services.compute_service import ComputeService, resolve_warehouse_id
 from .services.schedule_grant_service import ScheduleGrantService
+from .services.row_filter_validation_service import RowFilterValidationService
 from .services.rule_test_service import RuleTestService
 from .services.table_data_service import TableDataService
 from .services.review_status_service import ReviewStatusService
@@ -805,6 +806,18 @@ async def get_rule_test_service(
     test-data generation.
     """
     return RuleTestService(sql=sql, ai_gateway=gateway)
+
+
+async def get_row_filter_validation_service(
+    sql: Annotated[SqlExecutor, Depends(get_preview_sql_executor)],
+) -> RowFilterValidationService:
+    """Create a RowFilterValidationService for the row-filter editors.
+
+    Shares the View Data OBO warehouse executor seam (``get_preview_sql_executor``
+    → configured warehouse, caller's UC perms), so a filter is only ever analysed
+    against a table the caller can read.
+    """
+    return RowFilterValidationService(sql=sql)
 
 
 async def get_review_status_service(

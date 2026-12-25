@@ -129,10 +129,12 @@ def build_evaluated_rows_metric(checks: list[dict[str, object]]) -> str | None:
     return plan_evaluated_rows(checks).observed_metric
 
 
-_DATETIME_UNIT_HINT = (
+# Studio's row-filter validation gives the same hints before a run; it keeps its own
+# copy (databricks_labs_dqx_app.backend.spark_error_hints), checked against this one by a test.
+DATETIME_UNIT_HINT = (
     "a date-part unit such as YEAR must be written without quotes, e.g. dateadd(YEAR, -3, current_date())"
 )
-_ERROR_HINTS = {"INVALID_PARAMETER_VALUE.DATETIME_UNIT": _DATETIME_UNIT_HINT}
+ERROR_HINTS = {"INVALID_PARAMETER_VALUE.DATETIME_UNIT": DATETIME_UNIT_HINT}
 _UNKNOWN_ERROR_CLASS = "UNKNOWN"
 
 
@@ -161,7 +163,7 @@ def _analysis_failure(df: DataFrame, *cols: Column) -> str | None:
 def _failure_details(error_classes: Iterable[str]) -> str:
     """Message suffix naming the Spark error classes, plus a hint for the ones with a known fix."""
     unique = sorted(set(error_classes))
-    hints = "".join(f" Hint: {_ERROR_HINTS[c]}." for c in unique if c in _ERROR_HINTS)
+    hints = "".join(f" Hint: {ERROR_HINTS[c]}." for c in unique if c in ERROR_HINTS)
     return f" (Spark error: {', '.join(unique)}).{hints}"
 
 

@@ -95,6 +95,7 @@ from databricks_labs_dqx_app.backend.registry_models import (
     get_rule_severity,
     resolve_criticality,
     resolve_pass_threshold,
+    split_mapped_columns,
 )
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService
@@ -139,8 +140,8 @@ def _substitute_value(value: Any, group: ColumnMappingGroup, slots: list[RuleSlo
         mapped = group[slot.name]
         if slot.cardinality == "many":
             if value == placeholder:
-                return [c.strip() for c in mapped.split(",") if c.strip()]
-            replacement = ", ".join(c.strip() for c in mapped.split(",") if c.strip())
+                return split_mapped_columns(mapped)
+            replacement = ", ".join(split_mapped_columns(mapped))
         else:
             replacement = mapped
         value = value.replace(placeholder, replacement)
@@ -213,7 +214,7 @@ def _substitute_arguments(
                 continue
             mapped = group.get(slot.name, "")
             if slot.cardinality == "many":
-                filter_only_columns.update(c.strip() for c in mapped.split(",") if c.strip())
+                filter_only_columns.update(split_mapped_columns(mapped))
             elif mapped.strip():
                 filter_only_columns.add(mapped.strip())
         if filter_only_columns:
@@ -232,7 +233,7 @@ def _substitute_text(text: str, group: ColumnMappingGroup, slots: list[RuleSlot]
             raise ValueError(f"Mapping group is missing slot '{slot.name}'")
         value = group[slot.name]
         if slot.cardinality == "many":
-            replacement = ", ".join(c.strip() for c in value.split(",") if c.strip())
+            replacement = ", ".join(split_mapped_columns(value))
         else:
             replacement = value
         result = result.replace(f"{{{{{slot.name}}}}}", replacement)
@@ -262,7 +263,7 @@ def _mapped_columns(group: ColumnMappingGroup, slots: list[RuleSlot]) -> list[st
         if not value:
             continue
         if slot.cardinality == "many":
-            mapped = [c.strip() for c in value.split(",") if c.strip()]
+            mapped = split_mapped_columns(value)
         else:
             mapped = [value.strip()] if value.strip() else []
         for col in mapped:
@@ -294,6 +295,19 @@ def _suffix_check_name_with_columns(check: dict[str, Any], group: ColumnMappingG
     if not columns:
         return
     check["name"] = f"{name} ({', '.join(columns)})"
+
+
+def applied_version_number(pinned_version: int | None, registry_rule: RegistryRule | None) -> int:
+    """Return the rule version an application runs: its pin, else the rule's current published version.
+
+    Args:
+        pinned_version: The application's pinned version, or None to follow the rule's latest.
+        registry_rule: The live registry rule, or None when it is gone.
+
+    Returns:
+        The version number, or 0 when there is none to run.
+    """
+    return pinned_version or (registry_rule.version if registry_rule else 0)
 
 
 def render_check(
@@ -604,7 +618,7 @@ class Materializer:
             logger.warning("Skipping applied rule %s: registry rule %s not found", applied.id, applied.rule_id)
             return None
 
-        version_number = applied.pinned_version or (registry_rule.version if registry_rule else 0)
+        version_number = applied_version_number(applied.pinned_version, registry_rule)
         if version_number <= 0:
             logger.warning("Skipping applied rule %s: rule %s has no published version", applied.id, applied.rule_id)
             return None
@@ -1033,7 +1047,7 @@ class Materializer:
         version_pairs: set[tuple[str, int]] = set()
         for applied in resolvable:
             registry_rule = rules.get(applied.rule_id)
-            version_number = applied.pinned_version or (registry_rule.version if registry_rule else 0)
+            version_number = applied_version_number(applied.pinned_version, registry_rule)
             if version_number > 0:
                 version_pairs.add((applied.rule_id, version_number))
         versions = self._registry.get_versions_many(version_pairs)
@@ -1092,7 +1106,7 @@ class Materializer:
                 registry_rule = rules.get(applied.rule_id)
                 if registry_rule is None:
                     continue
-                version_number = applied.pinned_version or registry_rule.version
+                version_number = applied_version_number(applied.pinned_version, registry_rule)
                 if version_number > 0:
                     version_pairs.add((applied.rule_id, version_number))
         versions = self._registry.get_versions_many(version_pairs)

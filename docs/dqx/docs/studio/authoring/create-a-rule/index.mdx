@@ -178,7 +178,11 @@ Expand it when your rule needs more than a plain condition:
 - **Filter** — apply the rule to only *some* rows. A filter is a condition that
   decides which rows the check runs on, so you can say "only check `amount` on
   rows where `status` is `active`" or "only rows from this year". Rows that don't
-  match the filter are skipped rather than failed.
+  match the filter are skipped rather than failed. A filter you enter for a table
+  is checked against that table as you type, and **Submit for review** stays
+  disabled until it works. In the rule editor, a filter that can never run (for
+  example, one with unbalanced parentheses) blocks saving, and one that may not
+  run on every table shows a warning.
 - **Join / reference another table** — check a value against a *different* table.
   This is how referential checks work — for example "every `product_id` in orders
   must exist in the products table". You point at the reference table and the
