@@ -13,6 +13,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { DEFAULT_SCHEDULE_KIND, type ScheduleKind } from "@/components/common/ScheduleEditor";
+import { NEW_SCHEDULE_SCAN_MODE, scheduleInitialScan } from "@/components/schedules/schedule-target";
+import { DEFAULT_SCAN_MODE, sampleSizeForScanMode, type ScanMode } from "@/lib/scan-mode";
 import {
   useSaveDataProduct,
   useSetObjectGrant,
@@ -67,8 +69,10 @@ export function useEditProductState(product: DataProductOut) {
   const [scheduleCron, setScheduleCronLocal] = useState<string | null>(product.schedule_cron ?? null);
   const [scheduleTz, setScheduleTzLocal] = useState<string>(product.schedule_tz ?? "UTC");
   const [scheduleKind, setScheduleKindLocal] = useState<ScheduleKind>(product.schedule_kind ?? DEFAULT_SCHEDULE_KIND);
+  const initialScan = scheduleInitialScan(product);
   // Rows a due run samples per member; 0 = whole table (the pre-column default).
-  const [scheduleSampleSize, setScheduleSampleSizeLocal] = useState<number>(product.schedule_sample_size ?? 0);
+  const [scheduleSampleSize, setScheduleSampleSizeLocal] = useState<number>(initialScan.sampleSize);
+  const [scheduleScanMode, setScheduleScanModeLocal] = useState<ScanMode>(initialScan.scanMode);
   // Set by Task 9's ProductSchedulingTab/SchedulePicker while the raw-cron
   // (custom) editor holds an expression the backend scheduler would reject.
   // Gates the header's Save buttons below so a malformed cron never reaches
@@ -81,9 +85,14 @@ export function useEditProductState(product: DataProductOut) {
   const setSchedule = useCallback((cron: string | null, tz?: string) => {
     setScheduleCronLocal(cron);
     if (tz) setScheduleTzLocal(tz);
+    if (cron === null) {
+      setScheduleScanModeLocal(NEW_SCHEDULE_SCAN_MODE);
+      setScheduleSampleSizeLocal(0);
+    }
   }, []);
   const setScheduleKind = useCallback((kind: ScheduleKind) => setScheduleKindLocal(kind), []);
   const setScheduleSampleSize = useCallback((size: number) => setScheduleSampleSizeLocal(size), []);
+  const setScheduleScanMode = useCallback((mode: ScanMode) => setScheduleScanModeLocal(mode), []);
 
   /** Add a member to the buffer. Newly added members carry no id yet and no
    *  counts — those land after save + refetch. */
@@ -155,11 +164,15 @@ export function useEditProductState(product: DataProductOut) {
     const serverTz = product.schedule_tz ?? "UTC";
     const serverKind: ScheduleKind = product.schedule_kind ?? DEFAULT_SCHEDULE_KIND;
     const serverSampleSize = product.schedule_sample_size ?? 0;
+    const serverScanMode: ScanMode = product.schedule_scan_mode ?? DEFAULT_SCAN_MODE;
     if (scheduleCron !== serverCron) return true;
-    // Timezone, scope-kind and run scope only matter while a schedule exists.
+    // Timezone, scope-kind, run scope and scan mode only matter while a schedule exists.
     if (
       scheduleCron !== null &&
-      (scheduleTz !== serverTz || scheduleKind !== serverKind || scheduleSampleSize !== serverSampleSize)
+      (scheduleTz !== serverTz ||
+        scheduleKind !== serverKind ||
+        scheduleSampleSize !== serverSampleSize ||
+        scheduleScanMode !== serverScanMode)
     ) {
       return true;
     }
@@ -169,10 +182,12 @@ export function useEditProductState(product: DataProductOut) {
     scheduleTz,
     scheduleKind,
     scheduleSampleSize,
+    scheduleScanMode,
     product.schedule_cron,
     product.schedule_tz,
     product.schedule_kind,
     product.schedule_sample_size,
+    product.schedule_scan_mode,
   ]);
 
   const membersDirty = useMemo(() => {
@@ -276,7 +291,8 @@ export function useEditProductState(product: DataProductOut) {
       // clears the run scope on its own.
       if (scheduleCron !== null) {
         patch.schedule_kind = scheduleKind;
-        patch.schedule_sample_size = scheduleSampleSize;
+        patch.schedule_sample_size = sampleSizeForScanMode(scheduleScanMode, scheduleSampleSize);
+        patch.schedule_scan_mode = scheduleScanMode;
       }
       patchNeeded = true;
     }
@@ -449,6 +465,8 @@ export function useEditProductState(product: DataProductOut) {
     setScheduleKind,
     scheduleSampleSize,
     setScheduleSampleSize,
+    scheduleScanMode,
+    setScheduleScanMode,
     scheduleCronInvalid,
     setScheduleCronInvalid,
 

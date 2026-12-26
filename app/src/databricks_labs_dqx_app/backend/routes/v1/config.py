@@ -33,6 +33,11 @@ from databricks_labs_dqx_app.backend.services.app_settings_service import (
     AppSettingsService,
 )
 from databricks_labs_dqx_app.backend.services.ai_bootstrap import AiBootstrap
+from databricks_labs_dqx_app.backend.services.incremental_planner import (
+    INCREMENTAL_REBASELINE_DAYS_DEFAULT,
+    INCREMENTAL_UNCERTAINTY_THRESHOLD_DEFAULT,
+    INCREMENTAL_UNCERTAINTY_THRESHOLD_MAX,
+)
 from databricks_labs_dqx_app.backend.services.model_services import CHAT_COMPLETIONS_API, ModelServices
 
 _TZ_SETTING_KEY = "display_timezone"
@@ -479,6 +484,114 @@ def save_draft_run_sample_limit(
     svc.save_draft_run_sample_limit(body.draft_run_sample_limit, user_email=email)
     logger.info("Saved draft_run_sample_limit=%d", body.draft_run_sample_limit)
     return get_draft_run_sample_limit(svc)
+
+
+# ---------------------------------------------------------------------------
+# Incremental scans — days between full re-baseline scans.
+# ---------------------------------------------------------------------------
+
+_INCREMENTAL_REBASELINE_DAYS_MAX = 365
+
+
+class IncrementalRebaselineDaysOut(BaseModel):
+    """Effective re-baseline interval + the default/bounds for the UI."""
+
+    incremental_rebaseline_days: int
+    incremental_rebaseline_days_default: int = INCREMENTAL_REBASELINE_DAYS_DEFAULT
+    incremental_rebaseline_days_max: int = _INCREMENTAL_REBASELINE_DAYS_MAX
+
+
+class IncrementalRebaselineDaysIn(BaseModel):
+    incremental_rebaseline_days: int = Field(
+        ge=1,
+        le=_INCREMENTAL_REBASELINE_DAYS_MAX,
+        description="An incremental scan runs in full once the last full scan is older than this many days.",
+    )
+
+
+@router.get(
+    "/incremental-rebaseline-days",
+    response_model=IncrementalRebaselineDaysOut,
+    operation_id="getIncrementalRebaselineDays",
+    dependencies=[require_role(UserRole.ADMIN)],
+)
+def get_incremental_rebaseline_days(
+    svc: Annotated[AppSettingsService, Depends(get_app_settings_service)],
+) -> IncrementalRebaselineDaysOut:
+    """Return the incremental-scan re-baseline interval in days (admin only)."""
+    return IncrementalRebaselineDaysOut(incremental_rebaseline_days=svc.get_incremental_rebaseline_days())
+
+
+@router.put(
+    "/incremental-rebaseline-days",
+    response_model=IncrementalRebaselineDaysOut,
+    operation_id="saveIncrementalRebaselineDays",
+    dependencies=[require_role(UserRole.ADMIN)],
+)
+def save_incremental_rebaseline_days(
+    body: IncrementalRebaselineDaysIn,
+    svc: Annotated[AppSettingsService, Depends(get_app_settings_service)],
+    email: Annotated[str, Depends(get_user_email)],
+) -> IncrementalRebaselineDaysOut:
+    """Update the incremental-scan re-baseline interval in days (admin only)."""
+    svc.save_incremental_rebaseline_days(body.incremental_rebaseline_days, user_email=email)
+    return get_incremental_rebaseline_days(svc)
+
+
+# ---------------------------------------------------------------------------
+# Incremental scans — percent probability of a wrong sketch verdict above
+# which a dataset check re-runs on the full table.
+# ---------------------------------------------------------------------------
+
+
+class IncrementalUncertaintyThresholdOut(BaseModel):
+    """Effective uncertainty threshold + the default/bounds for the UI."""
+
+    incremental_uncertainty_threshold: float
+    incremental_uncertainty_threshold_default: float = INCREMENTAL_UNCERTAINTY_THRESHOLD_DEFAULT
+    incremental_uncertainty_threshold_max: float = INCREMENTAL_UNCERTAINTY_THRESHOLD_MAX
+
+
+class IncrementalUncertaintyThresholdIn(BaseModel):
+    incremental_uncertainty_threshold: float = Field(
+        ge=0,
+        le=INCREMENTAL_UNCERTAINTY_THRESHOLD_MAX,
+        description=(
+            "A sketch-evaluated dataset check re-runs on the full table when its verdict is wrong with a "
+            "probability above this percent."
+        ),
+    )
+
+
+@router.get(
+    "/incremental-uncertainty-threshold",
+    response_model=IncrementalUncertaintyThresholdOut,
+    operation_id="getIncrementalUncertaintyThreshold",
+    dependencies=[require_role(UserRole.ADMIN)],
+)
+def get_incremental_uncertainty_threshold(
+    svc: Annotated[AppSettingsService, Depends(get_app_settings_service)],
+) -> IncrementalUncertaintyThresholdOut:
+    """Return the incremental-scan uncertainty threshold in percent (admin only)."""
+    return IncrementalUncertaintyThresholdOut(
+        incremental_uncertainty_threshold=svc.get_incremental_uncertainty_threshold()
+    )
+
+
+@router.put(
+    "/incremental-uncertainty-threshold",
+    response_model=IncrementalUncertaintyThresholdOut,
+    operation_id="saveIncrementalUncertaintyThreshold",
+    dependencies=[require_role(UserRole.ADMIN)],
+)
+def save_incremental_uncertainty_threshold(
+    body: IncrementalUncertaintyThresholdIn,
+    svc: Annotated[AppSettingsService, Depends(get_app_settings_service)],
+    email: Annotated[str, Depends(get_user_email)],
+) -> IncrementalUncertaintyThresholdOut:
+    """Update the incremental-scan uncertainty threshold in percent (admin only)."""
+    svc.save_incremental_uncertainty_threshold(body.incremental_uncertainty_threshold, user_email=email)
+    return get_incremental_uncertainty_threshold(svc)
 
 
 # ---------------------------------------------------------------------------
