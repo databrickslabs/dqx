@@ -2,7 +2,7 @@ import logging
 import datetime
 import json
 from decimal import Decimal
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 from pyspark.sql import SparkSession
 
@@ -293,6 +293,7 @@ class DQGenerator(DQEngineBase):
         default_criticality: str = "error",
         process_library_rules: bool = True,
         sla_checks_mode: str | None = "incremental",
+        severity_to_criticality: Mapping[str, str] | None = None,
     ) -> list[dict]:
         """
         Generate DQX quality rules from a data contract specification.
@@ -315,15 +316,25 @@ class DQGenerator(DQEngineBase):
             generate_schema_validation: Whether to generate dataset-level has_valid_schema rules (default True).
             strict_schema_validation: Passed as strict to has_valid_schema (default True = exact match; False = permissive).
             default_criticality: Default criticality for generated rules as "warn" or "error" (default is "error").
+                Explicit and library quality entries use it only when they set neither *implementation.criticality*
+                nor *severity*.
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
             sla_checks_mode: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
+            severity_to_criticality: Mapping from the ODCS *severity* of explicit and library quality entries to the
+                rule criticality ("error" or "warn"); keys are matched case-insensitively. None (default) uses
+                DEFAULT_SEVERITY_TO_CRITICALITY from *databricks.labs.dqx.datacontract* (error and critical to
+                "error"; warn, warning and info to "warn"). Pass a mapping to replace it, or an empty mapping to turn
+                it off. A quality entry's *implementation.criticality* always wins over its *severity*.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
 
         Raises:
             MissingParameterError: If datacontract-cli is not installed.
-            ParameterError: If neither or both parameters are provided, or format not supported.
+            ParameterError: If neither or both parameters are provided, format not supported, or
+                *severity_to_criticality* has a value other than "error" or "warn".
+            ODCSContractError: If a quality entry has a *severity* that is not in the mapping and no
+                *implementation.criticality*.
 
         Note:
             Exactly one of 'contract' or 'contract_file' must be provided.
@@ -353,6 +364,7 @@ class DQGenerator(DQEngineBase):
             default_criticality=default_criticality,
             process_library_rules=process_library_rules,
             sla_checks_mode=sla_checks_mode,
+            severity_to_criticality=severity_to_criticality,
         )
         logger.info(
             f"✅ Quality rules generation from a data contract specification completed. Generated {len(dq_rules)} rules."

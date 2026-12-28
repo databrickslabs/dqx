@@ -967,9 +967,6 @@ class LibraryMetricRulesBuilder:
             "dimension": (entry.dimension or "").strip() or metric.default_dimension,
         }
         metadata.update(plan.metadata)
-        # ODCS defines no severity vocabulary, so it is recorded verbatim and never mapped to criticality.
-        if entry.severity:
-            metadata["severity"] = entry.severity
         return metadata
 
 
