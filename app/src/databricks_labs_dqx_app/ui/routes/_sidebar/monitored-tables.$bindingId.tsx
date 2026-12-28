@@ -49,6 +49,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CircleStop,
   Clock,
   Columns3,
   Database,
@@ -81,6 +82,7 @@ import {
   getGetMonitoredTableQueryKey,
   getListMonitoredTablesQueryKey,
   useSubmitProfileRun,
+  cancelProfileRun,
   useGetProfilerSample,
   getProfileRunStatus,
   useListProfileRuns,
@@ -107,6 +109,7 @@ import {
   type SuggestedRuleMappingOut,
   type TableDataOut,
   type TagRuleSuggestionOut,
+  type User as UserType,
 } from "@/lib/api";
 import {
   DropdownMenu,
@@ -135,6 +138,9 @@ import { ExportDialog } from "@/components/ExportDialog";
 import { SampleSelector, type SampleKind } from "@/components/rules/test/RuleTestPanel";
 import { LifecycleDecisionNote } from "@/components/LifecycleRationaleDialog";
 import { usePermissions } from "@/hooks/use-permissions";
+import { useCurrentUserSuspense } from "@/hooks/use-suspense-queries";
+import { canCancelRun } from "@/lib/run-cancel";
+import selector from "@/lib/selector";
 import { sampleValueForKind } from "@/lib/sampling";
 import { useScrollToTop } from "@/hooks/use-scroll-to-top";
 import { useApprovalsMode } from "@/hooks/use-approvals-mode";
@@ -1644,6 +1650,9 @@ function ProfileTab({
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
+  const perms = usePermissions();
+  const { data: currentUser } = useCurrentUserSuspense(selector<UserType>());
+  const currentUserEmail = currentUser?.user_name ?? "";
   const profileQuery = useGetMonitoredTableProfile(bindingId);
   const profile = profileQuery.data?.data;
 
@@ -1743,6 +1752,8 @@ function ProfileTab({
           queryClient.invalidateQueries({ queryKey: getGetMonitoredTableQueryKey(bindingId) }),
           queryClient.invalidateQueries({ queryKey: getListMonitoredTablesQueryKey() }),
         ]);
+      } else if (status.result_state === "CANCELED") {
+        toast.info(t("runsHistory.runCanceled"));
       } else {
         toast.error(t("monitoredTables.profileToastFailed"));
       }
@@ -1764,6 +1775,34 @@ function ProfileTab({
   });
 
   const running = submitMutation.isPending || runId !== null;
+  const [isCancellingProfile, setIsCancellingProfile] = useState(false);
+
+  const canCancelActiveProfile =
+    runId !== null &&
+    canCancelRun({
+      status: "RUNNING",
+      requestingUser: inProgressRun?.requesting_user ?? currentUserEmail,
+      currentUserEmail,
+      canRunRules: perms.canRunRules,
+      isAdmin: perms.isAdmin,
+    });
+
+  const handleCancelProfile = useCallback(async () => {
+    if (!runId) return;
+    const activeRunId = runId;
+    setIsCancellingProfile(true);
+    try {
+      await cancelProfileRun(activeRunId);
+      completedRunIdsRef.current.add(activeRunId);
+      setRunId(null);
+      toast.info(t("runsHistory.runCanceled"));
+      await queryClient.invalidateQueries({ queryKey: getListProfileRunsQueryKey() });
+    } catch (err) {
+      toast.error(extractApiError(err, t("runsHistory.failedCancelRun")));
+    } finally {
+      setIsCancellingProfile(false);
+    }
+  }, [queryClient, runId, t]);
 
   // One-off profile runs ask for their sampling in a modal, pre-filled from the
   // admin default (Settings → Compute → Profiling). Confirming overrides that
@@ -1913,15 +1952,36 @@ function ProfileTab({
             </div>
           )}
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={openSampleDialog}
-          disabled={running}
-        >
-          <RefreshCw className={cn("h-3.5 w-3.5 mr-1.5", running && "animate-spin")} />
-          {running ? t("monitoredTables.profileRunningButton") : t("monitoredTables.profileRefreshButton")}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={openSampleDialog}
+            disabled={running}
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5 mr-1.5", running && "animate-spin")} />
+            {running ? t("monitoredTables.profileRunningButton") : t("monitoredTables.profileRefreshButton")}
+          </Button>
+          {canCancelActiveProfile && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="text-destructive border-destructive/40 hover:text-destructive hover:bg-destructive/10 gap-1.5"
+              onClick={() => void handleCancelProfile()}
+              disabled={isCancellingProfile}
+              title={t("runsHistory.cancelRun")}
+              aria-label={t("runsHistory.cancelRun")}
+            >
+              {isCancellingProfile ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CircleStop className="h-3.5 w-3.5" />
+              )}
+              {t("runsHistory.cancelRunButton")}
+            </Button>
+          )}
+        </div>
         <AlertDialog open={sampleDialogOpen} onOpenChange={setSampleDialogOpen}>
           <AlertDialogContent>
             <AlertDialogHeader>

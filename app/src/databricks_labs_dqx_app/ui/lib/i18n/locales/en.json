@@ -1426,7 +1426,13 @@
     "runSetFilterChip": "Filtered to run set {{runSetId}}…",
     "failureToastTitle": "Run failed: {{table}}",
     "failureToastAction": "View in history",
-    "refresh": "Refresh"
+    "refresh": "Refresh",
+    "canceledOption": "Canceled",
+    "cancelRun": "Cancel run",
+    "cancelRunButton": "Cancel",
+    "runCanceled": "Run canceled",
+    "failedCancelRun": "Failed to cancel run",
+    "canceledBy": "by {{user}}"
   },
   "aiAssistant": {
     "title": "Generate rules",

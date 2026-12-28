@@ -1426,7 +1426,13 @@
     "runSetFilterChip": "Filtrato per il set di esecuzioni {{runSetId}}…",
     "failureToastTitle": "Esecuzione non riuscita: {{table}}",
     "failureToastAction": "Vedi nella cronologia",
-    "refresh": "Aggiorna"
+    "refresh": "Aggiorna",
+    "canceledOption": "Annullata",
+    "cancelRun": "Annulla esecuzione",
+    "cancelRunButton": "Annulla",
+    "runCanceled": "Esecuzione annullata",
+    "failedCancelRun": "Impossibile annullare l'esecuzione",
+    "canceledBy": "da {{user}}"
   },
   "aiAssistant": {
     "title": "Genera regole",

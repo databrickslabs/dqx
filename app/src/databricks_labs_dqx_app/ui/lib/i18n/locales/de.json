@@ -1426,7 +1426,13 @@
     "runSetFilterChip": "Gefiltert auf Ausführungssatz {{runSetId}}…",
     "failureToastTitle": "Ausführung fehlgeschlagen: {{table}}",
     "failureToastAction": "Im Verlauf anzeigen",
-    "refresh": "Aktualisieren"
+    "refresh": "Aktualisieren",
+    "canceledOption": "Abgebrochen",
+    "cancelRun": "Ausführung abbrechen",
+    "cancelRunButton": "Abbrechen",
+    "runCanceled": "Ausführung abgebrochen",
+    "failedCancelRun": "Ausführung konnte nicht abgebrochen werden",
+    "canceledBy": "von {{user}}"
   },
   "aiAssistant": {
     "title": "Regeln generieren",
