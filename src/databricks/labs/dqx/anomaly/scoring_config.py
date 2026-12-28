@@ -1,5 +1,6 @@
 """Scoring configuration and constants for row anomaly detection."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from databricks.labs.dqx.config import LLMModelConfig
@@ -24,6 +25,48 @@ SEVERITY_QUANTILE_KEYS: list[tuple[float, str]] = [
 #: both, which is what keeps the default threshold of 95 a fixed point.
 TAIL_ANCHOR_PERCENTILE = 95.0
 TAIL_RATE_PERCENTILE = 99.0
+
+
+@dataclass(frozen=True)
+class SeverityKnots:
+    """Score bounds per percentile for the global calibration and for each calibrated group.
+
+    Every curve shares *percentiles*, so a curve is just its list of score bounds in that order.
+    """
+
+    percentiles: list[float]
+    fallback: list[float]
+    groups: dict[str, list[float]]
+
+
+def group_severity_knots(
+    group_points: Mapping[str, Sequence[tuple[float, float]]],
+    fallback_points: Sequence[tuple[float, float]],
+) -> SeverityKnots:
+    """Resolve each group's severity curve on the global percentiles, filling gaps from the global curve.
+
+    This is the single definition of which curve calibrates a grouped row. Spark severity reads these
+    bounds from a broadcast lookup, and the attribution gate evaluates them in numpy. Both must agree,
+    because the gate decides which rows get contributions at all. A percentile the global curve lacks is
+    ignored, and one a group lacks takes the global bound.
+
+    Args:
+        group_points: Per group key, that group's (percentile, score) calibration points.
+        fallback_points: The global (percentile, score) calibration points.
+
+    Returns:
+        The shared percentiles, the global bounds, and the resolved bounds per group.
+    """
+    percentiles = [float(p) for p, _ in sorted(fallback_points, key=lambda point: point[0])]
+    fallback_by_percentile = {float(p): float(q) for p, q in fallback_points}
+    fallback = [fallback_by_percentile[p] for p in percentiles]
+    groups = {}
+    for key, points in group_points.items():
+        by_percentile = {float(p): q for p, q in points}
+        groups[key] = [
+            fallback_by_percentile[p] if by_percentile.get(p) is None else float(by_percentile[p]) for p in percentiles
+        ]
+    return SeverityKnots(percentiles=percentiles, fallback=fallback, groups=groups)
 
 
 _DEFAULT_DRIFT_THRESHOLD_VALUE = 3.0

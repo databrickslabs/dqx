@@ -288,7 +288,9 @@ def test_explanation_preserves_response_named_columns_and_duplicate_rows(
 
 
 @pytest.mark.parametrize(
-    "explanation_serving_boundary", ["string", "envelope", "malformed", "null", "error", "controls"], indirect=True
+    "explanation_serving_boundary",
+    ["string", "fenced", "prose_wrapped", "envelope", "malformed", "null", "error", "controls"],
+    indirect=True,
 )
 def test_serving_response_shapes_and_failures_preserve_rows(spark, explanation_serving_boundary, request):
     """Real Spark parses each supported response shape and safely handles failed completions."""
@@ -323,6 +325,35 @@ def test_serving_response_shapes_and_failures_preserve_rows(spark, explanation_s
                 assert value and len(value) <= 500
                 assert all(ord(character) >= 32 and ord(character) != 127 for character in value)
     assert len(explanation_serving_boundary) == 1  # SQL expression construction, not endpoint invocation count.
+
+
+@pytest.mark.parametrize("explanation_serving_boundary", ["string"], indirect=True)
+@pytest.mark.parametrize(
+    "structured_output, expect_schema", [(True, True), (False, False)], ids=["schema", "prompt_only"]
+)
+def test_precomputed_reachability_sends_the_schema_only_when_asked_to(
+    spark, explanation_serving_boundary, structured_output, expect_schema
+):
+    """A caller that probed up front can say its model has no structured output, so no schema is requested."""
+    source = spark.createDataFrame(
+        [(1, 99.0, {"metric": 100.0}, 0.0), (1, 99.0, {"metric": 100.0}, 0.0)],
+        "row_id int, severity double, contributions map<string,double>, score_std double",
+    )
+    context = ExplanationContext(
+        severity_col="severity",
+        contributions_col="contributions",
+        score_std_col="score_std",
+        ai_explanation_col="explanation",
+        pattern_col="pattern_owned",
+        threshold=95.0,
+        model_name="catalog.schema.model",
+    )
+    result = add_explanation_column(
+        source, context, is_ensemble=False, endpoint_reachable=True, structured_output=structured_output
+    )
+    assert all(row["explanation"] is not None for row in result.collect())
+    assert len(explanation_serving_boundary) == 1
+    assert ("responseFormat" in explanation_serving_boundary[0]) is expect_schema
 
 
 def test_explanation_budget_keeps_largest_group_and_preserves_dropped_rows(spark, explanation_serving_boundary):

@@ -637,6 +637,20 @@ def test_webhook_with_dqsecret_credentials_resolves_and_passes_webhook_auth():
     assert auth.password == "resolved_creds_password"
 
 
+def test_webhook_repr_hides_credentials() -> None:
+    dest = DQWebhookAlertDestination(
+        name="pagerduty",
+        webhook_url="https://events.example.com/v2/enqueue",
+        username="basic-user",
+        password="plaintext-basic-password",
+    )
+
+    for text in (repr(dest), str(dest), repr(DQAlert(destinations=[dest]))):
+        assert "plaintext-basic-password" not in text
+        assert "basic-user" not in text
+    assert dest.model_dump()["password"] == "plaintext-basic-password"
+
+
 def test_webhook_only_username_rejected():
     """Only username set (no password) → construction fails rather than silently dropping auth."""
     with pytest.raises(InvalidActionError, match="both 'username' and 'password'"):

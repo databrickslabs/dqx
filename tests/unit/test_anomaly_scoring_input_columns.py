@@ -9,7 +9,9 @@ scoring time, from a query plan that looked fine until Spark tried to resolve it
 These are cheap because the rule is pure -- names in, names out.
 """
 
-from databricks.labs.dqx.anomaly.feature_prep import scoring_input_columns
+import pandas as pd
+
+from databricks.labs.dqx.anomaly.feature_prep import scoring_input_columns, scoring_udf_inputs, split_baseline_keys
 from databricks.labs.dqx.anomaly.transformers import SparkFeatureMetadata
 
 ROW_ID = "__dqx_row_id__"
@@ -77,3 +79,25 @@ def test_a_column_serving_two_roles_is_selected_once():
     selected = scoring_input_columns(["amount"], ["region"], _metadata(baseline_by=["region"]))
 
     assert selected == ["amount", "region"]
+
+
+def test_the_group_key_follows_the_features_only_when_the_gate_needs_it():
+    """The scoring step reads the features positionally, so the key may only ever be appended after them."""
+    assert scoring_udf_inputs(["amount", "quantity"], "__dqx_baseline_key") == [
+        "amount",
+        "quantity",
+        "__dqx_baseline_key",
+    ]
+    assert scoring_udf_inputs(["amount", "quantity"], None) == ["amount", "quantity"]
+
+
+def test_the_trailing_group_key_is_split_from_the_features():
+    features = [pd.Series([1.0, 2.0]), pd.Series([3.0, 4.0])]
+    keys = pd.Series(["a", "b"])
+
+    split_features, split_keys = split_baseline_keys([*features, keys], True)
+    assert [series.tolist() for series in split_features] == [[1.0, 2.0], [3.0, 4.0]]
+    assert split_keys is not None and split_keys.tolist() == ["a", "b"]
+
+    unsplit_features, no_keys = split_baseline_keys(features, False)
+    assert len(unsplit_features) == 2 and no_keys is None

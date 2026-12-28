@@ -52,6 +52,7 @@ def _severity_of_incident_group(result_df, incident_key: str):
     )
 
 
+@pytest.mark.anomaly_core
 def test_baseline_conditioning_catches_a_contextual_collapse(spark: SparkSession, quick_model_factory, anomaly_scorer):
     """The core claim: conditioning finds what comparing against the whole table cannot."""
     columns, train_df, test_df, incident_key = generate_group_conditional_data(spark)

@@ -175,6 +175,7 @@ def test_the_time_column_does_not_become_a_feature(spark: SparkSession):
     assert "event_ts" not in metadata.engineered_feature_names
 
 
+@pytest.mark.anomaly_core
 def test_the_residual_removes_the_trend_it_was_fitted_to(spark: SparkSession):
     """The point of the whole transform, stated as a measurement.
 
@@ -194,6 +195,7 @@ def test_the_residual_removes_the_trend_it_was_fitted_to(spark: SparkSession):
     assert stats["residual_sd"] < stats["raw_sd"] / 3
 
 
+@pytest.mark.anomaly_core
 def test_the_fitted_basis_and_window_are_persisted(spark: SparkSession):
     """Scoring rebuilds the expectation from these alone, so they have to be there and be usable."""
     df = _trending_frame(spark)
@@ -361,6 +363,7 @@ def test_a_row_inside_the_fitted_window_is_not_stale(spark: SparkSession):
     assert marked.filter("stale").count() == 0
 
 
+@pytest.mark.anomaly_core
 def test_a_row_far_past_the_window_is_flagged_but_still_scored(spark: SparkSession):
     """Extrapolation is reported, not corrected.
 
@@ -393,6 +396,7 @@ def test_a_row_far_past_the_window_is_flagged_but_still_scored(spark: SparkSessi
     assert value is not None and value[0] is not None
 
 
+@pytest.mark.anomaly_core
 def test_staleness_is_two_sided_with_a_one_span_grace(spark: SparkSession):
     """30 days of training data, so the window spans 30 days and the grace is 30 days on each side."""
     df = _trending_frame(spark, hours=24 * 30)

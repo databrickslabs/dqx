@@ -3,7 +3,7 @@
 Databricks retires the workspace-bound Foundation Model API serving endpoints
 (``databricks-*``) on March 30, 2027, and the *Enforce Unity Gateway* workspace
 setting disables them sooner. Models are now Unity Catalog securables called
-model services (for example ``system.ai.claude-sonnet-4-5``), queried through the
+model services (for example ``system.ai.claude-sonnet-5-5``), queried through the
 workspace ``/ai-gateway/mlflow/v1`` routes and governed by Unity Catalog grants:
 callers need ``EXECUTE`` on the model service plus ``USE_CATALOG`` and
 ``USE_SCHEMA`` on its catalog and schema.
@@ -20,7 +20,7 @@ import re
 from urllib.parse import quote
 
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.errors import NotFound, PermissionDenied
+from databricks.sdk.errors import BadRequest, NotFound, PermissionDenied
 
 from databricks_labs_dqx_app.backend.sanitization import replace_control_characters
 
@@ -39,6 +39,13 @@ _MODEL_SERVICES_PATH = "/api/2.1/unity-catalog/model-services"
 # The SDK maps it to the same PermissionDenied (error code PERMISSION_DENIED) as a missing grant,
 # so the wording is the only signal; match the phrase, not any mention of "scope".
 _MISSING_SCOPE_RE = re.compile(r"required scopes?\b", re.IGNORECASE)
+# Databricks rejects a call to a deprecated model with a 400 like "This endpoint databricks-claude-sonnet-4-5
+# is deprecated." Match "endpoint" or "model", then its name (which may be dotted or quoted, e.g.
+# system.ai.claude-sonnet-4-5), then "is/has been deprecated/retired", so a deprecated parameter never matches.
+_RETIRED_MODEL_RE = re.compile(
+    r"\b(?:endpoint|model)\s+[`'\"]?[\w./:-]{1,256}[`'\"]?\s+(?:is|has been)\s+(?:deprecated|retired)\b",
+    re.IGNORECASE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,11 +61,18 @@ class ModelServiceUnavailableError(Exception):
         self.reason = reason
 
 
+class ModelServiceRetiredError(ModelServiceUnavailableError):
+    """Raised when Databricks no longer serves a model service in this workspace because it is deprecated or retired.
+
+    :attr:`reason` names the fix and is safe to show to the user.
+    """
+
+
 def model_service_name(name: str) -> str:
     """Return the Unity Gateway model service name for a configured model.
 
     Legacy pay-per-token endpoint names map onto their ``system.ai`` model service
-    (``databricks-claude-sonnet-4-5`` → ``system.ai.claude-sonnet-4-5``), so settings
+    (``databricks-claude-sonnet-5-5`` → ``system.ai.claude-sonnet-5-5``), so settings
     saved before the migration keep working. Any other value is returned trimmed.
 
     Args:
@@ -94,7 +108,7 @@ class ModelServices:
         """Send an OpenAI-compatible chat completion request to *model*.
 
         Args:
-            model: Model service name, e.g. ``system.ai.claude-sonnet-4-5``.
+            model: Model service name, e.g. ``system.ai.claude-sonnet-5-5``.
             messages: Chat messages as ``{"role": ..., "content": ...}``.
             max_tokens: Output token cap.
             temperature: Optional sampling temperature, omitted when ``None``.
@@ -103,6 +117,7 @@ class ModelServices:
             The raw chat completion response.
 
         Raises:
+            ModelServiceRetiredError: The model is deprecated or retired.
             ModelServiceUnavailableError: The model doesn't exist or the caller lacks access.
         """
         body: JsonObject = {"model": model, "messages": messages, "max_tokens": max_tokens}
@@ -121,6 +136,7 @@ class ModelServices:
             The raw embeddings response.
 
         Raises:
+            ModelServiceRetiredError: The model is deprecated or retired.
             ModelServiceUnavailableError: The model doesn't exist or the caller lacks access.
         """
         return self._post(_EMBEDDINGS_PATH, model, {"model": model, "input": inputs})
@@ -177,6 +193,15 @@ class ModelServices:
     def _post(self, path: str, model: str, body: JsonObject) -> JsonObject:
         try:
             response = self._ws.api_client.do("POST", path, body=body)
+        except BadRequest as e:
+            # Any other 400 (an unsupported parameter, a prompt that is too long) is the caller's to handle.
+            if not _RETIRED_MODEL_RE.search(str(e)):
+                raise
+            logger.warning(f"model_service_retired model={replace_control_characters(model)}")
+            raise ModelServiceRetiredError(
+                f"AI model {model} is deprecated, so Databricks no longer serves it in this workspace. An "
+                "administrator can choose a current model in Settings > AI."
+            ) from e
         except NotFound as e:
             logger.warning(f"model_service_not_found model={replace_control_characters(model)}")
             raise ModelServiceUnavailableError(

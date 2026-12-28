@@ -8,6 +8,7 @@ field survives training, scoring, the struct cast and publication, which no unit
 
 import datetime
 
+import pytest
 import pyspark.sql.functions as F
 from pyspark.sql import SparkSession
 
@@ -23,6 +24,7 @@ def _published_basis():
     return F.element_at(F.col("_dq_info"), 1).getField("anomaly").getField("basis_contributions")
 
 
+@pytest.mark.anomaly_core
 def test_the_published_basis_split_names_the_time_comparison(
     ws,
     spark: SparkSession,

@@ -10,6 +10,7 @@ import pyspark.sql.functions as F
 from pyspark.sql.types import StructType
 
 from databricks.labs.dqx.rule import DQRule
+from databricks.labs.dqx.severity_threshold import SeverityThreshold
 from databricks.labs.dqx.utils import escape_sql_string_literal, is_sql_query_safe
 
 
@@ -18,6 +19,8 @@ OBSERVATION_TABLE_SCHEMA = (
     "checks_location string, rule_set_fingerprint string, metric_name string, metric_value string, run_time timestamp, "
     "error_column_name string, warning_column_name string, user_metadata map<string, string>"
 )
+# The checked-count expression of a skipped check: no rows are checked, so its rate and severity are null.
+_SKIPPED_CHECKED_COUNT = "0"
 
 
 @dataclass(frozen=True)
@@ -182,8 +185,11 @@ class DQMetricsObserver:
 
         Error and warning counts match result entries by *rule_fingerprint* (or by *name* for results without it),
         so checks sharing a name are counted separately. *checked_count* counts the rows matching the check filter
-        (all rows when the check has no filter) and is 0 for skipped checks. Rule-level *user_metadata* is included
-        only when set.
+        (all rows when the check has no filter) and is 0 for skipped checks. *violation_rate* is the percentage of
+        those rows that the check reported as an error or a warning (each row counted once, so it is at most 100),
+        rounded to 2 decimals (null when *checked_count* is 0). *severity* grades the violation rate
+        against the rule's severity thresholds and is included only when at least one threshold is set. Rule-level
+        *user_metadata* is included only when set.
 
         Args:
             check: Quality rule to build the entry for.
@@ -195,17 +201,53 @@ class DQMetricsObserver:
         """
         head = f'{{"check_name":{json.dumps(check.name)},"rule_fingerprint":{json.dumps(check.rule_fingerprint)}'
         match_value = getattr(check, match_field)
+        error_match = self._matches(self._error_column_name, match_field, match_value)
+        warning_match = self._matches(self._warning_column_name, match_field, match_value)
+        checked_count = _build_checked_count_expr(check, skipped_checks)
+        error_count = f"count(case when {error_match} then 1 end)"
+        warning_count = f"count(case when {warning_match} then 1 end)"
+        # The rule fingerprint includes the criticality, so a check matched by fingerprint is reported in only one
+        # of the two result columns and its violations are the sum of the two counts, which Spark computes once.
+        # Matched by name (results written before DQX 0.14.0), checks of both criticalities can share a name, so
+        # a row is counted once even when it is reported in both columns.
+        violating_row_count = (
+            f"({error_count} + {warning_count})"
+            if match_field == "rule_fingerprint"
+            else f"count(case when {error_match} or {warning_match} then 1 end)"
+        )
         parts = [
             _sql_text(f'{head},"error_count":'),
-            self._count_matches(self._error_column_name, match_field, match_value),
+            f"cast({error_count} as string)",
             _sql_text(',"warning_count":'),
-            self._count_matches(self._warning_column_name, match_field, match_value),
+            f"cast({warning_count} as string)",
             _sql_text(',"checked_count":'),
-            f"cast({_build_checked_count_expr(check, skipped_checks)} as string)",
+            f"cast({checked_count} as string)",
+            _sql_text(',"violation_rate":'),
+            _build_violation_rate_json_expr(violating_row_count, checked_count),
         ]
+        thresholds = check.severity_thresholds
+        if thresholds:
+            parts += [
+                _sql_text(',"severity":'),
+                _build_severity_json_expr(violating_row_count, checked_count, thresholds),
+            ]
         if check.user_metadata:
             parts += [_sql_text(',"user_metadata":'), _build_user_metadata_json_expr(check.user_metadata)]
         return f"concat({', '.join([*parts, _sql_text('}')])})"
+
+    @staticmethod
+    def _matches(column: str, field: str, value: str) -> str:
+        """Builds the SQL condition that holds when a row's result entries contain a matching check.
+
+        Args:
+            column: Result column name (e.g. *_errors*).
+            field: Result entry field to match on (*rule_fingerprint* or *name*).
+            value: Value the field must equal.
+
+        Returns:
+            A Spark SQL boolean expression (null when the result column is null).
+        """
+        return f"exists({column}, x -> x.{field} = '{escape_sql_string_literal(value)}')"
 
     @staticmethod
     def _count_matches(column: str, field: str, value: str) -> str:
@@ -219,10 +261,7 @@ class DQMetricsObserver:
         Returns:
             A Spark SQL expression producing the count as a string.
         """
-        return (
-            f"cast(count(case when exists({column}, x -> x.{field} = '{escape_sql_string_literal(value)}') "
-            f"then 1 end) as string)"
-        )
+        return f"cast(count(case when {DQMetricsObserver._matches(column, field, value)} then 1 end) as string)"
 
     def _get_match_field(self, df: DataFrame | None) -> str:
         """Gets the result entry field used to match checks.
@@ -436,6 +475,67 @@ def _build_user_metadata_json_expr(user_metadata: dict[str, Any]) -> str:
     return f"to_json(map({', '.join(entries)}))"
 
 
+def _build_violation_rate_expr(violating_row_count: str, checked_count: str) -> str:
+    """Builds the SQL expression computing the unrounded violation rate of a check.
+
+    Args:
+        violating_row_count: SQL aggregate counting the rows the check reported as an error or a warning.
+        checked_count: SQL aggregate counting the rows the check was applied to.
+
+    Returns:
+        A Spark SQL expression producing the violation rate as a percentage (a double), or null when
+        *checked_count* is 0.
+    """
+    # try_divide returns null instead of failing on a zero divisor when ANSI mode is on.
+    return f"try_divide(cast({violating_row_count} as double) * 100, {checked_count})"
+
+
+def _build_violation_rate_json_expr(violating_row_count: str, checked_count: str) -> str:
+    """Builds the SQL expression rendering the violation rate of a check as a JSON value.
+
+    Args:
+        violating_row_count: SQL aggregate counting the rows the check reported as an error or a warning.
+        checked_count: SQL aggregate counting the rows the check was applied to (*0* for skipped checks).
+
+    Returns:
+        A Spark SQL expression producing the violation rate rounded to 2 decimals as JSON text, or *null* when
+        *checked_count* is 0.
+    """
+    if checked_count == _SKIPPED_CHECKED_COUNT:
+        return _sql_text("null")
+    rate = _build_violation_rate_expr(violating_row_count, checked_count)
+    # concat returns null if any part is null, so the null rate is rendered as the JSON text null.
+    return f"coalesce(cast(round({rate}, 2) as string), {_sql_text('null')})"
+
+
+def _build_severity_json_expr(
+    violating_row_count: str, checked_count: str, thresholds: dict[str, SeverityThreshold]
+) -> str:
+    """Builds the SQL expression grading the violation rate of a check against its severity thresholds.
+
+    The unrounded violation rate is compared, so a threshold such as *"> 0"* is met by any violation even when
+    the reported (rounded) rate is 0.
+
+    Args:
+        violating_row_count: SQL aggregate counting the rows the check reported as an error or a warning.
+        checked_count: SQL aggregate counting the rows the check was applied to (*0* for skipped checks).
+        thresholds: The rule's severity thresholds keyed by severity, in evaluation order (error first).
+
+    Returns:
+        A Spark SQL expression producing the JSON string *"error"*, *"warn"* or *"pass"*, or the JSON text *null*
+        when the violation rate is null.
+    """
+    if checked_count == _SKIPPED_CHECKED_COUNT:
+        return _sql_text("null")
+    rate = _build_violation_rate_expr(violating_row_count, checked_count)
+    branches = [f"when {rate} is null then {_sql_text('null')}"]
+    branches += [
+        f"when {threshold.to_sql_condition(rate)} then {_sql_text(json.dumps(severity))}"
+        for severity, threshold in thresholds.items()
+    ]
+    return f"case {' '.join(branches)} else {_sql_text(json.dumps('pass'))} end"
+
+
 def _build_checked_count_expr(check: DQRule, skipped_checks: set[str]) -> str:
     """Builds the SQL aggregate counting the rows a check is applied to.
 
@@ -448,7 +548,7 @@ def _build_checked_count_expr(check: DQRule, skipped_checks: set[str]) -> str:
     """
     check_filter = check.effective_filter
     if check.rule_fingerprint in skipped_checks or (check_filter and not is_sql_query_safe(check_filter)):
-        return "0"
+        return _SKIPPED_CHECKED_COUNT
     if not check_filter:
         return "count(1)"
     return f"count(case when (\n{check_filter}\n) then 1 end)"

@@ -397,7 +397,7 @@
     "aiSettingsEndpointLabel": "Modèle d'IA",
     "aiSettingsEndpointHint": "Modèle Unity Gateway utilisé pour les fonctionnalités d'IA.",
     "aiSettingsManageLink": "Gérer dans AI Gateway",
-    "aiSettingsEndpointPlaceholder": "ex. system.ai.claude-sonnet-4-5",
+    "aiSettingsEndpointPlaceholder": "ex. system.ai.claude-sonnet-5-5",
     "aiSettingsSelectEndpointPlaceholder": "Sélectionner un modèle",
     "aiSettingsNoEndpointsFound": "Aucun modèle trouvé",
     "aiSettingsCustomEndpointOption": "{{value}} (actuel — absent de la liste des modèles)",

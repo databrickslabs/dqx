@@ -6,7 +6,8 @@
 #        changed-boundaries.sh -        paths read from stdin, one per line
 #        changed-boundaries.sh --all    every boundary
 #
-# With GITHUB_OUTPUT set, also writes "boundaries=<json>" and "<boundary>=true|false" to it.
+# With GITHUB_OUTPUT set, also writes "boundaries=<json>", "<boundary>=true|false" and
+# "anomaly_extended=true|false" to it.
 set -euo pipefail
 
 BOUNDARIES="core studio anomaly mcp skills_and_demos"
@@ -26,16 +27,34 @@ boundary_of() {
   esac
 }
 
+# AnomalyDetection-Extended (the anomaly edge cases) runs only for changes to the anomaly package, its
+# integration tests and the helpers that select its suites, its dependencies, and its own CI. It is not a boundary,
+# and it deliberately does not follow the shared modules the anomaly code imports: a change to one of those runs
+# AnomalyDetection-Core on every pull request, and the nightly run runs both suites in full. To run Extended for
+# such a change, add the run-anomaly-extended label to the pull request.
+touches_anomaly_extended() {
+  case "$1" in
+    src/databricks/labs/dqx/anomaly/* | tests/integration_anomaly/* | tests/anomaly_*.py | tests/session_ledger.py | \
+      pyproject.toml | uv.lock | .github/workflows/anomaly*.yml | .github/workflows/changes.yml | \
+      .github/scripts/changed-boundaries.sh)
+      return 0 ;;
+  esac
+  return 1
+}
+
 base="${1:-origin/main}"
 case "$base" in
-  --all) paths="" affected="all" ;;
-  -) paths="$(cat)" affected="" ;;
-  *) paths="$(git diff --name-only --no-renames "$base...HEAD")" affected="" ;;
+  --all) paths="" affected="all" anomaly_extended=true ;;
+  -) paths="$(cat)" affected="" anomaly_extended=false ;;
+  *) paths="$(git diff --name-only --no-renames "$base...HEAD")" affected="" anomaly_extended=false ;;
 esac
 
 while IFS= read -r path; do
   if [ -n "$path" ]; then
     affected="$affected $(boundary_of "$path")"
+    if touches_anomaly_extended "$path"; then
+      anomaly_extended=true
+    fi
   fi
 done <<< "$paths"
 
@@ -57,5 +76,6 @@ done
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   echo "boundaries=[$json]" >> "$GITHUB_OUTPUT"
+  echo "anomaly_extended=$anomaly_extended" >> "$GITHUB_OUTPUT"
 fi
 echo "[$json]"

@@ -577,7 +577,7 @@ display(df_anomaly_only.orderBy(severity_col.desc(), F.col("transaction_id").asc
 
 # All optional; add any of these to check_func_kwargs of has_no_row_anomalies:
 #   "enable_ai_explanation": False,                                           # turn explanations off
-#   "ai_explanation_llm_model_config": {"model_name": "databricks-claude-sonnet-4-5"},  # override endpoint
+#   "ai_explanation_llm_model_config": {"model_name": "databricks-claude-sonnet-5-5"},  # override endpoint
 #   "redact_columns": ["region"],                                             # keep sensitive names out of the prompt
 #   "max_groups": 500,                                                        # bound eligible explanation groups per run
 

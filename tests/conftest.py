@@ -32,9 +32,15 @@ from databricks.sdk.errors import BadRequest, NotFound, RequestLimitExceeded, To
 from databricks.sdk.retries import retried
 from databricks.sdk.service.database import DatabaseCatalog, DatabaseInstance
 from databricks.sdk.service.workspace import ImportFormat
+from tests.session_ledger import register_ledger
 
 
 logger = logging.getLogger(__name__)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Record which collected tests finish, when CI asks for a ledger; see *tests.session_ledger*."""
+    register_ledger(config)
 
 
 class PrebuiltWheels(WheelsV2):

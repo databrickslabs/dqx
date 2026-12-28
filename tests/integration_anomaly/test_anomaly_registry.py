@@ -34,6 +34,7 @@ from tests.integration_anomaly.conftest import (
 )
 
 
+@pytest.mark.anomaly_core
 def test_explicit_model_names(
     spark: SparkSession,
     make_random: Callable[[int], str],
@@ -351,6 +352,7 @@ def test_nonexistent_model_returns_none(
     assert model is None
 
 
+@pytest.mark.anomaly_core
 def test_config_hash_stored_during_training(
     spark: SparkSession, make_random: Callable[[int], str], anomaly_engine, anomaly_registry_prefix
 ):

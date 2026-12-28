@@ -63,6 +63,7 @@ def test_group_calibration_requires_thirty_finite_scores(spark):
     assert all(set(quantiles.values()) == {0.25} for quantiles in calibration.group_quantiles.values())
 
 
+@pytest.mark.anomaly_core
 def test_small_known_groups_remain_scored_after_registry_reload(ws, spark, quick_model_factory):
     model, registry, _ = quick_model_factory(
         spark,

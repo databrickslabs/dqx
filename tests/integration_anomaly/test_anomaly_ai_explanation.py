@@ -9,14 +9,12 @@ configured endpoint (override with the DQX_AI_QUERY_TEST_ENDPOINT env var).
 import re
 
 import pytest
-from pyspark.errors import PySparkException
 from pyspark.sql import SparkSession
 
 from databricks.labs.dqx.anomaly import anomaly_llm_explainer as llm_explainer
 from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
 from databricks.labs.dqx.config import LLMModelConfig
-from tests.anomaly_diagnostics import endpoint_unavailable_reason
-from tests.integration_anomaly.conftest import ai_query_llm_config, qualify_model_name
+from tests.integration_anomaly.conftest import ai_query_llm_config, ai_query_unavailable_reason, qualify_model_name
 from tests.integration_anomaly.constants import (
     DEFAULT_SCORE_THRESHOLD,
     OUTLIER_AMOUNT,
@@ -50,6 +48,7 @@ def _make_outlier_df(spark, factory, *, repeat: int = 1):
     )
 
 
+@pytest.mark.anomaly_core
 def test_ai_query_explanation_populated_for_anomalous_row(
     spark: SparkSession, shared_3d_model, test_df_factory, anomaly_scorer, ai_query_endpoint
 ):
@@ -257,15 +256,8 @@ def test_ai_query_response_shape_portability(
     """
     # Per-endpoint reachability check: skip individually so one missing endpoint doesn't mask
     # the others' results — that's the whole point of the regression matrix.
-    try:
-        spark.sql(
-            f"SELECT ai_query('{endpoint}', 'reply ok', "
-            f"modelParameters => named_struct('max_tokens', 8, 'temperature', 0.0)) AS r"
-        ).collect()
-    except PySparkException as exc:
-        unavailable = endpoint_unavailable_reason(exc.getErrorClass(), str(exc))
-        if unavailable is None:
-            raise
+    unavailable = ai_query_unavailable_reason(spark, endpoint)
+    if unavailable is not None:
         pytest.skip(unavailable)
 
     test_df = _make_outlier_df(spark, test_df_factory)

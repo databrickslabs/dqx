@@ -119,8 +119,15 @@ def explanation_serving_boundary(monkeypatch: pytest.MonkeyPatch, request: pytes
                     F.lit("Check the source.").alias("action"),
                 )
             )
-        if response_kind == "string":
-            return F.lit(payload)
+        # The JSON as plain text, and as a model asked for JSON through the prompt alone may return it: fenced, or
+        # with a sentence around it.
+        text_responses = {
+            "string": payload,
+            "fenced": f"```json\n{payload}\n```",
+            "prose_wrapped": f"Here is the explanation:\n{payload}\nLet me know if you need anything else.",
+        }
+        if response_kind in text_responses:
+            return F.lit(text_responses[response_kind])
         if response_kind == "envelope":
             return F.struct(F.lit(payload).alias("result"), F.lit(None).cast("string").alias("errorMessage"))
         if response_kind == "malformed":

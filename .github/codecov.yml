@@ -43,6 +43,17 @@ component_management:
         - type: project
           target: auto
           threshold: 2.0%
+    # How much of the anomaly package AnomalyDetection-Core alone covers (its flags only). Informational:
+    # it shows what a pull request that skips AnomalyDetection-Extended actually tests.
+    - component_id: anomaly_core
+      name: dqx-anomaly-core
+      paths:
+        - src/databricks/labs/dqx/anomaly/**
+      flag_regexes:
+        - "^anomaly(-serverless)?$"
+      statuses:
+        - type: project
+          informational: true
     - component_id: app
       name: dqx-app
       paths:

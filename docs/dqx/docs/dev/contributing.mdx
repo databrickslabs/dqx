@@ -104,7 +104,7 @@ In all cases, the full test suite is executed on code merged into `main` branch 
 
 This section provides a step-by-step guide for setting up your local environment and dependencies for efficient development.
 
-To start with, install the required python version on your computer (see `requires-python` field in [pyproject.toml](https://github.com/databrickslabs/dqx/blob/v0.17.2/pyproject.toml)).
+To start with, install the required python version on your computer (see `requires-python` field in [pyproject.toml](https://github.com/databrickslabs/dqx/blob/v0.18.0/pyproject.toml)).
 On MacOSX, run:
 ```
 # double check the required version in pyproject.toml
@@ -270,6 +270,22 @@ To see which boundaries your branch affects, and to run one boundary's tests loc
 .github/scripts/changed-boundaries.sh origin/main   # e.g. ["studio","skills_and_demos"]
 make test-boundary BOUNDARY=studio
 ```
+
+#### Anomaly suites: AnomalyDetection-Core and AnomalyDetection-Extended
+
+The anomaly integration tests in `tests/integration_anomaly/` run as two suites, on classic and serverless compute:
+
+- **AnomalyDetection-Core** is the tests marked `@pytest.mark.anomaly_core`. They cover each main path once: training and scoring, each `profile`, `baseline_by`, `baseline_over_time`, ensembles, `driver_only` and distributed scoring, contributions, an AI explanation, the model registry, the workflow and the CLI, and the default-path golden tests. Core runs for every pull request in the `anomaly` boundary, which includes every `core` change.
+- **AnomalyDetection-Extended** is every other anomaly test: the edge cases. It runs in two shards, and only when a pull request changes the anomaly package or its tests, the dependencies or the anomaly CI. A change to a shared module that the anomaly code imports is covered by Core on every pull request and by the nightly run. To run Extended for it, or for any other change, add the `run-anomaly-extended` label: Extended then starts on its own.
+
+The nightly run runs both suites in full. A new anomaly test lands in Extended. Mark it `anomaly_core` only if it covers a main path that Core doesn't, and keep Core quick: it should take well under 20 minutes.
+
+```shell
+make anomaly-core
+make anomaly-extended                     # or one shard: DQX_ANOMALY_SHARD=1/2 make anomaly-extended
+```
+
+CI's test action stops each pytest session after an hour, and reports only the tests that finished by then. So each anomaly job also checks that every collected test finished (`tests/session_ledger.py`), and fails if one didn't.
 
 ### Running integration tests and code coverage
 
@@ -591,4 +607,4 @@ The following skills are provided to cover the main capabilities of DQX:
 - Keep each `SKILL.md` file short. The full file is loaded into context when a skill fires.
 - Link to existing documentation instead of duplicating content. The skill's job is to tell the assistant when and how to use an API.
 - Limit skills to use only public methods and APIs of DQX.
-- Update the [documentation](https://github.com/databrickslabs/dqx/blob/v0.17.2/docs/dqx/docs/guide/ai_tools_skills.mdx) if you change install paths, the marketplace manifest, or the public list of skills.
+- Update the [documentation](https://github.com/databrickslabs/dqx/blob/v0.18.0/docs/dqx/docs/guide/ai_tools_skills.mdx) if you change install paths, the marketplace manifest, or the public list of skills.

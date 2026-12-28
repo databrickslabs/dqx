@@ -17,7 +17,10 @@ from pyspark.sql.types import (
 
 from databricks.labs.dqx.anomaly.feature_prep import (
     apply_feature_engineering_with_row_passthrough,
+    collect_scoring_rows,
     prepare_feature_metadata,
+    scoring_udf_inputs,
+    split_baseline_keys,
 )
 from databricks.labs.dqx.anomaly.model_loader import load_and_validate_model
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
@@ -87,6 +90,8 @@ def create_ensemble_scoring_udf_with_contributions(
     threshold: float | None = None,
     keys: AttributionKeys | None = None,
     gate: AttributionGate | None = None,
+    *,
+    with_baseline_keys: bool = False,
 ):
     """Create ensemble scoring UDF with feature contributions.
 
@@ -96,12 +101,15 @@ def create_ensemble_scoring_udf_with_contributions(
     Contributions are the mean across every member, matching the score and *anomaly_score_std*, which are
     also aggregates over all of them. Explaining one member while scoring with all of them made the
     explanation depend on which member happened to be trained first.
+    With *with_baseline_keys*, the UDF receives each row's group key as one argument after the features,
+    and the gate admits each row on its own group's severity curve.
     """
 
     @pandas_udf(schema)  # type: ignore[call-overload]
     def ensemble_scoring_udf(*cols: pd.Series) -> pd.DataFrame:
         models = [cloudpickle.loads(mb) for mb in models_bytes]
-        feature_matrix = pd.concat(cols, axis=1)
+        feature_series, baseline_keys = split_baseline_keys(cols, with_baseline_keys)
+        feature_matrix = pd.concat(feature_series, axis=1)
         feature_matrix.columns = engineered_feature_cols
 
         scores_matrix = np.array([-model.score_samples(feature_matrix) for model in models])
@@ -117,6 +125,7 @@ def create_ensemble_scoring_udf_with_contributions(
             threshold,
             keys,
             gate,
+            baseline_keys,
         )
         result = {
             "anomaly_score": mean_scores,
@@ -152,9 +161,10 @@ def score_ensemble_models(
     models_bytes = serialize_ensemble_models(model_uris, model_record)
 
     column_infos, feature_metadata = prepare_feature_metadata(feature_metadata_json)
-    engineered_df, original_row_col = apply_feature_engineering_with_row_passthrough(
+    frame = apply_feature_engineering_with_row_passthrough(
         df_filtered, columns, merge_columns, column_infos, feature_metadata
     )
+    key_col = gate.key_column(frame.baseline_key_col) if enable_contributions and gate is not None else None
     engineered_feature_cols = feature_metadata.engineered_feature_names
 
     schema = prepare_ensemble_scoring_schema(enable_contributions)
@@ -169,16 +179,17 @@ def score_ensemble_models(
             threshold,
             AttributionKeys.from_metadata(feature_metadata),
             gate,
+            with_baseline_keys=key_col is not None,
         )
     else:
         ensemble_scoring_udf = create_ensemble_scoring_udf(models_bytes, engineered_feature_cols, schema)
 
-    input_cols = [col(quote_column_name(c)) for c in engineered_feature_cols]
+    input_cols = [col(quote_column_name(c)) for c in scoring_udf_inputs(engineered_feature_cols, key_col)]
     scores_col = f"__dqx_scores_{uuid.uuid4().hex}"
-    scored_df = engineered_df.withColumn(scores_col, ensemble_scoring_udf(*input_cols))
+    scored_df = frame.engineered_df.withColumn(scores_col, ensemble_scoring_udf(*input_cols))
     aliases = (output_columns or ScoringOutputColumns()).result_aliases(enable_contributions, include_std=True)
     return scored_df.select(
-        f"{original_row_col}.*", *[col(f"{scores_col}.{name}").alias(alias) for name, alias in aliases.items()]
+        f"{frame.original_row_col}.*", *[col(f"{scores_col}.{name}").alias(alias) for name, alias in aliases.items()]
     )
 
 
@@ -199,45 +210,40 @@ def score_ensemble_models_local(
     """Score ensemble models locally on the driver."""
     models = [load_and_validate_model(uri, model_record) for uri in model_uris]
     column_infos, feature_metadata = prepare_feature_metadata(feature_metadata_json)
-    engineered_df, original_row_col = apply_feature_engineering_with_row_passthrough(
+    frame = apply_feature_engineering_with_row_passthrough(
         df_filtered, columns, merge_columns, column_infos, feature_metadata
     )
+    key_col = gate.key_column(frame.baseline_key_col) if enable_contributions and gate is not None else None
     engineered_feature_cols = feature_metadata.engineered_feature_names
-    # Restore rows from the same collection used to score them, without
-    # recomputing partition-dependent row IDs in a join back to the input.
-    local_rows = engineered_df.select(
-        *[col(quote_column_name(name)) for name in (original_row_col, *engineered_feature_cols)]
-    ).collect()
-    # Preserve original values in Spark's Python representation; pandas handles
-    # only the numeric model features.
-    feature_matrix = pd.DataFrame.from_records([row[1:] for row in local_rows], columns=engineered_feature_cols)
+    collected = collect_scoring_rows(frame, engineered_feature_cols, key_col)
     # An empty input has nothing to score; sklearn refuses a zero-row matrix (see the single-model scorer).
     scores_matrix = (
-        np.array([-model.score_samples(feature_matrix) for model in models])
-        if local_rows
+        np.array([-model.score_samples(collected.feature_matrix) for model in models])
+        if collected.original_rows
         else np.empty((len(models), 0))
     )
     mean_scores = scores_matrix.mean(axis=0)
 
     result = {
-        original_row_col: [row[0] for row in local_rows],
+        frame.original_row_col: collected.original_rows,
         "anomaly_score": mean_scores.tolist(),
         "anomaly_score_std": scores_matrix.std(axis=0, ddof=1).tolist(),
     }
 
-    if enable_contributions and not local_rows:
+    if enable_contributions and not collected.original_rows:
         result.update(RowContributions(by_column=[], by_basis=[]).as_columns())
     elif enable_contributions:
         result.update(
             compute_gated_shap_contributions(
                 models,
-                feature_matrix,
+                collected.feature_matrix,
                 engineered_feature_cols,
                 mean_scores,
                 quantile_points,
                 threshold,
                 AttributionKeys.from_metadata(feature_metadata),
                 gate,
+                collected.baseline_keys,
             ).as_columns()
         )
 
@@ -245,10 +251,10 @@ def score_ensemble_models_local(
         list(zip(*result.values(), strict=True)),
         schema=StructType(
             [
-                engineered_df.schema[original_row_col],
+                frame.engineered_df.schema[frame.original_row_col],
                 *prepare_ensemble_scoring_schema(enable_contributions).fields,
             ]
         ),
     )
     aliases = (output_columns or ScoringOutputColumns()).result_aliases(enable_contributions, include_std=True)
-    return scored_df.select(f"{original_row_col}.*", *[col(name).alias(alias) for name, alias in aliases.items()])
+    return scored_df.select(f"{frame.original_row_col}.*", *[col(name).alias(alias) for name, alias in aliases.items()])

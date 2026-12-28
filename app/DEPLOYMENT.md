@@ -199,9 +199,9 @@ The bundle **does not create the catalog itself** — that's deliberate. Catalog
 
 ### AI model access (Unity Gateway)
 
-AI features (rule generation, rule suggestions, test data, natural-language table queries) call Databricks-provided **Unity Gateway model services** in `system.ai` — by default `system.ai.claude-sonnet-4-5` for chat and `system.ai.gte-large-en` for embeddings — through the `/ai-gateway/mlflow/v1` routes. They replace the legacy `databricks-*` pay-per-token serving endpoints, which retire on March 30, 2027 (and stop working sooner if a workspace admin turns on **Enforce Unity Gateway**).
+AI features (rule generation, rule suggestions, test data, natural-language table queries) call Databricks-provided **Unity Gateway model services** in `system.ai` — by default `system.ai.claude-sonnet-5-5` for chat and `system.ai.gte-large-en` for embeddings — through the `/ai-gateway/mlflow/v1` routes. They replace the legacy `databricks-*` pay-per-token serving endpoints, which retire on March 30, 2027 (and stop working sooner if a workspace admin turns on **Enforce Unity Gateway**).
 
-Studio's AI features are **AI Gateway only**. Legacy Model Serving endpoints — pay-per-token, custom, provisioned throughput and external-model endpoints — are not supported. A saved `databricks-*` name is mapped to its `system.ai` model service (`databricks-claude-sonnet-4-5` → `system.ai.claude-sonnet-4-5`); any other name must be a Unity Gateway model service (`catalog.schema.name`).
+Studio's AI features are **AI Gateway only**. Legacy Model Serving endpoints — pay-per-token, custom, provisioned throughput and external-model endpoints — are not supported. A saved `databricks-*` name is mapped to its `system.ai` model service (`databricks-claude-sonnet-5-5` → `system.ai.claude-sonnet-5-5`); any other name must be a Unity Gateway model service (`catalog.schema.name`).
 
 The app requests two user API scopes for this, which users see on the consent screen:
 
@@ -218,10 +218,10 @@ Databricks grants all of these to `account users` by default, so most workspaces
 ```sql
 GRANT USE_CATALOG ON CATALOG `system` TO `dqx-studio-users`;
 GRANT USE_SCHEMA ON SCHEMA `system`.`ai` TO `dqx-studio-users`;
-GRANT EXECUTE ON MODEL SERVICE `system`.`ai`.`claude-sonnet-4-5` TO `dqx-studio-users`;
+GRANT EXECUTE ON MODEL SERVICE `system`.`ai`.`claude-sonnet-5-5` TO `dqx-studio-users`;
 ```
 
-Existing deployments need no settings change. Pick a different model under **Settings → AI**.
+Pick a different model under **Settings → AI**. A deployment that never saved an AI model uses the current default. A saved model stays as it is, so if Databricks deprecates it (Claude Sonnet 4.5, Studio's earlier default, is deprecated), setup's AI step and the AI features report it, and an administrator chooses a current model under **Settings → AI**.
 
 **Upgrading an existing deployment:** a user's app token carries the scopes the app had when they signed in. After the first deploy that adds `ai-gateway`, users who were already signed in see "Studio isn't allowed to call AI models for you yet" until they sign in to the app again (a new browser session, or clearing the app's cookies, is enough).
 
@@ -475,7 +475,7 @@ User-initiated views are created under OBO. The task runner reads these views th
 GRANT MANAGE ON VIEW <catalog>.<tmp_schema>.<view_name> TO `<app-sp-id>`;
 ```
 
-Schedule creation/update inspects access using OBO SQL `SHOW GRANTS`, not the grants REST API. Source catalog `USE CATALOG`, source schema `USE SCHEMA`, and table `SELECT` are verified for the app scheduler and actual job runner per schedule. If missing, an authorized caller must establish those grants; failed runner grants block the schedule rather than allowing a later run to fail. The schedule editor checks this when it opens: missing catalog or schema usage is listed by service principal name with the `GRANT` statements to run, and saving needs `MANAGE` (or ownership) on each table so Studio can grant `SELECT`. Tables in the built-in `samples` catalog are readable by everyone and need no grants. These source grants are separate from the fixed startup output checks.
+Schedule creation/update inspects access using OBO SQL `SHOW GRANTS`, not the grants REST API. Source catalog `USE CATALOG`, source schema `USE SCHEMA`, and table `SELECT` are verified for the app scheduler and actual job runner per schedule. If missing, an authorized caller must establish those grants; failed runner grants block the schedule rather than allowing a later run to fail. The schedule editor checks this when it opens: missing catalog or schema usage is listed by service principal name with the `GRANT` statements to run. If both scheduler service principals can already read the table (granted on the table, schema or catalog, directly or through a group they belong to, or by ownership), saving only needs the signed-in user's own `SELECT` on it. Otherwise the user needs `MANAGE` or ownership on the table, its schema or its catalog, held directly or through a group (nested groups count), so Studio can grant `SELECT`. To let readers schedule without `MANAGE`, grant `SELECT` to both service principals once, for example `GRANT USE_SCHEMA, SELECT ON SCHEMA <catalog>.<schema> TO <group>` for a group holding both. Tables in the built-in `samples` catalog are readable by everyone and need no grants. These source grants are separate from the fixed startup output checks.
 
 ### Genie audience access
 
