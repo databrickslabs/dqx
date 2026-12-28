@@ -556,7 +556,8 @@ class RulesCatalogService:
         so it is safe to run on every startup and returns 0 once everything is up to date.
 
         Returns:
-            The number of rows updated.
+            The number of stale rows an update was issued for. A row edited concurrently is skipped by the
+            compare-and-set guard, which the executor does not report, so it is still counted.
         """
         check_text = self._sql.select_json_text(self._check_col)
         rows = self._sql.query(
@@ -586,7 +587,7 @@ class RulesCatalogService:
             except Exception:
                 logger.warning(f"Could not refresh the fingerprint of resolved rule {rule_id!r}", exc_info=True)
         if refreshed:
-            logger.info(f"Refreshed the fingerprint of {refreshed} resolved rule(s)")
+            logger.info(f"Issued fingerprint updates for {refreshed} stale resolved rule(s)")
         return refreshed
 
     # ------------------------------------------------------------------

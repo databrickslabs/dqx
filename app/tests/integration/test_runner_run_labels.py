@@ -27,6 +27,7 @@ from databricks.sdk import WorkspaceClient
 from pyspark.sql import SparkSession
 
 from databricks_labs_dqx_app.backend.migrations import MigrationRunner
+from databricks_labs_dqx_app.backend.services.binding_run_service import RUN_LABELS_CONFIG_KEY
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
 
 _TASKS_SRC = Path(__file__).resolve().parents[2] / "tasks" / "src"
@@ -79,7 +80,7 @@ def migrated_schema(
 
 
 def _run_runner(monkeypatch: pytest.MonkeyPatch, target: MigratedSchema, run_id: str, config: dict) -> None:
-    from dqx_task_runner import runner  # type: ignore[import-not-found]
+    import dqx_task_runner.runner as runner
 
     argv = [
         "runner",
@@ -102,14 +103,21 @@ def _run_runner(monkeypatch: pytest.MonkeyPatch, target: MigratedSchema, run_id:
     runner.main()
 
 
-def _config(**extra: object) -> dict:
-    return {"checks": _CHECKS, "source_table_fqn": "main.sales.orders", "sample_size": 0, "run_type": "dryrun", **extra}
+def _config(run_labels: dict[str, str]) -> dict:
+    # The key comes from the submitting side, so a rename there that the runner misses fails this test.
+    return {
+        "checks": _CHECKS,
+        "source_table_fqn": "main.sales.orders",
+        "sample_size": 0,
+        "run_type": "dryrun",
+        RUN_LABELS_CONFIG_KEY: run_labels,
+    }
 
 
 def test_run_labels_reach_results_without_changing_fingerprints(monkeypatch, migrated_schema):
     run_id = uuid4().hex[:16]
 
-    _run_runner(monkeypatch, migrated_schema, run_id, _config(run_labels=_RUN_LABELS))
+    _run_runner(monkeypatch, migrated_schema, run_id, _config(_RUN_LABELS))
 
     executor = migrated_schema.executor
     metrics = executor.query(
@@ -138,16 +146,22 @@ def test_run_labels_reach_results_without_changing_fingerprints(monkeypatch, mig
         f"SELECT status, rule_set_fingerprint FROM {migrated_schema.table('dq_validation_runs')} "
         f"WHERE run_id = '{run_id}'"
     )
-    assert run[0] != "FAILED"
-    assert run[1] == compute_rule_set_fingerprint_by_metadata(_CHECKS)
+    assert run == ["SUCCESS", compute_rule_set_fingerprint_by_metadata(_CHECKS)]
 
 
 def test_draft_and_published_runs_share_rule_fingerprints(monkeypatch, migrated_schema):
     """Runs that differ only in provenance labels fingerprint their rules identically."""
     published_id, draft_id = uuid4().hex[:16], uuid4().hex[:16]
 
-    _run_runner(monkeypatch, migrated_schema, published_id, _config(run_labels=_RUN_LABELS))
-    _run_runner(monkeypatch, migrated_schema, draft_id, _config(run_labels={"run_mode": "draft"}))
+    _run_runner(monkeypatch, migrated_schema, published_id, _config(_RUN_LABELS))
+    _run_runner(monkeypatch, migrated_schema, draft_id, _config({"run_mode": "draft"}))
+
+    # Each run carries its own label, so the equal fingerprints below are not just labels being ignored.
+    draft_metrics = migrated_schema.executor.query(
+        "SELECT DISTINCT user_metadata['run_mode'] "
+        f"FROM {migrated_schema.table('dq_metrics')} WHERE run_id = '{draft_id}'"
+    )
+    assert draft_metrics == [["draft"]]
 
     rows = migrated_schema.executor.query(
         "SELECT run_id, variant_get(errors, '$[0].rule_fingerprint', 'string'), "

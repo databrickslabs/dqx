@@ -498,35 +498,6 @@ class TestRunProvenanceLabels:
         assert submitted == checks
         assert "user_metadata" not in submitted[1]
 
-    def test_draft_and_published_runs_submit_identical_rule_set_fingerprints(
-        self, service, monitored_tables, materializer, version_service, job_service
-    ):
-        from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
-
-        checks = [
-            {
-                "name": "c1",
-                "criticality": "error",
-                "check": {"function": "is_not_null", "arguments": {"column": "id"}},
-                "user_metadata": {"registry_rule_id": "rule-a"},
-            }
-        ]
-        monitored_tables.get.return_value = _detail(version=2)
-        materializer.render_binding_checks.return_value = checks
-        version_service.get_checks.return_value = checks
-
-        service.run_binding("b1", source="draft", version=None, user_email="alice@x")
-        draft_checks = self._submitted_config(job_service)["checks"]
-        service.run_binding("b1", source="approved", version=2, user_email="alice@x")
-        published_checks = self._submitted_config(job_service)["checks"]
-
-        assert compute_rule_set_fingerprint_by_metadata(draft_checks) == compute_rule_set_fingerprint_by_metadata(
-            published_checks
-        )
-        assert compute_rule_set_fingerprint_by_metadata(published_checks) == compute_rule_set_fingerprint_by_metadata(
-            checks
-        )
-
 
 class TestFailClosedOrdering:
     """Regression coverage for the fail-closed write order in ``run_binding``.
