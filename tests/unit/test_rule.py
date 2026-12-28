@@ -5,6 +5,7 @@ from enum import Enum
 import re
 
 import pytest
+from pyspark.sql import SparkSession
 
 from databricks.labs.dqx.check_funcs import is_not_null, is_not_null_and_not_empty, is_unique
 from databricks.labs.dqx.errors import InvalidCheckError
@@ -71,6 +72,24 @@ def test_compute_rule_set_fingerprint_by_metadata_same_set_same_fingerprint():
         {"name": "b", "criticality": "warn", "check": {"function": "is_not_null", "arguments": {"column": "name"}}},
     ]
     assert compute_rule_set_fingerprint_by_metadata(checks) == compute_rule_set_fingerprint_by_metadata(checks)
+
+
+def test_compute_rule_set_fingerprint_by_metadata_needs_no_spark_session():
+    """A rule set with DDL schema checks fingerprints without an active Spark session."""
+    assert SparkSession.getActiveSession() is None
+    checks = [
+        {
+            "name": "schema_matches",
+            "criticality": "error",
+            "check": {"function": "has_valid_schema", "arguments": {"expected_schema": "id BIGINT, amount DOUBLE"}},
+        },
+        {
+            "criticality": "warn",
+            "check": {"function": "has_valid_schema", "arguments": {"expected_schema": "id BIGINT"}},
+        },
+        {"check": {"function": "is_not_null", "for_each_column": ["id", "amount"]}},
+    ]
+    assert _hex_sha256_pattern().match(compute_rule_set_fingerprint_by_metadata(checks))
 
 
 def test_compute_rule_set_fingerprint_by_metadata_for_each_column_deterministic():
