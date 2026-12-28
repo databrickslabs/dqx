@@ -260,7 +260,7 @@ def test_profiler_config_accepts_dict_sample_fraction():
 # Test LLMModelConfig
 def test_llm_model_config_defaults():
     config = LLMModelConfig()
-    assert config.model_name == "databricks/databricks-claude-sonnet-4-5"
+    assert config.model_name == "databricks/databricks-claude-sonnet-5-5"
     assert config.api_key == ""
     assert config.api_base == ""
 
@@ -298,10 +298,19 @@ def test_llm_model_config_rejects_invalid_max_tokens(bad):
         LLMModelConfig(max_tokens=bad)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("bad", [-0.1, -1, True, None])
+@pytest.mark.parametrize("bad", [-0.1, -1, True, "0.5"])
 def test_llm_model_config_rejects_invalid_temperature(bad):
-    with pytest.raises(InvalidParameterError, match="temperature must be a non-negative number"):
+    with pytest.raises(InvalidParameterError, match="temperature must be a non-negative number or None"):
         LLMModelConfig(temperature=bad)  # type: ignore[arg-type]
+
+
+def test_llm_model_config_temperature_defaults_to_unset():
+    # Unset means the request leaves temperature out: the default model (Claude Sonnet 5.5) rejects it.
+    assert LLMModelConfig().temperature is None
+
+
+def test_llm_model_config_accepts_zero_temperature():
+    assert LLMModelConfig(temperature=0.0).temperature == 0.0
 
 
 def test_llm_model_config_accepts_valid_budget_values():
@@ -320,13 +329,13 @@ def test_llm_model_config_custom_values():
     assert config.api_key == "secret_scope/secret_key"
     assert config.api_base == "https://api.openai.com"
     assert config.max_tokens == 1000
-    assert config.temperature == 0.0
+    assert config.temperature is None
     assert config.timeout == 30.0
 
 
 def test_llm_model_config_budget_overrides():
     config = LLMModelConfig(max_tokens=500, temperature=0.7, timeout=15.0)
-    assert config.model_name == "databricks/databricks-claude-sonnet-4-5"
+    assert config.model_name == "databricks/databricks-claude-sonnet-5-5"
     assert config.api_key == ""
     assert config.api_base == ""
     assert config.max_tokens == 500
@@ -403,7 +412,7 @@ def test_workspace_config_loads_llm_credentials_from_config_file():
 def test_llm_config_defaults():
     config = LLMConfig()
     assert isinstance(config.model, LLMModelConfig)
-    assert config.model.model_name == "databricks/databricks-claude-sonnet-4-5"
+    assert config.model.model_name == "databricks/databricks-claude-sonnet-5-5"
 
 
 def test_llm_config_with_custom_model():

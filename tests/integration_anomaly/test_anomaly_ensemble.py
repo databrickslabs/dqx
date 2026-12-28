@@ -1,5 +1,6 @@
 """Integration tests for ensemble anomaly detection."""
 
+import pytest
 from pyspark.sql import SparkSession
 
 from databricks.labs.dqx.config import AnomalyParams
@@ -13,6 +14,7 @@ from tests.integration_anomaly.conftest import (
 )
 
 
+@pytest.mark.anomaly_core
 def test_ensemble_training(spark: SparkSession, make_random, anomaly_engine, anomaly_registry_prefix):
     """Test training an ensemble of models."""
     unique_id = make_random(8).lower()
@@ -86,6 +88,7 @@ def test_ensemble_scoring_with_confidence(
     assert any(std is not None and std > 0 for std in std_values)
 
 
+@pytest.mark.anomaly_core
 def test_ensemble_scoring_distributed_path(
     ws,
     spark: SparkSession,
@@ -93,7 +96,7 @@ def test_ensemble_scoring_distributed_path(
     anomaly_engine,
     anomaly_registry_prefix,
 ):
-    """Exercise distributed ensemble scoring path (driver_only disabled)."""
+    """Score an ensemble on the distributed and driver_only paths; both serve the same members, so they agree."""
     unique_id = make_random(8).lower()
     model_name = f"{anomaly_registry_prefix}.test_ensemble_distributed_{make_random(4).lower()}"
     registry_table = f"{anomaly_registry_prefix}.{unique_id}_registry"
@@ -104,17 +107,20 @@ def test_ensemble_scoring_distributed_path(
     df = spark.createDataFrame([(1, 100.0, 2.0)], "transaction_id int, amount double, quantity double")
 
     dq_engine = DQEngine(ws, spark)
-    check = create_anomaly_check_rule(
-        model_name=model_name,
-        registry_table=registry_table,
-        enable_confidence_std=True,
-        enable_contributions=False,
-        driver_only=False,
-    )
+    infos = {}
+    for driver_only in (False, True):
+        check = create_anomaly_check_rule(
+            model_name=model_name,
+            registry_table=registry_table,
+            enable_confidence_std=True,
+            enable_contributions=False,
+            driver_only=driver_only,
+        )
+        infos[driver_only] = dq_engine.apply_checks(df, [check]).collect()[0]["_dq_info"][0]["anomaly"]
 
-    result = dq_engine.apply_checks(df, [check])
-    row = result.collect()[0]
-    assert row["_dq_info"][0]["anomaly"]["confidence_std"] is not None
+    assert infos[False]["confidence_std"] is not None
+    assert infos[True]["score"] == pytest.approx(infos[False]["score"])
+    assert infos[True]["confidence_std"] == pytest.approx(infos[False]["confidence_std"])
 
 
 def test_ensemble_with_feature_contributions(

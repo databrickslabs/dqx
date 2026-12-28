@@ -1,6 +1,5 @@
 """Serialized, deployment-agnostic setup reconciliation for DQX Studio."""
 
-import asyncio
 import dataclasses
 import logging
 import re
@@ -48,6 +47,7 @@ from databricks_labs_dqx_app.backend.setup.resources import (
     build_active_resources,
 )
 from databricks_labs_dqx_app.backend.setup.runtime import SetupRuntime
+from databricks_labs_dqx_app.backend.worker_threads import run_in_worker
 from databricks_labs_dqx_app.backend.sanitization import replace_control_characters
 from databricks_labs_dqx_app.backend.sql_executor import SqlExecutor
 
@@ -338,10 +338,10 @@ class SetupOrchestrator:
             *locked* when locked with different choices.
         """
         async with self.runtime.activation_lock:
-            if await asyncio.to_thread(store.is_locked):
-                saved = await asyncio.to_thread(store.load)
+            if await run_in_worker(store.is_locked):
+                saved = await run_in_worker(store.load)
                 return "unchanged" if saved == choices else "locked"
-            await asyncio.to_thread(partial(store.save, choices, user_email=user_email))
+            await run_in_worker(partial(store.save, choices, user_email=user_email))
             return "saved"
 
     async def reconcile(
@@ -430,12 +430,12 @@ class SetupOrchestrator:
                 or SetupActionId.OVERRIDE not in step.actions
             ):
                 return None
-            fingerprint = await asyncio.to_thread(self._override_fingerprint, step_id, bound)
+            fingerprint = await run_in_worker(self._override_fingerprint, step_id, bound)
             if fingerprint is None:
                 return None
             if step_id == SetupStepId.AI and bound.ai is not None:
-                await asyncio.to_thread(partial(bound.ai.keep_enabled, user_email=actor))
-            saved = await asyncio.to_thread(partial(self.overrides.record, step_id, fingerprint, user_email=actor))
+                await run_in_worker(partial(bound.ai.keep_enabled, user_email=actor))
+            saved = await run_in_worker(partial(self.overrides.record, step_id, fingerprint, user_email=actor))
             if not saved:
                 return None
         return await self.reconcile(setup_user=actor, reader_ws=reader_ws, reader_sql_factory=reader_sql_factory)
@@ -479,7 +479,7 @@ class SetupOrchestrator:
         if checked is None:
             return None
         statements = checked.grant_statements if _has_grants(checked.grant_statements) else ()
-        run = await asyncio.to_thread(run_grant_statements, statements, executor)
+        run = await run_in_worker(run_grant_statements, statements, executor)
         report = await self.reconcile(setup_user=setup_user, reader_ws=reader_ws, reader_sql_factory=reader_sql_factory)
         return SetupApplyGrantsResponse(report=report, applied=run.applied, total=run.total, failed=run.failed)
 
@@ -522,7 +522,7 @@ class SetupOrchestrator:
             job_id = self.runtime.job_id
             if job_id is None:
                 raise TaskRunnerJobUnavailableError()
-            await asyncio.to_thread(self.jobs.set_run_as, job_id, normalized)
+            await run_in_worker(self.jobs.set_run_as, job_id, normalized)
         return await self.reconcile(setup_user=setup_user, reader_ws=reader_ws, reader_sql_factory=reader_sql_factory)
 
     async def check_task_runner_access(
@@ -552,7 +552,7 @@ class SetupOrchestrator:
         """
         normalized = self._task_runner_candidate(application_id)
         bound = self._task_runner_bound()
-        permission = await asyncio.to_thread(self.jobs.app_permission_on, normalized, self.app_sp_id)
+        permission = await run_in_worker(self.jobs.app_permission_on, normalized, self.app_sp_id)
         grants = await self._picked_runner_grants(bound, normalized, reader_ws, reader_sql_factory)
         return TaskRunnerAccessResponse(
             sp_permission=permission,
@@ -591,13 +591,11 @@ class SetupOrchestrator:
         normalized = self._task_runner_candidate(application_id)
         bound = self._task_runner_bound()
         executor = reader_sql_factory(bound.resources)
-        grants = await asyncio.to_thread(
-            partial(bound.checkers.runner_grants, normalized, reader_ws, reader_sql=executor)
-        )
+        grants = await run_in_worker(partial(bound.checkers.runner_grants, normalized, reader_ws, reader_sql=executor))
         if not grants.grant_statements:
             return TaskRunnerGrantsResponse(applied=0, total=0, grants_unverified=bool(grants.unreadable))
-        run = await asyncio.to_thread(run_grant_statements, grants.grant_statements, executor)
-        remaining = await asyncio.to_thread(
+        run = await run_in_worker(run_grant_statements, grants.grant_statements, executor)
+        remaining = await run_in_worker(
             partial(bound.checkers.runner_grants, normalized, reader_ws, reader_sql=executor)
         )
         return TaskRunnerGrantsResponse(
@@ -636,7 +634,7 @@ class SetupOrchestrator:
         reader_sql_factory: ReaderSqlFactory,
     ) -> RunnerGrants:
         executor = reader_sql_factory(bound.resources)
-        return await asyncio.to_thread(partial(bound.checkers.runner_grants, principal, reader_ws, reader_sql=executor))
+        return await run_in_worker(partial(bound.checkers.runner_grants, principal, reader_ws, reader_sql=executor))
 
     async def _grant_step_check(
         self,
@@ -659,10 +657,10 @@ class SetupOrchestrator:
             The step's fresh result, or None for a step whose check never lists GRANT statements.
         """
         if step_id == SetupStepId.UNITY_CATALOG:
-            return await asyncio.to_thread(partial(bound.checkers.check_unity_catalog, reader_sql, reader_ws=reader_ws))
+            return await run_in_worker(partial(bound.checkers.check_unity_catalog, reader_sql, reader_ws=reader_ws))
         if step_id == SetupStepId.STORAGE:
             # Only inspects: storage that lacks grants already exists.
-            return await asyncio.to_thread(partial(bound.checkers.ensure_storage, provision=False))
+            return await run_in_worker(partial(bound.checkers.ensure_storage, provision=False))
         if step_id == SetupStepId.TASK_RUNNER:
             job_id = self.runtime.job_id
             if job_id is None:
@@ -671,7 +669,7 @@ class SetupOrchestrator:
             include_outputs = any(
                 step.id == SetupStepId.MIGRATIONS and step.state == StepState.PASSED for step in shown.steps
             )
-            return await asyncio.to_thread(
+            return await run_in_worker(
                 partial(
                     bound.checkers.check_runner_access,
                     job_id,
@@ -681,10 +679,10 @@ class SetupOrchestrator:
                 )
             )
         if step_id == SetupStepId.ACCESS:
-            return await asyncio.to_thread(bound.access.reconcile_access, reader_sql, reader_ws)
+            return await run_in_worker(bound.access.reconcile_access, reader_sql, reader_ws)
         if step_id == SetupStepId.AI and bound.ai is not None:
             # Only inspects: the re-check after the statements run decides the AI setting.
-            return await asyncio.to_thread(partial(bound.ai.check_ai_access, reader_ws, inspect_only=True))
+            return await run_in_worker(partial(bound.ai.check_ai_access, reader_ws, inspect_only=True))
         return None
 
     async def _run_steps(
@@ -707,14 +705,14 @@ class SetupOrchestrator:
             return self._record(steps, step, progress=progress, upcoming=upcoming)
 
         async def advance_bound(step: SetupStep) -> SetupReport | None:
-            return advance(await asyncio.to_thread(self._apply_override, step))
+            return advance(await run_in_worker(self._apply_override, step))
 
-        step = await asyncio.to_thread(self.bootstrap_checks.check_app_identity)
+        step = await run_in_worker(self.bootstrap_checks.check_app_identity)
         if stopped := advance(step):
             return stopped
 
         for lakebase_check in (self.bootstrap_checks.check_lakebase, self.bootstrap_checks.ensure_lakebase_schema):
-            step = await asyncio.to_thread(lakebase_check)
+            step = await run_in_worker(lakebase_check)
             if stopped := advance(step):
                 return stopped
         if stopped := advance(await self._run_postgres_migrations()):
@@ -732,7 +730,7 @@ class SetupOrchestrator:
         if reader_sql is None and reader_sql_factory is not None:
             reader_sql = reader_sql_factory(bound.resources)
 
-        step = await asyncio.to_thread(bound.checkers.check_unity_catalog, reader_sql, reader_ws=reader_ws)
+        step = await run_in_worker(bound.checkers.check_unity_catalog, reader_sql, reader_ws=reader_ws)
         if stopped := await advance_bound(step):
             return stopped
 
@@ -743,7 +741,7 @@ class SetupOrchestrator:
         if stopped := advance(step):
             return stopped
 
-        step = await asyncio.to_thread(bound.checkers.check_warehouse)
+        step = await run_in_worker(bound.checkers.check_warehouse)
         if stopped := await advance_bound(step):
             return stopped
 
@@ -757,7 +755,7 @@ class SetupOrchestrator:
             return stopped
 
         job_id = self.runtime.require_job_id()
-        step = await asyncio.to_thread(
+        step = await run_in_worker(
             bound.checkers.check_runner_access,
             job_id,
             reader_ws=reader_ws,
@@ -767,7 +765,7 @@ class SetupOrchestrator:
         if stopped := await advance_bound(step):
             return stopped
         try:
-            await asyncio.to_thread(
+            await run_in_worker(
                 self.app_settings.record_setup_completion,
                 job_id,
                 datetime.now(timezone.utc),
@@ -786,16 +784,16 @@ class SetupOrchestrator:
         if stopped := advance(await self._activate(bound)):
             return stopped
 
-        step = await asyncio.to_thread(bound.access.reconcile_access, reader_sql, reader_ws)
+        step = await run_in_worker(bound.access.reconcile_access, reader_sql, reader_ws)
         if stopped := await advance_bound(step):
             return stopped
 
         if bound.ai is not None:
-            step = await asyncio.to_thread(bound.ai.check_ai_access, reader_ws)
+            step = await run_in_worker(bound.ai.check_ai_access, reader_ws)
             if stopped := await advance_bound(step):
                 return stopped
 
-        step = await asyncio.to_thread(bound.access.check_app_sharing, reader_ws)
+        step = await run_in_worker(bound.access.check_app_sharing, reader_ws)
         if stopped := await advance_bound(step):
             return stopped
 
@@ -851,7 +849,7 @@ class SetupOrchestrator:
 
     async def _refresh_job_admin(self, setup_user: str) -> None:
         try:
-            await asyncio.to_thread(self.jobs.grant_setup_admin, self.runtime.require_job_id(), setup_user)
+            await run_in_worker(self.jobs.grant_setup_admin, self.runtime.require_job_id(), setup_user)
         except Exception:
             logger.warning(
                 "Could not refresh setup administrator access to the Studio task-runner job; "
@@ -860,7 +858,7 @@ class SetupOrchestrator:
 
     async def _resolve_configuration(self) -> tuple[ResolvedConfiguration | None, SetupStep]:
         try:
-            resolved = await asyncio.to_thread(self.configuration.resolve)
+            resolved = await run_in_worker(self.configuration.resolve)
         except Exception as error:
             logger.warning(f"Could not resolve the Studio setup configuration ({type(error).__name__})")
             return None, _failed(
@@ -913,13 +911,13 @@ class SetupOrchestrator:
         return _passed(SetupStepId.CONFIGURATION, _CONFIGURED_SUMMARY)
 
     async def _ensure_storage(self, bound: BoundSetup, resolved: ResolvedConfiguration, actor: str | None) -> SetupStep:
-        step = await asyncio.to_thread(
+        step = await run_in_worker(
             partial(bound.checkers.ensure_storage, provision=resolved.source == ConfigurationSource.SAVED)
         )
         if step.state != StepState.PASSED or resolved.locked:
             return step
         try:
-            await asyncio.to_thread(partial(self.configuration.lock, user_email=actor))
+            await run_in_worker(partial(self.configuration.lock, user_email=actor))
         except Exception as error:
             logger.warning(f"Could not lock the Studio setup configuration ({type(error).__name__})")
             return _failed(
@@ -968,29 +966,29 @@ class SetupOrchestrator:
             saved = (
                 None
                 if self.job_managed_by_deployment
-                else await asyncio.to_thread(self.app_settings.saved_task_runner_job_id)
+                else await run_in_worker(self.app_settings.saved_task_runner_job_id)
             )
             if configured is None and saved is not None:
                 configured = str(saved)
-            resolved = await asyncio.to_thread(self.jobs.resolve, configured)
+            resolved = await run_in_worker(self.jobs.resolve, configured)
             self.runtime.job_id = resolved.job_id
             if not self.job_managed_by_deployment and saved != resolved.job_id:
-                await asyncio.to_thread(self.app_settings.save_task_runner_job_id, resolved.job_id)
+                await run_in_worker(self.app_settings.save_task_runner_job_id, resolved.job_id)
             try:
                 if setup_user is not None:
-                    await asyncio.to_thread(self.jobs.grant_setup_admin, resolved.job_id, setup_user)
+                    await run_in_worker(self.jobs.grant_setup_admin, resolved.job_id, setup_user)
                 try:
                     # Done here rather than only in the later job configuration, so a job whose setup
                     # stops at this step can't keep the tags an older install would adopt it by.
-                    await asyncio.to_thread(self.jobs.remove_legacy_discovery_tags, resolved.job_id)
+                    await run_in_worker(self.jobs.remove_legacy_discovery_tags, resolved.job_id)
                 except NotFound:
-                    if not await asyncio.to_thread(self.jobs.exists, resolved.job_id):
+                    if not await run_in_worker(self.jobs.exists, resolved.job_id):
                         raise
                     logger.warning(f"Could not remove legacy tags from the task-runner job ({NotFound.__name__})")
                 except Exception as error:
                     logger.warning(f"Could not remove legacy tags from the task-runner job ({_diagnostic(error)})")
                 try:
-                    await asyncio.to_thread(
+                    await run_in_worker(
                         self.jobs.grant_audience_view,
                         resolved.job_id,
                         bound.resources.audience.workspace_principals,
@@ -998,7 +996,7 @@ class SetupOrchestrator:
                 except NotFound:
                     # NotFound can also mean an unknown principal; only a job that is really gone propagates
                     # to the deleted-job handling below.
-                    if not await asyncio.to_thread(self.jobs.exists, resolved.job_id):
+                    if not await run_in_worker(self.jobs.exists, resolved.job_id):
                         raise
                     logger.warning(
                         f"Could not give Studio users view access to the task-runner job ({NotFound.__name__})"
@@ -1009,7 +1007,7 @@ class SetupOrchestrator:
                     logger.warning(
                         f"Could not give Studio users view access to the task-runner job ({type(error).__name__})"
                     )
-                step = await asyncio.to_thread(
+                step = await run_in_worker(
                     partial(
                         self.jobs.validate_run_as,
                         resolved.job_id,
@@ -1019,11 +1017,11 @@ class SetupOrchestrator:
                 )
             except NotFound:
                 # NotFound can also mean an unknown principal; only forget a job that is really gone.
-                if await asyncio.to_thread(self.jobs.exists, resolved.job_id):
+                if await run_in_worker(self.jobs.exists, resolved.job_id):
                     raise
                 self.runtime.job_id = None
                 if not self.job_managed_by_deployment:
-                    await asyncio.to_thread(self.app_settings.forget_task_runner_job_id)
+                    await run_in_worker(self.app_settings.forget_task_runner_job_id)
                 return _failed(
                     SetupStepId.TASK_RUNNER,
                     "task_runner_job_missing",
@@ -1036,7 +1034,7 @@ class SetupOrchestrator:
                 )
             if step.state != StepState.PASSED:
                 return step
-            return await asyncio.to_thread(
+            return await run_in_worker(
                 bound.checkers.check_runner_access, resolved.job_id, reader_ws=reader_ws, reader_sql=reader_sql
             )
         except Exception as error:
@@ -1064,7 +1062,7 @@ class SetupOrchestrator:
                 "Studio couldn't upload its application files to the wheels volume.",
             )
         try:
-            await asyncio.to_thread(self.jobs.configure, self.runtime.require_job_id(), wheel_paths)
+            await run_in_worker(self.jobs.configure, self.runtime.require_job_id(), wheel_paths)
         except Exception as error:
             logger.error(f"Task-runner job update failed ({_diagnostic(error)})")
             return _failed(
@@ -1077,7 +1075,7 @@ class SetupOrchestrator:
 
     async def _run_postgres_migrations(self) -> SetupStep:
         try:
-            await asyncio.to_thread(self.pg_migrations.run_all)
+            await run_in_worker(self.pg_migrations.run_all)
         except Exception as error:
             logger.error(f"Lakebase migration failed ({_diagnostic(error)})")
             return _failed(
@@ -1089,7 +1087,7 @@ class SetupOrchestrator:
 
     async def _run_delta_migrations(self, bound: BoundSetup) -> SetupStep:
         try:
-            await asyncio.to_thread(bound.delta_migrations.run_all)
+            await run_in_worker(bound.delta_migrations.run_all)
         except Exception as error:
             logger.error(f"Delta migration failed ({_diagnostic(error)})")
             return _failed(

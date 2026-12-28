@@ -296,6 +296,36 @@ def test_save_and_load_checks_from_table_preserves_message_expr(ws, make_schema,
     assert loaded[0]["message_expr"] == "'custom message'"
 
 
+def test_save_and_load_checks_from_table_preserves_severity_thresholds(ws, make_schema, make_random, spark):
+    """Severity thresholds round-trip through the Delta table backend; checks without them load without the keys."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+
+    engine = DQEngine(ws, spark)
+    config = TableChecksStorageConfig(location=table_name, run_config_name="default")
+
+    with_thresholds = {
+        "name": "id_is_null",
+        "criticality": "warn",
+        "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+        "severity_warn_if": "> 1",
+        "severity_error_if": ">= 50",
+    }
+    without_thresholds = {
+        "name": "name_is_null",
+        "check": {"function": "is_not_null", "arguments": {"column": "name"}},
+    }
+    engine.save_checks([with_thresholds, without_thresholds], config=config)
+
+    loaded = {check["name"]: check for check in engine.load_checks(config=config)}
+
+    assert loaded["id_is_null"]["severity_warn_if"] == "> 1"
+    assert loaded["id_is_null"]["severity_error_if"] == ">= 50"
+    assert "severity_warn_if" not in loaded["name_is_null"]
+    assert "severity_error_if" not in loaded["name_is_null"]
+
+
 def test_save_and_load_checks_from_table_with_custom_dataset_rule(ws, make_schema, make_random, spark):
     """A serialized custom dataset rule saves and loads through table storage when custom_check_functions is passed."""
     catalog_name = TEST_CATALOG
@@ -876,6 +906,54 @@ def test_save_to_legacy_delta_table_without_message_expr_adds_column_and_round_t
     )
     with_message_expr = [check for check in loaded if check.get("message_expr") == "'custom message'"]
     assert len(with_message_expr) == 1
+
+
+def test_save_to_legacy_delta_table_without_severity_threshold_columns_adds_them_and_round_trips(
+    ws, make_schema, make_random, spark
+):
+    """Saving to a legacy table lacking the severity threshold columns ALTERs them in and round-trips them."""
+    catalog_name = TEST_CATALOG
+    schema_name = make_schema(catalog_name=catalog_name).name
+    table_name = f"{catalog_name}.{schema_name}.t{make_random(10).lower()}"
+
+    legacy_df = spark.createDataFrame(
+        [
+            [
+                "a_is_null",
+                "error",
+                {"function": "is_not_null", "for_each_column": [], "arguments": {}},
+                None,
+                "default",
+                None,
+            ]
+        ],
+        TEST_CHECKS_TABLE_SCHEMA,
+    )
+    legacy_df.write.saveAsTable(table_name)
+    assert "severity_warn_if" not in spark.read.table(table_name).columns
+
+    checks = [
+        {
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "id"}},
+            "severity_warn_if": "> 0",
+            "severity_error_if": ">= 10",
+        }
+    ]
+    engine = DQEngine(ws, spark)
+    config = TableChecksStorageConfig(location=table_name, mode="append")
+    # Must not raise a schema-mismatch AnalysisException against the legacy table.
+    engine.save_checks(checks, config=config)
+
+    columns = spark.read.table(table_name).columns
+    assert "severity_warn_if" in columns
+    assert "severity_error_if" in columns
+    loaded = engine.load_checks(
+        config=TableChecksStorageConfig(location=table_name, rule_set_fingerprint=None),
+    )
+    with_thresholds = [check for check in loaded if check.get("severity_warn_if") == "> 0"]
+    assert len(with_thresholds) == 1
+    assert with_thresholds[0]["severity_error_if"] == ">= 10"
 
 
 def test_save_idempotency_overwrite_mode(ws, make_schema, make_random, spark):

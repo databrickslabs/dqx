@@ -4,7 +4,7 @@ import pyspark.sql.functions as F
 from pyspark.sql.types import StructType, StructField, StringType, IntegerType
 from tests.constants import TEST_CATALOG
 from tests.llm_endpoints import RULES_GENERATOR_TEST_MODEL
-from databricks.labs.dqx.engine import DQEngineCore
+from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.profiler.generator import DQGenerator
 from databricks.labs.dqx.config import LLMModelConfig, InputConfig
 from databricks.labs.dqx.check_funcs import make_condition, register_rule
@@ -88,14 +88,15 @@ def test_generate_dq_rules_ai_assisted_with_input_table_and_user_input(ws, spark
         input_config=InputConfig(location=input_table.full_name),
     )
 
-    assert len(actual_checks) == 1
-    assert actual_checks[0] == {
-        "check": {
-            "arguments": {"column": "name", "negate": False, "regex": "^[^cC].*"},
-            "function": "regex_match",
-        },
-        "criticality": "error",
-    }, "AI generated check should match profiler workflow example"
+    # Models write this rule differently (Claude Sonnet 4.5: regex "^[^cC].*"; Sonnet 5.5: regex "^c" with
+    # negate=True), so check what the rule does rather than its exact text. Whether "C" or an empty name
+    # passes is left to the model, since the requirement doesn't say.
+    assert len(actual_checks) == 1, f"Expected exactly one generated check: {actual_checks}"
+    assert actual_checks[0]["criticality"] == "error"
+    names = spark.createDataFrame([("carl",), ("anna",), ("bob",)], "name string")
+    _, invalid = DQEngine(ws, spark).apply_checks_by_metadata_and_split(names, actual_checks)
+    flagged = sorted(row["name"] for row in invalid.collect())
+    assert flagged == ["carl"], f"AI generated check should flag only names starting with 'c': {actual_checks}"
 
 
 def test_generate_dq_rules_ai_assisted_with_input_path(ws, spark, make_directory):

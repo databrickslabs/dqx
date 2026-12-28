@@ -211,12 +211,27 @@ def _assert_partitioned_filtered_checks(
     _assert_contribution_parity(expected, included)
 
 
-@pytest.mark.parametrize(
-    "profile,ensemble_size",
-    [("distribution", None), ("distribution", 3), ("correlation", None)],
-    ids=["single", "ensemble", "correlation"],
-)
-@pytest.mark.parametrize("context", ["plain", "combined"])
+# Every context x profile pair. The combined single-model and correlation cases are in Core: between them
+# they cover driver_only scoring, baseline_by and baseline_over_time, unseen and null groups, the stale flag
+# and contributions for both profiles.
+_SCORING_CONTRACT_CASES = [
+    pytest.param(
+        context,
+        profile,
+        ensemble_size,
+        id=f"{context}-{case}",
+        marks=[pytest.mark.anomaly_core] if context == "combined" and case in {"single", "correlation"} else [],
+    )
+    for context in ("plain", "combined")
+    for case, profile, ensemble_size in (
+        ("single", "distribution", None),
+        ("ensemble", "distribution", 3),
+        ("correlation", "correlation", None),
+    )
+]
+
+
+@pytest.mark.parametrize("context,profile,ensemble_size", _SCORING_CONTRACT_CASES)
 def test_public_driver_scoring_contract(
     ws, spark, quick_model_factory, scoring_contract_data, profile: str, ensemble_size: int | None, context: str
 ) -> None:

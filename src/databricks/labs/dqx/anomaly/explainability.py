@@ -16,7 +16,7 @@ Requires the 'anomaly' extras: pip install databricks-labs-dqx[anomaly]
 """
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +32,7 @@ from databricks.labs.dqx.anomaly.scoring_config import (
     TAIL_ANCHOR_PERCENTILE,
     TAIL_RATE_PERCENTILE,
     ScoringOutputColumns,
+    group_severity_knots,
 )
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks.labs.dqx.reporting_columns import DefaultColumnNames
@@ -556,81 +557,212 @@ def severity_from_scores(scores: np.ndarray, quantile_points: list[tuple[float, 
     function, so a threshold between those knots fired on well under the share of rows it promised.
     """
     points = sorted(quantile_points, key=lambda p: p[0])
-    by_percentile = dict(points)
-    anchor = by_percentile.get(TAIL_ANCHOR_PERCENTILE)
-    rate = by_percentile.get(TAIL_RATE_PERCENTILE)
-
     values = np.asarray(scores, dtype=float)
-    if anchor is None or rate is None:
-        return _linear_severity_from_scores(values, points)
+    flat = values.reshape(-1)
+    bounds = np.broadcast_to(np.array([q for _, q in points], dtype=float), (flat.size, len(points)))
+    return _severity_from_knots(flat, [float(p) for p, _ in points], bounds).reshape(values.shape)
 
-    body = [(p, q) for p, q in points if p <= TAIL_ANCHOR_PERCENTILE]
-    severity = _linear_severity_from_scores(values, body)
+
+def _severity_from_knots(values: np.ndarray, percentiles: Sequence[float], bounds: np.ndarray) -> np.ndarray:
+    """Severity of each score against its own calibration curve.
+
+    *bounds* holds one curve per score: row *i* gives the score bound of each entry of *percentiles*
+    (ascending) for *values[i]*. One curve broadcast to every row is the global calibration; a different
+    curve per row is per-group calibration. Mirrors *_piecewise_severity_expr*, including its fallback to
+    the linear chain over the knots above p95 when a curve's tail has no width, decided per row as Spark
+    decides it.
+    """
+    anchor_at = _last_position(percentiles, TAIL_ANCHOR_PERCENTILE)
+    rate_at = _last_position(percentiles, TAIL_RATE_PERCENTILE)
+    if anchor_at is None or rate_at is None:
+        return _linear_severity_from_knots(values, percentiles, bounds)
+
+    head = [i for i, p in enumerate(percentiles) if p <= TAIL_ANCHOR_PERCENTILE]
+    severity = _linear_severity_from_knots(values, [percentiles[i] for i in head], bounds[:, head])
+    anchor = bounds[:, anchor_at]
+    rate = bounds[:, rate_at]
     above = values > anchor
-    if rate <= anchor:
-        tail = [(p, q) for p, q in points if p >= TAIL_ANCHOR_PERCENTILE]
-        severity[above] = _linear_severity_from_scores(values[above], tail)
-        return severity
+    degenerate = above & (rate <= anchor)
+    if degenerate.any():
+        tail = [i for i, p in enumerate(percentiles) if p >= TAIL_ANCHOR_PERCENTILE]
+        severity[degenerate] = _linear_severity_from_knots(
+            values[degenerate], [percentiles[i] for i in tail], bounds[degenerate][:, tail]
+        )
 
+    exponential = above & ~degenerate
     head_tail_probability = 100.0 - TAIL_ANCHOR_PERCENTILE
     base = head_tail_probability / (100.0 - TAIL_RATE_PERCENTILE)
-    severity[above] = 100.0 - head_tail_probability * np.power(base, -(values[above] - anchor) / (rate - anchor))
+    severity[exponential] = 100.0 - head_tail_probability * np.power(
+        base, -(values[exponential] - anchor[exponential]) / (rate[exponential] - anchor[exponential])
+    )
     return severity
 
 
-def _linear_severity_from_scores(values: np.ndarray, points: list[tuple[float, float]]) -> np.ndarray:
-    """Match Spark's first matching upper bound, including repeated score knots."""
-    if not points:
+def _last_position(percentiles: Sequence[float], percentile: float) -> int | None:
+    """Position of the last knot at *percentile*: the one a percentile-keyed lookup resolves to."""
+    positions = [i for i, p in enumerate(percentiles) if p == percentile]
+    return positions[-1] if positions else None
+
+
+def _linear_severity_from_knots(values: np.ndarray, percentiles: Sequence[float], bounds: np.ndarray) -> np.ndarray:
+    """Match Spark's first matching upper bound, including repeated score knots, with one curve per row."""
+    if not percentiles:
         return np.full(values.shape, np.nan)
-    previous_p, previous_q = points[0]
-    severity = np.full(values.shape, float(points[-1][0]))
+    previous_p = float(percentiles[0])
+    previous_q = bounds[:, 0]
+    severity = np.full(values.shape, float(percentiles[-1]))
     matched = values <= previous_q
-    severity[matched] = float(previous_p)
-    for percentile, bound in points[1:]:
+    severity[matched] = previous_p
+    for position in range(1, len(percentiles)):
+        percentile = float(percentiles[position])
+        bound = bounds[:, position]
         selected = ~matched & (values <= bound)
         span = bound - previous_q
-        severity[selected] = (
-            float(percentile)
-            if span == 0
-            else previous_p + (values[selected] - previous_q) * (percentile - previous_p) / span
-        )
+        # Masks rather than np.where, which would evaluate the division on a zero span too.
+        flat = selected & (span == 0)
+        ramp = selected & (span != 0)
+        severity[flat] = percentile
+        severity[ramp] = previous_p + (values[ramp] - previous_q[ramp]) * (percentile - previous_p) / span[ramp]
         matched |= selected
         previous_p, previous_q = percentile, bound
     severity[np.isnan(values)] = np.nan
     return severity
 
 
-@dataclass(frozen=True)
-class AttributionGate:
-    """Actual calibration curves used only to admit rows to attribution.
+def _read_only(array: np.ndarray) -> np.ndarray:
+    """Mark *array* read-only, so a gate's curves cannot drift from the Spark lookup they must match."""
+    array.setflags(write=False)
+    return array
 
-    The authoritative Spark severity still determines the public verdict. Taking a maximum of
-    complete curves includes every row any supported comparison would flag without inventing
-    a new curve from unrelated knots. Evaluation uses only batch-sized arrays.
+
+@dataclass(frozen=True, eq=False)
+class AttributionGate:
+    """Each row's own severity calibration, evaluated only to decide which rows are attributed.
+
+    A grouped model calibrates severity per group: the public severity, and with it the contribution mask,
+    uses the curve of the row's own group, and the global curve for a group without one. The gate
+    evaluates exactly that curve for each row, so attribution runs on the rows whose contributions are
+    published and on no others. The curves a batch needs are gathered by key and evaluated in one
+    vectorised pass, so the cost does not depend on how many groups the model has.
+
+    A row of a group the model never saw gets no severity and is never attributed. That is safe only
+    because *null_out_unseen_baseline_scores* nulls such a row's contributions under every configuration;
+    both use the same list of known groups. When no known groups were recorded, scoring treats no group as
+    unseen, and neither does the gate.
+
+    *from_calibrations* builds the arrays read-only: the gate must keep matching the Spark lookup built from
+    the same calibrations, so its curves are not meant to change after construction.
+
+    Attributes:
+        percentiles: Percentiles shared by every curve, ascending.
+        knots: Score bounds with one curve per row; row 0 is the global curve.
+        group_index: Every known or calibrated group key.
+        curve_rows: For each *group_index* entry, its row in *knots*, or 0 for a group without its own curve.
+        seen: For each *group_index* entry, whether scoring treats the group as known.
+        enforce_known: Whether a key outside *group_index* belongs to an unseen group.
     """
 
-    curves: tuple[tuple[tuple[float, float], ...], ...]
+    percentiles: tuple[float, ...]
+    knots: np.ndarray
+    group_index: pd.Index
+    curve_rows: np.ndarray
+    seen: np.ndarray
+    enforce_known: bool
 
     @classmethod
     def from_calibrations(
         cls,
-        groups: dict[str, list[tuple[float, float]]],
-        fallback: list[tuple[float, float]],
+        groups: Mapping[str, Sequence[tuple[float, float]]],
+        fallback: Sequence[tuple[float, float]],
+        known_keys: Iterable[str] = (),
     ) -> "AttributionGate":
-        """Include the global fallback and complete group curves, skipping duplicates."""
-        percentiles = {p for p, _ in fallback}
-        curves = [tuple(sorted(fallback))] if fallback else []
-        curves.extend(
-            tuple(sorted(points)) for points in groups.values() if {p for p, _ in points} == percentiles and points
-        )
-        return cls(tuple(dict.fromkeys(curves)))
+        """Build the gate from the persisted calibrations.
 
-    def maximum_severity(self, scores: np.ndarray) -> np.ndarray:
-        """Return the most permissive severity across the stored real calibrations."""
-        maximum = np.full(np.asarray(scores).shape, -np.inf)
-        for curve in self.curves:
-            np.maximum(maximum, severity_from_scores(scores, list(curve)), out=maximum)
-        return maximum
+        Args:
+            groups: Per group key, that group's (percentile, score) calibration points.
+            fallback: The global (percentile, score) calibration points.
+            known_keys: Every group key the model was trained on, calibrated or not.
+
+        Returns:
+            A gate that resolves curves exactly as *add_baseline_severity_percentile_column* does.
+        """
+        knots = group_severity_knots(groups, fallback)
+        known = set(known_keys)
+        keys = list(dict.fromkeys([*knots.groups, *sorted(known)]))
+        curve_of = {key: row for row, key in enumerate(knots.groups, start=1)}
+        return cls(
+            percentiles=tuple(knots.percentiles),
+            knots=_read_only(
+                np.array([knots.fallback, *knots.groups.values()], dtype=float).reshape(
+                    1 + len(knots.groups), len(knots.percentiles)
+                )
+            ),
+            group_index=pd.Index(keys, dtype=object),
+            curve_rows=_read_only(np.array([curve_of.get(key, 0) for key in keys], dtype=np.intp)),
+            seen=_read_only(np.array([not known or key in known for key in keys], dtype=bool)),
+            enforce_known=bool(known),
+        )
+
+    @property
+    def has_group_keys(self) -> bool:
+        """Whether rows must be looked up by group key: some group has a curve or is known."""
+        return len(self.group_index) > 0
+
+    @property
+    def has_group_curves(self) -> bool:
+        """Whether any group has a calibration curve of its own."""
+        return len(self.knots) > 1
+
+    def severity(self, scores: np.ndarray, baseline_keys: np.ndarray | None = None) -> np.ndarray:
+        """Severity of each score on its own group's curve, or NaN for a group scoring treats as unseen.
+
+        Args:
+            scores: Raw anomaly scores.
+            baseline_keys: The group key of each score, as *baseline_key_column* computes it. Required
+                when *has_group_keys*.
+
+        Returns:
+            One severity per score.
+
+        Raises:
+            InvalidParameterError: When group keys are required but missing, or do not match *scores*.
+        """
+        values = np.asarray(scores, dtype=float).reshape(-1)
+        curve_rows = np.zeros(values.size, dtype=np.intp)
+        seen = np.ones(values.size, dtype=bool)
+        if self.has_group_keys:
+            if baseline_keys is None or len(baseline_keys) != values.size:
+                raise InvalidParameterError("Per-group attribution needs one baseline key per scored row.")
+            positions = self.group_index.get_indexer(np.asarray(baseline_keys, dtype=object))
+            found = positions >= 0
+            curve_rows[found] = self.curve_rows[positions[found]]
+            seen[found] = self.seen[positions[found]]
+            seen[~found] = not self.enforce_known
+        severity = _severity_from_knots(values, self.percentiles, self.knots[curve_rows])
+        severity[~seen] = np.nan
+        return severity
+
+    def key_column(self, baseline_key_col: str | None) -> str | None:
+        """The column the scorer must hand over with each row's group key, or None when none is needed.
+
+        Args:
+            baseline_key_col: The column feature engineering filled with each row's group key, if any.
+
+        Raises:
+            InvalidParameterError: When the gate needs group keys but the frame carries none.
+        """
+        if not self.has_group_keys:
+            return None
+        if baseline_key_col is None:
+            raise InvalidParameterError("Per-group attribution needs each row's baseline key column.")
+        return baseline_key_col
+
+    def global_severity(self, scores: np.ndarray) -> np.ndarray:
+        """Severity of each score on the global curve."""
+        values = np.asarray(scores, dtype=float).reshape(-1)
+        return _severity_from_knots(
+            values, self.percentiles, np.broadcast_to(self.knots[0], (values.size, len(self.percentiles)))
+        )
 
 
 def compute_gated_shap_contributions(
@@ -642,6 +774,7 @@ def compute_gated_shap_contributions(
     threshold: float | None,
     keys: AttributionKeys | None = None,
     gate: AttributionGate | None = None,
+    baseline_keys: np.ndarray | None = None,
 ) -> RowContributions:
     """Attribute only the rows whose severity reaches the anomaly threshold.
 
@@ -678,30 +811,33 @@ def compute_gated_shap_contributions(
             *from_metadata*.
             Attribution is keyed by source column when given, and the basis split is only attempted
             then, because an unlabelled split would publish raw engineered names.
-        gate: Complete comparison calibrations, when group-specific severity is available.
+        gate: Per-group calibration for a grouped model. When given, it alone decides which rows are
+            attributed, each on its own group's curve, and *quantile_points* is not used.
+        baseline_keys: The group key of each row, required with a *gate* that has group keys.
 
     Returns:
         *RowContributions*. *by_column* is unchanged from what this function has always produced.
     """
     num_rows = len(feature_matrix)
-    if threshold is None or not (quantile_points or (gate and gate.curves)):
+    calibrated = gate.percentiles if gate is not None else quantile_points
+    if threshold is None or not calibrated:
         return _contributions_for_frame(models, feature_matrix, engineered_feature_cols, keys)
 
     values = np.asarray(scores, dtype=float)
-    severity = (
-        gate.maximum_severity(values) if gate and gate.curves else severity_from_scores(values, quantile_points or [])
-    )
     cut = float(threshold) - _SEVERITY_GATE_EPSILON
-    anomalous_positions = np.flatnonzero(severity >= cut)
-    # A row only a group curve admits -- ordinary on the global curve -- is the one the pooled model may
-    # find nothing to attribute to, and the only one the group-relative fallback may explain. A row the
-    # global curve flags was flagged for a reason the pooled model should see; if it finds none, the
-    # all-None map stands rather than a group comparison that did not fire.
-    group_only = (
-        severity_from_scores(values, quantile_points) < cut
-        if quantile_points and gate and len(gate.curves) > 1
-        else np.zeros(num_rows, dtype=bool)
-    )
+    if gate is None:
+        admitted = severity_from_scores(values, quantile_points or []) >= cut
+        group_only = np.zeros(num_rows, dtype=bool)
+    else:
+        admitted = gate.severity(values, baseline_keys) >= cut
+        # A row only its group's curve flags -- ordinary on the global curve -- is the one the pooled model
+        # may find nothing to attribute to, and the only one the group-relative fallback may explain. A row
+        # the global curve flags was flagged for a reason the pooled model should see; if it finds none, the
+        # all-None map stands rather than a group comparison that did not fire.
+        group_only = (
+            admitted & (gate.global_severity(values) < cut) if gate.has_group_curves else np.zeros(num_rows, dtype=bool)
+        )
+    anomalous_positions = np.flatnonzero(admitted)
     by_column: list[dict[str, float | None] | None] = [None] * num_rows
     by_basis: list[dict[str, float | None] | None] = [None] * num_rows
     if anomalous_positions.size:

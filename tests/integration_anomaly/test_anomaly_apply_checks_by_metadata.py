@@ -17,6 +17,7 @@ from tests.integration_anomaly.constants import (
 )
 
 
+@pytest.mark.anomaly_core
 def test_apply_anomaly_check_by_metadata(ws, spark: SparkSession, shared_2d_model):
     """Test applying anomaly checks defined in YAML."""
     # Use shared pre-trained model (no training needed!)

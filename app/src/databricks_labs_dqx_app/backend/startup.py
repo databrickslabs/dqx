@@ -92,6 +92,7 @@ from databricks_labs_dqx_app.backend.setup.resources import ActiveResources, Boo
 from databricks_labs_dqx_app.backend.setup.resources import resolve_lakebase_connection
 from databricks_labs_dqx_app.backend.setup.runtime import setup_runtime
 from databricks_labs_dqx_app.backend.sql_executor import OltpExecutorProtocol, SqlExecutor
+from databricks_labs_dqx_app.backend.worker_threads import run_in_worker
 
 StartupHook = Callable[[], Awaitable[None] | None]
 
@@ -297,15 +298,39 @@ class StudioLifecycle:
     Args:
         pg_executor: Lakebase executor shared by every bound Studio context.
         binder: Binder owning the currently bound Studio context, once constructed.
+        closed: Whether the Lakebase executor has already been closed.
+        reconcile_task: Background startup reconcile, once it has been started.
     """
 
     pg_executor: PgExecutor
     binder: _Binder | None = None
     closed: bool = False
+    reconcile_task: asyncio.Task[None] | None = None
+
+    async def reconciled(self) -> None:
+        """Wait until the startup reconcile has finished.
+
+        An unexpected reconcile failure is published as a setup report rather than raised,
+        so this returns normally for it. Returns immediately when no reconcile was started.
+        """
+        if self.reconcile_task is not None:
+            await asyncio.wait([self.reconcile_task])
 
     async def stop(self) -> None:
-        """Deactivate the bound Studio context and close Lakebase exactly once."""
+        """Cancel the startup reconcile, deactivate the bound Studio context and close Lakebase exactly once.
+
+        The reconcile runs its blocking work through *run_in_worker*, so the cancelled task only
+        finishes once any in-flight worker thread has returned; Lakebase is never closed under it.
+        """
         failures: list[BaseException] = []
+        task = self.reconcile_task
+        if task is not None:
+            task.cancel()
+            await asyncio.wait([task])
+            self.reconcile_task = None
+            reconcile_error = None if task.cancelled() else task.exception()
+            if reconcile_error is not None:
+                failures.append(reconcile_error)
         if self.binder is not None:
             try:
                 await self.binder.release()
@@ -314,14 +339,47 @@ class StudioLifecycle:
         if not self.closed:
             self.closed = True
             try:
-                await asyncio.to_thread(self.pg_executor.close)
+                await run_in_worker(self.pg_executor.close)
             except BaseException as error:
                 failures.append(error)
         _raise_cleanup_failures(failures)
 
 
-async def start_studio(app: FastAPI) -> StudioLifecycle | None:
-    """Open Lakebase, construct setup collaborators, reconcile readiness, and never abort lifespan.
+RECONCILE_MAX_ATTEMPTS = 3
+RECONCILE_RETRY_DELAYS_SECONDS = (10.0, 30.0)
+RECONCILE_HUNG_WARNING_SECONDS = 300.0
+
+
+@dataclass(frozen=True)
+class ReconcilePolicy:
+    """Retry and watchdog settings for the background startup reconcile.
+
+    Args:
+        max_attempts: Total reconcile attempts before the failure is published.
+        retry_delays_seconds: Wait before each retry; entry *n* follows failed attempt *n*.
+        hung_warning_seconds: Log one warning when an attempt is still running after this long.
+            The attempt is never cancelled for being slow.
+        sleep: Coroutine function used for retry waits; injectable so tests need no real delay.
+    """
+
+    max_attempts: int = RECONCILE_MAX_ATTEMPTS
+    retry_delays_seconds: tuple[float, ...] = RECONCILE_RETRY_DELAYS_SECONDS
+    hung_warning_seconds: float = RECONCILE_HUNG_WARNING_SECONDS
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+DEFAULT_RECONCILE_POLICY = ReconcilePolicy()
+
+
+async def start_studio(
+    app: FastAPI, *, reconcile_policy: ReconcilePolicy = DEFAULT_RECONCILE_POLICY
+) -> StudioLifecycle | None:
+    """Open Lakebase, construct setup collaborators, and start readiness reconciliation in the background.
+
+    Only the quick foreground work runs here, so lifespan yields and the server starts accepting
+    requests while the setup gate reports *checking*. The full reconcile (grants, tags, migrations,
+    scheduler start) runs as a task owned by the returned lifecycle. Its unexpected failures are
+    published as a setup report, not raised.
 
     Studio storage is not required at startup: it is resolved from deployment configuration
     or saved setup choices and bound lazily by the setup orchestrator.
@@ -331,7 +389,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
 
     Returns:
         The lifecycle to pass to *stop_studio*, or *None* when the Lakebase or warehouse
-        bindings are unavailable.
+        bindings are unavailable. Foreground failures are cleaned up before this raises.
     """
     setup_runtime.publish(SetupReport(state=SetupState.CHECKING, steps=()))
     bootstrap = _resolve_bootstrap()
@@ -341,7 +399,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
     pg_executor: PgExecutor | None = None
     try:
         sp_ws = await get_sp_ws()
-        pg_executor = await asyncio.to_thread(
+        pg_executor = await run_in_worker(
             build_pg_executor_from_connection,
             sp_ws,
             bootstrap.lakebase,
@@ -355,7 +413,7 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
     except Exception:
         logger.exception("Lakebase connection initialization failed")
         if pg_executor is not None:
-            await asyncio.to_thread(pg_executor.close)
+            await run_in_worker(pg_executor.close)
         _publish_unavailable(
             SetupStepId.LAKEBASE,
             "lakebase_connection_unavailable",
@@ -398,7 +456,9 @@ async def start_studio(app: FastAPI) -> StudioLifecycle | None:
         )
         app.state.setup_orchestrator = orchestrator
         app.state.setup_configuration_store = configuration_store
-        await orchestrator.reconcile()
+        lifecycle.reconcile_task = asyncio.create_task(
+            _reconcile_in_background(orchestrator, reconcile_policy), name="dqx-studio-startup-reconcile"
+        )
         return lifecycle
     except BaseException as startup_error:
         cleanup_error: BaseException | None = None
@@ -451,6 +511,54 @@ def _resolve_bootstrap() -> BootstrapResources | None:
         return None
 
     return BootstrapResources(lakebase=lakebase, warehouse_id=warehouse_id, job_id=conf.job_id.strip() or None)
+
+
+async def _reconcile_in_background(orchestrator: SetupOrchestrator, policy: ReconcilePolicy) -> None:
+    """Run the startup reconcile with bounded retries, reporting a final unexpected failure as a setup step.
+
+    Each unexpected failure is logged and retried after the policy's delay, so a transient error
+    recovers without an administrator. Only the last failure is published. Cancellation (shutdown)
+    propagates unchanged, is never retried and is not reported as a failure.
+    """
+    for attempt in range(1, policy.max_attempts + 1):
+        try:
+            await _run_reconcile_attempt(orchestrator, policy, attempt)
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(f"DQX Studio startup reconcile attempt {attempt} of {policy.max_attempts} failed")
+            if attempt < policy.max_attempts:
+                await policy.sleep(policy.retry_delays_seconds[attempt - 1])
+    # Publishing is safe outside activation_lock: reconcile() releases the lock while raising, and there is
+    # no await between that release and this publish, so no other reconcile can interleave.
+    _publish_unavailable(
+        SetupStepId.ACTIVATION,
+        "setup_reconcile_failed",
+        "Studio couldn't finish its startup checks. Choose Verify again to retry.",
+    )
+
+
+async def _run_reconcile_attempt(orchestrator: SetupOrchestrator, policy: ReconcilePolicy, attempt: int) -> None:
+    """Run one reconcile attempt, logging a single warning if it is still running after the watchdog threshold.
+
+    The attempt runs in its own task so the watchdog can wait with a timeout without cancelling it. The
+    attempt task is cancelled if this coroutine is cancelled or exits early, so none is left running.
+    """
+    attempt_task = asyncio.create_task(orchestrator.reconcile(), name=f"dqx-studio-reconcile-attempt-{attempt}")
+    try:
+        _done, pending = await asyncio.wait({attempt_task}, timeout=policy.hung_warning_seconds)
+        if pending:
+            logger.warning(
+                f"DQX Studio startup reconcile attempt {attempt} of {policy.max_attempts} is still running "
+                f"after {policy.hung_warning_seconds:g}s"
+            )
+            await asyncio.wait({attempt_task})
+        attempt_task.result()
+    finally:
+        if not attempt_task.done():
+            attempt_task.cancel()
+            await asyncio.wait({attempt_task})
 
 
 def _publish_unavailable(step_id: SetupStepId, code: str, summary: str) -> None:
@@ -541,15 +649,15 @@ async def publish_wheels_to_volume(workspace: WorkspaceClient, volume_path: str)
     if not wheels:
         return []
     local_hash = _compute_wheels_hash(wheels)
-    remote_hash = await asyncio.to_thread(_read_remote_hash, workspace, volume_path)
+    remote_hash = await run_in_worker(_read_remote_hash, workspace, volume_path)
     paths = [f"{volume_path}/{wheel.name}" for wheel in wheels]
-    if local_hash == remote_hash and await asyncio.to_thread(_wheels_exist, workspace, paths):
+    if local_hash == remote_hash and await run_in_worker(_wheels_exist, workspace, paths):
         return paths
 
     for wheel_path, destination in zip(wheels, paths, strict=True):
         with open(wheel_path, "rb") as wheel_file:
-            await asyncio.to_thread(workspace.files.upload, destination, wheel_file, overwrite=True)
-    await asyncio.to_thread(_write_remote_hash, workspace, volume_path, local_hash)
+            await run_in_worker(workspace.files.upload, destination, wheel_file, overwrite=True)
+    await run_in_worker(_write_remote_hash, workspace, volume_path, local_hash)
     return paths
 
 
@@ -561,20 +669,34 @@ async def _run_post_migration_startup(
     resources: ActiveResources,
     resource_tagger: ResourceTaggingService,
 ) -> None:
-    _mark_interrupted_admin_jobs(oltp)
-    _ensure_score_views(delta_sql, resources)
+    # Each step blocks on Lakebase or the warehouse, so run it off the event loop: requests keep being
+    # served (setup status, health) while activation is in progress.
+    await run_in_worker(_mark_interrupted_admin_jobs, oltp)
+    await run_in_worker(_ensure_score_views, delta_sql, resources)
     await _ensure_metadata_dims(workspace, delta_sql, oltp, resources)
-    ensure_entitlement_objects(delta_sql, resources)
+    await run_in_worker(ensure_entitlement_objects, delta_sql, resources)
     targets = startup_tag_targets(
         resources,
         include_bundle_resources=conf.tag_bundle_owned_resources,
         app_name=conf.app_slug_name,
     )
-    await asyncio.to_thread(resource_tagger.reconcile, targets)
-    space_id = await asyncio.to_thread(_ensure_genie_space, workspace, resources, oltp)
+    await run_in_worker(resource_tagger.reconcile, targets)
+    space_id = await run_in_worker(_ensure_genie_space, workspace, resources, oltp)
     # The space may only exist from this call on (first setup), so tag it here.
-    await asyncio.to_thread(resource_tagger.tag_genie_space, space_id)
+    await run_in_worker(resource_tagger.tag_genie_space, space_id)
 
+    await run_in_worker(_seed_default_settings, oltp)
+
+    try:
+        await run_in_worker(RegistryService(sql=oltp).refresh_fingerprints)
+    except Exception:
+        logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
+
+    mark_tmp_schema_ready()
+
+
+def _seed_default_settings(oltp: OltpExecutorProtocol) -> None:
+    """Seed default run review statuses and reserved label definitions, logging (not raising) failures."""
     settings = AppSettingsService(sql=oltp)
     try:
         settings.seed_run_review_statuses_if_absent()
@@ -588,13 +710,6 @@ async def _run_post_migration_startup(
         settings.backfill_reserved_value_descriptions_if_missing()
     except Exception:
         logger.warning("Could not seed reserved label definitions")
-
-    try:
-        await asyncio.to_thread(RegistryService(sql=oltp).refresh_fingerprints)
-    except Exception:
-        logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
-
-    mark_tmp_schema_ready()
 
 
 def _mark_interrupted_admin_jobs(oltp: OltpExecutorProtocol) -> None:
@@ -641,7 +756,7 @@ async def _ensure_metadata_dims(
         # The access step grants and verifies these tables. A refresh that fails after an
         # earlier one created them leaves slightly stale data, which the next refresh fixes;
         # only a first refresh that never created them must block activation.
-        if not await asyncio.to_thread(_metadata_dims_exist, workspace, resources):
+        if not await run_in_worker(_metadata_dims_exist, workspace, resources):
             raise RequiredViewSetupError() from None
 
 
@@ -803,7 +918,7 @@ async def _start_scheduler(
         logger.warning("Could not start the Studio scheduler")
 
 
-def _maybe_start_ai_bootstrap(
+async def _maybe_start_ai_bootstrap(
     app: FastAPI,
     workspace: WorkspaceClient,
     delta_sql: SqlExecutor,
@@ -811,7 +926,7 @@ def _maybe_start_ai_bootstrap(
 ) -> None:
     try:
         app_settings = AppSettingsService(sql=oltp)
-        if not app_settings.get_ai_enabled():
+        if not await run_in_worker(app_settings.get_ai_enabled):
             return
         bootstrap = AiBootstrap(
             embeddings=RuleEmbeddingsService(sql=oltp, sp_ws=workspace, app_settings=app_settings),

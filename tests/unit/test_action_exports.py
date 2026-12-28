@@ -4,6 +4,7 @@ from databricks.labs.dqx import actions
 from databricks.labs.dqx.actions import (
     ActionContext,
     DQCallbackAlertDestination,
+    DQEmailAlertDestination,
     DQAction,
     DQActionManager,
     DQAlert,
@@ -20,6 +21,7 @@ from databricks.labs.dqx.actions import (
 _CORE_PUBLIC_SYMBOLS = (
     ActionContext,
     DQCallbackAlertDestination,
+    DQEmailAlertDestination,
     DQAction,
     DQActionManager,
     DQAlert,

@@ -159,13 +159,13 @@ class TestAiGatewaySettings:
         # claude-sonnet-4-5 after a live golden-set eval showed
         # nano returning zero suggestions on wide tables (blew max_tokens
         # mid-JSON) and taking three of seven planted wrong-column bindings
-        # structural post-processing cannot catch. See the constant's docstring
-        # for the measured tradeoff.
+        # structural post-processing cannot catch, then to claude-sonnet-5-5
+        # when Databricks deprecated Sonnet 4.5. See the constant's comment.
         svc, sql_executor_mock = settings_service
         sql_executor_mock.query.return_value = []
 
-        assert svc.get_ai_endpoint_name() == "system.ai.claude-sonnet-4-5"
-        assert svc.AI_ENDPOINT_NAME_DEFAULT == "system.ai.claude-sonnet-4-5"
+        assert svc.get_ai_endpoint_name() == "system.ai.claude-sonnet-5-5"
+        assert svc.AI_ENDPOINT_NAME_DEFAULT == "system.ai.claude-sonnet-5-5"
 
     def test_legacy_ai_endpoint_name_reads_as_its_model_service(self, settings_service):
         """A ``databricks-*`` endpoint saved before the Unity Gateway migration keeps working."""

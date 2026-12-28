@@ -132,6 +132,63 @@ def test_no_drift_warning_on_similar_distribution(
         assert len(drift_warnings) == 0
 
 
+@pytest.mark.parametrize(
+    "quantity",
+    [
+        pytest.param(lambda i: 1.0 if i % 2 else 3.0, id="constant_gains_variance"),
+        pytest.param(lambda i: 3.0, id="constant_moves_to_another_constant"),
+    ],
+)
+def test_drift_detected_when_feature_constant_in_training_changes(
+    ws,
+    spark: SparkSession,
+    make_random: Callable[[int], str],
+    anomaly_engine,
+    anomaly_registry_prefix,
+    quantity: Callable[[int], float],
+):
+    """A feature that was constant in training and changes at check time is reported as drift."""
+    unique_id = make_random(8).lower()
+    model_name = f"{anomaly_registry_prefix}.test_constant_feature_drift_{make_random(4).lower()}"
+    registry_table = f"{anomaly_registry_prefix}.{unique_id}_registry"
+
+    # quantity is 2.0 on every training row, so its baseline standard deviation is 0
+    train_simple_2d_model(spark, anomaly_engine, model_name, registry_table, train_size=DRIFT_TRAIN_SIZE)
+
+    # amount stays close to training, so quantity is the only column that can drift
+    test_df = spark.createDataFrame(
+        [(i, 100.0 + i, quantity(i)) for i in range(1200)],
+        "transaction_id int, amount double, quantity double",
+    )
+
+    dq_engine = DQEngine(ws, spark)
+    checks = [
+        create_anomaly_check_rule(
+            model_name=model_name,
+            registry_table=registry_table,
+            columns=["amount", "quantity"],
+            threshold=DEFAULT_SCORE_THRESHOLD,
+            drift_threshold=DRIFT_THRESHOLD,
+        )
+    ]
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        dq_engine.apply_checks(test_df, checks).collect()
+        drift_warnings = [str(warning.message) for warning in w if "drift detected" in str(warning.message).lower()]
+
+    assert len(drift_warnings) == 1
+    assert "DISTRIBUTION DRIFT DETECTED in columns: quantity (drift score: 3.00" in drift_warnings[0]
+
+    record = AnomalyModelRegistry(spark).get_active_model(registry_table, model_name)
+    assert record is not None
+    assert record.training.baseline_stats is not None
+    assert record.training.baseline_stats["quantity"]["std"] == 0.0
+    drift_result = compute_drift_score(test_df, ["amount", "quantity"], record.training.baseline_stats, DRIFT_THRESHOLD)
+    assert drift_result.drifted_columns == ["quantity"]
+    assert drift_result.column_scores["quantity"] == DRIFT_THRESHOLD
+
+
 def test_drift_detection_disabled_when_threshold_none(
     ws,
     spark: SparkSession,

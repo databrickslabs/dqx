@@ -35,6 +35,7 @@ from databricks.labs.dqx.rule import DQDatasetRule, register_rule
 
 _SIMPLE_CHECK = [{"criticality": "error", "check": {"function": "is_not_null", "arguments": {"column": "id"}}}]
 _VERSIONING_COLUMNS = ("created_at", "rule_fingerprint", "rule_set_fingerprint")
+_SEVERITY_THRESHOLD_COLUMNS = ("severity_warn_if", "severity_error_if")
 _CUSTOM_CHECK = [{"criticality": "error", "check": {"function": "custom_not_null", "arguments": {"column": "id"}}}]
 
 
@@ -197,7 +198,15 @@ def test_ensure_versioning_columns_strips_existing_backticks_before_quoting():
 def test_ensure_versioning_columns_skips_ddl_when_all_columns_exist():
     """No ALTER TABLE is issued when the table already has all versioning and additional columns."""
     handler, config, spark = _make_handler_with_existing_table(
-        schema_fields=[_MockField(col) for col in (*_VERSIONING_COLUMNS, "message_expr", "expanded_rule_fingerprints")]
+        schema_fields=[
+            _MockField(col)
+            for col in (
+                *_VERSIONING_COLUMNS,
+                "message_expr",
+                "expanded_rule_fingerprints",
+                *_SEVERITY_THRESHOLD_COLUMNS,
+            )
+        ]
     )
 
     handler.save(_SIMPLE_CHECK, config)
@@ -214,11 +223,13 @@ def test_ensure_versioning_columns_adds_only_missing_columns():
 
     handler.save(_SIMPLE_CHECK, config)
 
-    assert spark.sql.call_count == 3
+    assert spark.sql.call_count == 5
     altered_columns = " ".join(call.args[0] for call in spark.sql.call_args_list)
     assert "created_at" in altered_columns
     assert "message_expr" in altered_columns
     assert "`expanded_rule_fingerprints` ARRAY<STRING>" in altered_columns
+    assert "`severity_warn_if` STRING" in altered_columns
+    assert "`severity_error_if` STRING" in altered_columns
     assert "`rule_fingerprint`" not in altered_columns
 
 
@@ -233,6 +244,8 @@ def test_ensure_columns_quotes_added_column_names():
     assert [call.args[0] for call in spark.sql.call_args_list] == [
         "ALTER TABLE `catalog`.`schema`.`table` ADD COLUMN `message_expr` STRING",
         "ALTER TABLE `catalog`.`schema`.`table` ADD COLUMN `expanded_rule_fingerprints` ARRAY<STRING>",
+        "ALTER TABLE `catalog`.`schema`.`table` ADD COLUMN `severity_warn_if` STRING",
+        "ALTER TABLE `catalog`.`schema`.`table` ADD COLUMN `severity_error_if` STRING",
     ]
 
 
@@ -355,7 +368,8 @@ def _make_handler_with_stored_rule_set(
     spark = create_autospec(SparkSession)
     ws = create_autospec(WorkspaceClient)
     spark.read.table.return_value.schema.fields = [
-        _MockField(c) for c in (*_VERSIONING_COLUMNS, "message_expr", "expanded_rule_fingerprints")
+        _MockField(c)
+        for c in (*_VERSIONING_COLUMNS, "message_expr", "expanded_rule_fingerprints", *_SEVERITY_THRESHOLD_COLUMNS)
     ]
     # The rule set is already stored; the backfill checks whether a row being saved lacks expanded fingerprints
     existing_rows = spark.read.table.return_value.filter.return_value
@@ -461,7 +475,8 @@ def test_save_backfill_quotes_each_part_of_location(location: str, quoted_locati
 def test_ensure_columns_quotes_each_part_of_location(location: str, quoted_location: str):
     """Columns are added to the table named by the location, whatever its parts are called."""
     handler, config, spark = _make_handler_with_existing_table(
-        schema_fields=[_MockField(col) for col in (*_VERSIONING_COLUMNS, "message_expr")], location=location
+        schema_fields=[_MockField(col) for col in (*_VERSIONING_COLUMNS, "message_expr", *_SEVERITY_THRESHOLD_COLUMNS)],
+        location=location,
     )
 
     handler.save(_SIMPLE_CHECK, config)

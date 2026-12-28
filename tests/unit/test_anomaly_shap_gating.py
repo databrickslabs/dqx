@@ -13,25 +13,65 @@ from databricks.labs.dqx.anomaly.explainability import (
     compute_gated_shap_contributions,
     severity_from_scores,
 )
+from databricks.labs.dqx.errors import InvalidParameterError
 
 QUANTILE_POINTS = [(10.0, 1.0), (50.0, 2.0), (90.0, 4.0)]
 
 
-def test_crossing_group_tail_does_not_drop_flagged_row_contributions(fitted_model_and_features):
+CROSSING_FALLBACK = [(0.0, 0.0), (95.0, 20.0), (99.0, 21.0), (100.0, 30.0)]
+WIDE_CURVE = [(0.0, 0.0), (95.0, 1.0), (99.0, 10.0), (100.0, 12.0)]
+NARROW_CURVE = [(0.0, 0.0), (95.0, 8.0), (99.0, 9.0), (100.0, 12.0)]
+CROSSING_GROUPS = {"wide": WIDE_CURVE, "narrow": NARROW_CURVE}
+
+
+def test_contributions_go_to_exactly_the_rows_their_own_curve_flags(fitted_model_and_features):
+    """Score 9.45 is flagged for the narrow group only; the same score in the wide group is not attributed."""
     model, features = fitted_model_and_features
-    fallback = [(0.0, 0.0), (95.0, 20.0), (99.0, 21.0), (100.0, 30.0)]
-    gate = AttributionGate.from_calibrations(
-        {
-            "wide": [(0.0, 0.0), (95.0, 1.0), (99.0, 10.0), (100.0, 12.0)],
-            "narrow": [(0.0, 0.0), (95.0, 8.0), (99.0, 9.0), (100.0, 12.0)],
-        },
-        fallback,
-    )
+    gate = AttributionGate.from_calibrations(CROSSING_GROUPS, CROSSING_FALLBACK, known_keys=CROSSING_GROUPS)
+    scores = np.array([0.0, 9.45, 0.2, 9.45])
+    baseline_keys = np.array(["narrow", "wide", "wide", "narrow"], dtype=object)
     contributions = compute_gated_shap_contributions(
-        [model], features, ["amount", "quantity"], np.array([0.0, 0.1, 0.2, 9.45]), fallback, 99.5, gate=gate
+        [model],
+        features,
+        ["amount", "quantity"],
+        scores,
+        CROSSING_FALLBACK,
+        99.5,
+        gate=gate,
+        baseline_keys=baseline_keys,
     )
-    assert contributions.by_column[:3] == [None, None, None]
-    assert contributions.by_column[3] is not None
+    flagged = [
+        bool(severity_from_scores(scores[i : i + 1], CROSSING_GROUPS[key])[0] >= 99.5)
+        for i, key in enumerate(baseline_keys)
+    ]
+    assert flagged == [False, False, False, True]
+    assert [shares is not None for shares in contributions.by_column] == flagged
+
+
+def test_an_unseen_groups_rows_are_not_attributed(fitted_model_and_features):
+    """Their contributions are always nulled downstream, so attributing them would be wasted work."""
+    model, features = fitted_model_and_features
+    gate = AttributionGate.from_calibrations(CROSSING_GROUPS, CROSSING_FALLBACK, known_keys=CROSSING_GROUPS)
+    contributions = compute_gated_shap_contributions(
+        [model],
+        features,
+        ["amount", "quantity"],
+        np.full(4, 50.0),
+        CROSSING_FALLBACK,
+        95.0,
+        gate=gate,
+        baseline_keys=np.array(["narrow", "new", "new", "wide"], dtype=object),
+    )
+    assert [shares is not None for shares in contributions.by_column] == [True, False, False, True]
+
+
+def test_a_grouped_gate_without_row_keys_is_rejected(fitted_model_and_features):
+    model, features = fitted_model_and_features
+    gate = AttributionGate.from_calibrations(CROSSING_GROUPS, CROSSING_FALLBACK, known_keys=CROSSING_GROUPS)
+    with pytest.raises(InvalidParameterError):
+        compute_gated_shap_contributions(
+            [model], features, ["amount", "quantity"], np.full(4, 9.45), CROSSING_FALLBACK, 99.5, gate=gate
+        )
 
 
 def test_severity_from_scores_interpolates_between_points():
@@ -203,13 +243,22 @@ def grouped_model_fixture():
 # A score of 0.5 sits at severity ~5 on the global curve but past p100 on the group's own curve.
 GLOBAL_CURVE = [(0.0, 0.0), (95.0, 10.0), (100.0, 20.0)]
 GROUP_CURVE = [(0.0, 0.0), (95.0, 0.1), (100.0, 0.2)]
+TIGHT_GATE = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE, known_keys=["tight"])
+TIGHT_KEY = np.array(["tight"], dtype=object)
 
 
 def _attribute(model, features: list[str], rows: list[list[float]]):
     matrix = pd.DataFrame(rows, columns=features)
-    gate = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE)
     return compute_gated_shap_contributions(
-        [model], matrix, features, np.full(len(rows), 0.5), GLOBAL_CURVE, 95.0, keys=GROUPED_KEYS, gate=gate
+        [model],
+        matrix,
+        features,
+        np.full(len(rows), 0.5),
+        GLOBAL_CURVE,
+        95.0,
+        keys=GROUPED_KEYS,
+        gate=TIGHT_GATE,
+        baseline_keys=np.full(len(rows), "tight", dtype=object),
     )
 
 
@@ -244,9 +293,16 @@ def test_a_row_the_global_curve_flags_is_not_given_an_invented_group_explanation
     comparison. Here the global curve admits the row itself (score 30 is past its p100), so an all-None
     pooled map must stand rather than be credited to a group comparison that did not fire."""
     matrix = pd.DataFrame([[100.0, 0.3, 2.0, 0.1]], columns=GROUPED_FEATURES)
-    gate = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE)
     flagged_globally = compute_gated_shap_contributions(
-        [grouped_model], matrix, GROUPED_FEATURES, np.array([30.0]), GLOBAL_CURVE, 95.0, keys=GROUPED_KEYS, gate=gate
+        [grouped_model],
+        matrix,
+        GROUPED_FEATURES,
+        np.array([30.0]),
+        GLOBAL_CURVE,
+        95.0,
+        keys=GROUPED_KEYS,
+        gate=TIGHT_GATE,
+        baseline_keys=TIGHT_KEY,
     )
     assert flagged_globally.by_column == [{"amount": None, "quantity": None}]
 
@@ -264,9 +320,16 @@ def test_a_real_column_ending_in_the_suffix_is_not_taken_for_a_group_comparison(
         labels=["amount", "amount_rel_baseline", "quantity", "quantity vs its group baseline"],
     )
     matrix = pd.DataFrame([[100.0, 0.3, 2.0, 0.0]], columns=GROUPED_FEATURES)
-    gate = AttributionGate.from_calibrations({"tight": GROUP_CURVE}, GLOBAL_CURVE)
     explained = compute_gated_shap_contributions(
-        [grouped_model], matrix, GROUPED_FEATURES, np.array([0.5]), GLOBAL_CURVE, 95.0, keys=keys, gate=gate
+        [grouped_model],
+        matrix,
+        GROUPED_FEATURES,
+        np.array([0.5]),
+        GLOBAL_CURVE,
+        95.0,
+        keys=keys,
+        gate=TIGHT_GATE,
+        baseline_keys=TIGHT_KEY,
     )
     assert explained.by_column == [{"amount": None, "amount_rel_baseline": None, "quantity": None}]
 

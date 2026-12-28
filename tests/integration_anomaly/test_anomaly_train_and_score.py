@@ -1,5 +1,6 @@
 """Integration tests for row anomaly detection end-to-end flow."""
 
+import pytest
 import pyspark.sql.functions as F
 from pyspark.testing.utils import assertDataFrameEqual
 from pyspark.sql import SparkSession
@@ -17,6 +18,7 @@ from tests.integration_anomaly.conftest import (
 )
 
 
+@pytest.mark.anomaly_core
 def test_basic_train_and_score(ws, spark: SparkSession, make_schema, make_random, anomaly_engine):
     """Test basic training and scoring workflow."""
     catalog_name = TEST_CATALOG
@@ -159,6 +161,7 @@ def test_scoring_with_explicit_model_names(ws, spark: SparkSession, make_random,
     assert errors is None or len(errors) == 0, f"Expected no errors, got: {errors}"
 
 
+@pytest.mark.anomaly_core
 def test_threshold_flagging(ws, spark: SparkSession, make_schema, make_random, anomaly_engine):
     """Test that anomalous rows are flagged based on threshold."""
     # Create unique schema and table names for test isolation

@@ -741,3 +741,60 @@ def test_save_append_accumulates_multiple_versions(ws, spark, make_lakebase_inst
 
     checks = dq_engine.load_checks(config=config)
     compare_checks(checks, TEST_CHECKS[1:])
+
+
+_CHECKS_WITH_SEVERITY_THRESHOLDS = [
+    {
+        "name": "col_1_is_null",
+        "criticality": "error",
+        "check": {"function": "is_not_null", "arguments": {"column": "col_1"}},
+        "severity_warn_if": ">= 5",
+        "severity_error_if": "> 20",
+    },
+    {
+        "name": "col_2_is_null",
+        "criticality": "warn",
+        "check": {"function": "is_not_null", "arguments": {"column": "col_2"}},
+    },
+]
+
+
+def test_save_and_load_checks_from_lakebase_preserves_severity_thresholds(
+    ws, spark, make_lakebase_instance, lakebase_client_id, make_random
+):
+    """Severity thresholds round-trip through the Lakebase backend; checks without them load without the keys."""
+    dq_engine = DQEngine(ws, spark)
+    instance = make_lakebase_instance()
+    location = _create_lakebase_location(instance.database_name, make_random)
+    config = LakebaseChecksStorageConfig(location=location, client_id=lakebase_client_id, instance_name=instance.name)
+
+    dq_engine.save_checks(checks=_CHECKS_WITH_SEVERITY_THRESHOLDS, config=config)
+    checks = dq_engine.load_checks(config=config)
+
+    compare_checks(checks, _CHECKS_WITH_SEVERITY_THRESHOLDS)
+    without_thresholds = next(check for check in checks if check["name"] == "col_2_is_null")
+    assert "severity_warn_if" not in without_thresholds
+    assert "severity_error_if" not in without_thresholds
+
+
+def test_save_to_lakebase_table_without_severity_threshold_columns_adds_them(
+    ws, spark, make_lakebase_instance, lakebase_client_id, make_random
+):
+    """Saving to a table created before the severity thresholds existed adds the columns and round-trips them."""
+    dq_engine = DQEngine(ws, spark)
+    instance = make_lakebase_instance()
+    location = _create_lakebase_location(instance.database_name, make_random)
+    config = LakebaseChecksStorageConfig(location=location, client_id=lakebase_client_id, instance_name=instance.name)
+
+    engine = LakebaseChecksStorageHandler(ws=ws, spark=spark).get_engine(config)
+    pre_column_table = LakebaseChecksStorageHandler.get_table_definition(
+        config.schema_name, config.table_name, include_severity_thresholds=False
+    )
+    with engine.begin() as conn:
+        conn.execute(CreateSchema(config.schema_name, if_not_exists=True))
+    pre_column_table.create(engine)
+
+    dq_engine.save_checks(checks=_CHECKS_WITH_SEVERITY_THRESHOLDS, config=config)
+    checks = dq_engine.load_checks(config=config)
+
+    compare_checks(checks, _CHECKS_WITH_SEVERITY_THRESHOLDS)

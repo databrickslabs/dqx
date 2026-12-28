@@ -103,7 +103,8 @@ def test_github_outputs_cover_every_boundary(repo: Path) -> None:
     )
     lines = output.read_text().splitlines()
     assert lines == [f"{b}={'true' if b == 'skills_and_demos' else 'false'}" for b in ALL_BOUNDARIES] + [
-        'boundaries=["skills_and_demos"]'
+        'boundaries=["skills_and_demos"]',
+        "anomaly_extended=false",
     ]
 
 
@@ -115,3 +116,69 @@ def test_anomaly_source_change_also_selects_studio(repo: Path) -> None:
 def test_anomaly_integration_test_change_selects_only_anomaly(repo: Path) -> None:
     commit(repo, {"tests/integration_anomaly/test_x.py": "x = 1\n"})
     assert boundaries(repo, "main") == ["anomaly"]
+
+
+def outputs(root: Path, *args: str) -> dict[str, str]:
+    """Run the script with GITHUB_OUTPUT set and return what it wrote there."""
+    output = root / "github_output"
+    output.unlink(missing_ok=True)
+    subprocess.run(
+        ["bash", str(SCRIPT), *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GITHUB_OUTPUT": str(output)},
+    )
+    return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/databricks/labs/dqx/engine.py",
+        "src/databricks/labs/dqx/check_funcs.py",
+        "src/databricks/labs/dqx/config.py",
+        "src/databricks/labs/dqx/errors.py",
+        "src/databricks/labs/dqx/utils.py",
+        "tests/conftest.py",
+        "tests/constants.py",
+    ],
+)
+def test_a_shared_module_change_runs_anomaly_core_but_not_extended(repo: Path, path: str) -> None:
+    # Shared code is covered by Core on every pull request and by the nightly run; the label runs Extended for it.
+    commit(repo, {path: "x = 1\n"})
+    result = outputs(repo, "main")
+    assert result["anomaly"] == "true"
+    assert result["anomaly_extended"] == "false"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/databricks/labs/dqx/anomaly/scoring_run.py",
+        "tests/integration_anomaly/test_x.py",
+        "tests/anomaly_suites.py",
+        "tests/session_ledger.py",
+        "uv.lock",
+        "pyproject.toml",
+        ".github/workflows/anomaly.yml",
+        ".github/workflows/anomaly-suite.yml",
+        ".github/workflows/anomaly-extended-label.yml",
+        ".github/workflows/changes.yml",
+    ],
+)
+def test_an_anomaly_related_change_runs_extended(repo: Path, path: str) -> None:
+    commit(repo, {path: "x = 1\n"})
+    result = outputs(repo, "main")
+    assert result["anomaly"] == "true"
+    assert result["anomaly_extended"] == "true"
+
+
+@pytest.mark.parametrize("path", ["app/new.py", "docs/index.md", "tests/unit/test_engine.py"])
+def test_a_change_outside_anomaly_does_not_run_extended(repo: Path, path: str) -> None:
+    commit(repo, {path: "x = 1\n"})
+    assert outputs(repo, "main")["anomaly_extended"] == "false"
+
+
+def test_all_runs_extended(repo: Path) -> None:
+    assert outputs(repo, "--all")["anomaly_extended"] == "true"

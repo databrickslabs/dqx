@@ -38,7 +38,7 @@ LLM-based primary key detection is ideal for:
 ### Model Access
 
 The feature requires access to an LLM model. DQX supports:
-- **Databricks Foundation Model APIs** (recommended): Use Databricks-hosted models like `databricks/databricks-claude-sonnet-4-5` (default)
+- **Databricks Foundation Model APIs** (recommended): Use Databricks-hosted models like `databricks/databricks-claude-sonnet-5-5` (default)
 - **Custom API endpoints**: Any OpenAI-compatible API endpoint
 
 ## Prerequisites
@@ -214,7 +214,7 @@ Example of the configuration file (relevant fields only):
   serverless_clusters: true  # ai-assisted rules generation via workflow requires serverless cluster for execution
   llm_config:
     model:
-      model_name: "databricks/databricks-claude-sonnet-4-5"
+      model_name: "databricks/databricks-claude-sonnet-5-5"
       api_key:        # optional API key for the model as a reference to a Databricks secret. Not required by foundational models
         scope: secret_scope
         key: secret_key
@@ -257,7 +257,7 @@ pip install 'databricks-labs-dqx[llm]'
 **Solution**:
 - Verify you have access to Databricks Foundation Model APIs
 - Check your workspace permissions
-- Try using the default model (`databricks/databricks-claude-sonnet-4-5`)
+- Try using the default model (`databricks/databricks-claude-sonnet-5-5`)
 - Ensure your cluster has network access to the model endpoint
 
 ### Detected Keys Have Duplicates

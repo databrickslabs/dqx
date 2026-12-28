@@ -34,7 +34,9 @@ from mlflow.tracking import MlflowClient
 
 from databricks.labs.dqx.anomaly.anomaly_engine import AnomalyEngine
 from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
+from databricks.labs.dqx.anomaly.group_config import MAX_BASELINE_GROUPS
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRegistry
+from databricks.labs.dqx.anomaly.transformers import SparkFeatureMetadata
 from databricks.labs.dqx.config import AnomalyParams
 from tests.constants import TEST_CATALOG
 from tests.integration_anomaly.synthetic_generators import (
@@ -356,6 +358,86 @@ def test_benchmark_anomaly_score_temporal_baseline(benchmark, request, spark, ws
     )
     for name, value in _detection_quality(scored).items():
         benchmark.extra_info[name] = value
+
+
+GROUPED_SCORE_ROWS = 1_000_000
+GROUPED_TRAIN_ROWS_PER_GROUP = 100
+
+
+def _grouped_volume_frame(spark: SparkSession, n_rows: int, n_groups: int, seed: int) -> DataFrame:
+    """Gaussian volumes per store, each store with its own spread, generated in Spark rather than on the driver."""
+    store = (F.col("id") % n_groups).cast("int")
+    spread = (store % 20 + 1).cast("double")
+    return spark.range(n_rows).select(
+        store.alias("store"),
+        (F.lit(100.0) + F.randn(seed) * spread).alias("amount"),
+        (F.lit(10.0) + F.randn(seed + 1) * spread / 10.0).alias("quantity"),
+    )
+
+
+@pytest.mark.benchmark(group=BENCHMARK_GROUP)
+def test_benchmark_anomaly_score_grouped_with_contributions(benchmark, request, spark, ws, make_schema, make_random):
+    """Score a million rows across *MAX_BASELINE_GROUPS* groups with contributions on.
+
+    Attribution is gated on each row's own group curve, so SHAP should run on about the flagged share of
+    rows and the gate's cost should not grow with the group count; the recorded *flagged_frac* and
+    *contributions_frac* show the first. Unlike the scoring benchmarks above, whose timed call only builds a
+    lazy plan, this one aggregates the published contributions inside the timed call, so the time includes
+    scoring and attribution. It scores on the driver (*driver_only*), so it measures the gate there rather than
+    in distributed scoring.
+    """
+    columns = ["amount", "quantity"]
+    n_train = MAX_BASELINE_GROUPS * GROUPED_TRAIN_ROWS_PER_GROUP
+    train_df = _grouped_volume_frame(spark, n_train, MAX_BASELINE_GROUPS, SEED)
+    test_df = _grouped_volume_frame(spark, GROUPED_SCORE_ROWS, MAX_BASELINE_GROUPS, SEED + 7)
+    model_name, registry_table = _new_model_names(make_schema, make_random)
+    request.addfinalizer(lambda: _cleanup_anomaly_mlflow(model_name, registry_table, spark))
+
+    AnomalyEngine(workspace_client=ws, spark=spark).train(
+        df=train_df,
+        model_name=model_name,
+        registry_table=registry_table,
+        columns=columns,
+        baseline_by=["store"],
+        # Every row trains and calibrates, so each group clears MIN_ROWS_PER_BASELINE_GROUP and gets its own
+        # curve; the default sampling would leave most groups on the global curve.
+        params=AnomalyParams(sample_fraction=1.0, train_ratio=1.0),
+    )
+    record = AnomalyModelRegistry(spark).get_active_model(registry_table, model_name)
+    assert record is not None and record.features.feature_metadata is not None
+    calibrated_groups = len(SparkFeatureMetadata.from_json(record.features.feature_metadata).baseline_score_quantiles)
+    _, apply_fn, info_col = has_no_row_anomalies(
+        model_name=model_name,
+        registry_table=registry_table,
+        enable_contributions=True,
+        enable_ai_explanation=False,
+        # The distributed scorer computes contributions on the workers, which need DQX installed; the perf
+        # cluster doesn't have it, so this scores on the driver.
+        driver_only=True,
+    )
+
+    def run_score():
+        anomaly = F.col(info_col).getField("anomaly")
+        return (
+            apply_fn(test_df)
+            .agg(
+                F.avg(anomaly.getField("is_anomaly").cast("double")).alias("flagged"),
+                F.avg(anomaly.getField("contributions").isNotNull().cast("double")).alias("explained"),
+            )
+            .first()
+        )
+
+    summary = benchmark.pedantic(run_score, rounds=1, iterations=1, warmup_rounds=0)
+
+    benchmark.extra_info["dataset"] = "synthetic: grouped Gaussian volumes, baseline_by, contributions on"
+    benchmark.extra_info["seed"] = SEED
+    benchmark.extra_info["n_features"] = len(columns)
+    benchmark.extra_info["n_groups"] = MAX_BASELINE_GROUPS
+    benchmark.extra_info["n_calibrated_groups"] = calibrated_groups
+    benchmark.extra_info["n_train_rows"] = n_train
+    benchmark.extra_info["n_test_rows"] = GROUPED_SCORE_ROWS
+    benchmark.extra_info["flagged_frac"] = round(float(summary["flagged"]), 6)
+    benchmark.extra_info["contributions_frac"] = round(float(summary["explained"]), 6)
 
 
 def _detection_quality(scored: DataFrame) -> dict[str, float]:
