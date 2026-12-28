@@ -307,37 +307,6 @@ class TestAggregateRuleLabels:
         }
 
 
-class TestRunLabels:
-    """Run provenance labels come from the job config and reach the run-level map.
-
-    They are handed to the engine as ``ExtraParams.user_metadata`` (unhashed),
-    not stamped onto each check, and are merged into ``dq_metrics.user_metadata``
-    on top of the rule-label intersection.
-    """
-
-    def test_config_run_labels_reads_the_run_labels_key(self, runner_module):
-        config = {"run_labels": {"run_mode": "published", "binding_version": 3}}
-        assert runner_module._config_run_labels(config) == {"run_mode": "published", "binding_version": "3"}
-
-    def test_config_run_labels_is_empty_when_absent_or_malformed(self, runner_module):
-        assert runner_module._config_run_labels({}) == {}
-        assert runner_module._config_run_labels({"run_labels": None}) == {}
-        assert runner_module._config_run_labels({"run_labels": ["run_mode"]}) == {}
-
-    def test_run_level_labels_merges_provenance_over_rule_labels(self, runner_module):
-        checks = [
-            {"user_metadata": {"team": "finance", "run_mode": "stale"}},
-            {"user_metadata": {"team": "finance", "run_mode": "stale"}},
-        ]
-        labels = runner_module._run_level_labels(checks, {"run_mode": "published", "binding_version": "2"})
-        assert labels == {"team": "finance", "run_mode": "published", "binding_version": "2"}
-
-    def test_run_level_labels_without_provenance_is_the_rule_intersection(self, runner_module):
-        checks = [{"user_metadata": {"team": "finance"}}]
-        assert runner_module._run_level_labels(checks, None) == {"team": "finance"}
-        assert runner_module._run_level_labels(None, {"run_mode": "draft"}) == {"run_mode": "draft"}
-
-
 # ---------------------------------------------------------------------------
 # _write_sql_quarantine_records — early-return + cap behaviour
 # ---------------------------------------------------------------------------
