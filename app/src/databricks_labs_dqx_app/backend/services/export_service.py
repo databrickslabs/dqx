@@ -116,6 +116,12 @@ def registry_rule_to_check_dict(rule: RegistryRule, app_settings: AppSettingsSer
         check["name"] = name
     if definition.error_message:
         check["message_expr"] = definition.error_message
+    # Registry export is table-agnostic, so keep {{slot}} placeholders. This
+    # mirrors buildDqxCheckJson and materializer.render_check's default filter
+    # (no applied row_filter): emit a trimmed population filter, omit when blank.
+    filter_value = (definition.filter or "").strip()
+    if filter_value:
+        check["filter"] = filter_value
     return check
 
 

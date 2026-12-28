@@ -389,9 +389,13 @@ export function nativeArguments(slots: RuleSlot[], fn?: ApiCheckFunctionDef): Re
   // unrecognized function) we can't classify parameters, so every slot binds —
   // preserving the pre-existing pass-through behaviour.
   const columnArgKeys = fn ? new Set((fn.params ?? []).filter((p) => COLUMN_KINDS.has(p.kind)).map((p) => p.name)) : null;
+  // A filter-only slot can share its name with a parameter another slot already
+  // fills. Legacy list slots also lack an `arg_key`, but they are "many".
+  const boundArgKeys = new Set(slots.map((s) => s.arg_key).filter(Boolean));
   const groups = new Map<string, RuleSlot[]>();
   for (const s of slots) {
     const key = s.arg_key ?? s.name;
+    if (!s.arg_key && s.cardinality !== "many" && boundArgKeys.has(key)) continue;
     if (columnArgKeys && !columnArgKeys.has(key)) continue; // extra/filter-only slot
     const members = groups.get(key);
     if (members) members.push(s);
@@ -616,6 +620,43 @@ function withSlotsForSqlTokens(
 }
 
 /**
+ * Declare a column slot for every `{{token}}` in the population filter that
+ * isn't already declared, mirroring {@link withSlotsForSqlTokens} for the
+ * check body. The materializer substitutes filter placeholders only when the
+ * name has a declared slot, so an imported rule whose filter references a
+ * slot used nowhere in the body would otherwise render the literal
+ * `{{token}}` and fail to run.
+ *
+ * Family resolution mirrors native import: an explicit `slots[]` entry or
+ * the rule's currently stored slot wins, otherwise `any`. Declared parameter
+ * names are `{{tokens}}` too but never column slots, and reserved refs
+ * (`{{input_view}}`) are resolved by DQX itself.
+ */
+function withSlotsForFilterRefs(
+  existing: RuleSlot[],
+  parameterNames: readonly string[],
+  filter: string | undefined,
+  jsonSlots: RuleSlot[] | null,
+  currentSlots: RuleSlot[],
+): RuleSlot[] {
+  if (!filter) return existing;
+  const declared = new Set([...existing.map((s) => s.name), ...parameterNames]);
+  const slots = [...existing];
+  for (const name of findRefs(filter)) {
+    if (declared.has(name) || isReservedRef(name)) continue;
+    declared.add(name);
+    const family =
+      jsonSlots?.find((s) => s.name === name)?.family ??
+      currentSlots.find((s) => s.name === name)?.family ??
+      "any";
+    slots.push({ name, family, position: slots.length, cardinality: "one", arg_key: null });
+  }
+  // Positions must stay contiguous and in list order, as in
+  // {@link withSlotsForSqlTokens}.
+  return slots.map((slot, position) => ({ ...slot, position }));
+}
+
+/**
  * The minimal shape {@link buildDqxCheckJson} materializes: a rule's authoring
  * `mode`/`polarity`, its structured `definition`, and its tag `user_metadata`.
  * Widened from `RegistryRuleOut` so a FROZEN `dq_rule_versions` snapshot
@@ -815,7 +856,7 @@ export function parseDqxCheckJson(
     if (functionName === "sql_query" && Array.isArray(args.merge_columns)) {
       body.merge_columns = args.merge_columns.filter((c) => typeof c === "string");
     }
-    const slots = overlaySlotFamilies(
+    const bodySlots = overlaySlotFamilies(
       withSlotsForSqlTokens(
         currentDefinition.slots ?? [],
         (currentDefinition.parameters ?? []).map((p) => p.name),
@@ -824,6 +865,13 @@ export function parseDqxCheckJson(
         ...((body.merge_columns as unknown[]) ?? []),
       ),
       jsonSlots,
+    );
+    const slots = withSlotsForFilterRefs(
+      bodySlots,
+      (currentDefinition.parameters ?? []).map((p) => p.name),
+      rowFilter,
+      jsonSlots,
+      currentDefinition.slots ?? [],
     );
     // Preserve LOW-CODE identity when editing a low-code rule's JSON: keep
     // mode "lowcode" and carry the re-editable AST + group-by forward from
@@ -910,6 +958,16 @@ export function parseDqxCheckJson(
       });
     }
   }
+  // Slots referenced only by the population filter (never by a check
+  // argument) are still declared slots: the materializer substitutes filter
+  // placeholders by slot name, so they must survive the import.
+  const slotsWithFilterRefs = withSlotsForFilterRefs(
+    slots,
+    derivedParams.map((p) => p.name),
+    rowFilter,
+    jsonSlots,
+    currentDefinition.slots ?? [],
+  );
   const parameters: RuleParameter[] = derivedParams.map((p) => {
     const raw = args[p.name];
     const rawStr = raw === undefined || raw === null ? "" : Array.isArray(raw) ? raw.join(", ") : String(raw);
@@ -928,7 +986,7 @@ export function parseDqxCheckJson(
     polarity: nativePolarity,
     definition: {
       body: { function: functionName, arguments: nativeArguments(slots, fn) },
-      slots,
+      slots: slotsWithFilterRefs,
       parameters,
       error_message: errorMessage,
       filter: rowFilter,

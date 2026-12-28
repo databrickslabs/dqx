@@ -102,6 +102,37 @@ class TestRegistryRuleToCheckDict:
         check = registry_rule_to_check_dict(rule, _app_settings_stub())
         assert check["message_expr"] == "must not be null"
 
+    def test_native_filter_preserved_with_placeholder(self):
+        rule = _native_rule()
+        rule.definition.filter = "{{region}} = 'EU'"
+        check = registry_rule_to_check_dict(rule, _app_settings_stub())
+        assert check["filter"] == "{{region}} = 'EU'"
+
+    def test_sql_filter_preserved(self):
+        rule = _sql_rule()
+        rule.definition.filter = "status = 'open'"
+        check = registry_rule_to_check_dict(rule, _app_settings_stub())
+        assert check["filter"] == "status = 'open'"
+
+    def test_filter_is_trimmed(self):
+        rule = _native_rule()
+        rule.definition.filter = "  region = 'EU'  "
+        check = registry_rule_to_check_dict(rule, _app_settings_stub())
+        assert check["filter"] == "region = 'EU'"
+
+    def test_blank_or_missing_filter_omitted(self):
+        missing = registry_rule_to_check_dict(_native_rule(), _app_settings_stub())
+        assert "filter" not in missing
+        blank = _native_rule()
+        blank.definition.filter = "   "
+        assert "filter" not in registry_rule_to_check_dict(blank, _app_settings_stub())
+
+    def test_filter_survives_yaml_round_trip(self):
+        rule = _native_rule()
+        rule.definition.filter = "{{region}} = 'EU'"
+        loaded = yaml.safe_load(dump_dqx_yaml([registry_rule_to_check_dict(rule, _app_settings_stub())]))
+        assert loaded[0]["filter"] == "{{region}} = 'EU'"
+
     def test_dqx_yaml_round_trips(self):
         check = registry_rule_to_check_dict(_native_rule(), _app_settings_stub())
         text = dump_dqx_yaml([check])
