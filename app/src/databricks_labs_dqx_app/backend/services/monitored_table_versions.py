@@ -70,7 +70,8 @@ logger = logging.getLogger(__name__)
 
 RuleChangeStatus = Literal["added", "removed", "modified", "unchanged"]
 
-# Stamped onto checks per run, not part of what was approved.
+# Run-provenance labels. Studio now sends them in the job config rather than stamping them onto checks, but a
+# version snapshot may still carry them from earlier releases, and they are not part of what was approved.
 _RUN_STAMPED_KEYS = frozenset({"run_mode", "binding_version"})
 
 

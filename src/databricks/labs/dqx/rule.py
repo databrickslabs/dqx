@@ -920,6 +920,13 @@ def compute_rule_fingerprint(check_dict: dict) -> str:
     Normalization turns variants into a single canonical form.
     After normalization, all equivalent rules hash to the same fingerprint.
 
+    *user_metadata* is part of the fingerprint, so changing it produces a new fingerprint. It is
+    only hashed when non-empty: a rule without *user_metadata* (absent, None, or an empty dict)
+    keeps the same fingerprint it had before *user_metadata* was included. Only the rule's own
+    *user_metadata* is hashed; engine-level metadata (*ExtraParams.user_metadata*) is not. Keys in
+    *user_metadata* are hashed as JSON text at every nesting level, so a rule has the same
+    fingerprint before and after a round trip through Delta or Lakebase storage.
+
     Args:
         check_dict: Dictionary representing a single check rule.
 
@@ -932,6 +939,20 @@ def compute_rule_fingerprint(check_dict: dict) -> str:
         if isinstance(val, dict):
             return {k: _normalize_value_for_serialization(v) for k, v in val.items()}
         return normalize_bound_args(val)
+
+    def _keys_as_json_text(val: Any) -> Any:
+        """Recursively convert dict keys to the text JSON writes for them (e.g. 1 -> "1", True -> "true").
+
+        Without this, *json.dumps(sort_keys=True)* raises TypeError on dicts that mix key types.
+        """
+        if isinstance(val, dict):
+            return {
+                (key if isinstance(key, str) else json.dumps(key, default=str)): _keys_as_json_text(item)
+                for key, item in val.items()
+            }
+        if isinstance(val, list):
+            return [_keys_as_json_text(item) for item in val]
+        return val
 
     check_dict = _normalize_value_for_serialization(check_dict)
 
@@ -948,6 +969,10 @@ def compute_rule_fingerprint(check_dict: dict) -> str:
         "filter": check_dict.get("filter"),
         "for_each_column": sorted(for_each_column) if for_each_column else None,
     }
+    # Added only when non-empty so fingerprints of rules without user_metadata are unchanged.
+    user_metadata = check_dict.get("user_metadata")
+    if user_metadata:
+        fingerprint_data["user_metadata"] = _keys_as_json_text(user_metadata)
     # Severity thresholds are hashed only when set, so the fingerprints of rules without them stay unchanged.
     # Whitespace is removed so that e.g. ">= 5" and ">=5" give the same fingerprint.
     for threshold_field in ("severity_warn_if", "severity_error_if"):
