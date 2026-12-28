@@ -80,43 +80,26 @@ class BindingRunResult:
     view_fqn: str
 
 
-def _stamp_run_provenance(
-    checks: list[dict[str, Any]], run_mode: str, binding_version: int | None
-) -> list[dict[str, Any]]:
-    """Return a copy of *checks* with uniform run-provenance tags merged into
-    every check's ``user_metadata``.
+#: Job-config key the task runner reads run-level provenance labels from (see
+#: ``RUN_LABELS_CONFIG_KEY`` in ``app/tasks/.../runner.py``; keep the two in sync).
+RUN_LABELS_CONFIG_KEY = "run_labels"
 
-    The frozen runner's ``_aggregate_rule_labels`` (READ-ONLY
-    ``app/tasks/.../runner.py``) collapses the per-check maps into the
-    run-level ``dq_metrics.user_metadata`` by intersection-with-equal-values,
-    so a tag stamped with the SAME value on EVERY check is guaranteed to
-    survive into the run-level map — that is the carrier the score views read
-    ``run_mode`` / ``binding_version`` back out of. Stamping happens at
-    run-assembly time only: the checks list is copied per check (and the
-    ``user_metadata`` dict re-built), so neither the materializer's rendered
-    output nor the frozen version snapshot is ever mutated.
 
-    Note on fingerprints: dqx-core includes non-empty ``user_metadata`` in
-    *compute_rule_fingerprint*, so the stamped tags change the run's
-    ``rule_set_fingerprint``: a draft and a published run of identical rules
-    fingerprint differently, and run-time per-rule fingerprints differ from
-    the ones stored in the rules catalog (which are computed before stamping).
+def _run_provenance_labels(run_mode: str, binding_version: int | None) -> dict[str, str]:
+    """Return the run-provenance labels (``run_mode`` / ``binding_version``) for the job config.
+
+    The task runner passes them to the engine as ``ExtraParams.user_metadata`` — merged into every
+    result entry — and adds them to the run-level ``dq_metrics.user_metadata`` map the score views
+    read ``run_mode`` / ``binding_version`` back out of. They deliberately do NOT go into each
+    check's own ``user_metadata``: dqx-core hashes a rule's ``user_metadata`` into its fingerprint,
+    so stamping them there would make draft and published runs of identical rules fingerprint
+    differently and stop run-time fingerprints matching the rules catalog. Engine-level metadata is
+    not hashed, and the checks list (resolved snapshot, rendered output) is never touched.
     """
-    tags: dict[str, str] = {RUN_MODE_TAG: run_mode}
+    labels: dict[str, str] = {RUN_MODE_TAG: run_mode}
     if binding_version is not None:
-        tags[BINDING_VERSION_TAG] = str(binding_version)
-    stamped: list[dict[str, Any]] = []
-    for check in checks:
-        if not isinstance(check, dict):
-            stamped.append(check)
-            continue
-        existing = check.get("user_metadata")
-        merged: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
-        merged.update(tags)
-        new_check = dict(check)
-        new_check["user_metadata"] = merged
-        stamped.append(new_check)
-    return stamped
+        labels[BINDING_VERSION_TAG] = str(binding_version)
+    return labels
 
 
 def _extract_sql_query(checks: list[dict[str, Any]]) -> str | None:
@@ -243,12 +226,10 @@ class BindingRunService:
                 )
             raise BindingRunError(f"No checks resolved for binding {binding_id} (source={source})")
 
-        # Stamp uniform run-provenance tags onto every check so the frozen
-        # runner's label intersection carries run_mode / binding_version
-        # into the run-level dq_metrics.user_metadata map (copy-on-write —
-        # the resolved snapshot / rendered checks are never mutated).
+        # Run provenance (run_mode / binding_version) travels in the job config,
+        # NOT in the checks' user_metadata, so it never enters rule fingerprints.
         run_mode = RUN_MODE_DRAFT if source == "draft" else RUN_MODE_PUBLISHED
-        checks = _stamp_run_provenance(checks, run_mode, binding_version)
+        run_labels = _run_provenance_labels(run_mode, binding_version)
 
         # Approved runs honour the caller's scope and fall back to a full
         # table; draft runs fall back to the admin-configured draft-run sample
@@ -318,6 +299,7 @@ class BindingRunService:
                 "source_table_fqn": table_fqn,
                 "is_sql_check": sql_query is not None,
                 "run_type": run_type,
+                RUN_LABELS_CONFIG_KEY: run_labels,
             }
             custom_metrics = self._settings_service.get_custom_metrics()
             if custom_metrics:

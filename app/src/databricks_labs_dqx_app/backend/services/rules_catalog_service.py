@@ -546,6 +546,45 @@ class RulesCatalogService:
         total = int(rows[0][0]) if rows and rows[0] else 0
         return total
 
+    def refresh_fingerprints(self) -> int:
+        """Rewrite stored ``rule_fingerprint`` values that no longer match dqx-core's algorithm.
+
+        dqx-core hashes a rule's ``user_metadata`` into its fingerprint (it did not before), so rows
+        written by an earlier release hold stale fingerprints — and ``dq_rules_core`` derives
+        ``rule_set_fingerprint`` from them. The stored check JSON is exactly what each writer
+        fingerprinted, so recomputing from it is exact. Idempotent: rows already current are skipped,
+        so it is safe to run on every startup and returns 0 once everything is up to date.
+
+        Returns:
+            The number of rows updated.
+        """
+        check_text = self._sql.select_json_text(self._check_col)
+        rows = self._sql.query(
+            f"SELECT rule_id, {check_text} AS check_json, rule_fingerprint FROM {self._table}"  # noqa: S608
+        )
+        refreshed = 0
+        for row in rows:
+            rule_id, check_json, stored_fingerprint = row[0], row[1], row[2]
+            if not check_json:
+                continue
+            try:
+                check = json.loads(check_json, strict=False)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(check, dict):
+                continue
+            fingerprint = compute_rule_fingerprint(check)
+            if fingerprint == stored_fingerprint:
+                continue
+            self._sql.execute(
+                f"UPDATE {self._table} SET rule_fingerprint = '{escape_sql_string(fingerprint)}' "  # noqa: S608
+                f"WHERE rule_id = '{escape_sql_string(rule_id)}'"
+            )
+            refreshed += 1
+        if refreshed:
+            logger.info("Refreshed the fingerprint of %d resolved rule(s)", refreshed)
+        return refreshed
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

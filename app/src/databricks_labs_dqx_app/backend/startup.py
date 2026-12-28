@@ -55,6 +55,7 @@ from databricks_labs_dqx_app.backend.services.metadata_dim_service import (
 )
 from databricks_labs_dqx_app.backend.services.monitored_table_service import MonitoredTableService
 from databricks_labs_dqx_app.backend.services.registry_service import RegistryService
+from databricks_labs_dqx_app.backend.services.rules_catalog_service import RulesCatalogService
 from databricks_labs_dqx_app.backend.services.resource_tagging_service import (
     ResourceTaggingService,
     startup_tag_targets,
@@ -691,6 +692,13 @@ async def _run_post_migration_startup(
         await run_in_worker(RegistryService(sql=oltp).refresh_fingerprints)
     except Exception:
         logger.warning("Could not refresh registry rule fingerprints", exc_info=True)
+
+    # dqx-core now hashes a rule's user_metadata into its fingerprint, so rows stored by an earlier
+    # release are stale (and dq_rules_core derives rule_set_fingerprint from them). Idempotent.
+    try:
+        await run_in_worker(RulesCatalogService(sql=oltp).refresh_fingerprints)
+    except Exception:
+        logger.warning("Could not refresh resolved rule fingerprints", exc_info=True)
 
     mark_tmp_schema_ready()
 
