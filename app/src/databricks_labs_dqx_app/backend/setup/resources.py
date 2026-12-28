@@ -8,6 +8,7 @@ from pydantic import SecretStr
 from databricks.labs.dqx.errors import InvalidParameterError
 from databricks_labs_dqx_app.backend.config import AppConfig
 from databricks_labs_dqx_app.backend.setup.audience import StudioAudience
+from databricks_labs_dqx_app.backend.setup.errors import LakebaseDatabaseMismatchError
 from databricks_labs_dqx_app.backend.setup.storage import StudioStorage
 from databricks_labs_dqx_app.backend.sql_utils import validate_identifier
 from databricks_labs_dqx_app.backend.volume import (
@@ -95,16 +96,24 @@ def resolve_lakebase_connection(
 
     Raises:
         InvalidParameterError: If a supplied connection value is malformed.
+        LakebaseDatabaseMismatchError: If the app's Lakebase binding (*PGDATABASE*) names a
+            different database than the configured endpoint database.
     """
     schema = _validated_identifier(config.lakebase_schema_name, "Lakebase schema")
     endpoint = config.lakebase_endpoint.strip()
     if endpoint:
         _reject_control_characters(endpoint, "Lakebase endpoint")
+        database = _required_value(config.lakebase_database_name, "Lakebase database")
+        # The app's Lakebase binding sets PGDATABASE to the bound database's Postgres
+        # name (as the Marketplace install, which connects with it, relies on).
+        bound_database = environ.get("PGDATABASE", "").strip()
+        if bound_database and bound_database != database:
+            raise LakebaseDatabaseMismatchError()
         return LakebaseConnection(
             endpoint=endpoint,
             host=None,
             port=5432,
-            database=_required_value(config.lakebase_database_name, "Lakebase database"),
+            database=database,
             username=None,
             password=None,
             schema=schema,

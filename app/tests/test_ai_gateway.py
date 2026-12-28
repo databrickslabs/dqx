@@ -17,8 +17,17 @@ from databricks_labs_dqx_app.backend.services.ai_gateway import (
     AIRateLimitExceededError,
     AIResponseParseError,
     AIUnavailableError,
+    forget_models_rejecting_temperature,
 )
 from databricks_labs_dqx_app.backend.services.app_settings_service import AppSettingsService
+
+
+@pytest.fixture(autouse=True)
+def _forget_temperature_rejections():
+    """The gateway remembers, process-wide, which models rejected a temperature; each test starts clean."""
+    forget_models_rejecting_temperature()
+    yield
+    forget_models_rejecting_temperature()
 
 
 def _settings(*, enabled: bool = True, endpoint: str = "system.ai.my-model", rate_limit: int = 30) -> MagicMock:
@@ -273,16 +282,143 @@ class TestTemperatureFallback:
         assert "temperature" in bodies[0]
         assert "temperature" not in bodies[1]
 
+    async def test_a_model_that_rejected_temperature_is_not_sent_it_again(self):
+        """The rejected request is paid once per model, not on every call: gateways are created per request."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        bodies: list[dict] = []
+
+        def _do(method, path, **kwargs):
+            bodies.append(kwargs["body"])
+            if "temperature" in kwargs["body"]:
+                raise BadRequest("Unsupported value: 'temperature' does not support 0 with this model.")
+            return _completion("ok")
+
+        ws.api_client.do.side_effect = _do
+        messages = [{"role": "user", "content": "hi"}]
+
+        await AIGateway(user_ws=ws, app_settings=_settings()).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+        # A new gateway, as the next request would get.
+        await AIGateway(user_ws=ws, app_settings=_settings()).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+
+        assert len(bodies) == 3  # rejected once, retried, then sent without temperature from the start
+        assert "temperature" in bodies[0]
+        assert all("temperature" not in body for body in bodies[1:])
+
+    async def test_another_model_is_still_sent_the_temperature(self):
+        ws = create_autospec(WorkspaceClient, instance=True)
+        bodies: list[dict] = []
+
+        def _do(method, path, **kwargs):
+            bodies.append(kwargs["body"])
+            if "temperature" in kwargs["body"] and kwargs["body"]["model"] == "system.ai.rejecting-model":
+                raise BadRequest("Model does not support the temperature parameter.")
+            return _completion("ok")
+
+        ws.api_client.do.side_effect = _do
+        messages = [{"role": "user", "content": "hi"}]
+
+        await AIGateway(user_ws=ws, app_settings=_settings(endpoint="system.ai.rejecting-model")).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+        await AIGateway(user_ws=ws, app_settings=_settings(endpoint="system.ai.accepting-model")).query(
+            user_email="a@x", purpose="p", messages=messages, temperature=0
+        )
+
+        assert "temperature" in bodies[-1]
+        assert bodies[-1]["model"] == "system.ai.accepting-model"
+
+    async def test_unrelated_bad_request_does_not_mark_the_model(self):
+        """A 400 that is not about temperature is not retried, and the model is not remembered as rejecting it."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = BadRequest("some other validation error")
+        gateway = AIGateway(user_ws=ws, app_settings=_settings())
+        with pytest.raises(AIUnavailableError):
+            await gateway.query(
+                user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0
+            )
+
+        ws.api_client.do.side_effect = None
+        ws.api_client.do.return_value = _completion("ok")
+        await gateway.query(user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0)
+
+        assert "temperature" in _request_body(ws)
+
     async def test_unrelated_bad_request_is_not_retried(self):
         ws = create_autospec(WorkspaceClient, instance=True)
         ws.api_client.do.side_effect = BadRequest("some other validation error")
         gateway = AIGateway(user_ws=ws, app_settings=_settings())
 
-        with pytest.raises(BadRequest):
+        with pytest.raises(AIUnavailableError):
             await gateway.query(
                 user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0
             )
         assert ws.api_client.do.call_count == 1
+
+    async def test_claude_sonnet_5_5_temperature_rejection_is_retried(self):
+        """The wording Databricks returns for Claude Sonnet 5.5, the default model."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = [
+            BadRequest("Model us.anthropic.claude-sonnet-5-5 does not support the temperature parameter."),
+            _completion("ok"),
+        ]
+        gateway = AIGateway(user_ws=ws, app_settings=_settings())
+
+        result = await gateway.query(
+            user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0
+        )
+
+        assert result == "ok"
+        assert "temperature" not in _request_body(ws)
+
+
+class TestRejectedRequests:
+    """A model service that rejects a call gets a reason the user can act on, not a generic 500."""
+
+    async def test_deprecated_model_names_the_settings_fix(self):
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = BadRequest(
+            "This endpoint databricks-claude-sonnet-4-5 is deprecated. For a list of supported models, refer to "
+            "Databricks docs."
+        )
+        gateway = AIGateway(user_ws=ws, app_settings=_settings(endpoint="system.ai.claude-sonnet-4-5"))
+
+        with pytest.raises(AIUnavailableError, match="Settings > AI") as excinfo:
+            await gateway.query(
+                user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}], temperature=0
+            )
+
+        assert "system.ai.claude-sonnet-4-5 is deprecated" in excinfo.value.reason
+        # A deprecated model isn't retried without temperature: that can't help.
+        assert ws.api_client.do.call_count == 1
+
+    async def test_other_rejection_points_to_the_model_setting_without_databricks_text(self):
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = BadRequest("Input is too long for this model: <prompt excerpt>")
+        gateway = AIGateway(user_ws=ws, app_settings=_settings())
+
+        with pytest.raises(AIUnavailableError, match="Settings > AI") as excinfo:
+            await gateway.query(user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}])
+
+        assert "rejected the request" in excinfo.value.reason
+        assert "prompt excerpt" not in excinfo.value.reason
+
+    async def test_rejected_request_logs_the_error_code_not_the_message(self, caplog):
+        """A 400's message can quote part of the prompt, so it never reaches the log."""
+        ws = create_autospec(WorkspaceClient, instance=True)
+        ws.api_client.do.side_effect = BadRequest(
+            "Input is too long for this model: <prompt excerpt>", error_code="BAD_REQUEST"
+        )
+        gateway = AIGateway(user_ws=ws, app_settings=_settings())
+
+        with pytest.raises(AIUnavailableError):
+            await gateway.query(user_email="a@x", purpose="p", messages=[{"role": "user", "content": "hi"}])
+
+        assert "error_code=BAD_REQUEST" in caplog.text
+        assert "prompt excerpt" not in caplog.text
 
 
 class TestParseJsonObject:

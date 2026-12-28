@@ -576,7 +576,8 @@ class Materializer:
         *,
         rules: Mapping[str, RegistryRule] | None = None,
         versions: Mapping[tuple[str, int], RuleVersion] | None = None,
-    ) -> tuple[RegistryRule, int, RuleVersion] | None:
+        allow_deleted_rule: bool = False,
+    ) -> tuple[RegistryRule | None, int, RuleVersion] | None:
         """Resolve an applied rule to its ``(registry_rule, version_number, snapshot)``.
 
         This is the ONLY place the ``get_rule`` + ``get_version`` OLTP lookups
@@ -590,13 +591,20 @@ class Materializer:
 
         Returns ``None`` (with the same warning logs as before) when the applied
         rule can't be resolved at all.
+
+        With *allow_deleted_rule*, a reference that pins a version still resolves
+        after its registry rule was deleted (``registry_rule`` is then None):
+        deleting a rule removes only its ``dq_rules`` row, and the pinned
+        ``dq_rule_versions`` snapshot is all a render needs. Frozen table
+        versions pass it, so a later delete doesn't rewrite approved history.
+        Live renders don't: a rule can't be deleted while it's applied.
         """
         registry_rule = rules.get(applied.rule_id) if rules is not None else self._registry.get_rule(applied.rule_id)
-        if registry_rule is None or not applied.id:
+        if not applied.id or (registry_rule is None and not (allow_deleted_rule and applied.pinned_version)):
             logger.warning("Skipping applied rule %s: registry rule %s not found", applied.id, applied.rule_id)
             return None
 
-        version_number = applied.pinned_version or registry_rule.version
+        version_number = applied.pinned_version or (registry_rule.version if registry_rule else 0)
         if version_number <= 0:
             logger.warning("Skipping applied rule %s: rule %s has no published version", applied.id, applied.rule_id)
             return None
@@ -619,6 +627,7 @@ class Materializer:
         *,
         rules: Mapping[str, RegistryRule] | None = None,
         versions: Mapping[tuple[str, int], RuleVersion] | None = None,
+        allow_deleted_rule: bool = False,
     ) -> list[tuple[str, str, dict[str, Any]]] | None:
         """Resolve + render an applied rule's mapping groups WITHOUT writing anything.
 
@@ -644,7 +653,9 @@ class Materializer:
         registry rows in two grouped queries and share them here without any
         per-application round-trip (see :meth:`render_binding_checks_many`).
         """
-        resolved = self._resolve_registry(applied, rules=rules, versions=versions)
+        resolved = self._resolve_registry(
+            applied, rules=rules, versions=versions, allow_deleted_rule=allow_deleted_rule
+        )
         if resolved is None:
             return None
         registry_rule, version_number, version_snapshot = resolved
@@ -661,7 +672,11 @@ class Materializer:
         # the snapshot's body would be interpreted under the wrong mode. Legacy
         # snapshots written before mode was frozen carry ``None`` — fall back to
         # the live rule's mode for those.
-        rendered_mode = version_snapshot.mode or registry_rule.mode
+        rendered_mode = version_snapshot.mode or (registry_rule.mode if registry_rule else None)
+        if rendered_mode is None:
+            # A legacy snapshot of a deleted rule: without the live rule its mode is unknown.
+            logger.warning("Skipping applied rule %s: rule %s was deleted", applied.id, applied.rule_id)
+            return None
         # When ONE applied rule maps to MULTIPLE columns (several mapping
         # groups), each group renders a separate check — but they all inherit
         # the rule's single pinned name. Everything downstream keys on
@@ -701,7 +716,7 @@ class Materializer:
                 continue
             if multi_column:
                 _suffix_check_name_with_columns(check, group, version_snapshot.definition.slots)
-            row_table_fqn = self._resolve_table_fqn(table_fqn, is_tableless, registry_rule, version_snapshot)
+            row_table_fqn = self._resolve_table_fqn(table_fqn, is_tableless, applied.rule_id, version_snapshot)
             rendered.append((row_id, row_table_fqn, check))
         return rendered
 
@@ -768,12 +783,10 @@ class Materializer:
         self._delete_stale_groups(applied.id, expected_ids | kept_ids)
         return expected_ids | kept_ids
 
-    def _resolve_table_fqn(
-        self, table_fqn: str, is_tableless: bool, registry_rule: RegistryRule, version: RuleVersion
-    ) -> str:
+    def _resolve_table_fqn(self, table_fqn: str, is_tableless: bool, rule_id: str, version: RuleVersion) -> str:
         if not is_tableless:
             return table_fqn
-        name = get_rule_name(version.user_metadata) or registry_rule.rule_id
+        name = get_rule_name(version.user_metadata) or rule_id
         return f"{_SYNTHETIC_TABLE_PREFIX}/{_slugify(name)}"
 
     def _upsert_materialized_row(
@@ -1013,10 +1026,11 @@ class Materializer:
         (``get_rules_many`` + ``get_versions_many``) and shared across the
         per-reference renders — no per-reference round-trip.
         """
-        return [check for _row_id, _row_fqn, check in self.render_applied_check_rows(table_fqn, applied_rules)]
+        rows = self.render_applied_check_rows(table_fqn, applied_rules, allow_deleted_rule=True)
+        return [check for _row_id, _row_fqn, check in rows]
 
     def render_applied_check_rows(
-        self, table_fqn: str, applied_rules: list[AppliedRule]
+        self, table_fqn: str, applied_rules: list[AppliedRule], *, allow_deleted_rule: bool = False
     ) -> list[tuple[str, str, dict[str, Any]]]:
         """Like :meth:`render_applied_checks`, but each check with the row it materializes to.
 
@@ -1025,6 +1039,10 @@ class Materializer:
         *row_table_fqn* is *table_fqn*, or ``__sql_check__/<name>`` for a
         cross-table rule's check (which runs on its own, not in the table's
         frozen version).
+
+        Set *allow_deleted_rule* only to replay a frozen version, whose rules
+        may since have been deleted from the registry. Without it such a rule
+        renders nothing, which is also what submitting the table would do.
         """
         resolvable = [a for a in applied_rules if a.id]
         if not resolvable:
@@ -1040,7 +1058,9 @@ class Materializer:
 
         rows: list[tuple[str, str, dict[str, Any]]] = []
         for applied in resolvable:
-            rendered = self._iter_rendered_checks(table_fqn, applied, rules=rules, versions=versions)
+            rendered = self._iter_rendered_checks(
+                table_fqn, applied, rules=rules, versions=versions, allow_deleted_rule=allow_deleted_rule
+            )
             if rendered is not None:
                 rows.extend(rendered)
         return rows

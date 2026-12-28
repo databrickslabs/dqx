@@ -56,7 +56,7 @@ else:
 
 # COMMAND ----------
 
-model_name = "databricks/databricks-claude-sonnet-4-5"
+model_name = "databricks/databricks-claude-sonnet-5-5"
 dbutils.widgets.text("model_name", model_name, "Model Name")
 model_name = dbutils.widgets.get("model_name")
 

@@ -1,19 +1,21 @@
 import re
 from collections.abc import Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
+from decimal import Decimal
 from typing import cast
 
 import pytest
-from pyspark.sql import Column
+from pyspark.sql import Column, types as T
 from pyspark.sql import functions as F
 
-from databricks.labs.dqx.utils import get_column_name_or_alias
+from databricks.labs.dqx.utils import get_column_name_or_alias, is_spark_column
 from databricks.labs.dqx.check_funcs import (
     DQPattern,
     get_limit_expr,
     get_normalized_column_and_expr,
     is_equal_to,
     is_not_equal_to,
+    is_similar_to,
     is_in_range,
     is_not_in_range,
     is_not_greater_than,
@@ -27,6 +29,8 @@ from databricks.labs.dqx.check_funcs import (
     is_aggr_not_greater_than,
     has_valid_string_case,
     has_json_keys,
+    has_valid_json_schema,
+    is_valid_json,
     is_ipv4_address_in_cidr,
     is_ipv6_address_in_cidr,
     is_valid_national_id,
@@ -230,7 +234,7 @@ def test_col_does_not_contain_pii_invalid_threshold(threshold: float):
         does_not_contain_pii("a", threshold=threshold)
 
 
-@pytest.mark.parametrize("cidr_block", ['192.1', 'test', '::1/xyz', '1234:5678:9abc:def0:1234:5678:9abc:defg/300'])
+@pytest.mark.parametrize("cidr_block", ["192.1", "test", "::1/xyz", "1234:5678:9abc:def0:1234:5678:9abc:defg/300"])
 def test_col_is_ipv6_address_in_cidr_invalid_cidr(cidr_block: str):
     with pytest.raises(InvalidParameterError, match=f"CIDR block '{cidr_block}' is not a valid IPv6 CIDR block."):
         is_ipv6_address_in_cidr("a", cidr_block=cidr_block)
@@ -522,19 +526,154 @@ def test_row_check_rejects_invalid_arguments(
         check_func(**kwargs)
 
 
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
 @pytest.mark.parametrize(
-    "limit, is_timestamp, expected_value",
+    "tolerance, expected_message",
     [
-        ("2024-01-01T10:00:00Z", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        ("2024-01-01T10:00:00z", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        ("2024-01-01T10:00:00+00:00", True, datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc)),
-        ("2020-01-01T10", True, datetime(2020, 1, 1, 10, 0, 0)),
-        ("2020-01-01 10", True, datetime(2020, 1, 1, 10, 0, 0)),
-        ("2024-01-01", False, date(2024, 1, 1)),
+        (-1.0, "tolerances if provided must be non-negative and finite"),
+        (Decimal("-0.5"), "tolerances if provided must be non-negative and finite"),
+        (float("nan"), "tolerances if provided must be non-negative and finite"),
+        (float("inf"), "tolerances if provided must be non-negative and finite"),
+        (float("-inf"), "tolerances if provided must be non-negative and finite"),
+        (Decimal("NaN"), "tolerances if provided must be non-negative and finite"),
+        (Decimal("sNaN"), "tolerances if provided must be non-negative and finite"),
+        (Decimal("Infinity"), "tolerances if provided must be non-negative and finite"),
+        (True, "must be a number, a column name or a Column"),
+        ([0.1], "must be a number, a column name or a Column"),
+        ("", "must not be an empty string"),
+        ("   ", "must not be an empty string"),
     ],
 )
-def test_get_limit_expr_temporal_strings(limit: str, is_timestamp: bool, expected_value: datetime | date):
-    expected_expr = F.to_timestamp(F.lit(expected_value)) if is_timestamp else F.to_date(F.lit(expected_value))
+def test_equality_check_rejects_invalid_tolerance(
+    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object, expected_message: str
+):
+    with pytest.raises(InvalidParameterError, match=re.escape(expected_message)):
+        check_func(column="a", value=1, **{tolerance_arg: tolerance})
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
+@pytest.mark.parametrize("tolerance", [0, 0.5, Decimal("0.01"), "tol", "tol col", F.col("tol"), F.col("tol") * 2])
+def test_equality_check_accepts_tolerance_types(
+    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object
+):
+    actual = check_func(column="a", value=1, **{tolerance_arg: tolerance})
+    assert is_spark_column(actual)
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("value", [1, 1.5, Decimal("1.0")])
+def test_equality_check_with_column_tolerance_accepts_numeric_value(check_func: Callable[..., Column], value: object):
+    actual = check_func(column="a", value=value, abs_tolerance="tol", rel_tolerance=0.1)
+    assert is_spark_column(actual)
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("tolerance_arg", ["abs_tolerance", "rel_tolerance"])
+@pytest.mark.parametrize("tolerance", ["tol", F.col("tol")])
+@pytest.mark.parametrize(
+    "value", ["b", "b + 1", F.col("b"), "2025-01-01", datetime(2025, 1, 1), date(2025, 1, 1), "'x'", None, True]
+)
+def test_equality_check_rejects_column_tolerance_for_non_numeric_value(
+    check_func: Callable[..., Column], tolerance_arg: str, tolerance: object, value: object
+):
+    with pytest.raises(InvalidParameterError, match="Column tolerances .* are only supported when 'value' is a number"):
+        check_func(column="a", value=value, **{tolerance_arg: tolerance})
+
+
+@pytest.mark.parametrize("check_func", [is_equal_to, is_not_equal_to])
+@pytest.mark.parametrize("value", ["b", "b + 1", F.col("b"), "2025-01-01", "'x'", True])
+def test_equality_check_accepts_numeric_tolerance_for_non_numeric_value(
+    check_func: Callable[..., Column], value: object
+):
+    actual = check_func(column="a", value=value, abs_tolerance=0.5, rel_tolerance=0.1)
+    assert is_spark_column(actual)
+
+
+@pytest.mark.parametrize(
+    "check_func, expected_alias", [(is_equal_to, "a_not_equal_to_value"), (is_not_equal_to, "a_equal_to_value")]
+)
+def test_equality_check_with_column_tolerance_keeps_alias(check_func: Callable[..., Column], expected_alias: str):
+    assert get_column_name_or_alias(check_func("a", 1, abs_tolerance="tol", rel_tolerance=0.1)) == expected_alias
+
+
+@pytest.mark.parametrize(
+    "value, fuzzy_matching_options, error, message",
+    [
+        (None, {"max_distance": 1}, MissingParameterError, "'value' is required"),
+        ("'a'", None, MissingParameterError, "'fuzzy_matching_options' is required"),
+        ("'a'", {"method": "jaro_winkler", "max_distance": 1}, InvalidParameterError, "Invalid fuzzy match method"),
+        ("'a'", {}, InvalidParameterError, "exactly one of 'max_distance' or 'min_similarity'"),
+        ([0.1], {"max_distance": 1}, InvalidParameterError, "A list 'value' requires a vector method"),
+        ([], {"method": "vector_l2", "max_distance": 1}, InvalidParameterError, "non-empty list of numbers"),
+        (["x"], {"method": "vector_l2", "max_distance": 1}, InvalidParameterError, "non-empty list of numbers"),
+        ([True], {"method": "vector_l2", "max_distance": 1}, InvalidParameterError, "non-empty list of numbers"),
+        (0.5, {"method": "vector_cosine", "max_distance": 1}, InvalidParameterError, "requires an embedding 'value'"),
+    ],
+)
+def test_is_similar_to_rejects_invalid_arguments(value, fuzzy_matching_options, error, message):
+    with pytest.raises(error, match=message):
+        is_similar_to("a", value, fuzzy_matching_options)
+
+
+@pytest.mark.parametrize(
+    "limit, expected_expr",
+    [
+        ("2024-01-01T10:00:00Z", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        ("2024-01-01T10:00:00z", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        ("2024-01-01T10:00:00+00:00", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        ("2024-01-01T10:00:00+05:30", F.to_timestamp_ltz(F.lit("2024-01-01 04:30:00+00:00"))),
+        ("2024-01-01T10:00:00-23:59", F.to_timestamp_ltz(F.lit("2024-01-02 09:59:00+00:00"))),
+        ("2024-01-01T10:00:00", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00"))),
+        ("2024-01-01 10:00:00.123", F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00.123000"))),
+        ("2020-01-01T10", F.to_timestamp_ltz(F.lit("2020-01-01 10:00:00"))),
+        ("2020-01-01 10", F.to_timestamp_ltz(F.lit("2020-01-01 10:00:00"))),
+        ("2024-01-01", F.to_date(F.lit(date(2024, 1, 1)))),
+    ],
+)
+def test_get_limit_expr_temporal_strings(limit: str, expected_expr: Column):
+    """A timestamp string is parsed by Spark from its canonical ISO form, so one without an offset is read in the
+    session time zone (not the Python client's), and an offset is kept. A date string stays a date."""
+    assert str(get_limit_expr(limit)) == str(expected_expr)
+
+
+@pytest.mark.parametrize(
+    "limit, expected_expr",
+    [
+        (datetime(2024, 1, 1, 10, 0, 0), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00"))),
+        (datetime(2024, 1, 1, 10, 0, 0, 123456), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00.123456"))),
+        (datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone.utc), F.to_timestamp_ltz(F.lit("2024-01-01 10:00:00+00:00"))),
+        # Offsets Spark can't parse (beyond +/-18:00, or not whole seconds) are passed in UTC.
+        (
+            datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=18, minutes=1))),
+            F.to_timestamp_ltz(F.lit("2023-12-31 15:59:00+00:00")),
+        ),
+        (
+            datetime(2024, 1, 1, 10, 0, 0, tzinfo=timezone(timedelta(hours=5, microseconds=1))),
+            F.to_timestamp_ltz(F.lit("2024-01-01 04:59:59.999999+00:00")),
+        ),
+        # Beyond the datetime range in UTC, so clamped to its nearest end (also for offsets Spark can't parse).
+        (
+            datetime.min.replace(tzinfo=timezone(timedelta(hours=5, minutes=30))),
+            F.to_timestamp_ltz(F.lit("0001-01-01 00:00:00+00:00")),
+        ),
+        (
+            datetime.min.replace(tzinfo=timezone(timedelta(hours=19))),
+            F.to_timestamp_ltz(F.lit("0001-01-01 00:00:00+00:00")),
+        ),
+        (
+            datetime.max.replace(tzinfo=timezone(timedelta(hours=-19))),
+            F.to_timestamp_ltz(F.lit("9999-12-31 23:59:59.999999+00:00")),
+        ),
+        (date(2024, 1, 1), F.lit(date(2024, 1, 1))),
+    ],
+)
+def test_get_limit_expr_datetime_objects(limit: datetime | date, expected_expr: Column):
+    """A datetime limit is read like a timestamp string: in the session time zone without an offset, exactly with one.
+
+    Unquoted timestamps in YAML checks load as datetimes, so quoted and unquoted ones give the same result.
+    """
     assert str(get_limit_expr(limit)) == str(expected_expr)
 
 
@@ -549,3 +688,51 @@ def test_get_limit_expr_reads_sql_literal_strings_as_sql(limit: str):
     rendered from parsed values.
     """
     assert str(get_limit_expr(limit)) == str(F.expr(limit))
+
+
+def _column_expr_text(column: Column) -> str:
+    return str(column).removeprefix("Column<'").removesuffix("'>")
+
+
+@pytest.mark.parametrize(
+    "check_func, extra_kwargs, expected_suffix",
+    [
+        (is_valid_json, {}, "is_not_valid_json"),
+        (has_json_keys, {"keys": ["id"]}, "does_not_have_json_keys"),
+        (
+            has_valid_json_schema,
+            {"schema": T.StructType([T.StructField("id", T.IntegerType(), nullable=False)])},
+            "has_invalid_json_schema",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "column, expected_parse_expr, expected_display, expected_norm",
+    [
+        (F.col("b").alias("a"), F.col("b").alias("a"), "a", "a"),
+        (F.trim(F.col("payload")), F.trim(F.col("payload")), "trim(payload)", "trim_payload"),
+        ("trim(payload)", F.expr("trim(payload)"), "trim(payload)", "trim_payload"),
+        ("event.raw", F.expr("event.raw"), "event.raw", "event_raw"),
+        ("Payload", F.expr("Payload"), "Payload", "payload"),
+        ("`user.payload`", F.expr("`user.payload`"), "user.payload", "user_payload"),
+        ("raw-json", F.expr("`raw-json`"), "raw-json", "raw_json"),
+        ("Customer Payload", F.expr("`Customer Payload`"), "Customer Payload", "customer_payload"),
+    ],
+)
+def test_json_checks_parse_target_column_expr(
+    check_func: Callable[..., Column],
+    extra_kwargs: dict[str, object],
+    expected_suffix: str,
+    column: str | Column,
+    expected_parse_expr: Column,
+    expected_display: str,
+    expected_norm: str,
+) -> None:
+    """All three JSON checks must pass the resolved column expression to try_parse_json and keep consistent names."""
+    actual = check_func(column, **extra_kwargs)
+    actual_text = str(actual)
+    expected_try_parse = _column_expr_text(F.try_parse_json(expected_parse_expr))
+
+    assert expected_try_parse in actual_text
+    assert f"in Column '{expected_display}' is not a valid JSON string" in actual_text
+    assert get_column_name_or_alias(actual) == f"{expected_norm}_{expected_suffix}"

@@ -62,6 +62,68 @@ class TestCompileNativeTestPredicate:
         with pytest.raises(NativeTestCompileError, match=f"{function} requires limit"):
             compile_native_test_predicate(function, {"column": "{{amount}}"})
 
+    def test_is_equal_to_exact(self):
+        pred = compile_native_test_predicate("is_equal_to", {"column": "{{amount}}", "value": 10})
+        assert pred == "({{amount}} = 10)"
+
+    def test_is_equal_to_scalar_tolerance(self):
+        pred = compile_native_test_predicate(
+            "is_equal_to", {"column": "{{amount}}", "value": 10, "abs_tolerance": 0.5, "rel_tolerance": 0}
+        )
+        assert pred == "(ABS({{amount}} - 10) <= 0.5)"
+
+    def test_is_equal_to_slot_tolerance(self):
+        pred = compile_native_test_predicate(
+            "is_equal_to",
+            {"column": "{{a}}", "value": 10, "abs_tolerance": "{{tol}}", "rel_tolerance": 0.01},
+        )
+        tol = "TRY_CAST({{tol}} AS DOUBLE)"
+        guard = f"COALESCE({tol} BETWEEN 0 AND 1.7976931348623157E308, FALSE)"
+        match = f"((ABS({{{{a}}}} - 10) <= {tol}) OR (ABS({{{{a}}}} - 10) <= 0.01 * GREATEST(ABS({{{{a}}}}), ABS(10))))"
+        assert pred == f"({guard} AND {match})"
+
+    def test_is_not_equal_to_slot_tolerance_keeps_guard_unnegated(self):
+        pred = compile_native_test_predicate(
+            "is_not_equal_to", {"column": "{{a}}", "value": 10, "rel_tolerance": "{{rel}}"}
+        )
+        rel = "TRY_CAST({{rel}} AS DOUBLE)"
+        assert pred.startswith(f"(COALESCE({rel} BETWEEN 0 AND ")
+        assert pred.endswith(f" AND NOT (ABS({{{{a}}}} - 10) <= {rel} * GREATEST(ABS({{{{a}}}}), ABS(10))))")
+
+    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x", True])
+    def test_is_equal_to_ignores_numeric_tolerance_for_non_numeric_value(self, value):
+        pred = compile_native_test_predicate(
+            "is_equal_to", {"column": "{{a}}", "value": value, "abs_tolerance": 0.5, "rel_tolerance": 0.1}
+        )
+        assert pred.startswith("({{a}} = ") and "ABS" not in pred
+
+    @pytest.mark.parametrize("function", ["is_equal_to", "is_not_equal_to"])
+    @pytest.mark.parametrize("value", ["{{b}}", "2025-01-01", "x", True])
+    @pytest.mark.parametrize("tolerance", ["{{tol}}", "tol"])
+    def test_rejects_column_tolerance_for_non_numeric_value(self, function, value, tolerance):
+        # the value is checked first, so a slot or a bare name fails for the same reason as in DQX
+        with pytest.raises(NativeTestCompileError, match="only supported when 'value' is a number"):
+            compile_native_test_predicate(function, {"column": "{{a}}", "value": value, "abs_tolerance": tolerance})
+
+    @pytest.mark.parametrize("function", ["is_equal_to", "is_not_equal_to"])
+    @pytest.mark.parametrize("param", ["abs_tolerance", "rel_tolerance"])
+    def test_requires_column_name_tolerance_as_slot(self, function, param):
+        # DQX accepts a bare column name, but column-bearing arguments reach the Test tab as {{slot}} placeholders
+        with pytest.raises(NativeTestCompileError, match=r"must be passed as a \{\{slot\}\} placeholder"):
+            compile_native_test_predicate(function, {"column": "{{a}}", "value": 1, param: "tol"})
+
+    def test_is_not_equal_to_scalar_tolerance(self):
+        pred = compile_native_test_predicate(
+            "is_not_equal_to", {"column": "{{amount}}", "value": 10, "abs_tolerance": 1}
+        )
+        assert pred == "(NOT (ABS({{amount}} - 10) <= 1.0))"
+
+    @pytest.mark.parametrize("tolerance", [-1, float("nan"), float("inf"), True, "tol", "0.01", [0.1]])
+    @pytest.mark.parametrize("param", ["abs_tolerance", "rel_tolerance"])
+    def test_is_equal_to_rejects_invalid_tolerance(self, param, tolerance):
+        with pytest.raises(NativeTestCompileError, match=param):
+            compile_native_test_predicate("is_equal_to", {"column": "{{a}}", "value": 1, param: tolerance})
+
     def test_sql_expression(self):
         pred = compile_native_test_predicate(
             "sql_expression",

@@ -2,10 +2,15 @@ import json
 import logging
 from unittest.mock import Mock
 
+import litellm
+import pytest
+
+from databricks.labs.dqx.config import LLMModelConfig
 from databricks.labs.dqx.llm.llm_core import (
     DspyRuleGeneration,
     DspyRuleGenerationWithSchemaInference,
     DspyRuleUsingDataStats,
+    LLMModelConfigurator,
 )
 
 
@@ -211,6 +216,27 @@ def test_dspy_rule_generation_with_schema_inference_forward_filters_unsafe_sql()
 # --- DspyRuleUsingDataStats integration (mock generator) ---
 
 
+def test_dspy_rule_using_data_stats_forward_passes_the_schema_to_the_generator():
+    mock_gen = Mock()
+    mock_gen.return_value = _make_mock_prediction("[]")
+    schema_info = '{"columns": [{"name": "id", "type": "int", "comment": "primary key"}]}'
+
+    module = DspyRuleUsingDataStats(generator=mock_gen)
+    module.forward(data_summary_stats="{}", available_functions="[]", schema_info=schema_info)
+
+    assert mock_gen.call_args.kwargs["schema_info"] == schema_info
+
+
+def test_dspy_rule_using_data_stats_forward_defaults_to_an_empty_schema():
+    mock_gen = Mock()
+    mock_gen.return_value = _make_mock_prediction("[]")
+
+    module = DspyRuleUsingDataStats(generator=mock_gen)
+    module.forward(data_summary_stats="{}", available_functions="[]")
+
+    assert mock_gen.call_args.kwargs["schema_info"] == ""
+
+
 def test_dspy_rule_using_data_stats_forward_filters_unsafe_sql():
     unsafe_rules = json.dumps(
         [{"check": {"function": "sql_query", "arguments": {"query": "INSERT INTO bad VALUES (1)"}}}]
@@ -265,3 +291,48 @@ def test_dspy_rule_using_data_stats_forward_none_quality_rules_unchanged():
     result = module.forward(data_summary_stats="{}", available_functions="[]")
 
     assert result.quality_rules is None
+
+
+# --- LM construction from LLMModelConfig ---
+
+
+def _outbound_request(monkeypatch: pytest.MonkeyPatch, config: LLMModelConfig) -> tuple[dict, dict]:
+    """Call the LM once with litellm's completion stubbed (the third-party boundary, no network).
+
+    Returns the kwargs DSPy passed to *litellm.completion*, and the provider parameters litellm builds from
+    them for the outbound Databricks request.
+    """
+    calls: list[dict] = []
+
+    def completion(**kwargs: object) -> litellm.ModelResponse:
+        calls.append(kwargs)
+        return litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "ok"}}],
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        )
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    assert LLMModelConfigurator(config).create_lm()("hi", cache=False) == ["ok"]
+    assert len(calls) == 1
+    kwargs = calls[0]
+    outbound = litellm.get_optional_params(
+        model=str(kwargs["model"]).removeprefix("databricks/"),
+        custom_llm_provider="databricks",
+        temperature=kwargs.get("temperature"),
+        max_tokens=kwargs.get("max_tokens"),
+    )
+    return kwargs, outbound
+
+
+def test_unset_temperature_is_left_out_of_the_outbound_request(monkeypatch):
+    # The default model, Claude Sonnet 5.5, returns a 400 for any temperature, even 0.
+    kwargs, outbound = _outbound_request(monkeypatch, LLMModelConfig())
+    assert kwargs["model"] == "databricks/databricks-claude-sonnet-5-5"
+    assert kwargs.get("temperature") is None
+    assert "temperature" not in outbound
+    assert outbound["max_tokens"] == 1000
+
+
+def test_explicit_temperature_is_sent(monkeypatch):
+    _, outbound = _outbound_request(monkeypatch, LLMModelConfig(temperature=0.0))
+    assert outbound["temperature"] == 0.0

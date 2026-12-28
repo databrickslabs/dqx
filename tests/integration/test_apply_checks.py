@@ -24,6 +24,8 @@ from databricks.labs.dqx.reporting_columns import ColumnArguments
 from databricks.labs.dqx.schema import dq_result_schema
 from databricks.labs.dqx import check_funcs
 from tests.integration.conftest import (
+    ALL_CHECKS_ROWS,
+    ALL_CHECKS_SCHEMA,
     REPORTING_COLUMNS,
     RUN_TIME,
     EXTRA_PARAMS,
@@ -2999,6 +3001,37 @@ def test_apply_checks_with_multiple_cols_and_common_name(ws, spark):
     )
 
     assert_df_equality(checked, expected, ignore_nullable=True)
+
+
+def test_apply_checks_by_metadata_with_column_tolerances(ws, spark):
+    dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
+    schema = "id: int, a: double, tol: double, rel_tol: double"
+    test_df = spark.createDataFrame(
+        [
+            [1, 10.4, 0.5, 0.0],  # within abs tolerance
+            [2, 11.0, 0.5, 0.1],  # within rel tolerance
+            [3, 12.0, 0.5, 0.1],  # outside both tolerances
+            [4, 10.0, None, 0.1],  # invalid (null) abs tolerance
+        ],
+        schema,
+    )
+    checks = yaml.safe_load(
+        """
+        - criticality: error
+          check:
+            function: is_equal_to
+            arguments:
+              column: a
+              value: 10.0
+              abs_tolerance: tol
+              rel_tolerance: rel_tol
+        """
+    )
+
+    good_df, bad_df = dq_engine.apply_checks_by_metadata_and_split(test_df, checks)
+
+    assert_df_equality(good_df, test_df.where("id IN (1, 2)"), ignore_nullable=True)
+    assert sorted(row.id for row in bad_df.select("id").collect()) == [3, 4]
 
 
 def test_apply_checks_by_metadata_with_filter(ws, spark):
@@ -6001,88 +6034,9 @@ def test_apply_checks_all_row_checks_as_yaml_with_streaming(ws, make_schema, mak
     dq_engine = DQEngine(ws)
     assert not dq_engine.validate_checks(checks).has_errors
 
-    schema = (
-        "col1: string, col2: int, col3: int, col4 array<int>, col5: date, col6: timestamp, "
-        "col7: map<string, int>, col8: struct<field1: int>, col10: int, col11: string, "
-        "col_ipv4: string, col_ipv6: string, col_json_str: string, col_json_str2: string, "
-        "col_email: string, col_uuid: string, col_ssn: string, col_country: string, col_currency: string, "
-        "col_subdivision: string, col_language: string, col_url: string"
-    )
+    schema = ALL_CHECKS_SCHEMA
     test_df = spark.createDataFrame(
-        [
-            [
-                "val1",
-                1,
-                1,
-                [1],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 1, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.1",
-                "2001:0db8:85a3:08d3:1319:8a2e:0370:7344",
-                '{"key1": "1"}',
-                '{"a" : 1, "b": 2}',
-                "user@example.com",
-                "550e8400-e29b-41d4-a716-446655440000",
-                "123-45-6789",
-                "US",
-                "USD",
-                "US-CA",
-                "en",
-                "https://example.com/a",
-            ],
-            [
-                "val2",
-                2,
-                2,
-                [2],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 2, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.2",
-                "2001:0db8:85a3:08d3:ffff:ffff:ffff:ffff",
-                '{"key1": "1", "key2": "2"}',
-                '{ "a" : 1, "b": 1000,  "c": {"1": 8}}',
-                '"quoted_user"@example.co.uk',
-                "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-                "223-45-6789",
-                "GB",
-                "EUR",
-                "GB-ENG",
-                "en",
-                "https://sub.example.org/p?q=1",
-            ],
-            [
-                "val3",
-                3,
-                3,
-                [3],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 3, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.3",
-                "2001:db8:85a3:8d3:1319:8a2e:3.112.115.68",
-                '{"key1": "[1, 2, 3]"}',
-                '{ "a" : 1, "b": 1023455,  "c": null }',
-                "user@[12.96.144.202]",
-                "12345678-1234-8234-9234-123456789abc",
-                "323-45-6789",
-                "DE",
-                "GBP",
-                "DE-BY",
-                "de",
-                "ftp://files.example.org/f.txt",
-            ],
-        ],
+        ALL_CHECKS_ROWS,
         schema,
     )
     test_df.write.saveAsTable(input_table_name)
@@ -6105,86 +6059,7 @@ def test_apply_checks_all_row_checks_as_yaml_with_streaming(ws, make_schema, mak
 
     expected_schema = schema + REPORTING_COLUMNS
     expected = spark.createDataFrame(
-        [
-            [
-                "val1",
-                1,
-                1,
-                [1],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 1, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.1",
-                "2001:0db8:85a3:08d3:1319:8a2e:0370:7344",
-                '{"key1": "1"}',
-                '{"a" : 1, "b": 2}',
-                "user@example.com",
-                "550e8400-e29b-41d4-a716-446655440000",
-                "123-45-6789",
-                "US",
-                "USD",
-                "US-CA",
-                "en",
-                "https://example.com/a",
-                None,
-                None,
-            ],
-            [
-                "val2",
-                2,
-                2,
-                [2],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 2, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.2",
-                "2001:0db8:85a3:08d3:ffff:ffff:ffff:ffff",
-                '{"key1": "1", "key2": "2"}',
-                '{ "a" : 1, "b": 1000,  "c": {"1": 8}}',
-                '"quoted_user"@example.co.uk',
-                "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-                "223-45-6789",
-                "GB",
-                "EUR",
-                "GB-ENG",
-                "en",
-                "https://sub.example.org/p?q=1",
-                None,
-                None,
-            ],
-            [
-                "val3",
-                3,
-                3,
-                [3],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 3, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.3",
-                "2001:db8:85a3:8d3:1319:8a2e:3.112.115.68",
-                '{"key1": "[1, 2, 3]"}',
-                '{ "a" : 1, "b": 1023455,  "c": null }',
-                "user@[12.96.144.202]",
-                "12345678-1234-8234-9234-123456789abc",
-                "323-45-6789",
-                "DE",
-                "GBP",
-                "DE-BY",
-                "de",
-                "ftp://files.example.org/f.txt",
-                None,
-                None,
-            ],
-        ],
+        [[*row, None, None] for row in ALL_CHECKS_ROWS],
         expected_schema,
     )
 
@@ -6331,90 +6206,8 @@ def test_apply_checks_all_checks_as_yaml(ws, spark):
     status = dq_engine.validate_checks(checks)
     assert not status.has_errors
 
-    schema = (
-        "col1: string, col2: int, col3: int, col4 array<int>, col5: date, col6: timestamp, "
-        "col7: map<string, int>, col8: struct<field1: int>, col10: int, col11: string, "
-        "col_ipv4: string, col_ipv6: string, col_json_str: string, col_json_str2: string, "
-        "col_email: string, col_uuid: string, col_ssn: string, col_country: string, col_currency: string, "
-        "col_subdivision: string, col_language: string, col_url: string"
-    )
-    test_df = spark.createDataFrame(
-        [
-            [
-                "val1",
-                1,
-                1,
-                [1],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 1, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.0",
-                "2001:0db8:85a3:08d3:0000:0000:0000:0001",
-                '{"key1": "1"}',
-                '{"a" : 1, "b": 2}',
-                "user@example.com",
-                "550e8400-e29b-41d4-a716-446655440000",
-                "123-45-6789",
-                "US",
-                "USD",
-                "US-CA",
-                "en",
-                "https://example.com/a",
-            ],
-            [
-                "val2",
-                2,
-                2,
-                [2],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 2, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.1",
-                "2001:0db8:85a3:08d3:0000:0000:0000:1",
-                '{"key1": "1", "key2": "2"}',
-                '{ "a" : 1, "b": 1000,  "c": {"1": 8}}',
-                '"quoted_user"@example.co.uk',
-                "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-                "223-45-6789",
-                "GB",
-                "EUR",
-                "GB-ENG",
-                "en",
-                "https://sub.example.org/p?q=1",
-            ],
-            [
-                "val3",
-                3,
-                3,
-                [3],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 3, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.2",
-                "2001:0db8:85a3:08d3:0000::2",
-                '{"key1": "[1, 2, 3]"}',
-                '{ "a" : 1, "b": 1023455,  "c": null }',
-                "user@[12.96.144.202]",
-                "12345678-1234-8234-9234-123456789abc",
-                "323-45-6789",
-                "DE",
-                "GBP",
-                "DE-BY",
-                "de",
-                "ftp://files.example.org/f.txt",
-            ],
-        ],
-        schema,
-    )
+    schema = ALL_CHECKS_SCHEMA
+    test_df = spark.createDataFrame(ALL_CHECKS_ROWS, schema)
 
     ref_df = test_df.withColumnRenamed("col1", "ref_col1").withColumnRenamed("col2", "ref_col2")
     ref_dfs = {"ref_df_key": ref_df}
@@ -6435,86 +6228,7 @@ def test_apply_checks_all_checks_as_yaml(ws, spark):
     )
     expected_schema = schema + REPORTING_COLUMNS
     expected = spark.createDataFrame(
-        [
-            [
-                "val1",
-                1,
-                1,
-                [1],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 1, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.0",
-                "2001:0db8:85a3:08d3:0000:0000:0000:0001",
-                '{"key1": "1"}',
-                '{"a" : 1, "b": 2}',
-                "user@example.com",
-                "550e8400-e29b-41d4-a716-446655440000",
-                "123-45-6789",
-                "US",
-                "USD",
-                "US-CA",
-                "en",
-                "https://example.com/a",
-                [col10_distribution_violation],
-                None,
-            ],
-            [
-                "val2",
-                2,
-                2,
-                [2],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 2, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.1",
-                "2001:0db8:85a3:08d3:0000:0000:0000:1",
-                '{"key1": "1", "key2": "2"}',
-                '{ "a" : 1, "b": 1000,  "c": {"1": 8}}',
-                '"quoted_user"@example.co.uk',
-                "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
-                "223-45-6789",
-                "GB",
-                "EUR",
-                "GB-ENG",
-                "en",
-                "https://sub.example.org/p?q=1",
-                [col10_distribution_violation],
-                None,
-            ],
-            [
-                "val3",
-                3,
-                3,
-                [3],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 3, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "192.168.1.2",
-                "2001:0db8:85a3:08d3:0000::2",
-                '{"key1": "[1, 2, 3]"}',
-                '{ "a" : 1, "b": 1023455,  "c": null }',
-                "user@[12.96.144.202]",
-                "12345678-1234-8234-9234-123456789abc",
-                "323-45-6789",
-                "DE",
-                "GBP",
-                "DE-BY",
-                "de",
-                "ftp://files.example.org/f.txt",
-                [col10_distribution_violation],
-                None,
-            ],
-        ],
+        [[*row, [col10_distribution_violation], None] for row in ALL_CHECKS_ROWS],
         expected_schema,
     )
     assert_df_equality(checked, expected, ignore_nullable=True, ignore_column_order=True)
@@ -6796,6 +6510,23 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
             column="col3",  # or as expr: F.col("col3")
             check_func_kwargs={"value": "col2"},  # or as expr: F.col("col2")
         ),
+        # is_similar_to check (levenshtein distance to a string literal)
+        DQRowRule(
+            criticality="error",
+            check_func=check_funcs.is_similar_to,
+            column="col1",
+            check_func_kwargs={"value": "'val1'", "fuzzy_matching_options": {"max_distance": 1}},
+        ),
+        # is_similar_to check (normalized levenshtein similarity to another column)
+        DQRowRule(
+            criticality="warn",
+            check_func=check_funcs.is_similar_to,
+            column="col1",
+            check_func_kwargs={
+                "value": "col11",
+                "fuzzy_matching_options": {"min_similarity": 0.75, "case_sensitive": False, "trim_strings": True},
+            },
+        ),
         # is_not_equal_to check (string literal)
         DQRowRule(
             criticality="error",
@@ -7033,6 +6764,40 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
             check_func_kwargs={"nulls_distinct": False},
             user_metadata={"tag1": "value4"},
         ),
+        # has_fuzzy_match check using levenshtein distance
+        DQDatasetRule(
+            criticality="error",
+            check_func=check_funcs.has_fuzzy_match,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df_key",
+                "fuzzy_matching_options": {"max_distance": 1},
+                "broadcast_ref": True,
+            },
+        ),
+        # has_fuzzy_match check using normalized levenshtein similarity
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.has_fuzzy_match,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df_key",
+                "fuzzy_matching_options": {"min_similarity": 0.75, "trim_strings": True},
+            },
+        ),
+        # compare_datasets check with fuzzy row matching
+        DQDatasetRule(
+            criticality="error",
+            check_func=check_funcs.compare_datasets,
+            columns=["col1"],
+            check_func_kwargs={
+                "ref_columns": ["ref_col1"],
+                "ref_df_name": "ref_df_key",
+                "fuzzy_matching_options": {"max_distance": 1},
+            },
+        ),
         # is_aggr_equal check with count aggregation over all rows
         DQDatasetRule(
             criticality="error",
@@ -7209,6 +6974,9 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
             column=F.array_max("col4"),
             check_func_kwargs={"limit": 10},
         ),
+        # is_not_null and is_in_range checks applied to every element of an array column (array path)
+        DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="col4[*]"),
+        DQRowRule(criticality="error", check_func=check_funcs.is_in_range, column="col4[*]", check_func_args=[1, 10]),
         # sql_expression check applied to a map column element
         DQRowRule(
             criticality="error",
@@ -7421,82 +7189,12 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
 
     dq_engine = DQEngine(workspace_client=ws, extra_params=EXTRA_PARAMS)
 
-    schema = (
-        "col1: string, col2: int, col3: int, col4 array<int>, col5: date, col6: timestamp, "
-        "col7: map<string, int>, col8: struct<field1: int>, col10: int, col11: string, "
-        "col_ipv4: string, col_ipv6: string, col_json_str: string, col_json_str2: string, col_ssn: string, "
-        "col_country: string, col_currency: string, col_subdivision: string, col_language: string, "
-        "col_url: string"
-    )
+    # The checks below have no email or UUID checks, and test IPv4 addresses against 255.255.255.255/16.
+    schema = ALL_CHECKS_SCHEMA.replace("col_email: string, col_uuid: string, ", "")
+    ipv4_addresses = ["255.255.255.255", "255.255.255.1", "255.255.255.2"]
+    rows = [[*row[:10], ipv4, *row[11:14], *row[16:]] for row, ipv4 in zip(ALL_CHECKS_ROWS, ipv4_addresses)]
     test_df = spark.createDataFrame(
-        [
-            [
-                "val1",
-                1,
-                1,
-                [1],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 1, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "255.255.255.255",
-                "2001:0db8:85a3:08d3:1319:8a2e:0370:7344",
-                '{"key1": "1"}',
-                '{"a" : 1, "b": 2}',
-                "123-45-6789",
-                "US",
-                "USD",
-                "US-CA",
-                "en",
-                "https://example.com/a",
-            ],
-            [
-                "val2",
-                2,
-                2,
-                [2],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 2, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "255.255.255.1",
-                "2001:0db8:85a3:08d3:ffff:ffff:ffff:ffff",
-                '{"key1": "1", "key2": "2"}',
-                '{ "a" : 1, "b": 1000,  "c": {"1": 8}}',
-                "223-45-6789",
-                "GB",
-                "EUR",
-                "GB-ENG",
-                "en",
-                "https://sub.example.org/p?q=1",
-            ],
-            [
-                "val3",
-                3,
-                3,
-                [3],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 3, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "255.255.255.2",
-                "2001:db8:85a3:8d3:1319:8a2e:3.112.115.68",
-                '{"key1": "[1, 2, 3]"}',
-                '{ "a" : 1, "b": 1023455,  "c": null }',
-                "323-45-6789",
-                "DE",
-                "GBP",
-                "DE-BY",
-                "de",
-                "ftp://files.example.org/f.txt",
-            ],
-        ],
+        rows,
         schema,
     )
 
@@ -7519,80 +7217,7 @@ def test_apply_checks_all_checks_using_classes(ws, spark):
     )
     expected_schema = schema + REPORTING_COLUMNS
     expected = spark.createDataFrame(
-        [
-            [
-                "val1",
-                1,
-                1,
-                [1],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 1, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "255.255.255.255",
-                "2001:0db8:85a3:08d3:1319:8a2e:0370:7344",
-                '{"key1": "1"}',
-                '{"a" : 1, "b": 2}',
-                "123-45-6789",
-                "US",
-                "USD",
-                "US-CA",
-                "en",
-                "https://example.com/a",
-                [col10_distribution_violation],
-                None,
-            ],
-            [
-                "val2",
-                2,
-                2,
-                [2],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 2, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "255.255.255.1",
-                "2001:0db8:85a3:08d3:ffff:ffff:ffff:ffff",
-                '{"key1": "1", "key2": "2"}',
-                '{ "a" : 1, "b": 1000,  "c": {"1": 8}}',
-                "223-45-6789",
-                "GB",
-                "EUR",
-                "GB-ENG",
-                "en",
-                "https://sub.example.org/p?q=1",
-                [col10_distribution_violation],
-                None,
-            ],
-            [
-                "val3",
-                3,
-                3,
-                [3],
-                datetime(2025, 1, 2).date(),
-                datetime(2025, 1, 12, 3, 0, 0),
-                {"key1": 1},
-                {"field1": 1},
-                2,
-                "val2",
-                "255.255.255.2",
-                "2001:db8:85a3:8d3:1319:8a2e:3.112.115.68",
-                '{"key1": "[1, 2, 3]"}',
-                '{ "a" : 1, "b": 1023455,  "c": null }',
-                "323-45-6789",
-                "DE",
-                "GBP",
-                "DE-BY",
-                "de",
-                "ftp://files.example.org/f.txt",
-                [col10_distribution_violation],
-                None,
-            ],
-        ],
+        [[*row, [col10_distribution_violation], None] for row in rows],
         expected_schema,
     )
     assert_df_equality(checked, expected, ignore_nullable=True)

@@ -8,6 +8,7 @@ import re
 import sys
 from concurrent import futures
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any, cast
@@ -44,12 +45,21 @@ from databricks.labs.dqx.config import (
     LakebaseActionsStorageConfig,
 )
 from databricks.labs.dqx.check_funcs import RefTableDataFrames, add_dataset_aggregates
-from databricks.labs.dqx.manager import DQRuleManager, KnownInputSchema, KnownInputSchemaCache, build_known_input_schema
+from databricks.labs.dqx.manager import (
+    DQRuleManager,
+    KnownInputSchema,
+    KnownInputSchemaCache,
+    build_known_input_schema,
+    is_case_sensitive_resolution,
+)
 from databricks.labs.dqx.reporting_columns import ColumnArguments, DefaultColumnNames, merge_info_columns
 from databricks.labs.dqx.rule import (
     Criticality,
     CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE,
+    CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE,
     CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE,
+    CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE,
+    CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE,
     DQDatasetRule,
     DQRule,
     DQRowRule,
@@ -68,7 +78,13 @@ from databricks.labs.dqx.errors import (
     InvalidParameterError,
     TerminalActionError,
 )
-from databricks.labs.dqx.utils import list_tables, safe_strip_file_from_path, resolve_variables, VariableValue
+from databricks.labs.dqx.utils import (
+    list_tables,
+    safe_strip_file_from_path,
+    resolve_variables,
+    sanitize_for_logging,
+    VariableValue,
+)
 from databricks.labs.dqx.io import is_one_time_trigger
 from databricks.labs.dqx.actions.base import ActionContext, ActionResult, ActionServices
 from databricks.labs.dqx.actions.dq_action import DQAction
@@ -77,12 +93,31 @@ from databricks.labs.dqx.actions.evaluator import ActionEvaluator
 from databricks.labs.dqx.actions.serializer import ActionSerializer
 from databricks.labs.dqx.actions.state import ActionStateStore
 from databricks.labs.dqx.actions.event_storage import ActionEventStoreFactory
-from databricks.labs.dqx.actions.secrets import SecretResolver
+from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.actions.delivery import WebhookClient
 from databricks.labs.dqx.actions.log_sanitize import sanitize_for_log
 from databricks.labs.dqx.checks_semantic_validator import ChecksSemanticValidator, ChecksSemanticValidationMode
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class UnobservedChecks:
+    """Checked DataFrame whose summary metrics are not observed yet.
+
+    Created by *DQEngineCore.apply_checks_unobserved*, and turned into the checked DataFrame with its observation by
+    *observe_checked_df*. The observation is deferred so that the DataFrame can be cached before the metrics are
+    attached on top of the cache.
+
+    Attributes:
+        df: The DataFrame with the result columns of the applied checks.
+        checks: The applied checks, or None when there are none.
+        skipped_checks: Fingerprints of the checks whose evaluation was skipped, or None when there are none.
+    """
+
+    df: DataFrame
+    checks: list[DQRule] | None
+    skipped_checks: set[str] | None
 
 
 class DQEngineCore(DQEngineCoreBase):
@@ -126,6 +161,7 @@ class DQEngineCore(DQEngineCoreBase):
         )
         self.engine_user_metadata = extra_params.user_metadata
         self.suppress_skipped = extra_params.suppress_skipped
+        self.eagerly_validate_checks = extra_params.eagerly_validate_checks
         self.resolve_ref_tables_from_ref_dfs = extra_params.resolve_ref_tables_from_ref_dfs
 
         self.observer = observer
@@ -167,31 +203,57 @@ class DQEngineCore(DQEngineCoreBase):
         Raises:
             InvalidCheckError: If any of the checks are invalid.
         """
+        unobserved = self.apply_checks_unobserved(df, checks, ref_dfs)
+        return self._observe_metrics(unobserved.df, unobserved.checks, unobserved.skipped_checks)
+
+    def apply_checks_unobserved(
+        self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None = None
+    ) -> UnobservedChecks:
+        """Apply data quality checks to the given DataFrame without observing its summary metrics.
+
+        Pass the result to *observe_checked_df* to attach the summary metrics. Observing is a separate step so that
+        the checked DataFrame can be cached first: metrics observed below a cache are not reported to the caller.
+
+        Args:
+            df: Input DataFrame to check.
+            checks: List of checks to apply. Each check must be a *DQRule* instance.
+            ref_dfs: Optional reference DataFrames to use in the checks.
+
+        Returns:
+            The checked DataFrame with the result columns, and the details needed to observe its summary metrics.
+
+        Raises:
+            InvalidCheckError: If any of the checks are invalid.
+        """
         self._validate_result_column_collisions(df)
         if ref_dfs is not None and self.resolve_ref_tables_from_ref_dfs:
             ref_dfs = RefTableDataFrames(ref_dfs)
 
         if not checks:
-            observed_result = self._observe_metrics(self._append_empty_checks(df))
-            if isinstance(observed_result, tuple):
-                observed_df, observation = observed_result
-                return observed_df, observation
-            return observed_result
+            return UnobservedChecks(df=self._append_empty_checks(df), checks=None, skipped_checks=None)
 
         if not DQEngineCore._all_are_dq_rules(checks):
             raise InvalidCheckError(
-                "All elements in the 'checks' list must be instances of DQRule. Use 'apply_checks_by_metadata' to pass checks as list of dicts instead."
+                "All elements in the 'checks' list must be instances of DQRule. "
+                "Use 'apply_checks_by_metadata' to pass checks as list of dicts instead."
             )
 
         self._validate_dbr_version_requirements(checks)
+        self._validate_streaming_support(df, checks)
 
         warning_checks = self._get_check_columns(checks, Criticality.WARN.value)
         error_checks = self._get_check_columns(checks, Criticality.ERROR.value)
 
         rule_set_fingerprint = compute_rule_set_fingerprint(checks) if checks else None
         reference_cache: dict[tuple[str, str], DataFrame] = {}
+        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, checks)
         # One schema analysis validates the SQL expressions of every check that sees the input's rows and columns.
-        known_input = build_known_input_schema(df, _checks_validated_before_row_changes(error_checks + warning_checks))
+        # Without eager validation, checks are not validated at all, so there is nothing to resolve up front.
+        known_input = (
+            build_known_input_schema(df, _checks_validated_before_row_changes(error_checks + warning_checks))
+            if self.eagerly_validate_checks
+            else None
+        )
         checks_before_row_changes = itertools.takewhile(_keeps_input_rows, error_checks + warning_checks)
         input_managers = {
             id(check): DQRuleManager(
@@ -203,10 +265,12 @@ class DQEngineCore(DQEngineCoreBase):
                 run_time_overwrite=self.run_time_overwrite,
                 ref_dfs=ref_dfs,
                 suppress_skipped=self.suppress_skipped,
+                eagerly_validate_checks=self.eagerly_validate_checks,
                 rule_fingerprint=check.rule_fingerprint,
                 rule_set_fingerprint=rule_set_fingerprint,
                 input_df=df,
                 reference_cache=reference_cache,
+                case_sensitive=case_sensitive,
                 known_input=known_input,
             )
             for check in checks_before_row_changes
@@ -229,6 +293,7 @@ class DQEngineCore(DQEngineCoreBase):
             input_df=df,
             reference_cache=reference_cache,
             input_managers=input_managers,
+            case_sensitive=case_sensitive,
             # The shared aggregates only add columns, so the input's schema facts still hold for result_df
             known_input_cache=KnownInputSchemaCache(known_input),
         )
@@ -242,6 +307,7 @@ class DQEngineCore(DQEngineCoreBase):
             input_df=df,
             reference_cache=reference_cache,
             input_managers=input_managers,
+            case_sensitive=case_sensitive,
             known_input_cache=known_input_cache_after_errors,
         )
         if shared_aggregates:
@@ -249,13 +315,11 @@ class DQEngineCore(DQEngineCoreBase):
 
         # Duplicate check names are intentionally preserved — if two rules share a name,
         # check_metrics will report each occurrence separately so the user can spot the overlap.
-        observed_result = self._observe_metrics(result_df, checks, skipped_error_checks | skipped_warning_checks)
-
-        if isinstance(observed_result, tuple):
-            observed_df, observation = observed_result
-            return observed_df, observation
-
-        return observed_result
+        return UnobservedChecks(
+            df=result_df,
+            checks=checks,
+            skipped_checks=skipped_error_checks | skipped_warning_checks,
+        )
 
     def _validate_result_column_collisions(self, df: DataFrame) -> None:
         df_columns = set(df.columns)
@@ -495,10 +559,39 @@ class DQEngineCore(DQEngineCoreBase):
         """Check if all elements in the checks list are instances of DQRule."""
         return all(isinstance(check, DQRule) for check in checks)
 
+    @staticmethod
+    def _validate_streaming_support(df: DataFrame, checks: list[DQRule]) -> None:
+        """Raise InvalidCheckError if *df* is streaming and any check cannot run on a streaming DataFrame.
+
+        A check function declares this by being decorated with *not_supported_in_streaming*. Failing here names
+        the checks up front, instead of the streaming query failing later with a Spark error that does not
+        mention them.
+
+        Args:
+            df: Input DataFrame the checks are applied to.
+            checks: List of DQRule instances to validate.
+
+        Raises:
+            InvalidCheckError: If *df* is streaming and any check function is marked as not supported in streaming.
+        """
+        flagged = [
+            check for check in checks if getattr(check.check_func, CHECK_FUNC_STREAMING_UNSUPPORTED_ATTRIBUTE, False)
+        ]
+        # Reading df.isStreaming is an RPC on Spark Connect, so it is skipped when no check needs it.
+        if flagged and df.isStreaming:
+            unsupported = sorted({f"{check.name} ({check.check_func.__name__})" for check in flagged})
+            raise InvalidCheckError(
+                "These dataset-level checks are not supported on streaming DataFrames, because Structured "
+                "Streaming cannot run the window functions or aggregations they use: "
+                f"{sanitize_for_logging(', '.join(unsupported))}. Apply them to a batch DataFrame, or to each "
+                "micro-batch inside foreachBatch."
+            )
+
     def _validate_dbr_version_requirements(self, checks: list[DQRule]) -> None:
         """Raise InvalidCheckError if the current Databricks Runtime version is below the version required by any check.
 
-        The requirement is declared by decorating a check function with *requires_dbr_version("major.minor")*.
+        The requirement is declared by decorating a check function with *requires_dbr_version("major.minor")*,
+        optionally with a *when* condition that limits it to rules whose arguments satisfy the condition.
         The current DBR version is resolved via the *current_version().dbr_version* Spark SQL function and compared
         as a *(major, minor)* tuple. The version string may carry a suffix (for example *"18.2.x-photon-scala2.13"*
         on serverless or *"15.4 LTS"*), and in Lakeflow Spark Declarative Pipelines it carries a runtime prefix
@@ -519,9 +612,7 @@ class DQEngineCore(DQEngineCoreBase):
                 version string has no leading *major.minor* and cannot be parsed.
         """
         versioned = {
-            c.check_func.__name__: getattr(c.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE)
-            for c in checks
-            if getattr(c.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE, None) is not None
+            c.check_func.__name__: required for c in checks if (required := _required_dbr_version(c)) is not None
         }
 
         if not versioned:
@@ -618,6 +709,7 @@ class DQEngineCore(DQEngineCoreBase):
         input_df: DataFrame | None = None,
         reference_cache: dict[tuple[str, str], DataFrame] | None = None,
         input_managers: dict[int, DQRuleManager] | None = None,
+        case_sensitive: bool | None = None,
         known_input_cache: KnownInputSchemaCache | None = None,
     ) -> tuple[DataFrame, set[str], KnownInputSchemaCache]:
         """
@@ -640,6 +732,8 @@ class DQEngineCore(DQEngineCoreBase):
             input_managers: Managers of the checks that read *input_df*, keyed by check id. The metric columns of
                 their built-in aggregates must already be present in *df*. Other checks read *df*, or the result of
                 the last check that may have changed the rows.
+            case_sensitive: Optional case sensitivity of name resolution, read once per run and used to match array
+                paths against the schema.
             known_input_cache: Cache of the schema facts of *input_df* used to validate checks without a schema
                 analysis (an RPC on Spark Connect). Reuse ends once a check may have changed the rows, and the facts
                 are only used for a DataFrame whose column names and types still match the input's.
@@ -672,10 +766,12 @@ class DQEngineCore(DQEngineCoreBase):
                 run_time_overwrite=self.run_time_overwrite,
                 ref_dfs=ref_dfs,
                 suppress_skipped=self.suppress_skipped,
+                eagerly_validate_checks=self.eagerly_validate_checks,
                 rule_fingerprint=check.rule_fingerprint,
                 rule_set_fingerprint=rule_set_fingerprint,
                 input_df=check_input_df,
                 reference_cache=reference_cache,
+                case_sensitive=case_sensitive,
                 known_input=check_known_input,
             )
 
@@ -716,7 +812,6 @@ class DQEngineCore(DQEngineCoreBase):
         )
 
         result_df = merge_info_columns(dest_info_col, result_df, info_col_names=info_col_names)
-
         # Only checks that return a new DataFrame (e.g. dataset-level checks) can add temporary columns, so skip reading
         # the result schema (an RPC on Spark Connect) when every check returned the input DataFrame unchanged.
         if current_df is not df:
@@ -765,31 +860,54 @@ class DQEngineCore(DQEngineCoreBase):
         Returns:
             The unmodified DataFrame with observed metrics and the corresponding Spark Observation
         """
-        if not self.observer:
-            return df
+        return observe_checked_df(self.observer, self.spark, df, checks, skipped_checks)
 
-        # Inside a Spark Declarative Pipeline (SDP / Lakeflow / DLT) the runtime — not the caller —
-        # triggers the write, so an attached observe() never has an accessible result (observation.get
-        # stalls, the streaming listener receives no events). Skip wiring observe() there: apply_checks*
-        # returns the DataFrame unchanged (no tuple, no wasted/inaccessible observation), and metrics are
-        # instead computed by DQEngine.compute_summary_metrics over the checked table. The engine's
-        # observer (incl. its custom_metrics) is still used by that method.
-        if is_dlt_pipeline(self.spark):
-            logger.warning(
-                "Spark Declarative Pipeline detected: observe()-based summary metrics are disabled. "
-                "Compute metrics with DQEngine.compute_summary_metrics(...) instead (e.g. in a materialized view or a foreachBatch sink)."
-            )
-            return df
 
-        metric_exprs = [F.expr(m) for m in self.observer.get_metrics(checks, df, skipped_checks)]
-        if not metric_exprs:
-            return df
+def observe_checked_df(
+    observer: DQMetricsObserver | None,
+    spark: SparkSession,
+    df: DataFrame,
+    checks: list[DQRule] | None = None,
+    skipped_checks: set[str] | None = None,
+) -> DataFrame | tuple[DataFrame, Observation]:
+    """Attach the summary metrics of checked data to its DataFrame as a Spark Observation.
 
-        observation = self.observer.observation
-        if df.isStreaming:
-            return df.observe(self.observer.id, *metric_exprs), observation
+    Args:
+        observer: The metrics observer of the engine, or None when the engine has no observer.
+        spark: The Spark session the DataFrame belongs to, used to detect a Spark Declarative Pipeline.
+        df: The checked DataFrame with its result columns.
+        checks: Optional list of applied checks to include per-check metrics.
+        skipped_checks: Optional fingerprints of checks whose evaluation was skipped.
 
-        return df.observe(observation, *metric_exprs), observation
+    Returns:
+        The DataFrame with the observed metrics and the corresponding Spark Observation. Only the DataFrame is
+        returned when there is no observer, when no metrics apply, or in a Spark Declarative Pipeline.
+    """
+    if observer is None:
+        return df
+
+    # Inside a Spark Declarative Pipeline (SDP / Lakeflow / DLT) the runtime — not the caller —
+    # triggers the write, so an attached observe() never has an accessible result (observation.get
+    # stalls, the streaming listener receives no events). Skip wiring observe() there: apply_checks*
+    # returns the DataFrame unchanged (no tuple, no wasted/inaccessible observation), and metrics are
+    # instead computed by DQEngine.compute_summary_metrics over the checked table. The engine's
+    # observer (incl. its custom_metrics) is still used by that method.
+    if is_dlt_pipeline(spark):
+        logger.warning(
+            "Spark Declarative Pipeline detected: observe()-based summary metrics are disabled. "
+            "Compute metrics with DQEngine.compute_summary_metrics(...) instead (e.g. in a materialized view or a foreachBatch sink)."
+        )
+        return df
+
+    metric_exprs = [F.expr(m) for m in observer.get_metrics(checks, df, skipped_checks)]
+    if not metric_exprs:
+        return df
+
+    observation = observer.observation
+    if df.isStreaming:
+        return df.observe(observer.id, *metric_exprs), observation
+
+    return df.observe(observation, *metric_exprs), observation
 
 
 def _checks_validated_before_row_changes(checks: list[DQRule]) -> list[DQRule]:
@@ -805,14 +923,72 @@ def _checks_validated_before_row_changes(checks: list[DQRule]) -> list[DQRule]:
     return validated
 
 
+def _read_case_sensitivity_for_array_paths(spark: SparkSession, checks: list[DQRule]) -> bool | None:
+    """Reads the case sensitivity of name resolution once per run, if any check uses an array path.
+
+    Array paths are matched against the schema with it. Reading it once rather than once per rule avoids a
+    round trip per rule on compute that does not expose the setting.
+
+    Args:
+        spark: The Spark session.
+        checks: The checks to apply.
+
+    Returns:
+        True or False if a check uses an array path, otherwise None (not read).
+    """
+    if any(isinstance(check, DQRowRule) and check.array_path is not None for check in checks):
+        return is_case_sensitive_resolution(spark)
+    return None
+
+
 def _keeps_input_rows(check: DQRule) -> bool:
     """
     Return True if applying *check* keeps the rows of its input DataFrame (it may still add columns).
 
     Row-level checks always keep the rows. Dataset-level checks keep them only if their check function is marked
-    with the *row_preserving* decorator; unmarked (e.g. custom) checks are treated as possibly changing the rows.
+    with the *row_preserving* decorator, and its *when* condition, if any, holds for the check's arguments;
+    unmarked (e.g. custom) checks are treated as possibly changing the rows.
     """
-    return isinstance(check, DQRowRule) or getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False)
+    if isinstance(check, DQRowRule):
+        return True
+    if not getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_ATTRIBUTE, False):
+        return False
+    condition = getattr(check.check_func, CHECK_FUNC_ROW_PRESERVING_CONDITION_ATTRIBUTE, None)
+    return condition is None or bool(condition(_check_arguments(check)))
+
+
+def _check_arguments(check: DQRule) -> dict[str, object]:
+    """
+    Returns the check function arguments of *check*, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The arguments given to the check function, by parameter name; defaults are not included.
+    """
+    args, kwargs = check.prepare_check_func_args_and_kwargs()
+    return dict(inspect.signature(check.check_func).bind_partial(*args, **kwargs).arguments)
+
+
+def _required_dbr_version(check: DQRule) -> tuple[int, int] | None:
+    """
+    Returns the minimum Databricks Runtime version that *check* requires, or None if it has no requirement.
+
+    A requirement declared with a *when* condition applies only when the condition holds for the check's
+    arguments, bound by parameter name.
+
+    Args:
+        check: The rule to inspect.
+
+    Returns:
+        The required *(major, minor)* version, or None.
+    """
+    required = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_ATTRIBUTE, None)
+    condition = getattr(check.check_func, CHECK_FUNC_MIN_DBR_VERSION_CONDITION_ATTRIBUTE, None)
+    if required is None or condition is None:
+        return required
+    return required if condition(_check_arguments(check)) else None
 
 
 def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:
@@ -820,8 +996,10 @@ def persist_if_supported(df: DataFrame, spark: SparkSession) -> bool:
     Cache the input *df* with *persist()* so that several outputs derived from it compute it only once.
 
     Streaming DataFrames and DataFrames inside a Spark Declarative Pipeline are not cached. Where caching is not
-    supported (e.g. serverless compute), *df* is left uncached and is computed again for each output. Observed
-    metrics are computed once, when the cache is filled.
+    supported (e.g. serverless compute), *df* is left uncached and is computed again for each output.
+
+    Pass the DataFrame before its summary metrics are observed, and attach them on top of the cache. Metrics observed
+    below the cache are computed while the cache is filled, but they are not reported to the caller.
 
     Args:
         df: DataFrame to cache.
@@ -864,6 +1042,8 @@ class DQEngine(DQEngineBase):
         workspace_client: WorkspaceClient instance used to access the Databricks workspace.
         spark: Optional SparkSession to use. If not provided, the active session is used.
         engine: Optional DQEngineCore instance to use. If not provided, a new instance is created.
+            A custom core must provide *apply_checks_unobserved*: saves with a *quarantine_config* call it instead of
+            *apply_checks* and *apply_checks_by_metadata*, so overriding only those two has no effect on these saves.
         extra_params: Optional extra parameters for the engine, such as result column names and run metadata.
         checks_handler_factory: Optional factory to create checks storage handlers. If not provided,
             a default factory is created.
@@ -1022,9 +1202,9 @@ class DQEngine(DQEngineBase):
     @telemetry_logger("engine", "apply_checks_and_split")
     def _apply_checks_for_split(
         self, df: DataFrame, checks: list[DQRule], ref_dfs: dict[str, DataFrame] | None = None
-    ) -> DataFrame | tuple[DataFrame, Observation]:
+    ) -> UnobservedChecks:
         log_dataframe_telemetry(self.ws, self.spark, df)
-        return self._engine.apply_checks(df, checks, ref_dfs)
+        return self._engine.apply_checks_unobserved(df, checks, ref_dfs)
 
     @telemetry_logger("engine", "apply_checks_by_metadata_and_split")
     def _apply_checks_by_metadata_for_split(
@@ -1033,9 +1213,10 @@ class DQEngine(DQEngineBase):
         checks: list[dict],
         custom_check_functions: dict[str, Callable] | None = None,
         ref_dfs: dict[str, DataFrame] | None = None,
-    ) -> DataFrame | tuple[DataFrame, Observation]:
+    ) -> UnobservedChecks:
         log_dataframe_telemetry(self.ws, self.spark, df)
-        return self._engine.apply_checks_by_metadata(df, checks, custom_check_functions, ref_dfs)
+        dq_rule_checks = deserialize_checks(checks, custom_check_functions)
+        return self._engine.apply_checks_unobserved(df, dq_rule_checks, ref_dfs)
 
     def _get_action_evaluator(self) -> ActionEvaluator | None:
         """Return the cached *ActionEvaluator*, building it on first call.
@@ -1189,8 +1370,14 @@ class DQEngine(DQEngineBase):
             metrics_only_df.count()
 
         if metrics_config and batch_observation is not None and target_streaming_query is None:
+            observed_metrics = batch_observation.get
+            if not observed_metrics:
+                logger.warning(
+                    "No summary metrics were observed for the batch run, so the metrics table will not receive "
+                    "the run's metrics. Check that the checked data is written by the run."
+                )
             self.save_summary_metrics(
-                observed_metrics=batch_observation.get,
+                observed_metrics=observed_metrics,
                 metrics_config=metrics_config,
                 input_config=input_config,
                 output_config=output_config,
@@ -1254,33 +1441,44 @@ class DQEngine(DQEngineBase):
 
     def _save_valid_and_invalid(
         self,
-        checked_df: DataFrame,
+        unobserved: UnobservedChecks,
         output_config: OutputConfig | None,
         quarantine_config: OutputConfig,
         use_cached_result: bool,
-    ) -> tuple[StreamingQuery | None, StreamingQuery | None]:
+    ) -> tuple[Observation | None, StreamingQuery | None, StreamingQuery | None]:
         """
         Save valid rows using *output_config* (skipped when not provided) and invalid rows using *quarantine_config*.
 
+        The checked DataFrame is cached (see *persist_if_supported*) before its summary metrics are observed. The
+        observation is attached on top of the cache, so the writes compute and report the metrics. Both writes read
+        the full checked data, because the valid and invalid rows are split after the observation.
+
         Args:
-            checked_df: DataFrame with the result columns of the applied checks.
+            unobserved: The checked DataFrame, whose summary metrics are not observed yet.
             output_config: Optional configuration for writing valid records.
             quarantine_config: Configuration for writing invalid records.
-            use_cached_result: Whether to cache *checked_df* while both outputs are written (see *persist_if_supported*).
+            use_cached_result: Whether to cache the checked data while both outputs are written
+                (see *persist_if_supported*).
 
         Returns:
-            The output and quarantine streaming queries; None for batch writes or when not written.
+            The Spark Observation of the summary metrics (None without an observer), and the output and quarantine
+            streaming queries (None for batch writes or when not written).
         """
-        persisted = use_cached_result and output_config is not None and persist_if_supported(checked_df, self.spark)
+        # Caching only takes effect on serverless environment version 5+ and classic compute, so observe on top of it.
+        persisted = use_cached_result and output_config is not None and persist_if_supported(unobserved.df, self.spark)
         try:
+            observed = observe_checked_df(
+                self._engine.observer, self.spark, unobserved.df, unobserved.checks, unobserved.skipped_checks
+            )
+            checked_df, observation = observed if isinstance(observed, tuple) else (observed, None)
             output_query = None
             if output_config is not None:
                 output_query = save_dataframe_as_table(self.get_valid(checked_df), output_config)
             quarantine_query = save_dataframe_as_table(self.get_invalid(checked_df), quarantine_config)
         finally:
             if persisted:
-                checked_df.unpersist()
-        return output_query, quarantine_query
+                unobserved.df.unpersist()
+        return observation, output_query, quarantine_query
 
     @telemetry_logger("engine", "apply_checks_and_save_in_table")
     def apply_checks_and_save_in_table(
@@ -1358,13 +1556,9 @@ class DQEngine(DQEngineBase):
         metrics_only_df: DataFrame | None = None
 
         if quarantine_config:
-            check_result = self._apply_checks_for_split(df, checks, ref_dfs)
-            if self._engine.observer:
-                checked_df, batch_observation = check_result
-            else:
-                checked_df = check_result
-            output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                checked_df, output_config, quarantine_config, use_cached_result
+            unobserved = self._apply_checks_for_split(df, checks, ref_dfs)
+            batch_observation, output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
+                unobserved, output_config, quarantine_config, use_cached_result
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -1496,15 +1690,11 @@ class DQEngine(DQEngineBase):
         metrics_only_df: DataFrame | None = None
 
         if quarantine_config:
-            check_result = self._apply_checks_by_metadata_for_split(
+            unobserved = self._apply_checks_by_metadata_for_split(
                 df=df, checks=checks, custom_check_functions=custom_check_functions, ref_dfs=ref_dfs
             )
-            if self._engine.observer:
-                checked_df, batch_observation = check_result
-            else:
-                checked_df = check_result
-            output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
-                checked_df, output_config, quarantine_config, use_cached_result
+            batch_observation, output_streaming_query, quarantine_streaming_query = self._save_valid_and_invalid(
+                unobserved, output_config, quarantine_config, use_cached_result
             )
             target_streaming_query = quarantine_streaming_query
         else:
@@ -2121,6 +2311,7 @@ class DQEngine(DQEngineBase):
 
         rules = deserialize_checks(checks, custom_check_functions) if checks else []
         rule_set_fingerprint = compute_rule_set_fingerprint(rules) if rules else None
+        case_sensitive = _read_case_sensitivity_for_array_paths(self.spark, rules)
         skipped_checks = {
             rule.rule_fingerprint
             for rule in rules
@@ -2131,6 +2322,8 @@ class DQEngine(DQEngineBase):
                 engine_user_metadata=self._engine.engine_user_metadata,
                 run_time_overwrite=self._engine.run_time_overwrite,
                 run_id=self._engine.run_id,
+                eagerly_validate_checks=self._engine.eagerly_validate_checks,
+                case_sensitive=case_sensitive,
             ).is_skipped
         }
 

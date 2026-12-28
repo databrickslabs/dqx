@@ -166,6 +166,9 @@ def test_gated_route_allows_author_with_matching_grant():
     apply_rules.count_applications_for_rule.return_value = 0
     client.app.dependency_overrides[deps.get_apply_rules_service] = lambda: apply_rules
     client.app.dependency_overrides[deps.get_registry_service] = lambda: MagicMock()
+    version_svc = MagicMock()
+    version_svc.bindings_running_rule.return_value = []  # no served approved version runs it
+    client.app.dependency_overrides[deps.get_monitored_table_version_service] = lambda: version_svc
     resp = client.delete("/registry-rules/r1")
     assert resp.status_code == 200
     assert resp.json()["status"] == "deleted"

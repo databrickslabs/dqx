@@ -47,6 +47,8 @@ export const SAMPLE_TABLES = {
   applyTimeParams: "samples.tpcds_sf1.customer_demographics",
   /** 73k rows (t_time_sk); schedule-approval notice on an unapproved table. Never run. */
   scheduleApprovalNotice: "samples.tpcds_sf1.time_dim",
+  /** employee_id, host_id, name, role, email, country, is_currently_employed (BOOLEAN); SQL Variable Parameters applied from the UI. */
+  ruleAuthoring: "samples.wanderbricks.employees",
 } as const;
 
 /**

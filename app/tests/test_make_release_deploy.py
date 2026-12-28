@@ -30,8 +30,8 @@ def test_release_deploy_skips_local_build() -> None:
     commands = _dry_run("release")
 
     assert "python scripts/build_app.py" not in commands
-    assert "databricks bundle deploy -p test-profile -t release" in commands
-    assert "databricks bundle run dqx-studio -p test-profile -t release" in commands
+    assert 'databricks bundle deploy -p "test-profile" -t "release"' in commands
+    assert 'databricks bundle run dqx-studio -p "test-profile" -t "release"' in commands
 
 
 def test_source_deploy_still_builds_locally() -> None:

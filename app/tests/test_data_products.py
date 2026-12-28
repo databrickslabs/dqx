@@ -840,6 +840,33 @@ class TestMemberTableFqns:
         assert service.member_table_fqns("p1") == ["c.s.t1"]
 
 
+class TestPinnedMemberVersions:
+    def test_lists_the_versions_members_pin(self, service, sql):
+        sql.query.return_value = [["b1", "2"], ["b2", None], ["b3", "0"]]  # b2 follows latest
+        assert service.pinned_member_versions() == {("b1", 2)}
+        assert _MEMBERS in sql.query.call_args.args[0]
+
+
+class TestCollectionNamesContaining:
+    """The collections a monitored table belongs to (guards deleting it)."""
+
+    def test_lists_the_collection_names(self, service, sql):
+        sql.query.return_value = [["Finance"], ["Sales"]]
+        assert service.collection_names_containing("b1") == ["Finance", "Sales"]
+        query = sql.query.call_args.args[0]
+        assert "m.binding_id = 'b1'" in query
+        assert "ORDER BY p.name" in query
+
+    def test_a_table_in_no_collection_has_none(self, service, sql):
+        sql.query.return_value = []
+        assert service.collection_names_containing("b1") == []
+
+    def test_binding_id_is_escaped(self, service, sql):
+        sql.query.return_value = []
+        service.collection_names_containing("b'1")
+        assert "m.binding_id = 'b''1'" in sql.query.call_args.args[0]
+
+
 class TestMemberFqns:
     """Batched, read-only member lookup for the global-results collection filter."""
 

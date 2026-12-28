@@ -10,6 +10,7 @@ Classes:
     DQTeamsAlertDestination: Microsoft Teams MessageCard webhook destination.
     DQWebhookAlertDestination: Generic HTTPS webhook destination with optional
         Basic-auth support.
+    DQEmailAlertDestination: Plain-text email destination sent through an SMTP server.
     DQLogAlertDestination: Serializable destination that logs the alert to the
         driver logger (no external system).
     DQCallbackAlertDestination: In-process callback destination.
@@ -17,6 +18,7 @@ Classes:
 
 from databricks.labs.dqx.actions.destinations.base import AlertDestination
 from databricks.labs.dqx.actions.destinations.callback import DQCallbackAlertDestination
+from databricks.labs.dqx.actions.destinations.email import DQEmailAlertDestination
 from databricks.labs.dqx.actions.destinations.log import DQLogAlertDestination
 from databricks.labs.dqx.actions.destinations.slack import DQSlackAlertDestination
 from databricks.labs.dqx.actions.destinations.teams import DQTeamsAlertDestination
@@ -31,6 +33,7 @@ __all__ = [
     "DQSlackAlertDestination",
     "DQTeamsAlertDestination",
     "DQWebhookAlertDestination",
+    "DQEmailAlertDestination",
     "DQLogAlertDestination",
     "DQCallbackAlertDestination",
 ]

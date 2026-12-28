@@ -51,7 +51,8 @@ databricks-claude-opus-4-7             0.469      0.938  0.625   0.500          
 the fixed ``max_tokens=2048`` — see the output-budget note below. Recorded
 before the scaling fix; a re-run with the scaled budget should complete them.
 
-``*N*``  ``databricks-claude-sonnet-4-5`` is the current shipped default. Chosen
+``*N*``  ``databricks-claude-sonnet-4-5`` was the shipped default until Databricks
+deprecated it; Studio now defaults to ``claude-sonnet-5-5``, not yet in this table. Chosen
 over the previous ``gpt-5-4-nano`` because it survives wide tables, holds
 recall at 0.917, and took only one of seven planted wrong-column bindings that
 ``_post_process`` cannot catch (nano took three). Haiku has better precision

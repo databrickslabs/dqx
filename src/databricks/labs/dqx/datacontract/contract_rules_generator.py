@@ -27,7 +27,7 @@ import yaml
 # Import datacontract dependencies (validated in __init__.py)
 from datacontract.data_contract import DataContract  # type: ignore
 from datacontract.model.exceptions import DataContractException  # type: ignore
-from open_data_contract_standard.model import (  # type: ignore
+from open_data_contract_standard.model import (
     DataQuality,
     OpenDataContractStandard,
     SchemaObject,
@@ -38,7 +38,13 @@ from pydantic import ValidationError  # type: ignore
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.labs.dqx.base import DQEngineBase
-from databricks.labs.dqx.datacontract.library_metrics import LibraryMetricRulesBuilder, is_library_entry, sql_literal
+from databricks.labs.dqx.datacontract.library_metrics import (
+    LibraryMetricRulesBuilder,
+    is_library_entry,
+    sql_literal,
+    with_unique_names,
+)
+from databricks.labs.dqx.datacontract.sla_rules import SLA_CHECK_MODES, SlaRulesBuilder
 from databricks.labs.dqx.datacontract.skip_reason import SkipReason
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
@@ -59,6 +65,22 @@ if TYPE_CHECKING:  # pragma: no cover
     from databricks.labs.dqx.llm.llm_engine import DQLLMEngine
 
 logger = logging.getLogger(__name__)
+
+
+class _InvalidTimestampError(ValueError):
+    """An unquoted YAML timestamp scalar that is not a real date, carrying the offending value."""
+
+    def __init__(self, value: str) -> None:
+        super().__init__(value)
+        self.value = value
+
+
+def _construct_contract_timestamp(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> datetime.date | datetime.datetime:
+    try:
+        return yaml.SafeLoader.construct_yaml_timestamp(loader, node)
+    except ValueError as e:
+        raise _InvalidTimestampError(str(node.value)) from e
+
 
 _TEXT_PHYSICAL_TYPE = re.compile(r"^\s*(STRING|VARCHAR|CHAR)\b", re.IGNORECASE)
 # Numeric types, with their Databricks aliases (LONG, INTEGER, SHORT, BYTE, REAL, DEC, NUMERIC), and DECFLOAT.
@@ -632,19 +654,28 @@ def _as_decimal_literal(value: _BoundValue, physical_type: str) -> _BoundValue:
     return text
 
 
-class _FormatCheck(NamedTuple):
-    """Check generated for a logicalTypeOptions format."""
+class _DatetimeFormatCheck(NamedTuple):
+    """Check generated for a logicalTypeOptions format on a date, time or timestamp field."""
 
     function: str
     format_argument: str
     rule_name_suffix: str
 
 
-_FORMAT_CHECKS_BY_LOGICAL_TYPE: dict[str, _FormatCheck] = {
-    "date": _FormatCheck("is_valid_date", "date_format", "valid_date_format"),
-    "timestamp": _FormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
-    "datetime": _FormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
-    "time": _FormatCheck("is_valid_timestamp", "timestamp_format", "valid_time_format"),
+_DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE: dict[str, _DatetimeFormatCheck] = {
+    "date": _DatetimeFormatCheck("is_valid_date", "date_format", "valid_date_format"),
+    "timestamp": _DatetimeFormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
+    "datetime": _DatetimeFormatCheck("is_valid_timestamp", "timestamp_format", "valid_timestamp_format"),
+    "time": _DatetimeFormatCheck("is_valid_timestamp", "timestamp_format", "valid_time_format"),
+}
+
+# For a string property the format value selects the check; it is not passed to the check as an argument.
+_CHECK_FUNCTIONS_BY_STRING_FORMAT: dict[str, str] = {
+    "email": "is_valid_email",
+    "uuid": "is_valid_uuid",
+    "uri": "is_valid_url",
+    "ipv4": "is_valid_ipv4_address",
+    "ipv6": "is_valid_ipv6_address",
 }
 
 _MAX_LOGGED_DESCRIPTION_LENGTH = 120
@@ -762,6 +793,7 @@ class DataContractRulesGenerator(DQEngineBase):
         strict_schema_validation: bool = True,
         default_criticality: str = "error",
         process_library_rules: bool = True,
+        sla_checks_mode: str | None = "incremental",
     ) -> list[dict]:
         """
         Generate DQX quality rules from an ODCS v3.x data contract.
@@ -793,6 +825,7 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation: Passed as the strict argument to has_valid_schema (default True = exact columns, order, types; False = permissive).
             default_criticality: Default criticality level for generated rules (default is "error").
             process_library_rules: Whether to generate rules from ODCS library quality metric entries (default True). When False, library entries are skipped and one info line is logged.
+            sla_checks_mode: How to check the contract's slaProperties (default "incremental"); only latency becomes a rule. "incremental" checks that each value of the SLA element is no older than the SLA (row-level is_data_fresh), for data checked as it arrives; "full_table" checks that the newest value is no older than the SLA (dataset-level is_aggr_not_less_than), for a whole table; None generates no SLA rules.
 
         Returns:
             A list of dictionaries representing the generated DQX quality rules.
@@ -803,7 +836,7 @@ class DataContractRulesGenerator(DQEngineBase):
         Note:
             Exactly one of 'contract' or 'contract_file' must be provided.
         """
-        self._validate_inputs(contract, contract_file, contract_format)
+        self._validate_inputs(contract, contract_file, contract_format, sla_checks_mode)
         odcs = self._load_contract_spec(contract, contract_file)
         self._validate_contract_spec(odcs)
 
@@ -816,13 +849,26 @@ class DataContractRulesGenerator(DQEngineBase):
             strict_schema_validation,
             default_criticality,
         )
+        if sla_checks_mode is not None:
+            dq_rules.extend(self._process_sla_rules(odcs, default_criticality, dq_rules, sla_checks_mode))
         self._apply_contract_owners(dq_rules, odcs)
         valid_rules = self._validate_generated_rules(dq_rules)
 
         return valid_rules
 
-    def _validate_inputs(self, contract: DataContract | None, contract_file: str | None, contract_format: str) -> None:
+    def _validate_inputs(
+        self,
+        contract: DataContract | None,
+        contract_file: str | None,
+        contract_format: str,
+        sla_checks_mode: str | None,
+    ) -> None:
         """Validate input parameters."""
+        if sla_checks_mode is not None and sla_checks_mode not in SLA_CHECK_MODES:
+            raise ParameterError(
+                f"sla_checks_mode must be one of {', '.join(SLA_CHECK_MODES)} or None, got '{sla_checks_mode}'"
+            )
+
         if contract is None and contract_file is None:
             raise ParameterError("Either 'contract' or 'contract_file' must be provided")
 
@@ -851,7 +897,7 @@ class DataContractRulesGenerator(DQEngineBase):
                 )
             contract_str = getattr(contract, "_data_contract_str", None)
             if contract_str:
-                return OpenDataContractStandard.model_validate(yaml.safe_load(contract_str))
+                return OpenDataContractStandard.model_validate(self._parse_contract_yaml(contract_str))
 
             try:
                 return contract.get_data_contract()
@@ -886,12 +932,39 @@ class DataContractRulesGenerator(DQEngineBase):
             raise NotFound(f"Contract file not found: {contract_location}")
 
         with open(contract_path, 'r', encoding='utf-8') as f:
-            contract_dict = yaml.safe_load(f)
+            contract_dict = self._parse_contract_yaml(f.read(), f" from {contract_location}")
 
         try:
             return OpenDataContractStandard.model_validate(contract_dict)
         except ValidationError as e:
             raise ODCSContractError(f"Failed to parse ODCS contract from {contract_location}: {e}") from e
+
+    @staticmethod
+    def _parse_contract_yaml(contract_text: str, source: str = "") -> object:
+        """Parse contract YAML, naming an impossible unquoted date instead of leaking a bare ValueError.
+
+        PyYAML resolves an unquoted value such as 2024-13-01 as a timestamp and raises ValueError
+        while building the date, losing the offending value. Overriding the timestamp constructor
+        on this loader instance captures the failing scalar itself, so dates mentioned earlier in
+        comments or strings are never blamed instead. The contract is not repaired: the bad value
+        is reported so it can be corrected (or quoted, as ODCS date bounds are strings).
+        """
+        loader = yaml.SafeLoader(contract_text)
+        loader.yaml_constructors = {
+            **yaml.SafeLoader.yaml_constructors,
+            "tag:yaml.org,2002:timestamp": _construct_contract_timestamp,
+        }
+        try:
+            try:
+                return loader.get_single_data()
+            finally:
+                loader.dispose()
+        except _InvalidTimestampError as e:
+            raise ODCSContractError(
+                f"Failed to parse ODCS contract{source}: '{e.value}' isn't a valid date or timestamp"
+            ) from e
+        except ValueError as e:
+            raise ODCSContractError(f"Failed to parse ODCS contract{source}: {e}") from e
 
     def _validate_contract_spec(self, odcs: OpenDataContractStandard) -> None:
         """
@@ -1282,15 +1355,7 @@ class DataContractRulesGenerator(DQEngineBase):
             return []
 
         property_path = (*parent_path, prop.name)
-        # Keep literal dots in property names distinct from struct path separators.
-        column = ".".join(
-            (
-                name
-                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
-                else quote_column_name(name)
-            )
-            for name in property_path
-        )
+        column = self._column_for_path(property_path)
         field_metadata = {**contract_metadata, "field": ".".join(property_path)}
 
         rules = []
@@ -1323,6 +1388,18 @@ class DataContractRulesGenerator(DQEngineBase):
 
         return rules
 
+    @staticmethod
+    def _column_for_path(property_path: tuple[str, ...]) -> str:
+        """Render a property path as a column expression, quoting names so literal dots stay distinct from struct paths."""
+        return ".".join(
+            (
+                name
+                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
+                else quote_column_name(name)
+            )
+            for name in property_path
+        )
+
     def _generate_rules_from_logical_type_options(
         self, prop: SchemaProperty, column: str, field_metadata: dict, default_criticality: str, opts: dict
     ) -> list[dict]:
@@ -1346,12 +1423,24 @@ class DataContractRulesGenerator(DQEngineBase):
                 self._generate_string_length_rules_from_options(column, field_metadata, default_criticality, opts)
             )
 
-        # Handle date and timestamp format constraints
-        if prop.logicalType in _FORMAT_CHECKS_BY_LOGICAL_TYPE and opts.get('format'):
+        # Handle array size constraints (no rule if neither minItems nor maxItems is set)
+        if prop.logicalType == 'array':
             rules.extend(
-                self._generate_format_rules_from_options(
+                self._generate_array_size_rules_from_options(column, field_metadata, default_criticality, opts)
+            )
+
+        # Handle date and timestamp format constraints
+        if prop.logicalType in _DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE and opts.get('format'):
+            rules.extend(
+                self._generate_datetime_format_rules_from_options(
                     column, prop.logicalType, field_metadata, default_criticality, opts
                 )
+            )
+
+        # Handle string format constraints such as email or uuid
+        if prop.logicalType == 'string' and opts.get('format'):
+            rules.extend(
+                self._generate_string_format_rules_from_options(column, field_metadata, default_criticality, opts)
             )
 
         return rules
@@ -1495,6 +1584,21 @@ class DataContractRulesGenerator(DQEngineBase):
         if min_length is None and max_length is None:
             return []
 
+        # ODCS defines both as integers of 0 or more; checking that keeps contract values out of the SQL.
+        for option, value in (("minLength", min_length), ("maxLength", max_length)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                logger.warning(
+                    f"Skipping string length on '{sanitize_for_logging(column)}': {option} must be an integer of 0 "
+                    f"or more, got '{sanitize_for_logging(str(value))}'."
+                )
+                return []
+        if min_length is not None and max_length is not None and min_length > max_length:
+            logger.warning(
+                f"Skipping string length on '{sanitize_for_logging(column)}': minLength {min_length} is greater "
+                f"than maxLength {max_length}."
+            )
+            return []
+
         if min_length is not None and max_length is not None and min_length == max_length:
             return [
                 {
@@ -1577,7 +1681,64 @@ class DataContractRulesGenerator(DQEngineBase):
 
         return []
 
-    def _generate_format_rules_from_options(
+    def _generate_array_size_rules_from_options(
+        self, column: str, field_metadata: dict, criticality: str, opts: dict
+    ) -> list[dict]:
+        """Generate array size rules from logicalTypeOptions minItems/maxItems."""
+        min_items = opts.get("minItems")
+        max_items = opts.get("maxItems")
+
+        if min_items is None and max_items is None:
+            return []
+
+        # ODCS defines both as integers of 0 or more; checking that keeps contract values out of the SQL.
+        for option, value in (("minItems", min_items), ("maxItems", max_items)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                logger.warning(
+                    f"Skipping array size on '{sanitize_for_logging(column)}': {option} must be an integer of 0 "
+                    f"or more, got '{sanitize_for_logging(str(value))}'."
+                )
+                return []
+        if min_items is not None and max_items is not None and min_items > max_items:
+            logger.warning(
+                f"Skipping array size on '{sanitize_for_logging(column)}': minItems {min_items} is greater than "
+                f"maxItems {max_items}."
+            )
+            return []
+
+        if min_items is not None and max_items is not None:
+            if min_items == max_items:
+                expression = f"{column} IS NULL OR size({column}) = {min_items}"
+            else:
+                expression = f"{column} IS NULL OR (size({column}) >= {min_items} AND size({column}) <= {max_items})"
+            suffix = "invalid_size"
+        elif min_items is not None:
+            expression = f"{column} IS NULL OR size({column}) >= {min_items}"
+            suffix = "too_few_items"
+        else:
+            expression = f"{column} IS NULL OR size({column}) <= {max_items}"
+            suffix = "too_many_items"
+
+        return [
+            {
+                "check": {
+                    "function": "sql_expression",
+                    "arguments": {
+                        "expression": expression,
+                        "columns": [column],
+                    },
+                },
+                "name": f"{field_metadata['field']}_{suffix}",
+                "criticality": criticality,
+                "user_metadata": {
+                    **field_metadata,
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
+
+    def _generate_datetime_format_rules_from_options(
         self, column: str, logical_type: str, field_metadata: dict, criticality: str, opts: dict
     ) -> list[dict]:
         """
@@ -1595,7 +1756,7 @@ class DataContractRulesGenerator(DQEngineBase):
             )
             return []
 
-        format_check = _FORMAT_CHECKS_BY_LOGICAL_TYPE[logical_type]
+        format_check = _DATETIME_FORMAT_CHECKS_BY_LOGICAL_TYPE[logical_type]
         return [
             {
                 "check": {
@@ -1606,6 +1767,38 @@ class DataContractRulesGenerator(DQEngineBase):
                     },
                 },
                 "name": f"{field_metadata['field']}_{format_check.rule_name_suffix}",
+                "criticality": criticality,
+                "user_metadata": {
+                    **field_metadata,
+                    "dimension": "validity",
+                    "rule_type": "predefined",
+                },
+            }
+        ]
+
+    def _generate_string_format_rules_from_options(
+        self, column: str, field_metadata: dict, criticality: str, opts: dict
+    ) -> list[dict]:
+        """
+        Generate a validity rule from logicalTypeOptions format on a string field.
+
+        The format value selects the check, e.g. *email* generates *is_valid_email*. A format without a
+        matching check is skipped with a warning.
+        """
+        format_value = opts['format']
+        function = _CHECK_FUNCTIONS_BY_STRING_FORMAT.get(format_value) if isinstance(format_value, str) else None
+        if function is None:
+            logger.warning(
+                f"Format '{sanitize_for_logging(str(format_value))}' isn't supported for string field "
+                f"'{sanitize_for_logging(column)}'; skipping it. "
+                f"Supported formats: {', '.join(_CHECK_FUNCTIONS_BY_STRING_FORMAT)}."
+            )
+            return []
+
+        return [
+            {
+                "check": {"function": function, "arguments": {"column": column}},
+                "name": f"{field_metadata['field']}_valid_{format_value}_format",
                 "criticality": criticality,
                 "user_metadata": {
                     **field_metadata,
@@ -2075,11 +2268,13 @@ class DataContractRulesGenerator(DQEngineBase):
         odcs: OpenDataContractStandard,
         quality_rule: DataQuality | None = None,
         extra_metadata: dict[str, str] | None = None,
+        message_expr: str | None = None,
     ) -> dict:
         """Build the final rule dictionary with metadata.
 
         *extra_metadata* (e.g. the metric keys of a library rule, including its *rule_type*) is applied
-        last, so it overrides the defaults and any same-named custom property.
+        last, so it overrides the defaults and any same-named custom property. *message_expr*, when set, replaces
+        the check's default failure message.
         """
         user_metadata: dict = {
             "contract_id": odcs.id or "unknown",
@@ -2101,6 +2296,8 @@ class DataContractRulesGenerator(DQEngineBase):
         }
         if filter_rule:
             rule["filter"] = filter_rule
+        if message_expr:
+            rule["message_expr"] = message_expr
         owner = self._resolve_owner(odcs, quality_rule)
         if owner:
             rule["owner"] = owner
@@ -2140,3 +2337,31 @@ class DataContractRulesGenerator(DQEngineBase):
         return LibraryMetricRulesBuilder(
             build_rule, lambda entry: self._is_handled_by(entry, _QualityHandler.LIBRARY)
         ).build_for_schema(schema_obj, schema_name, taken_names)
+
+    def _process_sla_rules(
+        self, odcs: OpenDataContractStandard, default_criticality: str, existing_rules: list[dict], mode: str
+    ) -> list[dict]:
+        """Generate rules from the contract's slaProperties, named so they don't repeat a name in *existing_rules*."""
+
+        def build_rule(
+            check: dict,
+            name: str,
+            schema_name: str,
+            field: str,
+            sla_metadata: dict[str, str],
+            message_expr: str | None,
+        ) -> dict:
+            return self._build_rule_dict(
+                check,
+                name,
+                default_criticality,
+                None,
+                schema_name,
+                field,
+                odcs,
+                extra_metadata=sla_metadata,
+                message_expr=message_expr,
+            )
+
+        rules = SlaRulesBuilder(build_rule, self._column_for_path).build(odcs, mode)
+        return with_unique_names(rules, {rule["name"] for rule in existing_rules if rule.get("name")})

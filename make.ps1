@@ -32,8 +32,8 @@ if ($LASTEXITCODE -ne 0 -or $cliVersionOutput -notmatch '(\d+\.\d+\.\d+)') {
     throw 'Could not read the Databricks CLI version.'
 }
 $cliVersion = [version]$Matches[1]
-if ($cliVersion -lt [version]'1.4.0') {
-    throw "Databricks CLI v$cliVersion is too old; v1.4.0 or later is required for DQX Studio deployment."
+if ($cliVersion -lt [version]'1.17.0') {
+    throw "Databricks CLI v$cliVersion is too old; v1.17.0 or later is required for DQX Studio deployment."
 }
 if ($Target -ne 'release' -and -not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw 'uv not found on PATH. Install uv before building DQX Studio from source.'
@@ -60,6 +60,25 @@ try {
         $env:UV_BUILD_CONSTRAINT = '.build-constraints.txt'
         & uv run --exact --all-extras python scripts/build_app.py
         if ($LASTEXITCODE -ne 0) { throw 'DQX Studio build failed.' }
+    }
+
+    # One-time move off the bundle-managed Lakebase role (Studio <= 0.1.2). With the
+    # overlay declaring the old role, bundle summary shows an id for app_sp only when it
+    # is still in bundle state; then unbind it, which forgets the role without dropping
+    # it. Other installs skip the unbind. See app/scripts/legacy_lakebase_role.yml.
+    Copy-Item -Path 'scripts/legacy_lakebase_role.yml' -Destination 'target.legacy-lakebase-role.yml'
+    try {
+        $summaryJson = (& databricks bundle summary @bundleArgs --force-pull -o json @variableArgs) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw 'DQX Studio bundle summary failed.' }
+        $legacyRole = (ConvertFrom-Json $summaryJson).resources.postgres_roles.app_sp
+        if ($legacyRole -and $legacyRole.id) {
+            Write-Host 'Unbinding the Studio 0.1.2 Lakebase role from bundle state (the role itself is kept)'
+            & databricks bundle deployment unbind app_sp @bundleArgs @variableArgs
+            if ($LASTEXITCODE -ne 0) { throw 'DQX Studio Lakebase role unbind failed.' }
+        }
+    }
+    finally {
+        Remove-Item -Path 'target.legacy-lakebase-role.yml' -ErrorAction SilentlyContinue
     }
 
     $deployArgs = @('bundle', 'deploy') + $bundleArgs

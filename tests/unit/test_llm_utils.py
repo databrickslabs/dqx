@@ -230,6 +230,9 @@ def test_create_optimizer_training_set_with_stats():
         assert hasattr(example, "business_description")
         assert hasattr(example, "data_summary_stats")
         assert hasattr(example, "available_functions")
+        # Same inputs as a real stats call, which may pass a schema with Unity Catalog context.
+        assert example.schema_info == ""
+        assert "schema_info" in example.inputs().keys()
         assert hasattr(example, "quality_rules")
         assert hasattr(example, "reasoning")
 

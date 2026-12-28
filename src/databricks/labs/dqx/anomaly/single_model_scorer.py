@@ -1,28 +1,32 @@
 """Single-model anomaly scoring (distributed UDF and driver-local)."""
 
-from typing import cast
+import uuid
 
 import cloudpickle
+import numpy as np
 import pandas as pd
 from pyspark.sql import DataFrame
 from pyspark.sql.functions import col, pandas_udf
-from pyspark.sql.types import (
-    DoubleType,
-    MapType,
-    StringType,
-    StructField,
-    StructType,
-)
+from pyspark.sql.types import StructType
 
 from databricks.labs.dqx.anomaly.feature_prep import (
-    apply_feature_engineering_for_scoring,
     apply_feature_engineering_with_row_passthrough,
+    collect_scoring_rows,
     prepare_feature_metadata,
+    scoring_udf_inputs,
+    split_baseline_keys,
 )
 from databricks.labs.dqx.anomaly.model_loader import load_and_validate_model
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
 from databricks.labs.dqx.anomaly.scoring_utils import create_udf_schema
-from databricks.labs.dqx.anomaly.explainability import compute_gated_shap_contributions
+from databricks.labs.dqx.anomaly.scoring_config import ScoringOutputColumns
+from databricks.labs.dqx.anomaly.explainability import (
+    AttributionGate,
+    RowContributions,
+    compute_gated_shap_contributions,
+)
+from databricks.labs.dqx.anomaly.feature_naming import AttributionKeys
+from databricks.labs.dqx.utils import quote_column_name
 
 
 def create_scoring_udf(
@@ -49,31 +53,41 @@ def create_scoring_udf_with_contributions(
     schema: StructType,
     quantile_points: list[tuple[float, float]] | None = None,
     threshold: float | None = None,
+    keys: AttributionKeys | None = None,
+    gate: AttributionGate | None = None,
+    *,
+    with_baseline_keys: bool = False,
 ):
     """Create pandas UDF for distributed scoring with SHAP contributions.
 
     When *quantile_points* and *threshold* are provided, SHAP runs only for rows whose
     severity reaches the threshold (contributions are only surfaced for anomalous rows);
     other rows get a null contributions map.
+    With *with_baseline_keys*, the UDF receives each row's group key as one argument after the features,
+    and the gate admits each row on its own group's severity curve.
     """
 
     @pandas_udf(schema)  # type: ignore[call-overload]
     def predict_with_shap_udf(*cols: pd.Series) -> pd.DataFrame:
         model_local = cloudpickle.loads(model_bytes)
-        feature_matrix = pd.concat(cols, axis=1)
+        feature_series, baseline_keys = split_baseline_keys(cols, with_baseline_keys)
+        feature_matrix = pd.concat(feature_series, axis=1)
         feature_matrix.columns = engineered_feature_cols
         scores = -model_local.score_samples(feature_matrix)
 
-        contributions_list = compute_gated_shap_contributions(
-            model_local,
+        contributions = compute_gated_shap_contributions(
+            [model_local],
             feature_matrix,
             engineered_feature_cols,
             scores,
             quantile_points,
             threshold,
+            keys,
+            gate,
+            baseline_keys,
         )
 
-        return pd.DataFrame({"anomaly_score": scores, "anomaly_contributions": contributions_list})
+        return pd.DataFrame({"anomaly_score": scores, **contributions.as_columns()})
 
     return predict_with_shap_udf
 
@@ -89,6 +103,8 @@ def score_with_sklearn_model(
     model_record: AnomalyModelRecord,
     quantile_points: list[tuple[float, float]] | None = None,
     threshold: float | None = None,
+    output_columns: ScoringOutputColumns | None = None,
+    gate: AttributionGate | None = None,
 ) -> DataFrame:
     """Score DataFrame using scikit-learn model with distributed pandas UDF.
 
@@ -98,28 +114,40 @@ def score_with_sklearn_model(
     """
     sklearn_model = load_and_validate_model(model_uri, model_record)
     column_infos, feature_metadata = prepare_feature_metadata(feature_metadata_json)
-    engineered_df, original_row_col = apply_feature_engineering_with_row_passthrough(
+    frame = apply_feature_engineering_with_row_passthrough(
         df, feature_cols, merge_columns, column_infos, feature_metadata
     )
+    key_col = gate.key_column(frame.baseline_key_col) if enable_contributions and gate is not None else None
 
     engineered_feature_cols = feature_metadata.engineered_feature_names
     model_bytes = cloudpickle.dumps(sklearn_model)
 
     schema = create_udf_schema(enable_contributions)
     if enable_contributions:
+        # Blocks are a pure function of the persisted metadata, so they are built once here and closed
+        # over rather than rebuilt per partition.
         predict_udf = create_scoring_udf_with_contributions(
-            model_bytes, engineered_feature_cols, schema, quantile_points, threshold
+            model_bytes,
+            engineered_feature_cols,
+            schema,
+            quantile_points=quantile_points,
+            threshold=threshold,
+            keys=AttributionKeys.from_metadata(feature_metadata),
+            gate=gate,
+            with_baseline_keys=key_col is not None,
         )
     else:
         predict_udf = create_scoring_udf(model_bytes, engineered_feature_cols, schema)
 
-    scored_df = engineered_df.withColumn("_scores", predict_udf(*[col(c) for c in engineered_feature_cols]))
-
-    cols_to_select = [f"{original_row_col}.*", "_scores.anomaly_score"]
-    if enable_contributions:
-        cols_to_select.append("_scores.anomaly_contributions")
-
-    return scored_df.select(*cols_to_select)
+    scores_col = f"__dqx_scores_{uuid.uuid4().hex}"
+    scored_df = frame.engineered_df.withColumn(
+        scores_col,
+        predict_udf(*[col(quote_column_name(c)) for c in scoring_udf_inputs(engineered_feature_cols, key_col)]),
+    )
+    aliases = (output_columns or ScoringOutputColumns()).result_aliases(enable_contributions)
+    return scored_df.select(
+        f"{frame.original_row_col}.*", *[col(f"{scores_col}.{name}").alias(alias) for name, alias in aliases.items()]
+    )
 
 
 def score_with_sklearn_model_local(
@@ -133,44 +161,46 @@ def score_with_sklearn_model_local(
     model_record: AnomalyModelRecord,
     quantile_points: list[tuple[float, float]] | None = None,
     threshold: float | None = None,
+    output_columns: ScoringOutputColumns | None = None,
+    gate: AttributionGate | None = None,
 ) -> DataFrame:
     """Score DataFrame using scikit-learn model locally on the driver."""
     sklearn_model = load_and_validate_model(model_uri, model_record)
     column_infos, feature_metadata = prepare_feature_metadata(feature_metadata_json)
-    engineered_df = apply_feature_engineering_for_scoring(
+    frame = apply_feature_engineering_with_row_passthrough(
         df, feature_cols, merge_columns, column_infos, feature_metadata
     )
+    key_col = gate.key_column(frame.baseline_key_col) if enable_contributions and gate is not None else None
 
     engineered_feature_cols = feature_metadata.engineered_feature_names
-    local_pdf = cast(pd.DataFrame, engineered_df.select(*merge_columns, *engineered_feature_cols).toPandas())
+    collected = collect_scoring_rows(frame, engineered_feature_cols, key_col)
+    # An empty input (a row_filter matching nothing, an empty batch) has nothing to score; sklearn refuses a
+    # zero-row matrix, so it is skipped and an empty result with the same schema comes back.
+    scores = -sklearn_model.score_samples(collected.feature_matrix) if collected.original_rows else np.empty(0)
 
-    feature_matrix = local_pdf[engineered_feature_cols]
-    scores = -sklearn_model.score_samples(feature_matrix)
+    result = {frame.original_row_col: collected.original_rows, "anomaly_score": scores.tolist()}
 
-    result = {col_name: local_pdf[col_name] for col_name in merge_columns}
-    result["anomaly_score"] = scores
-
-    if enable_contributions:
-        result["anomaly_contributions"] = compute_gated_shap_contributions(
-            sklearn_model,
-            feature_matrix,
+    if enable_contributions and not collected.original_rows:
+        result.update(RowContributions(by_column=[], by_basis=[]).as_columns())
+    elif enable_contributions:
+        contributions = compute_gated_shap_contributions(
+            [sklearn_model],
+            collected.feature_matrix,
             engineered_feature_cols,
             scores,
-            quantile_points,
-            threshold,
+            quantile_points=quantile_points,
+            threshold=threshold,
+            keys=AttributionKeys.from_metadata(feature_metadata),
+            gate=gate,
+            baseline_keys=collected.baseline_keys,
         )
+        result.update(contributions.as_columns())
 
-    result_pdf = pd.DataFrame(result)
-    result_schema = StructType(
-        [
-            *[df.schema[c] for c in merge_columns],
-            StructField("anomaly_score", DoubleType(), True),
-            *(
-                [StructField("anomaly_contributions", MapType(StringType(), DoubleType()), True)]
-                if enable_contributions
-                else []
-            ),
-        ]
+    scored_df = df.sparkSession.createDataFrame(
+        list(zip(*result.values(), strict=True)),
+        schema=StructType(
+            [frame.engineered_df.schema[frame.original_row_col], *create_udf_schema(enable_contributions).fields]
+        ),
     )
-    scored_df = df.sparkSession.createDataFrame(result_pdf, schema=result_schema)
-    return df.join(scored_df, on=merge_columns, how="left")
+    aliases = (output_columns or ScoringOutputColumns()).result_aliases(enable_contributions)
+    return scored_df.select(f"{frame.original_row_col}.*", *[col(name).alias(alias) for name, alias in aliases.items()])

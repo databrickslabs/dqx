@@ -13,6 +13,7 @@ from databricks.labs.dqx.check_funcs import DATASET_AGGREGATE_ATTRIBUTE, Dataset
 from databricks.labs.dqx.executor import DQCheckResult, DQRuleExecutorFactory
 from databricks.labs.dqx.rule import (
     DQDatasetRule,
+    DQRowRule,
     DQRule,
 )
 from databricks.labs.dqx.schema.dq_result_schema import dq_result_item_schema
@@ -29,6 +30,26 @@ from databricks.labs.dqx.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def is_case_sensitive_resolution(spark: SparkSession) -> bool:
+    """Returns True if Spark resolves column and field names case-sensitively (*spark.sql.caseSensitive*).
+
+    Some compute (e.g. serverless) does not allow reading *spark.sql.caseSensitive*. It then falls back to Spark's
+    default, case-insensitive resolution, which is the only mode such compute supports. Reading the setting can be
+    a round trip to the server, so read it once per run and pass it to the managers.
+
+    Args:
+        spark: The Spark session.
+
+    Returns:
+        True if names are resolved case-sensitively, otherwise False.
+    """
+    try:
+        return str(spark.conf.get("spark.sql.caseSensitive", "false")).lower() == "true"
+    except AnalysisException as e:
+        logger.debug("Could not read 'spark.sql.caseSensitive'; using case-insensitive resolution", exc_info=e)
+        return False
 
 
 @dataclass(frozen=True)
@@ -216,6 +237,10 @@ class DQRuleManager:
         input_df: Optional untouched input DataFrame (defaults to *df*). Check columns are validated against it,
             and dataset-level checks compute their aggregates from it.
         reference_cache: Optional per-run cache of compatible reference projections.
+        eagerly_validate_checks: If False, the check is never validated against the DataFrame or skipped. An invalid
+            check then makes Spark reject the query when it is analyzed, and an unsafe filter raises an error.
+        case_sensitive: Optional per-run case sensitivity of name resolution, used to match array paths against
+            the schema. If None, it is read from the Spark session when needed.
         known_input: Optional schema facts of the untouched input that still hold for *df* and *input_df*, i.e. no
             earlier check may have changed the rows. Plain check column names and SQL expressions found there are
             accepted without a schema analysis (an RPC on Spark Connect); everything else is still resolved by Spark.
@@ -229,10 +254,12 @@ class DQRuleManager:
     run_id: str
     ref_dfs: dict[str, DataFrame] | None = None
     suppress_skipped: bool = False
+    eagerly_validate_checks: bool = True
     rule_fingerprint: str | None = None
     rule_set_fingerprint: str | None = None
     input_df: DataFrame | None = None
     reference_cache: dict[tuple[str, str], DataFrame] | None = None
+    case_sensitive: bool | None = None
     known_input: KnownInputSchema | None = None
 
     @cached_property
@@ -257,9 +284,11 @@ class DQRuleManager:
         """
         Returns True if the check filter contains unsafe SQL (e.g. a destructive statement keyword).
 
-        This is a non-raising check: an unsafe filter causes the check to be skipped (like any other
-        invalid filter) rather than aborting evaluation of the whole rule set. Note this does not apply to
-        the *sql_query* check, whose query runs via *spark.sql* and is still hard-rejected in the executor.
+        This is a non-raising check. With *eagerly_validate_checks* True (the default), an unsafe filter causes
+        the check to be skipped (like any other invalid filter) rather than aborting evaluation of the whole rule
+        set. With *eagerly_validate_checks* False, the check is not skipped and *filter_condition* raises
+        *UnsafeSqlQueryError* instead. Note this does not apply to the *sql_query* check, whose query runs via
+        *spark.sql* and is still hard-rejected in the executor.
         """
         filter_expr = self.check.effective_filter
         if not filter_expr:
@@ -276,6 +305,15 @@ class DQRuleManager:
         """
         invalid_cols = []
 
+        array_path = self.check.array_path if isinstance(self.check, DQRowRule) else None
+        if array_path is not None:
+            # An array path is not a Spark expression, so it is followed through the schema instead. This also
+            # rejects a left-out [*], which Spark would otherwise accept on an array of structs.
+            input_df = self.df if self.input_df is None else self.input_df
+            if not array_path.matches_schema(input_df.schema, self._is_case_sensitive):
+                invalid_cols.append(array_path.path)
+            return invalid_cols
+
         if self.check.column is not None and self._is_invalid_check_column(self.check.column):
             invalid_cols.append(self._display_column_name(self.check.column))
         elif self.check.columns is not None:  # either column or columns can be provided, but not both
@@ -284,6 +322,16 @@ class DQRuleManager:
                     invalid_cols.append(self._display_column_name(column))
 
         return invalid_cols
+
+    @cached_property
+    def _is_case_sensitive(self) -> bool:
+        """Returns True if Spark resolves column and field names case-sensitively.
+
+        Uses *case_sensitive* if given, so the setting is read once per run rather than once per rule.
+        """
+        if self.case_sensitive is not None:
+            return self.case_sensitive
+        return is_case_sensitive_resolution(self.spark)
 
     @staticmethod
     def _display_column_name(column: str | Column) -> str:
@@ -310,6 +358,8 @@ class DQRuleManager:
 
         An unsafe filter is short-circuited here so that ``filter_condition`` (which rejects unsafe SQL by
         raising) is never compiled for it; the check is reported as skipped via ``_get_invalid_cols_message``.
+        This only applies with *eagerly_validate_checks* True (the default). With it False, the filter is not
+        validated, so ``filter_condition`` raises for an unsafe filter when the check is applied.
         """
         filter_expr = self.check.effective_filter
         if not filter_expr:
@@ -342,6 +392,8 @@ class DQRuleManager:
         """
         Returns the message explaining why the check evaluation is skipped, or an empty string if it is not skipped.
         """
+        if not self.eagerly_validate_checks:
+            return ""
         return self._get_invalid_cols_message()
 
     @cached_property
@@ -365,6 +417,8 @@ class DQRuleManager:
 
         Skip the check evaluation if column or columns, or filter in the check cannot be resolved in the input
         DataFrame. Return the check result preserving all fields with message identifying invalid fields.
+        If *eagerly_validate_checks* is False, the check is applied without validation and never skipped; an
+        invalid check then makes Spark reject the query when it is analyzed.
 
         Args:
             df: Optional DataFrame to apply the check to, e.g. the result of the previous checks. Defaults to *df*.
@@ -467,6 +521,8 @@ class DQRuleManager:
         """
         Returns True if the check evaluation is skipped, e.g. due to invalid columns, filter, or custom message.
         """
+        if not self.eagerly_validate_checks:
+            return False
         return bool(
             self.has_invalid_columns
             or self.has_invalid_filter

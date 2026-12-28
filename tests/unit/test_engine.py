@@ -1,11 +1,12 @@
 import re
 from datetime import datetime, timezone
-from unittest.mock import create_autospec, Mock
+from unittest.mock import create_autospec, Mock, PropertyMock
 
 import pytest
 import pyspark.sql.functions as F
 from pyspark.errors import AnalysisException, PySparkException
 from pyspark.sql import Column, SparkSession
+from pyspark.sql.types import ArrayType, StringType, StructField, StructType
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import DatabricksError
@@ -24,6 +25,7 @@ from databricks.labs.dqx.base import DQEngineBase
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 from databricks.labs.dqx.engine import InvalidCheckError, InvalidParameterError
 from databricks.labs.dqx.metrics_observer import DQMetricsObserver
+from databricks.labs.dqx.schema import dq_result_schema
 from databricks.labs.dqx.rule import DQDatasetRule, CHECK_FUNC_REGISTRY_ORIGINAL_COLUMNS_PRESELECTION
 from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.check_funcs import make_condition
@@ -90,6 +92,25 @@ def test_engine_core_suppress_skipped_enabled():
     engine_core = DQEngineCore(spark=spark_mock, workspace_client=ws, extra_params=extra_params)
 
     assert engine_core.suppress_skipped is True
+
+
+def test_engine_core_eagerly_validate_checks_default():
+    spark_mock = create_autospec(SparkSession)
+    ws = create_autospec(WorkspaceClient)
+
+    engine_core = DQEngineCore(spark=spark_mock, workspace_client=ws)
+
+    assert engine_core.eagerly_validate_checks is True
+
+
+def test_engine_core_eagerly_validate_checks_disabled():
+    spark_mock = create_autospec(SparkSession)
+    ws = create_autospec(WorkspaceClient)
+    extra_params = ExtraParams(eagerly_validate_checks=False)
+
+    engine_core = DQEngineCore(spark=spark_mock, workspace_client=ws, extra_params=extra_params)
+
+    assert engine_core.eagerly_validate_checks is False
 
 
 def test_engine_creation_no_workspace_connection(mock_workspace_client, mock_spark):
@@ -344,9 +365,11 @@ def _save_engine(mock_workspace_client, mock_spark, monkeypatch, save_dataframe:
     mock_spark.conf.get.return_value = None
     checked_df = create_autospec(engine_module.DataFrame)
     checked_df.isStreaming = False
-    engine = DQEngine(mock_workspace_client, mock_spark)
-    monkeypatch.setattr(engine._engine, "apply_checks", Mock(return_value=checked_df))
-    monkeypatch.setattr(engine._engine, "apply_checks_by_metadata", Mock(return_value=checked_df))
+    engine = DQEngine(
+        mock_workspace_client,
+        mock_spark,
+        engine=_CheckedDataCore(mock_workspace_client, mock_spark, checked_df),
+    )
     monkeypatch.setattr(engine_module, "log_dataframe_telemetry", Mock())
     input_df = create_autospec(engine_module.DataFrame)
     monkeypatch.setattr(engine_module, "read_input_data", Mock(return_value=input_df))
@@ -394,6 +417,140 @@ def test_apply_checks_and_save_in_table_skips_caching_when_use_cached_result_is_
     checked_df.persist.assert_not_called()
     checked_df.unpersist.assert_not_called()
     assert save_dataframe.call_count == 2
+
+
+def _metrics_observer(observed_metrics: dict[str, int] | None = None) -> Mock:
+    """Builds a metrics observer whose observation already holds *observed_metrics*.
+
+    A Spark Observation is only populated by an action on a real DataFrame, so the observer is a mock.
+    """
+    observer = create_autospec(DQMetricsObserver, instance=True)
+    observer.name = "dqx"
+    observer.id = "run-1"
+    observer.get_metrics.return_value = ["count(1) AS input_row_count"]
+    observer.observation = Mock(
+        name="observation", get={"input_row_count": 4} if observed_metrics is None else observed_metrics
+    )
+    return observer
+
+
+class _CheckedDataCore(DQEngineCore):
+    """Core engine that uses *checked_df* as the checked data, and inherits how checks are applied and observed."""
+
+    def __init__(
+        self,
+        workspace_client: WorkspaceClient,
+        spark: SparkSession,
+        checked_df: Mock,
+        observer: DQMetricsObserver | None = None,
+    ):
+        super().__init__(workspace_client, spark, observer=observer)
+        self._checked_df = checked_df
+
+    def apply_checks_unobserved(self, df, checks, ref_dfs=None):
+        return engine_module.UnobservedChecks(df=self._checked_df, checks=checks, skipped_checks=None)
+
+
+def _metrics_rows(mock_spark: Mock) -> list[dict]:
+    """Returns the summary metrics rows created through *mock_spark*, keyed by column name."""
+    rows = []
+    for call in mock_spark.createDataFrame.call_args_list:
+        names = [field.strip().split(" ")[0] for field in call.kwargs["schema"].split(",")]
+        rows += [dict(zip(names, row)) for row in call.args[0]]
+    return rows
+
+
+def _observed_save_engine(mock_workspace_client, mock_spark, checked_df: Mock, observer: Mock) -> DQEngine:
+    """Builds an engine whose checks return *checked_df* and whose metrics are observed by *observer*."""
+    return DQEngine(
+        mock_workspace_client,
+        mock_spark,
+        engine=_CheckedDataCore(mock_workspace_client, mock_spark, checked_df, observer),
+        observer=observer,
+    )
+
+
+@pytest.mark.parametrize("use_cached_result", [True, False])
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_apply_checks_and_save_in_table_observes_metrics_on_top_of_the_cache(
+    mock_workspace_client, mock_spark, make_dataframe_mock, written_locations, save_method_name, use_cached_result
+):
+    """The checked data is cached before its metrics are observed, and the observation is attached on top of the
+    cache. Each write therefore executes the observation, and both writes read the observed data.
+    """
+    mock_spark.conf.get.return_value = None
+    checked_df = make_dataframe_mock()
+    engine = _observed_save_engine(mock_workspace_client, mock_spark, checked_df, _metrics_observer())
+
+    getattr(engine, save_method_name)(
+        **_SPLIT_SAVE_CONFIGS,
+        metrics_config=OutputConfig(location="catalog.schema.metrics"),
+        use_cached_result=use_cached_result,
+    )
+
+    steps = [name for name, _, _ in checked_df.mock_calls if name in {"persist", "observe"}]
+    assert steps == (["persist", "observe"] if use_cached_result else ["observe"])
+    # Both writes read the observed data, not the checked data below the observation.
+    assert written_locations(checked_df.observe.return_value) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    assert [row["metric_name"] for row in _metrics_rows(mock_spark)] == ["input_row_count"]
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+@pytest.mark.parametrize(
+    "observed_metrics, expect_warning",
+    [({}, True), ({"input_row_count": 4}, False)],
+)
+def test_apply_checks_and_save_in_table_warns_when_observed_metrics_are_empty(
+    mock_workspace_client,
+    mock_spark,
+    make_dataframe_mock,
+    written_locations,
+    caplog,
+    save_method_name,
+    observed_metrics,
+    expect_warning,
+):
+    """Empty observed metrics are logged as a warning, and the run does not fail."""
+    mock_spark.conf.get.return_value = None
+    engine = _observed_save_engine(
+        mock_workspace_client, mock_spark, make_dataframe_mock(), _metrics_observer(observed_metrics)
+    )
+
+    with caplog.at_level("WARNING", logger=engine_module.logger.name):
+        getattr(engine, save_method_name)(
+            **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+        )
+
+    warnings = [record.message for record in caplog.records if record.levelname == "WARNING"]
+    assert any("No summary metrics were observed" in message for message in warnings) is expect_warning
+    assert written_locations(mock_spark) == ["catalog.schema.metrics"]
+
+
+@pytest.mark.parametrize(
+    "save_method_name",
+    ["apply_checks_and_save_in_table", "apply_checks_by_metadata_and_save_in_table"],
+)
+def test_apply_checks_and_save_in_table_in_dlt_writes_without_observing_metrics(
+    mock_workspace_client, mock_spark, make_dataframe_mock, written_locations, save_method_name
+):
+    """In a Spark Declarative Pipeline the observer is not attached: the writes run and no metrics are saved."""
+    mock_spark.conf.get.side_effect = lambda key, default=None: "pipeline-id" if key == "pipelines.id" else default
+    checked_df = make_dataframe_mock()
+    engine = _observed_save_engine(mock_workspace_client, mock_spark, checked_df, _metrics_observer())
+
+    getattr(engine, save_method_name)(
+        **_SPLIT_SAVE_CONFIGS, metrics_config=OutputConfig(location="catalog.schema.metrics")
+    )
+
+    checked_df.observe.assert_not_called()
+    assert written_locations(checked_df) == ["catalog.schema.output", "catalog.schema.quarantine"]
+    assert written_locations(mock_spark) == []
 
 
 def test_apply_checks_and_save_in_table_unpersists_when_second_write_fails(
@@ -600,6 +757,66 @@ def test_preselect_original_columns_no_op_when_columns_already_in_kwargs(monkeyp
     assert result is rule  # early-return — columns already provided
 
 
+# --- Streaming support validation tests ---
+
+
+def test_apply_checks_rejects_streaming_unsupported_dataset_checks(make_streaming_df):
+    ws = create_autospec(WorkspaceClient)
+    spark = create_autospec(SparkSession)
+    engine = DQEngineCore(workspace_client=ws, spark=spark)
+    checks = [
+        DQDatasetRule(criticality="error", check_func=check_funcs.is_unique, columns=["a"], name="a_unique"),
+        DQDatasetRule(
+            criticality="warn",
+            check_func=check_funcs.is_aggr_not_greater_than,
+            column="a",
+            check_func_kwargs={"limit": 10},
+            name="a_count_max",
+        ),
+        DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="a", name="a_not_null"),
+    ]
+
+    with pytest.raises(InvalidCheckError, match="not supported on streaming DataFrames") as exc_info:
+        engine.apply_checks(make_streaming_df(["a"]), checks)
+
+    message = str(exc_info.value)
+    assert "a_count_max (is_aggr_not_greater_than), a_unique (is_unique)" in message
+    assert "a_not_null" not in message
+    assert "foreachBatch" in message
+
+
+def test_apply_checks_and_split_rejects_streaming_unsupported_dataset_checks(make_streaming_df):
+    ws = create_autospec(WorkspaceClient)
+    spark = create_autospec(SparkSession)
+    engine = DQEngineCore(workspace_client=ws, spark=spark)
+    checks = [DQDatasetRule(criticality="error", check_func=check_funcs.is_unique, columns=["a"], name="a_unique")]
+
+    with pytest.raises(InvalidCheckError, match=r"not supported on streaming DataFrames.*a_unique \(is_unique\)"):
+        engine.apply_checks_and_split(make_streaming_df(["a"]), checks)
+
+
+def test_sql_query_rejects_query_that_reads_streaming_input(make_streaming_df):
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.isStreaming = True
+    _, apply = check_funcs.sql_query("SELECT count(*) > 1 AS condition FROM {{ input_view }}")
+
+    with pytest.raises(InvalidCheckError, match="sql_query reads the streaming input DataFrame"):
+        apply(make_streaming_df(["a"]), spark, {})
+
+
+def test_sql_query_allows_static_query_on_streaming_input(make_streaming_df):
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.isStreaming = False
+    ref_df = create_autospec(engine_module.DataFrame)
+    input_df = make_streaming_df(["a"])
+    _, apply = check_funcs.sql_query("SELECT count(*) > 1 AS condition FROM {{ ref_ids }}")
+
+    result = apply(input_df, spark, {"ref_ids": ref_df})
+
+    # The check runs instead of raising: the condition is joined onto the streaming input.
+    assert result is input_df.crossJoin.return_value
+
+
 # --- DBR version validation error path tests ---
 
 
@@ -722,6 +939,95 @@ def test_validate_dbr_version_accepts_dlt_prefixed_version_meeting_requirement_i
     # A "dlt:" prefixed runtime that meets the requirement must pass validation inside a pipeline.
     engine = _engine_returning_dbr_version(dbr_version, pipelines_id="pipeline-123")
     engine._validate_dbr_version_requirements([DQRowRule(check_func=_check_requires_dbr_17_1, column="a")])
+
+
+_VECTOR_MATCH = {"method": "vector_cosine", "min_similarity": 0.9}
+
+
+class _InputSchemaRead(Exception):
+    """Raised by *_df_failing_after_dbr_validation* when *apply_checks* reads the input schema."""
+
+
+def _df_failing_after_dbr_validation() -> Mock:
+    # apply_checks reads the input schema right after the DBR version validation, so this error shows that
+    # the validation passed.
+    df = Mock()
+    df.columns = ["a"]
+    df.isStreaming = False
+    type(df).dtypes = PropertyMock(side_effect=_InputSchemaRead)
+    return df
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        DQRowRule(
+            check_func=check_funcs.is_similar_to,
+            column="a",
+            check_func_kwargs={"value": [0.1, 0.2], "fuzzy_matching_options": _VECTOR_MATCH},
+        ),
+        DQRowRule(check_func=check_funcs.is_similar_to, column="a", check_func_args=[[0.1, 0.2], _VECTOR_MATCH]),
+        DQDatasetRule(
+            check_func=check_funcs.has_fuzzy_match,
+            columns=["a"],
+            check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref", "fuzzy_matching_options": _VECTOR_MATCH},
+        ),
+        DQDatasetRule(
+            check_func=check_funcs.compare_datasets,
+            columns=["a"],
+            check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref", "fuzzy_matching_options": _VECTOR_MATCH},
+        ),
+    ],
+)
+@pytest.mark.parametrize("dbr_version", ["18.0", "17.3", "15.4 LTS"])
+def test_apply_checks_requires_dbr_18_1_for_vector_fuzzy_matching(rule, dbr_version):
+    engine = _engine_returning_dbr_version(dbr_version)
+    df = Mock()
+    df.columns = ["a"]
+    with pytest.raises(InvalidCheckError, match=r"require Databricks Runtime >= 18\.1"):
+        engine.apply_checks(df, [rule])
+
+
+@pytest.mark.parametrize("dbr_version", ["18.1", "18.2.x-photon-scala2.13", "18.x-photon-scala2.13", "19.0"])
+def test_validate_dbr_version_accepts_vector_fuzzy_matching_on_dbr_18_1_and_above(dbr_version):
+    engine = _engine_returning_dbr_version(dbr_version)
+    rule = DQRowRule(
+        check_func=check_funcs.is_similar_to,
+        column="a",
+        check_func_kwargs={"value": [0.1, 0.2], "fuzzy_matching_options": _VECTOR_MATCH},
+    )
+    with pytest.raises(_InputSchemaRead):
+        engine.apply_checks(_df_failing_after_dbr_validation(), [rule])
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        DQRowRule(
+            check_func=check_funcs.is_similar_to,
+            column="a",
+            check_func_kwargs={"value": "'x'", "fuzzy_matching_options": {"max_distance": 1}},
+        ),
+        DQDatasetRule(
+            check_func=check_funcs.has_fuzzy_match,
+            columns=["a"],
+            check_func_kwargs={
+                "ref_columns": ["a"],
+                "ref_df_name": "ref",
+                "fuzzy_matching_options": {"max_distance": 1},
+            },
+        ),
+        DQDatasetRule(
+            check_func=check_funcs.foreign_key,
+            columns=["a"],
+            check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref"},
+        ),
+    ],
+)
+def test_validate_dbr_version_skips_non_vector_fuzzy_matching(rule):
+    engine = _engine_with_sql_side_effect(AnalysisException("current_version() not found"))
+    with pytest.raises(_InputSchemaRead):
+        engine.apply_checks(_df_failing_after_dbr_validation(), [rule])
 
 
 @pytest.mark.parametrize(
@@ -864,6 +1170,15 @@ def _input_df_recording_check(column: str):
                 columns=["a"],
                 check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref"},
             ),
+            True,
+        ),
+        (
+            DQDatasetRule(
+                criticality="error",
+                check_func=check_funcs.compare_datasets,
+                columns=["a"],
+                check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref", "check_missing_records": True},
+            ),
             False,
         ),
         (
@@ -886,10 +1201,10 @@ def test_keeps_input_rows_only_for_row_checks_and_row_preserving_dataset_checks(
         "databricks.labs.dqx.anomaly.check_funcs",  # needs the optional anomaly dependencies
     ],
 )
-def test_built_in_dataset_checks_are_row_preserving_unless_known_to_change_rows(module_name):
+def test_built_in_dataset_checks_are_row_preserving_unless_known_to_change_rows(module_name: str) -> None:
     """A new built-in dataset check must be marked with @row_preserving, or listed here if it can change rows."""
     module = pytest.importorskip(module_name)
-    changes_rows = {"compare_datasets"}
+    changes_rows: set[str] = set()  # compare_datasets is row-preserving unless check_missing_records is set
     unmarked = {
         name
         for name, func in vars(module).items()
@@ -934,6 +1249,7 @@ def test_dataset_check_manager_is_built_once(mock_workspace_client, monkeypatch)
     spark.conf.get.return_value = None
     df = create_autospec(engine_module.DataFrame)
     df.columns = ["a"]
+    df.isStreaming = False
     manager_cls = Mock(wraps=engine_module.DQRuleManager)
     monkeypatch.setattr(engine_module, "DQRuleManager", manager_cls)
 
@@ -959,3 +1275,75 @@ def test_skipped_dataset_check_is_logged_once(mock_workspace_client, caplog):
     skip_messages = [record.message for record in caplog.records if "Skipping check" in record.message]
     assert len(skip_messages) == 1
     assert "Skipping check 'custom': Check evaluation skipped due to invalid check columns: ['b']" in skip_messages[0]
+
+
+def _spark_with_case_sensitivity(case_sensitive: str) -> tuple[SparkSession, Mock]:
+    conf = Mock()
+    conf.get.side_effect = lambda key, default=None: case_sensitive if key == "spark.sql.caseSensitive" else None
+    spark = create_autospec(SparkSession)
+    spark.conf = conf
+    return spark, conf
+
+
+def _case_sensitivity_reads(conf: Mock) -> int:
+    return len([call for call in conf.get.call_args_list if call.args[0] == "spark.sql.caseSensitive"])
+
+
+def _tags_df() -> engine_module.DataFrame:
+    df = create_autospec(engine_module.DataFrame)
+    df.columns = ["tags"]
+    df.dtypes = [("tags", "array<string>")]
+    df.schema = StructType([StructField("tags", ArrayType(StringType()))])
+    return df
+
+
+def test_apply_checks_reads_case_sensitivity_once_for_all_array_path_rules(mock_workspace_client, caplog):
+    spark, conf = _spark_with_case_sensitivity("true")
+    checks = [
+        DQRowRule(name=f"tags_check_{index}", criticality="error", check_func=check_funcs.is_not_null, column="TAGS[*]")
+        for index in range(2)
+    ]
+
+    with caplog.at_level("WARNING", logger="databricks.labs.dqx.manager"):
+        DQEngineCore(mock_workspace_client, spark).apply_checks(_tags_df(), checks)
+
+    # the session resolves names case-sensitively, so the mixed-case path doesn't match the schema
+    assert caplog.text.count("Check evaluation skipped due to invalid check columns: ['TAGS[*]']") == 2
+    assert _case_sensitivity_reads(conf) == 1
+
+
+def test_apply_checks_does_not_read_case_sensitivity_without_array_paths(mock_workspace_client):
+    spark, conf = _spark_with_case_sensitivity("true")
+
+    DQEngineCore(mock_workspace_client, spark).apply_checks(
+        _tags_df(), [DQRowRule(criticality="error", check_func=check_funcs.is_not_null, column="tags")]
+    )
+
+    assert _case_sensitivity_reads(conf) == 0
+
+
+def test_compute_summary_metrics_reads_case_sensitivity_once_for_all_array_path_rules(mock_workspace_client):
+    spark, conf = _spark_with_case_sensitivity("false")
+    checked_df = _tags_df()
+    checked_df.columns = ["tags", "_errors", "_warnings"]
+    checked_df.schema = StructType(
+        [
+            *checked_df.schema.fields,
+            StructField("_errors", dq_result_schema),
+            StructField("_warnings", dq_result_schema),
+        ]
+    )
+    checks = [
+        {
+            "name": f"tags_check_{index}",
+            "criticality": "error",
+            "check": {"function": "is_not_null", "arguments": {"column": "tags[*]"}},
+        }
+        for index in range(2)
+    ]
+
+    DQEngine(mock_workspace_client, spark, observer=DQMetricsObserver()).compute_summary_metrics(
+        checked_df, checks=checks
+    )
+
+    assert _case_sensitivity_reads(conf) == 1

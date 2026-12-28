@@ -164,6 +164,35 @@
       - ref_col2
       ref_df_name: ref_df_key
 
+# has_fuzzy_match check using levenshtein distance
+- criticality: error
+  check:
+    function: has_fuzzy_match
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+      fuzzy_matching_options:
+        max_distance: 1
+      broadcast_ref: true
+
+# has_fuzzy_match check using normalized levenshtein similarity
+- criticality: warn
+  check:
+    function: has_fuzzy_match
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+      fuzzy_matching_options:
+        method: levenshtein
+        min_similarity: 0.75
+        trim_strings: true
+
 # sql_query check with merge_columns (row-level validation)
 - criticality: error
   check:
@@ -211,6 +240,19 @@
       - ref_col1
       - ref_col2
       ref_df_name: ref_df_key
+
+# compare_datasets check with fuzzy row matching
+- criticality: error
+  check:
+    function: compare_datasets
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+      fuzzy_matching_options:
+        max_distance: 1
 
 # aggr_matches_dataset check — row count matches the reference dataset (validates ingestion completeness)
 - criticality: error
