@@ -19,7 +19,9 @@ from databricks.labs.dqx.rule import (
     register_rule,
     DQRowRule,
     DQDatasetRule,
+    compute_rule_fingerprint,
 )
+from databricks.labs.dqx.rule_fingerprint import compute_rule_set_fingerprint_by_metadata
 from databricks.labs.dqx.reporting_columns import ColumnArguments
 from databricks.labs.dqx.schema import dq_result_schema
 from databricks.labs.dqx import check_funcs
@@ -10620,3 +10622,47 @@ def test_apply_checks_by_metadata_is_in_distribution_case_insensitive_normalisat
         schema + REPORTING_COLUMNS,
     )
     assert_df_equality(checked.sort("id"), expected, ignore_nullable=True)
+
+
+_USER_METADATA_FINGERPRINT_CHECK = {
+    "name": "a_is_not_null",
+    "criticality": "error",
+    "check": {"function": "is_not_null", "arguments": {"column": "a"}},
+    "user_metadata": {"registry_rule_id": "rule-a", "weight": "3"},
+}
+
+
+def _first_error_entry(ws, spark, check: dict, extra_params: ExtraParams) -> dict:
+    dq_engine = DQEngine(workspace_client=ws, spark=spark, extra_params=extra_params)
+    checked = dq_engine.apply_checks_by_metadata(spark.createDataFrame([[None, 1, 1]], SCHEMA), [check])
+    [row] = checked.select(F.col("_errors").getItem(0).alias("entry")).collect()
+    return row["entry"].asDict()
+
+
+def test_engine_level_user_metadata_does_not_change_result_fingerprints(ws, spark):
+    """Studio sends run provenance as engine-level user_metadata: it reaches the results without changing fingerprints."""
+    run_labels = {"run_mode": "published", "binding_version": "2"}
+
+    plain = _first_error_entry(ws, spark, _USER_METADATA_FINGERPRINT_CHECK, ExtraParams())
+    labelled = _first_error_entry(ws, spark, _USER_METADATA_FINGERPRINT_CHECK, ExtraParams(user_metadata=run_labels))
+
+    assert labelled["user_metadata"] == {**run_labels, **_USER_METADATA_FINGERPRINT_CHECK["user_metadata"]}
+    assert plain["user_metadata"] == _USER_METADATA_FINGERPRINT_CHECK["user_metadata"]
+    assert labelled["rule_fingerprint"] == plain["rule_fingerprint"]
+    assert labelled["rule_set_fingerprint"] == plain["rule_set_fingerprint"]
+    assert labelled["rule_fingerprint"] == compute_rule_fingerprint(_USER_METADATA_FINGERPRINT_CHECK)
+    assert labelled["rule_set_fingerprint"] == compute_rule_set_fingerprint_by_metadata(
+        [_USER_METADATA_FINGERPRINT_CHECK]
+    )
+
+
+def test_rule_level_user_metadata_changes_result_fingerprints(ws, spark):
+    """A rule's own user_metadata is part of its fingerprint in the results (issue #1476)."""
+    edited = {**_USER_METADATA_FINGERPRINT_CHECK, "user_metadata": {"registry_rule_id": "rule-a", "weight": "5"}}
+
+    before = _first_error_entry(ws, spark, _USER_METADATA_FINGERPRINT_CHECK, ExtraParams())
+    after = _first_error_entry(ws, spark, edited, ExtraParams())
+
+    assert before["rule_fingerprint"] != after["rule_fingerprint"]
+    assert before["rule_set_fingerprint"] != after["rule_set_fingerprint"]
+    assert after["rule_fingerprint"] == compute_rule_fingerprint(edited)

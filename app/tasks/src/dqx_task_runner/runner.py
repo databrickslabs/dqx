@@ -147,6 +147,32 @@ def _aggregate_rule_labels(checks: list[dict[str, Any]] | None) -> dict[str, str
     return result
 
 
+# Job-config key carrying run-level provenance labels (``run_mode``,
+# ``binding_version``). They are handed to the engine as
+# ``ExtraParams.user_metadata`` — merged into every result entry but NOT hashed
+# into rule fingerprints — instead of being stamped onto each check's own
+# ``user_metadata``, which would change ``rule_fingerprint`` /
+# ``rule_set_fingerprint`` and break joins to the rules catalog.
+RUN_LABELS_CONFIG_KEY = "run_labels"
+
+
+def _config_run_labels(config: dict[str, Any]) -> dict[str, str]:
+    """Return the run-level provenance labels from the job *config* (``{}`` when absent or malformed)."""
+    raw = config.get(RUN_LABELS_CONFIG_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if k is not None}
+
+
+def _run_level_labels(checks: list[dict[str, Any]] | None, run_labels: dict[str, str] | None) -> dict[str, str]:
+    """Run-level ``dq_metrics.user_metadata``: the rule-label intersection plus the run provenance labels.
+
+    The provenance labels win on a key clash, matching the previous behaviour where they were stamped
+    over each check's own ``user_metadata``.
+    """
+    return {**_aggregate_rule_labels(checks), **(run_labels or {})}
+
+
 _FQN_PART_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_\-]*$")
 _SQL_CHECK_RE = re.compile(r"^__sql_check__/[a-zA-Z0-9_\-]+$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,64}$")
@@ -654,6 +680,7 @@ def _run_dryrun(
     sample_interval_selected_column = config.get("sample_interval_selected_column")
     source_table_fqn = config.get("source_table_fqn", "")
     custom_metrics = _validate_custom_metrics(config.get("custom_metrics") or [])
+    run_labels = _config_run_labels(config)
     # ``run_type`` distinguishes Manual (``dryrun``) from Scheduled
     # (``scheduled``) in Runs History. It is threaded explicitly through the
     # job config by the submitter (``BindingRunService.run_binding`` derives it
@@ -679,9 +706,11 @@ def _run_dryrun(
             result_schema,
             run_type=run_type,
             job_run_id=job_run_id,
+            run_labels=run_labels,
         )
         return
 
+    from databricks.labs.dqx.config import ExtraParams
     from databricks.labs.dqx.engine import DQEngine
     from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 
@@ -704,7 +733,12 @@ def _run_dryrun(
         custom_metrics=_with_observed_evaluated_rows(custom_metrics, evaluated_rows) or None,
         id_overwrite=run_id,
     )
-    engine = DQEngine(workspace_client=ws, spark=spark, observer=observer)
+    engine = DQEngine(
+        workspace_client=ws,
+        spark=spark,
+        observer=observer,
+        extra_params=ExtraParams(user_metadata=run_labels),
+    )
     # ``apply_checks_by_metadata_and_split`` returns ``(valid, invalid)``
     # when no observer is attached and ``(valid, invalid, observation)``
     # when one is. We always construct the engine with ``observer=...``
@@ -788,7 +822,7 @@ def _run_dryrun(
             quarantine_location=f"{result_catalog}.{result_schema}.dq_quarantine_records",
             checks_location=f"{result_catalog}.{result_schema}.dq_quality_rules",
             rule_set_fingerprint=fingerprint,
-            user_metadata=_aggregate_rule_labels(checks) or None,
+            user_metadata=_run_level_labels(checks, run_labels) or None,
             result_catalog=result_catalog,
             result_schema=result_schema,
         )
@@ -820,6 +854,7 @@ def _run_dryrun_sql_check(
     result_schema: str,
     run_type: str = "dryrun",
     job_run_id: int | None = None,
+    run_labels: dict[str, str] | None = None,
 ) -> None:
     """Run a cross-table SQL check dry run.
 
@@ -942,7 +977,7 @@ def _run_dryrun_sql_check(
             quarantine_location=quarantine_loc,
             checks_location=f"{result_catalog}.{result_schema}.dq_quality_rules",
             rule_set_fingerprint=fingerprint,
-            user_metadata=_aggregate_rule_labels(checks) or None,
+            user_metadata=_run_level_labels(checks, run_labels) or None,
             result_catalog=result_catalog,
             result_schema=result_schema,
         )
@@ -1303,6 +1338,7 @@ def _run_scheduled(
     sample_interval_selected_column = config.get("sample_interval_selected_column")
     source_table_fqn = config.get("source_table_fqn", "")
     custom_metrics = _validate_custom_metrics(config.get("custom_metrics") or [])
+    run_labels = _config_run_labels(config)
 
     start = time.time()
 
@@ -1335,9 +1371,11 @@ def _run_scheduled(
             result_schema,
             run_type="scheduled",
             job_run_id=job_run_id,
+            run_labels=run_labels,
         )
         return
 
+    from databricks.labs.dqx.config import ExtraParams
     from databricks.labs.dqx.engine import DQEngine
     from databricks.labs.dqx.metrics_observer import DQMetricsObserver
 
@@ -1358,7 +1396,12 @@ def _run_scheduled(
         custom_metrics=_with_observed_evaluated_rows(custom_metrics, evaluated_rows) or None,
         id_overwrite=run_id,
     )
-    engine = DQEngine(workspace_client=ws, spark=spark, observer=observer)
+    engine = DQEngine(
+        workspace_client=ws,
+        spark=spark,
+        observer=observer,
+        extra_params=ExtraParams(user_metadata=run_labels),
+    )
     # See narrowing rationale on the dryrun call site — DQX returns the
     # 3-tuple shape iff the engine was constructed with an observer,
     # which we always do here.
@@ -1433,7 +1476,7 @@ def _run_scheduled(
         quarantine_location=f"{result_catalog}.{result_schema}.dq_quarantine_records",
         checks_location=f"{result_catalog}.{result_schema}.dq_quality_rules",
         rule_set_fingerprint=fingerprint,
-        user_metadata=_aggregate_rule_labels(checks) or None,
+        user_metadata=_run_level_labels(checks, run_labels) or None,
         result_catalog=result_catalog,
         result_schema=result_schema,
     )

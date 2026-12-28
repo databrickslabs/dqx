@@ -98,13 +98,13 @@ SHAPING_VIEW_NAME = "v_dq_check_results"
 ASOF_VIEW_NAME = "v_dq_check_results_asof"
 METRIC_VIEW_NAME = "mv_dq_scores"
 
-# Run-provenance tags stamped uniformly onto EVERY check's user_metadata at
-# run-assembly time (services.binding_run_service). The frozen runner's
-# _aggregate_rule_labels keeps only keys carrying the SAME value on every
-# check, so a uniform stamp survives the intersection into the run-level
-# dq_metrics.user_metadata map — which is where the shaping view reads it
-# back out. RUN_MODE_TAG is "draft" | "published"; BINDING_VERSION_TAG is the
-# approved snapshot version as a string (absent on draft runs).
+# Run-provenance labels sent in the job config as ``run_labels`` at run-assembly
+# time (services.binding_run_service). The task runner passes them to the engine
+# as ExtraParams.user_metadata and merges them into the run-level
+# dq_metrics.user_metadata map — which is where the shaping view reads them back
+# out. They are not part of any check's own user_metadata, so they never enter a
+# rule fingerprint. RUN_MODE_TAG is "draft" | "published"; BINDING_VERSION_TAG is
+# the approved snapshot version as a string (absent on draft runs).
 RUN_MODE_TAG = "run_mode"
 BINDING_VERSION_TAG = "binding_version"
 RUN_MODE_DRAFT = "draft"
