@@ -37,6 +37,7 @@ from databricks_labs_dqx_app.backend.models import (
     DryRunSubmitOut,
     RunFailureOut,
     RunStatusOut,
+    DatasetCheckModesOut,
     ValidationRunSummaryOut,
 )
 from databricks_labs_dqx_app.backend.services.job_service import JobService
@@ -65,6 +66,16 @@ def _extract_sql_query(checks: list[dict[str, Any]]) -> str | None:
         if fn == "sql_query":
             return (check.get("check") or {}).get("arguments", {}).get("query")
     return None
+
+
+def _dataset_check_modes(raw: str | None) -> DatasetCheckModesOut | None:
+    """Parse *dq_validation_runs.dataset_check_modes*; None when absent or unreadable."""
+    if not raw:
+        return None
+    try:
+        return DatasetCheckModesOut.model_validate_json(raw)
+    except ValueError:
+        return None
 
 
 def _catalog_of(fqn: str) -> str:
@@ -215,6 +226,12 @@ async def list_validation_runs(
                     run_type=row.get("run_type"),
                     error_message=None if summary else row.get("error_message"),
                     duration_seconds=float(v) if (v := row.get("duration_seconds")) is not None else None,
+                    scan_mode=row.get("scan_mode"),
+                    start_version=int(v) if (v := row.get("start_version")) is not None else None,
+                    end_version=int(v) if (v := row.get("end_version")) is not None else None,
+                    changed_rows=int(v) if (v := row.get("changed_rows")) is not None else None,
+                    fallback_reason=row.get("fallback_reason"),
+                    dataset_check_modes=_dataset_check_modes(row.get("dataset_check_modes")),
                     job_run_id=int(v) if (v := row.get("job_run_id")) else None,
                     review_status=review_value,
                     review_status_is_default=bool(review.is_default) if review else False,

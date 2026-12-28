@@ -31,6 +31,14 @@ import {
   type DataProductMemberOut,
 } from "@/lib/api";
 import {
+  collectionRunOutcome,
+  DEFAULT_RUN_SCAN_MODE,
+  NO_CHANGES,
+  RUN_IN_PROGRESS,
+  RUN_SKIP_TOAST,
+  type ScanMode,
+} from "@/lib/scan-mode";
+import {
   exportDataProduct,
   useApproveDataProductWithRationale,
   useRejectDataProductWithRationale,
@@ -424,6 +432,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
   const handleRun = async (
     source: (typeof RunDataProductInSource)[keyof typeof RunDataProductInSource],
     sampleSize: number | undefined,
+    scanMode: ScanMode = "full",
   ) => {
     setBusyRun(true);
     try {
@@ -432,15 +441,20 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
         // `sample_size: undefined` is dropped from the JSON body, so the
         // backend receives None and resolves the configured draft default —
         // draft runs are never accidentally sent as full-table (sample_size 0).
-        data: { source, sample_size: sampleSize },
+        data: { source, sample_size: sampleSize, scan_mode: scanMode },
       });
+      const outcome = collectionRunOutcome(resp.data);
+      if (outcome === NO_CHANGES || outcome === RUN_IN_PROGRESS) {
+        toast.info(t(RUN_SKIP_TOAST[outcome]));
+        return;
+      }
       // The run endpoint returns 200 even when EVERY member failed to launch
       // (their failures collected into `skipped`, `submitted` left empty, and
       // the empty run set rolled back). That is not a started run, so treat an
       // empty `submitted` as a failure: surface it and do NOT enter the
       // "Running…" bridge state, which would otherwise stick forever since no
       // active run set will ever confirm it.
-      if ((resp.data.submitted?.length ?? 0) === 0) {
+      if (outcome === "none_started") {
         toast.error(t("dataProducts.toastRunNoneStarted"), { duration: 6000 });
         return;
       }
@@ -568,7 +582,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
               </Button>
             ) : (
               <Button
-                onClick={() => void handleRun(RunDataProductInSource.approved, 0)}
+                onClick={() => void handleRun(RunDataProductInSource.approved, 0, DEFAULT_RUN_SCAN_MODE)}
                 disabled={runPending || runnableCount === 0}
                 size="sm"
                 className="gap-2"
@@ -617,7 +631,7 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
                           <DropdownMenuItem
                             onSelect={(e) => {
                               e.preventDefault();
-                              void handleRun(RunDataProductInSource.approved, 0);
+                              void handleRun(RunDataProductInSource.approved, 0, DEFAULT_RUN_SCAN_MODE);
                             }}
                             disabled={runPending || runnableCount === 0}
                             className="gap-2"
@@ -656,6 +670,19 @@ export function ProductHeader({ product, canEdit, editState }: Props) {
                     </Tooltip>
                   </TooltipProvider>
                 ))}
+              {canRun && (
+                <DropdownMenuItem
+                  onSelect={(e) => {
+                    e.preventDefault();
+                    void handleRun(RunDataProductInSource.approved, 0, "full");
+                  }}
+                  disabled={runPending || runnableCount === 0}
+                  className="gap-2"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {t("scan.runFull")}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onSelect={goToRunsHistory} className="gap-2">
                 <History className="h-3.5 w-3.5" />
                 {t("runsHistory.menuViewRuns")}

@@ -85,6 +85,7 @@ from databricks_labs_dqx_app.backend.models import (
     RunMonitoredTableIn,
     RunMonitoredTableOut,
     UpdateMonitoredTableOwnerIn,
+    UpdateMonitoredTableRowKeyIn,
     UpdateMonitoredTableScheduleIn,
     SaveAppliedRulesIn,
     SetAppliedRulePinIn,
@@ -119,6 +120,9 @@ from databricks_labs_dqx_app.backend.services.binding_run_service import (
     BindingRunService,
     MissingSnapshotError,
     NeverApprovedError,
+    NO_NEW_VERSIONS_CODE,
+    NoNewVersionsError,
+    ConcurrentScanError,
 )
 from databricks_labs_dqx_app.backend.run_config_store import RunConfigError, RunConfigStagingError
 from databricks_labs_dqx_app.backend.services.discovery import DiscoveryService
@@ -632,6 +636,63 @@ def update_monitored_table_owner(
 
 
 @router.patch(
+    "/{binding_id}/row-key",
+    response_model=MonitoredTableOut,
+    operation_id="updateMonitoredTableRowKey",
+    dependencies=[require_role(*_AUTHORS_AND_ABOVE)],
+)
+def update_monitored_table_row_key(
+    binding_id: str,
+    body: UpdateMonitoredTableRowKeyIn,
+    svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
+    obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
+    discovery: Annotated[DiscoveryService, Depends(get_discovery_service)],
+    role: CurrentUserRole,
+    principal_ids: CurrentPrincipalIds,
+    perms: Annotated[PermissionsService, Depends(get_permissions_service)],
+) -> MonitoredTableOut:
+    """Set the columns that identify a row, used by incremental scans when the table has no primary key.
+
+    Requires ``MODIFY`` on the monitored table unless the caller is an admin/approver. Does not change the
+    binding's review status. The columns are checked against the table's columns, read as the caller:
+    unknown columns return 400 and a failed lookup returns 502.
+    """
+    user_email = _current_user_email(obo_ws)
+    perms.require_object(
+        ObjectType.MONITORED_TABLE.value,
+        binding_id,
+        Privilege.MODIFY,
+        role=role,
+        principal_ids=set(principal_ids),
+        principal_email=user_email,
+    )
+    detail = svc.get(binding_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Monitored table not found: {binding_id}.")
+    table_columns: list[str] = []
+    if body.row_key_columns:
+        try:
+            catalog, schema, table = (part.strip("`") for part in validate_fqn(detail.table.table_fqn).split("."))
+            table_columns = [column.name for column in discovery.get_table_columns(catalog, schema, table)]
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.warning(f"Column lookup failed for monitored table {binding_id}: {e}")
+            raise HTTPException(status_code=502, detail="Could not read the table's columns to check the row key.")
+    try:
+        return MonitoredTableOut.from_domain(
+            svc.update_row_key_columns(binding_id, body.row_key_columns, table_columns, user_email)
+        )
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to update monitored table row key {binding_id}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to update monitored table row key: {e}")
+
+
+@router.patch(
     "/{binding_id}/schedule",
     response_model=MonitoredTableOut,
     operation_id="updateMonitoredTableSchedule",
@@ -698,6 +759,7 @@ def update_monitored_table_schedule(
             user_email,
             schedule_kind=body.schedule_kind,
             schedule_sample_size=body.schedule_sample_size,
+            schedule_scan_mode=body.schedule_scan_mode,
         )
         # Setting a cron on an approved table activates it immediately (the
         # schedule is orthogonal to the review lifecycle) — wake the scheduler
@@ -983,6 +1045,7 @@ def run_monitored_table(
             trigger="manual",
             rule_ids=body.rule_ids,
             sample_size=body.sample_size,
+            scan_mode=body.scan_mode,
         )
         wake.signal()
         return RunMonitoredTableOut(
@@ -990,11 +1053,17 @@ def run_monitored_table(
             run_id=result.run_id,
             job_run_id=result.job_run_id,
             view_fqn=result.view_fqn,
+            scan_mode=result.scan_mode,
+            fallback_reason=result.fallback_reason,
         )
     except BindingNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except NoNewVersionsError as e:
+        raise HTTPException(status_code=409, detail={"code": NO_NEW_VERSIONS_CODE, "message": str(e)})
     except NeverApprovedError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except ConcurrentScanError as e:
+        raise HTTPException(status_code=423, detail=str(e))
     except MissingSnapshotError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except BindingRunError as e:

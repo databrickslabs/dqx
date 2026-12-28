@@ -21,6 +21,7 @@ import {
 import { SchedulePicker } from "@/components/common/SchedulePicker";
 import { SampleSelector, type SampleKind } from "@/components/rules/test/RuleTestPanel";
 import { simpleToCron } from "@/lib/cron";
+import { SCAN_MODES, type ScanMode } from "@/lib/scan-mode";
 
 const DEFAULT_CADENCE_CRON = simpleToCron("daily", "06:00");
 const DEFAULT_TZ = "UTC";
@@ -59,6 +60,10 @@ interface Props {
   onKindChange: (kind: ScheduleKind) => void;
   /** Called with the new sample size; 0 means the whole table. */
   onSampleSizeChange: (sampleSize: number) => void;
+  /** How a due run reads the table. The selector shows only when *onScanModeChange* is set. */
+  scanMode?: ScanMode;
+  /** Called when the scan-mode dropdown changes. */
+  onScanModeChange?: (mode: ScanMode) => void;
   /** Called when the schedule is removed (cron cleared to null). Return false
    *  when the removal is deferred (e.g. behind a confirmation), so the cron
    *  being shown keeps its validity until it is actually cleared. */
@@ -89,6 +94,8 @@ export function ScheduleEditor({
   onChange,
   onKindChange,
   onSampleSizeChange,
+  scanMode = "full",
+  onScanModeChange,
   onRemove,
   removable = true,
   onValidityChange,
@@ -152,22 +159,56 @@ export function ScheduleEditor({
         </Select>
       </div>
 
-      <div className="space-y-2">
-        <Label>{t("schedule.sampleLabel")}</Label>
-        <SampleSelector
-          kind={sampleKind}
-          value={sampleRows}
-          onKind={(next) => {
-            setSampleKind(next);
-            onSampleSizeChange(next === "full" ? 0 : clampSampleRows(sampleRows));
-          }}
-          onValue={(rows) => {
-            setSampleRows(rows);
-            onSampleSizeChange(clampSampleRows(rows));
-          }}
-          disablePercent
-        />
-      </div>
+      {onScanModeChange && (
+        <div className="space-y-2">
+          <Label htmlFor="schedule-scan-mode">{t("scan.modeLabel")}</Label>
+          <Select
+            value={scanMode}
+            onValueChange={(value) => {
+              const mode = value as ScanMode;
+              if (mode === "incremental") {
+                setSampleKind("full");
+                onSampleSizeChange(0);
+              }
+              onScanModeChange(mode);
+            }}
+            disabled={!canEdit}
+          >
+            <SelectTrigger id="schedule-scan-mode" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {SCAN_MODES.map((mode) => (
+                <SelectItem key={mode} value={mode}>
+                  {t(`scan.modeOption.${mode}`)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {scanMode === "incremental" && (
+            <p className="text-xs text-muted-foreground">{t("scan.modeIncrementalHint")}</p>
+          )}
+        </div>
+      )}
+
+      {scanMode !== "incremental" && (
+        <div className="space-y-2">
+          <Label>{t("schedule.sampleLabel")}</Label>
+          <SampleSelector
+            kind={sampleKind}
+            value={sampleRows}
+            onKind={(next) => {
+              setSampleKind(next);
+              onSampleSizeChange(next === "full" ? 0 : clampSampleRows(sampleRows));
+            }}
+            onValue={(rows) => {
+              setSampleRows(rows);
+              onSampleSizeChange(clampSampleRows(rows));
+            }}
+            disablePercent
+          />
+        </div>
+      )}
 
       <div className="space-y-2">
         <Label>{t("schedule.frequencyLabel")}</Label>

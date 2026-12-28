@@ -164,6 +164,9 @@ class TestBaselineOnlyCatalogue:
             (1, "Delta analytical baseline (validation, profiling, quarantine, metrics)"),
             (2, "Staged run configs too large to inline in job parameters"),
             (3, "Widen run row counts to BIGINT"),
+            (4, "Incremental scans: scan columns on validation runs and per-row check results"),
+            (5, "Incremental dataset checks: dataset check state and per-run dataset check modes"),
+            (6, "Sketch-backed dataset checks: binary sketch column on the dataset check state"),
         ]
 
     def test_delta_migrations_do_not_create_oltp_tables(self) -> None:
@@ -188,8 +191,9 @@ class TestBaselineOnlyCatalogue:
                     "SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')"
                 )
                 widens_to_bigint = stmt.startswith("ALTER TABLE") and re.search(r" ALTER COLUMN \w+ TYPE BIGINT$", stmt)
+                adds_one_column = stmt.startswith("ALTER TABLE") and re.search(r" ADD COLUMN \w+ \w+$", stmt)
                 assert (
-                    creates or constrains or enables_widening or widens_to_bigint
+                    creates or constrains or enables_widening or widens_to_bigint or adds_one_column
                 ), f"v{migration.version} statement is neither: {stmt[:120]}"
 
     def test_row_count_widening_enables_type_widening_before_each_alter(self) -> None:
@@ -217,7 +221,103 @@ class TestBaselineOnlyCatalogue:
             "dq_quarantine_records",
             "dq_metrics",
             "dq_run_configs",
+            "dq_row_results",
+            "dq_dataset_check_state",
         )
+
+    def test_incremental_scan_migration_adds_run_columns_and_row_state(self) -> None:
+        migration = next(m for m in MIGRATIONS if m.version == 4)
+        statements = _statements(migration.sql_template)
+        added = [stmt.split()[5] for stmt in statements if " ADD COLUMN " in stmt]
+        assert added == [
+            "scan_mode",
+            "start_version",
+            "end_version",
+            "base_run_id",
+            "changed_rows",
+            "fallback_reason",
+            "schema_hash",
+            "scan_state_json",
+        ]
+        assert all("dq_validation_runs" in stmt for stmt in statements if " ADD COLUMN " in stmt)
+        create = next(stmt for stmt in statements if stmt.startswith("CREATE TABLE IF NOT EXISTS"))
+        for column in (
+            "table_fqn STRING NOT NULL",
+            "rule_fingerprint STRING NOT NULL",
+            "row_key STRING NOT NULL",
+            "errors ARRAY<STRING>",
+            "warnings ARRAY<STRING>",
+            "evaluated ARRAY<STRING>",
+            "reference_time TIMESTAMP",
+            "source_version BIGINT",
+        ):
+            assert column in create
+        assert create.endswith("CLUSTER BY (table_fqn, row_key)")
+
+    def test_incremental_scan_migration_is_replayable(self) -> None:
+        sql = SqlExecutor(ws=MagicMock(), warehouse_id="wh", catalog="main", schema="dqx_studio")
+        executed: list[str] = []
+
+        def execute(stmt: str, **_: object) -> None:
+            executed.append(stmt)
+            if " ADD COLUMN " in stmt or stmt.startswith("CREATE TABLE"):
+                raise RuntimeError("[FIELD_ALREADY_EXISTS] already applied")
+
+        sql.execute = execute  # type: ignore[method-assign]
+        MigrationRunner(sql=sql)._apply(next(m for m in MIGRATIONS if m.version == 4))
+        assert executed[-1].startswith("INSERT INTO `main`.`dqx_studio`.dq_migrations")
+        assert "VALUES (4," in executed[-1]
+
+    def test_dataset_check_migration_adds_the_state_table_and_run_column(self) -> None:
+        migration = next(m for m in MIGRATIONS if m.version == 5)
+        statements = _statements(migration.sql_template)
+        assert [stmt.split()[5] for stmt in statements if " ADD COLUMN " in stmt] == ["dataset_check_modes"]
+        create = next(stmt for stmt in statements if stmt.startswith("CREATE TABLE IF NOT EXISTS"))
+        for column in (
+            "table_fqn STRING NOT NULL",
+            "rule_fingerprint STRING NOT NULL",
+            "check_name STRING NOT NULL",
+            "group_key STRING NOT NULL",
+            "item STRING NOT NULL",
+            "count BIGINT",
+            "sum STRING",
+            "source_version BIGINT",
+            "run_id STRING",
+        ):
+            assert column in create
+        assert "dq_dataset_check_state" in create
+        assert create.endswith("CLUSTER BY (table_fqn, check_name, group_key)")
+
+    def test_dataset_check_migration_is_replayable(self) -> None:
+        sql = SqlExecutor(ws=MagicMock(), warehouse_id="wh", catalog="main", schema="dqx_studio")
+        executed: list[str] = []
+
+        def execute(stmt: str, **_: object) -> None:
+            executed.append(stmt)
+            if " ADD COLUMN " in stmt or stmt.startswith("CREATE TABLE"):
+                raise RuntimeError("[FIELD_ALREADY_EXISTS] already applied")
+
+        sql.execute = execute  # type: ignore[method-assign]
+        MigrationRunner(sql=sql)._apply(next(m for m in MIGRATIONS if m.version == 5))
+        assert executed[-1].startswith("INSERT INTO `main`.`dqx_studio`.dq_migrations")
+        assert "VALUES (5," in executed[-1]
+
+    def test_sketch_migration_adds_the_sketch_column_and_is_replayable(self) -> None:
+        migration = next(m for m in MIGRATIONS if m.version == 6)
+        assert _statements(migration.sql_template) == [
+            "ALTER TABLE {catalog}.{schema}.dq_dataset_check_state ADD COLUMN sketch BINARY"
+        ]
+        sql = SqlExecutor(ws=MagicMock(), warehouse_id="wh", catalog="main", schema="dqx_studio")
+        executed: list[str] = []
+
+        def execute(stmt: str, **_: object) -> None:
+            executed.append(stmt)
+            if " ADD COLUMN " in stmt:
+                raise RuntimeError("[FIELD_ALREADY_EXISTS] already applied")
+
+        sql.execute = execute  # type: ignore[method-assign]
+        MigrationRunner(sql=sql)._apply(migration)
+        assert "VALUES (6," in executed[-1]
 
     @pytest.mark.parametrize(
         "table",

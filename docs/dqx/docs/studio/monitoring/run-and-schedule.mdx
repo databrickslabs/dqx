@@ -19,10 +19,12 @@ in the background, so you can leave the page. When it finishes it appears in
 **Runs History** with its status and duration, and its results show up on the
 [Review results](/docs/studio/running/) view.
 
-**Run now** (and every scheduled run) always evaluates the **full table** — it
-never samples. These are the runs your real, ongoing monitoring relies on:
-because they cover every row, their scores and failing-row counts are exact. To
-try unpublished changes cheaply, use **Run draft** below, which samples.
+**Run now** is incremental by default: it checks only the rows changed since the last scan and falls back
+to a full scan when it can't (see [Incremental scans](/docs/studio/monitoring/incremental-scans)). To check
+every row, choose **Run full** from the menu next to **Run now**. Scheduled runs are full unless the schedule
+is set to incremental. None of these runs sample. These are the runs your real, ongoing monitoring relies on:
+their scores and failing-row counts are exact. To try unpublished changes cheaply, use **Run draft** below,
+which samples.
 
 <Admonition type="note" title="Who can run checks">
 Running is part of the **Rule Author** role (Admins can run too); Approvers and
@@ -60,8 +62,10 @@ Open the **Schedule** tab on a monitored table or collection to configure:
 - **Timezone** — when the run should fire
 - **What to run** — quality checks only, profiling only, or both
 
-Scheduled runs always use the **latest approved** rule set and currently scan the **full
-table** (not a sample or increment). Draft sample size does not apply to schedules.
+Scheduled runs always use the **latest approved** rule set. By default they scan the **full table**;
+set **How each run reads the table** to **Incremental** to check only the rows changed since the last
+scan (see [Incremental scans](/docs/studio/monitoring/incremental-scans)). Draft sample size does not
+apply to schedules.
 
 <ThemedImage
   alt="The schedule editor: an hourly/daily/weekly cadence picker with a time and timezone, a cron option, and Save and Remove schedule buttons"
