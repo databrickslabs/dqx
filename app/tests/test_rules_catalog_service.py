@@ -469,8 +469,8 @@ class TestRefreshFingerprints:
         assert svc.refresh_fingerprints() == 1
 
         (update_sql,), _ = sql_executor_mock.execute.call_args
-        assert compute_rule_fingerprint(self._CHECK_WITH_METADATA) in update_sql
-        assert stale not in update_sql
+        assert f"SET rule_fingerprint = '{compute_rule_fingerprint(self._CHECK_WITH_METADATA)}'" in update_sql
+        assert f"SET rule_fingerprint = '{stale}'" not in update_sql
         assert "rule_id = 'r1'" in update_sql
 
     def test_is_idempotent_when_fingerprints_are_current(self, svc, sql_executor_mock):
@@ -510,3 +510,29 @@ class TestRefreshFingerprints:
 
         assert svc.refresh_fingerprints() == 1
         assert sql_executor_mock.execute.call_count == 1
+
+    def test_one_failing_row_does_not_stop_the_rest(self, svc, sql_executor_mock):
+        from databricks.labs.dqx.rule import compute_rule_fingerprint
+
+        stale = self._old_fingerprint(self._CHECK_WITH_METADATA)
+        sql_executor_mock.query.return_value = [
+            self._row("broken", self._CHECK_WITH_METADATA, stale),
+            self._row("healthy", self._CHECK_WITH_METADATA, stale),
+        ]
+        sql_executor_mock.execute.side_effect = [RuntimeError("concurrent update"), None]
+
+        assert svc.refresh_fingerprints() == 1
+
+        assert sql_executor_mock.execute.call_count == 2
+        (healthy_sql,), _ = sql_executor_mock.execute.call_args
+        assert "rule_id = 'healthy'" in healthy_sql
+        assert compute_rule_fingerprint(self._CHECK_WITH_METADATA) in healthy_sql
+
+    def test_update_only_applies_while_the_stored_fingerprint_is_unchanged(self, svc, sql_executor_mock):
+        stale = self._old_fingerprint(self._CHECK_WITH_METADATA)
+        sql_executor_mock.query.return_value = [self._row("r1", self._CHECK_WITH_METADATA, stale)]
+
+        svc.refresh_fingerprints()
+
+        (update_sql,), _ = sql_executor_mock.execute.call_args
+        assert f"AND rule_fingerprint = '{stale}'" in update_sql

@@ -567,22 +567,26 @@ class RulesCatalogService:
             rule_id, check_json, stored_fingerprint = row[0], row[1], row[2]
             if not check_json:
                 continue
+            # One bad row must not stop the rest (or fail the same way on every startup).
             try:
                 check = json.loads(check_json, strict=False)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(check, dict):
-                continue
-            fingerprint = compute_rule_fingerprint(check)
-            if fingerprint == stored_fingerprint:
-                continue
-            self._sql.execute(
-                f"UPDATE {self._table} SET rule_fingerprint = '{escape_sql_string(fingerprint)}' "  # noqa: S608
-                f"WHERE rule_id = '{escape_sql_string(rule_id)}'"
-            )
-            refreshed += 1
+                if not isinstance(check, dict):
+                    continue
+                fingerprint = compute_rule_fingerprint(check)
+                if fingerprint == stored_fingerprint:
+                    continue
+                # Compare-and-set on the fingerprint that was read: startup runs while requests are
+                # served, so a rule edited meanwhile (new check, new fingerprint) is left alone.
+                self._sql.execute(
+                    f"UPDATE {self._table} SET rule_fingerprint = '{escape_sql_string(fingerprint)}' "  # noqa: S608
+                    f"WHERE rule_id = '{escape_sql_string(rule_id)}' "
+                    f"AND rule_fingerprint = '{escape_sql_string(stored_fingerprint or '')}'"
+                )
+                refreshed += 1
+            except Exception:
+                logger.warning(f"Could not refresh the fingerprint of resolved rule {rule_id!r}", exc_info=True)
         if refreshed:
-            logger.info("Refreshed the fingerprint of %d resolved rule(s)", refreshed)
+            logger.info(f"Refreshed the fingerprint of {refreshed} resolved rule(s)")
         return refreshed
 
     # ------------------------------------------------------------------

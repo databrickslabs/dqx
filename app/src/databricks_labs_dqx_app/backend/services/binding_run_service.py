@@ -197,7 +197,7 @@ class BindingRunService:
         called ``dryrun`` — that is the frozen runner's task_type for
         every app-submitted check run, NOT a statement about the run
         being a preview. The authoritative draft/published signal is the
-        ``run_mode`` provenance tag stamped onto every check below; the
+        ``run_mode`` label sent in the job config as ``run_labels``; the
         manual-vs-scheduled signal is the ``run_type`` derived from
         *trigger* and threaded through the job config (see below). Approved
         runs submitted through this method are real monitoring runs; they
