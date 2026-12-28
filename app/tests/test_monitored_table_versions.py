@@ -691,6 +691,19 @@ class TestChangedSinceVersion:
         damage(state[entries])
         assert self._compare_with(service, sql, monitored_tables, state, list(self.FROZEN))
 
+    @pytest.mark.parametrize("entries", ["rule_refs", "applied_rules"])
+    def test_a_snapshot_whose_lists_name_different_rules_is_a_change(self, service, sql, monitored_tables, entries):
+        """Without its pin entry, a rule's changed version pin would go unnoticed."""
+        state = _frozen_state(self.FROZEN)
+        state[entries].pop()
+        assert self._compare_with(service, sql, monitored_tables, state, list(self.FROZEN))
+
+    def test_a_legacy_snapshot_without_the_pin_list_is_compared_by_its_references(self, service, sql, monitored_tables):
+        state = _frozen_state(self.FROZEN)
+        del state["applied_rules"]
+        assert not self._compare_with(service, sql, monitored_tables, state, list(self.FROZEN))
+        assert self._compare_with(service, sql, monitored_tables, state, [self.FROZEN[0]])
+
     def test_a_snapshot_whose_entries_are_not_a_list_is_a_change(self, service, sql, monitored_tables):
         state = _frozen_state(self.FROZEN) | {"rule_refs": {"ar1": {}}}
         assert self._compare_with(service, sql, monitored_tables, state, list(self.FROZEN))
@@ -771,10 +784,18 @@ class TestChangedSinceVersion:
         assert not service.changed_since_version("b1", 3, detail)
         monitored_tables.get.assert_not_called()
 
-    def test_no_approved_version_or_snapshot_is_not_a_change(self, service, sql, monitored_tables):
+    def test_no_approved_version_is_not_a_change(self, service, monitored_tables):
         _live(monitored_tables, [_applied("ar1")])
         assert not service.changed_since_version("b1", 0)
+
+    def test_an_approved_version_without_a_snapshot_is_a_change(self, service, sql, monitored_tables):
+        """There is nothing to compare with, so the user must still be able to submit."""
+        _live(monitored_tables, [_applied("ar1")])
         sql.query.return_value = []
+        assert service.changed_since_version("b1", 3)
+
+    def test_a_missing_table_is_not_a_change(self, service, monitored_tables):
+        monitored_tables.get.return_value = None
         assert not service.changed_since_version("b1", 3)
 
 

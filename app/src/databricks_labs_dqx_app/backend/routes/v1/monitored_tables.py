@@ -317,7 +317,7 @@ def get_monitored_table(
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     tag_suggestions: Annotated[TagSuggestionService, Depends(get_tag_suggestion_service)],
-    version_svc: Annotated[MonitoredTableVersionService | None, Depends(get_monitored_table_version_service)] = None,
+    version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
 ) -> MonitoredTableDetailOut:
     """Get a monitored table binding plus its applied rules (joined to rule name/dimension/severity tags).
 
@@ -1541,16 +1541,16 @@ def _transition_binding_checks(
     )
 
 
-def _unapproved_rule_changes(version_svc: MonitoredTableVersionService | None, detail: MonitoredTableDetail) -> bool:
+def _unapproved_rule_changes(version_svc: MonitoredTableVersionService, detail: MonitoredTableDetail) -> bool:
     """Whether an approved table's saved applied rules differ from its approved version.
 
     The detail page's hint for enabling "Submit for review". Only an
     ``approved`` table needs it (any other status can already be submitted),
-    and a failed comparison reads as "no changes" so it never breaks the page.
-    Submit decides for itself — see :func:`_submit_changes_approved_version`.
+    and a failed comparison reads as changed, so the page still loads and the
+    user can still submit. Submit decides for itself — see :func:`_submit_changes_approved_version`.
     """
     table = detail.table
-    if version_svc is None or table.status != "approved" or table.version <= 0:
+    if table.status != "approved" or table.version <= 0:
         return False
     try:
         return version_svc.changed_since_version(table.binding_id, table.version, detail)
@@ -1559,7 +1559,7 @@ def _unapproved_rule_changes(version_svc: MonitoredTableVersionService | None, d
         logger.warning(
             f"Couldn't compare monitored table {table.binding_id!r} with its approved version", exc_info=True
         )
-        return False
+        return True
 
 
 def _submit_changes_approved_version(
@@ -1570,9 +1570,9 @@ def _submit_changes_approved_version(
     Asked whenever the table has an approved version, whatever its status: a
     table that removed every rule rolls up to ``draft``, and one that was
     withdrawn or rejected is stored as ``draft`` / ``rejected``, yet in each
-    case the approved version keeps running the old rules. The table is read
-    again here, after the submit materialized it, so an edit saved while the
-    submit was in flight is compared too. A failed comparison counts as a
+    case the approved version keeps running the old rules. This reads the
+    table again, so it compares the rules as just materialized; an edit saved
+    after that read isn't covered. A failed comparison counts as a
     change: an extra review is safer than a skipped one, and the submit still
     succeeds — also when reading the table again fails.
     """

@@ -289,12 +289,6 @@ class TestListAndGet:
         )
         assert result.unapproved_rule_changes is expected
 
-    def test_detail_skips_the_comparison_without_a_version_service(self):
-        svc = MagicMock()
-        svc.get.return_value = MonitoredTableDetail(table=_approved_table(version=3), applied_rules=[])
-        result = get_monitored_table("b1", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock())
-        assert result.unapproved_rule_changes is False
-
     def test_detail_never_compares_a_table_with_no_approved_version(self):
         svc = MagicMock()
         svc.get.return_value = MonitoredTableDetail(table=_approved_table(version=0), applied_rules=[])
@@ -305,7 +299,7 @@ class TestListAndGet:
         assert result.unapproved_rule_changes is False
         version_svc.changed_since_version.assert_not_called()
 
-    def test_detail_still_loads_and_warns_when_the_comparison_fails(self, route_warnings):
+    def test_detail_still_loads_and_allows_a_submit_when_the_comparison_fails(self, route_warnings):
         svc = MagicMock()
         svc.get.return_value = MonitoredTableDetail(table=_approved_table(version=3), applied_rules=[])
         version_svc = MagicMock()
@@ -313,7 +307,7 @@ class TestListAndGet:
         result = get_monitored_table(
             "b1", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=_tag_suggestions_mock(), version_svc=version_svc
         )
-        assert result.unapproved_rule_changes is False
+        assert result.unapproved_rule_changes is True
         assert route_warnings() == ["Couldn't compare monitored table 'b1' with its approved version"]
 
     def test_get_returns_detail_with_applied_rules(self):
@@ -326,7 +320,9 @@ class TestListAndGet:
             ],
         )
         tag_suggestions = _tag_suggestions_mock()
-        result = get_monitored_table("b1", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions)
+        result = get_monitored_table(
+            "b1", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions, version_svc=MagicMock()
+        )
         assert result.table.binding_id == "b1"
         assert len(result.applied_rules) == 1
         assert result.applied_rules[0].rule_name == "Not Null"
@@ -336,7 +332,9 @@ class TestListAndGet:
         svc.get.return_value = None
         tag_suggestions = _tag_suggestions_mock()
         with pytest.raises(HTTPException) as excinfo:
-            get_monitored_table("missing", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions)
+            get_monitored_table(
+                "missing", svc=svc, obo_ws=_mock_obo_ws(), tag_suggestions=tag_suggestions, version_svc=MagicMock()
+            )
         assert excinfo.value.status_code == 404
 
 

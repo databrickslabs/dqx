@@ -461,16 +461,9 @@ class MonitoredTableVersionService:
         Raises:
             LookupError: no snapshot exists for *(binding_id, version)*.
         """
-        e = escape_sql_string(binding_id)
-        state_text = self._sql.select_json_text("state_json")
-        sql = (
-            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
-            f"WHERE binding_id = '{e}' AND version = {int(version)}"
-        )
-        rows = self._sql.query(sql)
-        if not rows:
+        state = self._read_state(binding_id, version)
+        if state is None:
             raise LookupError(f"No frozen snapshot for binding {binding_id} version {version}")
-        state = self._parse_state(rows[0][0])
         refs = state.get("rule_refs")
         if not isinstance(refs, list) or not refs:
             return []
@@ -506,28 +499,30 @@ class MonitoredTableVersionService:
           added one has no materialized row until it is submitted).
 
         A snapshot whose entries can't be matched to applied rules (an entry
-        without an id, or a repeated id) counts as changed: approving the table
-        freezes a well-formed one. False when there is no frozen *version*.
+        without an id, a repeated id, or lists that name different rules)
+        counts as changed, and so does a version with no snapshot at all:
+        approving the table freezes a well-formed one. False when nothing has
+        been approved yet (*version* 0).
         Pass *detail* when the caller has already loaded the table, to skip
         reading it again. (A newer approved version of a rule reaches the table
         through :meth:`Materializer.rematerialize_for_rule`.)
         """
         if version <= 0:
             return False
-        e = escape_sql_string(binding_id)
-        state_text = self._sql.select_json_text("state_json")
-        rows = self._sql.query(
-            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
-            f"WHERE binding_id = '{e}' AND version = {int(version)}"
-        )
         if detail is None:
             detail = self._monitored_tables.get(binding_id)
-        if not rows or detail is None:
+        if detail is None:
             return False
-        state = self._parse_state(rows[0][0])
+        state = self._read_state(binding_id, version)
+        if state is None:
+            return True
         frozen = _by_applied_rule_id(state.get("rule_refs"))
         frozen_pins = _by_applied_rule_id(state.get("applied_rules"))
         if frozen is None or frozen_pins is None:
+            return True
+        # A pin missing from one list would hide a changed version pin below.
+        # (A legacy snapshot without the pin list at all has none to compare.)
+        if "applied_rules" in state and frozen.keys() != frozen_pins.keys():
             return True
         live = {s.applied_rule.id: s.applied_rule for s in detail.applied_rules if s.applied_rule.id}
         for applied_id, ref in frozen.items():
@@ -655,6 +650,19 @@ class MonitoredTableVersionService:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _read_state(self, binding_id: str, version: int) -> dict[str, Any] | None:
+        """The frozen ``state_json`` of one version; ``None`` when it has no snapshot row."""
+        # ``state_json`` needs a dialect-specific projection wrapper
+        # (``to_json`` on Delta, bare column on Postgres) so it can't
+        # go through :meth:`select_rows`; fall back to :meth:`query`
+        # with a manual projection and escaped WHERE values.
+        state_text = self._sql.select_json_text("state_json")
+        rows = self._sql.query(
+            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
+            f"WHERE binding_id = '{escape_sql_string(binding_id)}' AND version = {int(version)}"
+        )
+        return self._parse_state(rows[0][0]) if rows else None
+
     def _has_nonempty_snapshot(self, binding_id: str, version: int) -> bool:
         """True when a frozen snapshot exists for *(binding_id, version)* and carries >=1 reference.
 
@@ -664,19 +672,10 @@ class MonitoredTableVersionService:
         stored references directly (no re-render) so the guard doesn't depend
         on the registry being resolvable at the moment of re-freeze.
         """
-        state_text = self._sql.select_json_text("state_json")
-        # ``state_json`` needs a dialect-specific projection wrapper
-        # (``to_json`` on Delta, bare column on Postgres) so it can't
-        # go through :meth:`select_rows`; fall back to :meth:`query`
-        # with a manual projection but route the WHERE values through
-        # the CRUD-safe render (via :func:`_build_where` idioms).
-        rows = self._sql.query(
-            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
-            f"WHERE binding_id = '{escape_sql_string(binding_id)}' AND version = {int(version)}"
-        )
-        if not rows:
+        state = self._read_state(binding_id, version)
+        if state is None:
             return False
-        refs = self._parse_state(rows[0][0]).get("rule_refs")
+        refs = state.get("rule_refs")
         return isinstance(refs, list) and len(refs) > 0
 
     def _binding_table_fqn(self, binding_id: str) -> str | None:
