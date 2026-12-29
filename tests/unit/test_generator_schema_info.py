@@ -78,6 +78,22 @@ def test_generate_with_uc_input_config_enriches_by_default(
     uc_workspace_client.external_lineage.list_external_lineage_relationships.assert_called()
 
 
+def test_generate_quotes_literal_column_from_input_schema(uc_workspace_client, uc_spark, llm_engine):
+    uc_workspace_client.tables.get.return_value = TableInfo(columns=[ColumnInfo(name="net.usd", type_text="int")])
+    generator = DQGenerator(workspace_client=uc_workspace_client, spark=uc_spark)
+    generator.llm_engine = llm_engine
+    llm_engine.detect_business_rules_with_llm.return_value = SimpleNamespace(
+        quality_rules=json.dumps([{"check": {"function": "is_not_null", "arguments": {"column": "net.usd"}}}]),
+        reasoning="test",
+    )
+
+    rules = generator.generate_dq_rules_ai_assisted(
+        user_input="Check for nulls", input_config=InputConfig(location="main.default.users")
+    )
+
+    assert [rule["check"]["arguments"]["column"] for rule in rules] == ["`net.usd`"]
+
+
 def test_generate_with_uc_metadata_config_customizes_enrichment(
     uc_workspace_client: MagicMock, uc_spark: Mock, llm_engine: MagicMock
 ) -> None:

@@ -84,6 +84,10 @@ Data loaded as a DataFrame can be profiled using DQX classes to generate summary
     print(dlt_expectations)
     ```
 
+    `generate_dq_rules` quotes special column names in check arguments and keeps the original rule names.
+    For example, the nested field `sales.amount (usd)` becomes `` sales.`amount (usd)` ``.
+    Write any SQL filters with the required backticks yourself. The generator preserves filter text.
+
     The profiler samples 30% of the data (sample ratio = 0.3) and limits the input to 1000 records by default.
     These and other configuration options can be customized as detailed in the [Profiling Options](#profiling-options) section.
   </TabItem>

@@ -2,6 +2,7 @@ import logging
 import datetime
 from decimal import Decimal
 
+from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.profiler.generator import DQGenerator
 from databricks.labs.dqx.profiler.profiler import DQProfile
 
@@ -48,6 +49,20 @@ test_rules = [
         description="Price has no outliers",
     ),
 ]
+
+
+def test_generated_checks_report_nulls_in_special_columns(ws, spark):
+    columns = ["gross-margin", "Long Name", "amount (usd)"]
+    df = spark.sql(
+        "SELECT 5 AS gross, 1 AS margin, CAST(NULL AS INT) AS `gross-margin`, "
+        "CAST(NULL AS INT) AS `Long Name`, CAST(NULL AS INT) AS `amount (usd)`"
+    )
+    profiles = [DQProfile(name="is_not_null", column=column) for column in columns]
+    checks = DQGenerator(ws, spark).generate_dq_rules(profiles)
+
+    errors = DQEngine(ws, spark).apply_checks_by_metadata(df, checks).first()["_errors"]
+
+    assert {error["message"] for error in errors} == {f"Column '{column}' value is null" for column in columns}
 
 
 def test_generate_dq_rules(ws, spark):
