@@ -217,15 +217,48 @@ def _canonical_checks(checks: list[dict[str, Any]]) -> list[str]:
     return sorted(_canonical(check) for check in checks)
 
 
-# Marks a field a legacy snapshot never recorded (distinct from a recorded ``None``).
-_NOT_RECORDED = object()
-
-
 def _canonical(value: Any) -> str:
     """A comparable form of a frozen or live field: JSON with sorted keys (empty mapping/tags = none)."""
     if value in ({}, []):
         value = None
     return json.dumps(value, sort_keys=True, default=str)
+
+
+def _reference_fields(applied: AppliedRule) -> dict[str, Any]:
+    """How a rule is applied, as a frozen reference records it.
+
+    The freeze (``_build_state``) writes these fields and
+    :meth:`MonitoredTableVersionService.changed_since_version` compares them, so
+    a field added here is both frozen and compared.
+    """
+    return {
+        "rule_id": applied.rule_id,
+        "severity_override": applied.severity_override,
+        "pass_threshold": applied.pass_threshold,
+        "row_filter": applied.row_filter,
+        "column_mapping": applied.column_mapping,
+        "user_metadata": applied.user_metadata,
+    }
+
+
+def _by_applied_rule_id(entries: object) -> dict[str, dict[str, Any]] | None:
+    """Index a frozen list by ``applied_rule_id``; ``None`` when it can't be trusted.
+
+    A missing list is empty (a legacy snapshot didn't record it). An entry
+    without an id, or an id that appears twice, would silently drop entries
+    from the index, so the whole list is reported as malformed instead.
+    """
+    if entries is None:
+        return {}
+    if not isinstance(entries, list):
+        return None
+    indexed: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        applied_rule_id = entry.get("applied_rule_id") if isinstance(entry, dict) else None
+        if not isinstance(applied_rule_id, str) or not applied_rule_id or applied_rule_id in indexed:
+            return None
+        indexed[applied_rule_id] = entry
+    return indexed
 
 
 class MonitoredTableVersionService:
@@ -428,16 +461,9 @@ class MonitoredTableVersionService:
         Raises:
             LookupError: no snapshot exists for *(binding_id, version)*.
         """
-        e = escape_sql_string(binding_id)
-        state_text = self._sql.select_json_text("state_json")
-        sql = (
-            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
-            f"WHERE binding_id = '{e}' AND version = {int(version)}"
-        )
-        rows = self._sql.query(sql)
-        if not rows:
+        state = self._read_state(binding_id, version)
+        if state is None:
             raise LookupError(f"No frozen snapshot for binding {binding_id} version {version}")
-        state = self._parse_state(rows[0][0])
         refs = state.get("rule_refs")
         if not isinstance(refs, list) or not refs:
             return []
@@ -454,53 +480,75 @@ class MonitoredTableVersionService:
         nor changes the table's status, which rolls up from its checks. So an
         approved table with a saved edit still reads ``approved`` and the frozen
         version keeps running — and a removal leaves no check to review at all.
-        This compares what a run would use: the set of applied rules and, per
-        rule, its rule, column mapping, severity override, pass threshold, row filter, tags
-        and version pin. A field a legacy snapshot didn't record isn't compared,
-        except the row filter: a snapshot without one was rendered without any
-        table-level filter, so a filter on the live rule is a real difference.
-        False when there is no frozen *version*. Pass *detail* when the caller has
-        already loaded the table, to skip reading it again. (A newer approved
-        version of a rule reaches the table through
-        :meth:`Materializer.rematerialize_for_rule`.)
+        This compares what a run would use:
+
+        * a frozen rule that is no longer applied is a change;
+        * a frozen rule whose rule, column mapping, severity override, pass
+          threshold, row filter, tags or version pin differs is a change. A
+          field a legacy snapshot didn't record isn't compared, except the row
+          filter: a snapshot without one was rendered without any table-level
+          filter, so a filter on the live rule is a real difference;
+        * an applied rule that isn't frozen is a change if it renders a check
+          on the table itself. A version freezes only the rules that produced
+          approved checks there, so a rule that renders none (its registry
+          rule is missing or unpublished, or it has no column mapping) is in
+          no version and must not read as a pending edit forever;
+        * a cross-table rule's checks (run on their own, under a
+          ``__sql_check__/`` name) are never frozen either, so such a rule is
+          a change only while one of its checks isn't approved yet (a newly
+          added one has no materialized row until it is submitted).
+
+        A snapshot whose entries can't be matched to applied rules (an entry
+        without an id, a repeated id, or lists that name different rules)
+        counts as changed, and so does a version with no snapshot at all:
+        approving the table freezes a well-formed one. False when nothing has
+        been approved yet (*version* 0).
+        Pass *detail* when the caller has already loaded the table, to skip
+        reading it again. (A newer approved version of a rule reaches the table
+        through :meth:`Materializer.rematerialize_for_rule`.)
         """
         if version <= 0:
             return False
-        e = escape_sql_string(binding_id)
-        state_text = self._sql.select_json_text("state_json")
-        rows = self._sql.query(
-            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
-            f"WHERE binding_id = '{e}' AND version = {int(version)}"
-        )
         if detail is None:
             detail = self._monitored_tables.get(binding_id)
-        if not rows or detail is None:
+        if detail is None:
             return False
-        state = self._parse_state(rows[0][0])
-        refs = {str(ref.get("applied_rule_id")): ref for ref in state.get("rule_refs") or [] if isinstance(ref, dict)}
-        pins = {str(a.get("applied_rule_id")): a for a in state.get("applied_rules") or [] if isinstance(a, dict)}
-        current = {str(s.applied_rule.id): s.applied_rule for s in detail.applied_rules}
-        if set(refs) != set(current):
+        state = self._read_state(binding_id, version)
+        if state is None:
             return True
-        for applied_id, applied in current.items():
-            ref = refs[applied_id]
-            live = {
-                "rule_id": applied.rule_id,
-                "column_mapping": applied.column_mapping,
-                "severity_override": applied.severity_override,
-                "pass_threshold": applied.pass_threshold,
-                "row_filter": applied.row_filter,
-                "user_metadata": applied.user_metadata,
-            }
-            for key, value in live.items():
-                # Snapshots frozen before row_filter was recorded ran without it (a no-filter default).
-                frozen = ref.get(key) if key == "row_filter" else ref.get(key, _NOT_RECORDED)
-                if frozen is not _NOT_RECORDED and _canonical(frozen) != _canonical(value):
+        frozen = _by_applied_rule_id(state.get("rule_refs"))
+        frozen_pins = _by_applied_rule_id(state.get("applied_rules"))
+        if frozen is None or frozen_pins is None:
+            return True
+        # A pin missing from one list would hide a changed version pin below.
+        # (A legacy snapshot without the pin list at all has none to compare.)
+        if "applied_rules" in state and frozen.keys() != frozen_pins.keys():
+            return True
+        live = {s.applied_rule.id: s.applied_rule for s in detail.applied_rules if s.applied_rule.id}
+        for applied_id, ref in frozen.items():
+            applied = live.get(applied_id)
+            if applied is None:
+                return True
+            for key, value in _reference_fields(applied).items():
+                recorded = key in ref or key == "row_filter"
+                if recorded and _canonical(ref.get(key)) != _canonical(value):
                     return True
-            frozen_pin = pins.get(applied_id, {})
+            frozen_pin = frozen_pins.get(applied_id, {})
             if "pinned_version" in frozen_pin and frozen_pin["pinned_version"] != applied.pinned_version:
                 return True
-        return False
+        not_frozen = [applied for applied_id, applied in live.items() if applied_id not in frozen]
+        if not not_frozen:
+            return False
+        rows = self._materializer.render_applied_check_rows(detail.table.table_fqn, not_frozen)
+        if not rows:
+            return False
+        if any(row_fqn == detail.table.table_fqn for _row_id, row_fqn, _check in rows):
+            return True
+        # Only cross-table checks are left. A version never freezes them (they
+        # run on their own), so they count only until they are approved:
+        # saving a rule doesn't materialize it, so a new one has no row yet.
+        statuses = dict(self._monitored_tables.list_materialized_rule_statuses(binding_id))
+        return any(statuses.get(row_id) != "approved" for row_id, _row_fqn, _check in rows)
 
     def current_checks(self, binding_id: str) -> list[dict[str, Any]]:
         """The table's proposed rules: its current applied rules, rendered the way a run would render them."""
@@ -602,6 +650,19 @@ class MonitoredTableVersionService:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _read_state(self, binding_id: str, version: int) -> dict[str, Any] | None:
+        """The frozen ``state_json`` of one version; ``None`` when it has no snapshot row."""
+        # ``state_json`` needs a dialect-specific projection wrapper
+        # (``to_json`` on Delta, bare column on Postgres) so it can't
+        # go through :meth:`select_rows`; fall back to :meth:`query`
+        # with a manual projection and escaped WHERE values.
+        state_text = self._sql.select_json_text("state_json")
+        rows = self._sql.query(
+            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
+            f"WHERE binding_id = '{escape_sql_string(binding_id)}' AND version = {int(version)}"
+        )
+        return self._parse_state(rows[0][0]) if rows else None
+
     def _has_nonempty_snapshot(self, binding_id: str, version: int) -> bool:
         """True when a frozen snapshot exists for *(binding_id, version)* and carries >=1 reference.
 
@@ -611,19 +672,10 @@ class MonitoredTableVersionService:
         stored references directly (no re-render) so the guard doesn't depend
         on the registry being resolvable at the moment of re-freeze.
         """
-        state_text = self._sql.select_json_text("state_json")
-        # ``state_json`` needs a dialect-specific projection wrapper
-        # (``to_json`` on Delta, bare column on Postgres) so it can't
-        # go through :meth:`select_rows`; fall back to :meth:`query`
-        # with a manual projection but route the WHERE values through
-        # the CRUD-safe render (via :func:`_build_where` idioms).
-        rows = self._sql.query(
-            f"SELECT {state_text} FROM {self._versions_table} "  # noqa: S608
-            f"WHERE binding_id = '{escape_sql_string(binding_id)}' AND version = {int(version)}"
-        )
-        if not rows:
+        state = self._read_state(binding_id, version)
+        if state is None:
             return False
-        refs = self._parse_state(rows[0][0]).get("rule_refs")
+        refs = state.get("rule_refs")
         return isinstance(refs, list) and len(refs) > 0
 
     def _binding_table_fqn(self, binding_id: str) -> str | None:
@@ -730,18 +782,7 @@ class MonitoredTableVersionService:
             if ar.id not in resolved_version:
                 continue
             registry_version = resolved_version[ar.id]
-            rule_refs.append(
-                {
-                    "applied_rule_id": ar.id,
-                    "rule_id": ar.rule_id,
-                    "registry_version": registry_version,
-                    "severity_override": ar.severity_override,
-                    "pass_threshold": ar.pass_threshold,
-                    "row_filter": ar.row_filter,
-                    "column_mapping": ar.column_mapping,
-                    "user_metadata": ar.user_metadata,
-                }
-            )
+            rule_refs.append({"applied_rule_id": ar.id, "registry_version": registry_version, **_reference_fields(ar)})
             applied.append(
                 {
                     "applied_rule_id": ar.id,

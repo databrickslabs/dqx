@@ -1026,6 +1026,24 @@ class Materializer:
         (``get_rules_many`` + ``get_versions_many``) and shared across the
         per-reference renders — no per-reference round-trip.
         """
+        rows = self.render_applied_check_rows(table_fqn, applied_rules, allow_deleted_rule=True)
+        return [check for _row_id, _row_fqn, check in rows]
+
+    def render_applied_check_rows(
+        self, table_fqn: str, applied_rules: list[AppliedRule], *, allow_deleted_rule: bool = False
+    ) -> list[tuple[str, str, dict[str, Any]]]:
+        """Like :meth:`render_applied_checks`, but each check with the row it materializes to.
+
+        Returns ``(row_id, row_table_fqn, check)`` per rendered check. *row_id*
+        is the ``dq_resolved_rules.rule_id`` the materializer writes, and
+        *row_table_fqn* is *table_fqn*, or ``__sql_check__/<name>`` for a
+        cross-table rule's check (which runs on its own, not in the table's
+        frozen version).
+
+        Set *allow_deleted_rule* only to replay a frozen version, whose rules
+        may since have been deleted from the registry. Without it such a rule
+        renders nothing, which is also what submitting the table would do.
+        """
         resolvable = [a for a in applied_rules if a.id]
         if not resolvable:
             return []
@@ -1038,15 +1056,14 @@ class Materializer:
                 version_pairs.add((applied.rule_id, version_number))
         versions = self._registry.get_versions_many(version_pairs)
 
-        checks: list[dict[str, Any]] = []
+        rows: list[tuple[str, str, dict[str, Any]]] = []
         for applied in resolvable:
             rendered = self._iter_rendered_checks(
-                table_fqn, applied, rules=rules, versions=versions, allow_deleted_rule=True
+                table_fqn, applied, rules=rules, versions=versions, allow_deleted_rule=allow_deleted_rule
             )
-            if rendered is None:
-                continue
-            checks.extend(check for _row_id, _row_fqn, check in rendered)
-        return checks
+            if rendered is not None:
+                rows.extend(rendered)
+        return rows
 
     def render_binding_checks_counts_many(self, bindings: list[tuple[str, str]]) -> dict[str, int]:
         """Batched draft-render CHECK COUNT for many *(binding_id, table_fqn)* pairs.

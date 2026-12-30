@@ -2381,6 +2381,7 @@
     "submitDisabledNeedsAttentionHint_few": "Przed przesłaniem popraw w sekcji Zastosuj reguły {{count}} reguły, które wymagają uwagi.",
     "submitDisabledNeedsAttentionHint_many": "Przed przesłaniem popraw w sekcji Zastosuj reguły {{count}} reguł, które wymagają uwagi.",
     "submitDisabledNeedsAttentionHint_other": "Przed przesłaniem popraw w sekcji Zastosuj reguły {{count}} reguły, które wymagają uwagi.",
+    "unapprovedChangesNote": "Zapisane zmiany nie zostały jeszcze zatwierdzone — uruchomienia używają v{{version}}.",
     "submitDisabledNeedsDraftRunHint": "Przed przesłaniem do przeglądu wymagane jest uruchomienie wersji roboczej",
     "submitDisabledStaleDraftRunHint": "Nie można przesłać do zatwierdzenia bez wcześniejszego uruchomienia wersji roboczej",
     "toastPublished": "Tabela została opublikowana.",

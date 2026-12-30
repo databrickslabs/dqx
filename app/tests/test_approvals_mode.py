@@ -375,6 +375,9 @@ class TestMonitoredTableSubmitWiring:
         # both _transition_binding_checks and _rollup_binding_status, so vary
         # the return over successive calls.
         mt_svc.list_materialized_rule_statuses.side_effect = _statuses_sequence()
+        mt_svc.get.return_value = MonitoredTableDetail(
+            table=MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status="draft"), applied_rules=[]
+        )
         mt_svc.set_status.return_value = MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status="approved")
         rules_catalog = MagicMock()
         version_svc = MagicMock()
@@ -419,35 +422,79 @@ class TestMonitoredTableSubmitWiring:
 class TestMonitoredTableRemovalOnlyAutoApprove:
     """A removal-only edit has no check to approve; auto-approval must still freeze the next version."""
 
-    def test_disabled_mode_freezes_the_next_version(self):
+    @staticmethod
+    def _submit(
+        mode: str,
+        *,
+        can_edit_and_approve: bool,
+        status: str = "approved",
+        version: int = 3,
+        check_statuses: tuple[tuple[str, str], ...] = (("r1", "approved"),),
+    ) -> tuple[MagicMock, MagicMock]:
         from databricks_labs_dqx_app.backend.routes.v1 import monitored_tables as mt
 
         mt_svc = MagicMock()
         mt_svc.get.return_value = MonitoredTableDetail(
-            table=MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status="approved", version=3),
+            table=MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status=status, version=version),
             applied_rules=[],
         )
-        mt_svc.list_materialized_rule_statuses.return_value = [("r1", "approved")]
+        mt_svc.list_materialized_rule_statuses.return_value = list(check_statuses)
         mt_svc.set_status.return_value = MonitoredTable(binding_id="b1", table_fqn="cat.schema.tbl", status="approved")
         version_svc = MagicMock()
         version_svc.changed_since_version.return_value = True
         version_svc.freeze_new_version.return_value = 4
+        perms = MagicMock()
+        perms.can_edit_and_approve.return_value = can_edit_and_approve
+        perms.get_object_owner.return_value = "owner@x"
         mt.submit_monitored_table(
             binding_id="b1",
             monitored_tables_svc=mt_svc,
             materializer=MagicMock(),
             rules_catalog=MagicMock(),
             version_svc=version_svc,
-            app_settings=_app_settings(ApprovalMode.DISABLED),
+            app_settings=_app_settings(mode),
             draft_run_gate=MagicMock(),
-            perms=MagicMock(),
+            perms=perms,
             role=UserRole.RULE_APPROVER,
             principal_ids=frozenset({"me"}),
             obo_ws=_mock_obo_ws("alice@x"),
             history=MagicMock(),
         )
+        return mt_svc, version_svc
+
+    @pytest.mark.parametrize(
+        ("mode", "can_edit_and_approve"),
+        [(ApprovalMode.DISABLED, False), (ApprovalMode.AUTO_BYPASS, True)],
+    )
+    def test_auto_approval_freezes_the_next_version(self, mode, can_edit_and_approve):
+        mt_svc, version_svc = self._submit(mode, can_edit_and_approve=can_edit_and_approve)
         assert [c.args[1] for c in mt_svc.set_status.call_args_list] == ["pending_approval", "approved"]
         version_svc.freeze_new_version.assert_called_once()
+        assert version_svc.freeze_new_version.call_args.args[1].endswith(AUTO_APPROVER_SUFFIX)
+
+    @pytest.mark.parametrize(
+        ("mode", "can_edit_and_approve"),
+        [(ApprovalMode.ENABLED, True), (ApprovalMode.AUTO_BYPASS, False)],
+    )
+    def test_without_auto_approval_the_removal_waits_for_review(self, mode, can_edit_and_approve):
+        mt_svc, version_svc = self._submit(mode, can_edit_and_approve=can_edit_and_approve)
+        assert [c.args[1] for c in mt_svc.set_status.call_args_list] == ["pending_approval"]
+        version_svc.freeze_new_version.assert_not_called()
+
+    def test_auto_approving_the_removal_of_every_rule_approves_the_table(self):
+        """No checks are left, so the roll-up alone says draft; the approved table
+        still becomes approved, matching the (empty) version auto-approval freezes."""
+        mt_svc, version_svc = self._submit(ApprovalMode.DISABLED, can_edit_and_approve=False, check_statuses=())
+        assert [c.args[1] for c in mt_svc.set_status.call_args_list] == ["pending_approval", "approved"]
+        version_svc.freeze_new_version.assert_called_once()
+
+    def test_an_empty_table_never_approved_is_not_auto_approved(self):
+        """A new table with no checks has nothing to approve: it stays draft rather than
+        showing as approved while running nothing."""
+        mt_svc, _ = self._submit(
+            ApprovalMode.DISABLED, can_edit_and_approve=False, status="draft", version=0, check_statuses=()
+        )
+        assert "approved" not in [c.args[1] for c in mt_svc.set_status.call_args_list]
 
 
 def _statuses_sequence():

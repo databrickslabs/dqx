@@ -2221,6 +2221,7 @@
     "submitDisabledNoChangesHint": "Keine Änderungen zum Einreichen – die Prüfungen dieser Tabelle sind bereits genehmigt.",
     "submitDisabledNeedsAttentionHint_one": "Beheben Sie vor dem Einreichen unter „Regeln anwenden“ die {{count}} Regel, die Aufmerksamkeit erfordert.",
     "submitDisabledNeedsAttentionHint_other": "Beheben Sie vor dem Einreichen unter „Regeln anwenden“ die {{count}} Regeln, die Aufmerksamkeit erfordern.",
+    "unapprovedChangesNote": "Gespeicherte Änderungen noch nicht genehmigt — Ausführungen verwenden v{{version}}.",
     "submitDisabledNeedsDraftRunHint": "Vor dem Einreichen zur Überprüfung ist ein Entwurfslauf erforderlich",
     "submitDisabledStaleDraftRunHint": "Sie können nicht zur Genehmigung einreichen, ohne zuvor Ihren Entwurf ausgeführt zu haben",
     "toastPublished": "Tabelle veröffentlicht.",
