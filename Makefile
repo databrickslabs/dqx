@@ -551,10 +551,11 @@ lock-dependencies: ## Regenerate top-level uv.lock and .build-constraints.txt
 ##@ Misc
 
 # Sync fork PR to branch in main repo for CI testing (acceptance/anomaly/perf run on non-fork PRs).
-# Usage: make fork-sync PR=123
-fork-sync: ## Mirror a fork PR to a branch in the main repo for full CI (PR=<number>)
-	@test -n "$(PR)" || (echo "Usage: make fork-sync PR=<number>"; exit 1)
-	./.github/scripts/fork-sync-pr.sh $(PR)
+# Only the reviewed commit is mirrored: the mirror branch runs the PR's code with CI secrets.
+# Usage: make fork-sync PR=123 SHA=<full 40-character SHA of the reviewed PR head>
+fork-sync: ## Mirror a reviewed fork PR commit to a branch in the main repo for full CI (PR=<number> SHA=<sha>)
+	@test -n "$(PR)" -a -n "$(SHA)" || (echo "Usage: make fork-sync PR=<number> SHA=<full reviewed commit SHA>"; exit 1)
+	./.github/scripts/fork-sync-pr.sh $(PR) $(SHA)
 
 .DEFAULT: all
 .PHONY: help all clean dev lint fmt test checks-schema integration e2e perf anomaly anomaly-core anomaly-extended test-skills test-boundary coverage combine-coverage check-session-ledger docs-build docs-serve-dev docs-install docs-serve docs-clean app-install app-build app-build-marketplace app-check-marketplace app-release-marketplace app-integration app-integration-env app-e2e app-start-dev app-stop-dev app-regen-api app-check app-test app-test-ui app-check-cli app-deploy fork-sync build lock-dependencies lock-app-dependencies
