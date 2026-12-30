@@ -76,6 +76,13 @@ import { PredicatePolaritySwitch } from "@/components/rules/PredicatePolaritySwi
 import { GranularitySwitch, GranularityTag } from "@/components/rules/GranularitySwitch";
 import { PredicateEditorExplainer } from "@/components/rules/PredicateEditorExplainer";
 import { PredicateEditor } from "@/components/rules/PredicateEditor";
+import { findUnknownRefs } from "@/lib/columnRefs";
+import {
+  RuleFilterAnalysisWarning,
+  ruleFilterAnalysisKey,
+  ruleFilterBlockingReason,
+} from "@/components/rules/RuleFilterAnalysisWarning";
+import { useRuleFilterAnalysis } from "@/hooks/use-rule-filter-analysis";
 import { AdvancedDisclosure } from "@/components/rules/AdvancedDisclosure";
 import { CursorTooltip } from "@/components/rules/CursorTooltip";
 import { ReferenceGrantPrompt } from "@/components/common/ReferenceGrantPrompt";
@@ -3254,6 +3261,39 @@ export function RegistryRuleFormDialog({
     ? sqlParameters.filter((p) => slotNameSet.has(p.name))
     : [];
 
+  // Row filter (issue #1823): prohibited SQL, an undeclared `{{ref}}` and
+  // unbalanced parentheses always fail the run, so they block Save here.
+  const filterSlots = mode === "dqx_native" ? nativeSlots : sqlSlots;
+  const filterRefNames = [
+    ...filterSlots.map((s) => s.name),
+    ...(sqlParamsActive ? sqlParameters.map((p) => p.name) : []),
+  ];
+  const unknownFilterRefs = findUnknownRefs(filter, filterRefNames);
+  const unbalancedFilterError = t("monitoredTables.rowFilterUnbalancedParentheses");
+  const clientFilterError =
+    validateSqlPredicate(filter, t) ??
+    (unknownFilterRefs.length > 0
+      ? t("rulesRegistry.filterUnknownReferences", {
+          count: unknownFilterRefs.length,
+          names: unknownFilterRefs.map((n) => `{{${n}}}`).join(", "),
+        })
+      : null) ??
+    (ruleFilterBlockingReason(filter, null) ? unbalancedFilterError : null);
+  // Beyond those client-side checks, a changed filter is run through Spark
+  // analysis against a typed NULL column per slot (no table exists here). The
+  // slot families only approximate real column types, so an analysis failure is
+  // an amber warning and never blocks Save / Submit. Only a filter that is not
+  // one expression (unbalanced parentheses) blocks, as `filterError` below.
+  // Never on open: only once the filter or its slots differ from the saved rule.
+  const persistedFilterSlots = mode === "dqx_native" ? persistedSnapshot.nativeSlots : persistedSnapshot.sqlSlots;
+  const filterAnalysisEnabled =
+    !readOnly &&
+    clientFilterError === null &&
+    ruleFilterAnalysisKey(filter, filterSlots) !== ruleFilterAnalysisKey(persistedSnapshot.filter, persistedFilterSlots);
+  const filterAnalysis = useRuleFilterAnalysis(filter, filterSlots, filterAnalysisEnabled);
+  const filterError =
+    clientFilterError ?? (ruleFilterBlockingReason(filter, filterAnalysis) ? unbalancedFilterError : null);
+
   const structurallyValid =
     mode === "dqx_native"
       ? functionName.trim().length > 0 && slotsHaveValidNames(nativeSlots)
@@ -3271,6 +3311,8 @@ export function RegistryRuleFormDialog({
     name.trim().length > 0 &&
     !nameError &&
     structurallyValid &&
+    // Filter blockers: prohibited SQL, unknown {{refs}}, not one expression. Type-based analysis only warns.
+    filterError === null &&
     unusedSlots.length === 0 &&
     unusedParameters.length === 0;
   // Mandatory tags gate submission, not draft saves, like severity/dimension.
@@ -3320,6 +3362,7 @@ export function RegistryRuleFormDialog({
     if (!lowcodePredicate) missingDraftFieldLabels.push(t("rulesRegistry.lowcodeConditionsLabel"));
     if (!slotsHaveValidNames(sqlSlots)) missingDraftFieldLabels.push(t("rulesRegistry.columnSlotsLabel"));
   }
+  if (filterError) missingDraftFieldLabels.push(t("rulesRegistry.filterLabel"));
   if (unusedSlots.length > 0)
     missingDraftFieldLabels.push(
       t("rulesRegistry.unusedColumnsError", {
@@ -4946,6 +4989,17 @@ export function RegistryRuleFormDialog({
   // editor SQL mode uses. Clearing the text hands the field back to the builder.
   const rowFilterIsRawSql = filter.trim().length > 0 && filterAst.rows.length === 0;
 
+  // Inline reason a raw-SQL row filter blocks Save (see `filterError`), or,
+  // when nothing blocks it, the non-blocking Spark-analysis warning.
+  const rowFilterErrorLine = filterError ? (
+    <p role="alert" className="text-[10px] text-red-500 flex items-center gap-1">
+      <AlertCircle className="h-2.5 w-2.5 shrink-0" />
+      {filterError}
+    </p>
+  ) : (
+    <RuleFilterAnalysisWarning analysis={filterAnalysis} />
+  );
+
   // Row filter — a SQL WHERE predicate applied before the rule condition,
   // scoping the rows the check considers. Shared verbatim by the low-code and
   // native Advanced sections (the SQL mode's own editor lives inline in its
@@ -4956,25 +5010,32 @@ export function RegistryRuleFormDialog({
       <Label className="text-xs">{t("rulesRegistry.filterLabel")}</Label>
       {rowFilterIsRawSql ? (
         <>
-          <PredicateEditor
-            value={filter}
-            onChange={setFilter}
-            declaredColumns={currentSlots}
-            declaredParameters={mode === "sql" || mode === "lowcode" ? sqlParameters : []}
-            placeholder={t("rulesRegistry.filterPlaceholder")}
-            disabled={readOnly}
-            autoHeight
-          />
+          <div className={cn(filterError && "rounded-md ring-1 ring-red-400")}>
+            <PredicateEditor
+              value={filter}
+              onChange={setFilter}
+              declaredColumns={currentSlots}
+              declaredParameters={mode === "sql" || mode === "lowcode" ? sqlParameters : []}
+              placeholder={t("rulesRegistry.filterPlaceholder")}
+              disabled={readOnly}
+              ariaLabel={t("rulesRegistry.filterLabel")}
+              autoHeight
+            />
+          </div>
+          {rowFilterErrorLine}
           <p className="text-[11px] text-muted-foreground">{t("rulesRegistry.filterRawSqlHint")}</p>
         </>
       ) : (
-        <FilterBuilder
-          ast={filterAst}
-          onChange={handleFilterAstChange}
-          declaredColumns={filterColumns}
-          readOnly={readOnly}
-          renderOperator={renderFilterOperator}
-        />
+        <>
+          <FilterBuilder
+            ast={filterAst}
+            onChange={handleFilterAstChange}
+            declaredColumns={filterColumns}
+            readOnly={readOnly}
+            renderOperator={renderFilterOperator}
+          />
+          {rowFilterErrorLine}
+        </>
       )}
     </div>
   );
@@ -5512,15 +5573,19 @@ export function RegistryRuleFormDialog({
                 {{slot}} placeholders. */}
             <div className="space-y-1.5">
               <Label className="text-xs">{t("rulesRegistry.filterLabel")}</Label>
-              <PredicateEditor
-                value={filter}
-                onChange={setFilter}
-                declaredColumns={sqlSlots}
-                declaredParameters={sqlParameters}
-                placeholder={t("rulesRegistry.filterPlaceholder")}
-                disabled={readOnly}
-                autoHeight
-              />
+              <div className={cn(filterError && "rounded-md ring-1 ring-red-400")}>
+                <PredicateEditor
+                  value={filter}
+                  onChange={setFilter}
+                  declaredColumns={sqlSlots}
+                  declaredParameters={sqlParameters}
+                  placeholder={t("rulesRegistry.filterPlaceholder")}
+                  disabled={readOnly}
+                  ariaLabel={t("rulesRegistry.filterLabel")}
+                  autoHeight
+                />
+              </div>
+              {rowFilterErrorLine}
             </div>
             {thresholdField}
           </AdvancedDisclosure>

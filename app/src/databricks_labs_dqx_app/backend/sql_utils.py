@@ -252,7 +252,15 @@ def fqn_needs_quoting(fqn: str) -> bool:
     parts = fqn.split(".")
     if len(parts) != 3:
         return True
-    return not all(_SIMPLE_IDENT_RE.match(p) for p in parts)
+    return not all(is_simple_identifier(p) for p in parts)
+
+
+def is_simple_identifier(name: str) -> bool:
+    """Return whether *name* is an identifier Spark parses as written, without backticks.
+
+    That is a leading letter or underscore followed by letters, digits or underscores.
+    """
+    return _SIMPLE_IDENT_RE.match(name) is not None
 
 
 def quote_ident(part: str) -> str:

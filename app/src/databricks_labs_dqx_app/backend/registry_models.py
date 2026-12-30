@@ -330,6 +330,18 @@ def parse_schedule_sample_size(value: object) -> int | None:
 ColumnMappingGroup = dict[str, str]
 
 
+def split_mapped_columns(value: str) -> list[str]:
+    """Return the columns of one slot's mapping value, which a multi-column slot carries comma-separated.
+
+    Args:
+        value: The mapped value, e.g. ``"a"`` or ``"a, b"``.
+
+    Returns:
+        Each column with surrounding whitespace removed; empty parts are dropped.
+    """
+    return [column.strip() for column in value.split(",") if column.strip()]
+
+
 class MonitoredTable(BaseModel):
     """Domain model for a ``dq_monitored_tables`` row.
 

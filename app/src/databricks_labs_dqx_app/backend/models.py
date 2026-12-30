@@ -13,6 +13,7 @@ from .registry_models import Polarity as RegistryPolarity
 from .registry_models import RegistryRule as RegistryRuleDomain
 from .registry_models import RuleDefinition as RegistryRuleDefinition
 from .registry_models import RuleMode as RegistryRuleMode
+from .registry_models import SlotFamily as RegistrySlotFamily
 from .registry_models import RuleStatus as RegistryRuleStatus
 from .registry_models import RuleVersion as RegistryRuleVersionDomain
 from .registry_models import RuleDisplayStatus as RegistryRuleStatusDisplay
@@ -3443,3 +3444,92 @@ class BrandingOut(BaseModel):
     logos: BrandingLogosOut
     custom_presets: list[BrandingCustomPresetOut] = Field(default_factory=list)
     edited_presets: list[BrandingEditedPresetOut] = Field(default_factory=list)
+
+
+class RowFilterSlotIn(BaseModel):
+    """A rule slot a rule-level filter may name as {{name}}."""
+
+    name: str = Field(min_length=1, max_length=255)
+    family: RegistrySlotFamily = "any"
+
+
+class RowFilterValidationIn(BaseModel):
+    """A row filter to check: an applied rule's on its table, or a registry rule's default filter.
+
+    With *table_fqn* and *rule_id* the server resolves the rule version the application
+    runs, as the materializer does, and checks its filter (or the *row_filter* override)
+    for each of *column_mappings*. Without them, *row_filter* is a rule's default filter,
+    checked against *slots*.
+    """
+
+    table_fqn: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=512,
+        description="With rule_id: the three-part name of the table the rule is applied to. Omit both to check a "
+        "rule's default filter against its slots.",
+    )
+    rule_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="With table_fqn: the applied registry rule whose filter to check.",
+    )
+    pinned_version: int | None = Field(
+        default=None, ge=1, description="With rule_id: the version the application is pinned to; None follows latest."
+    )
+    row_filter: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4000,
+        description="The SQL WHERE predicate. With rule_id: the table-level override, or omitted to inherit the "
+        "rule version's filter. Otherwise required: the rule's default filter.",
+    )
+    column_mappings: list[dict[str, str]] = Field(
+        default_factory=list,
+        max_length=200,
+        description="With rule_id: the application's mapping groups, each slot name -> mapped column "
+        "(comma-separated for a multi-column slot), used to replace {{slot}} placeholders as the materializer "
+        "does. Each column must be a plain column reference.",
+    )
+    slots: list[RowFilterSlotIn] = Field(
+        default_factory=list,
+        max_length=200,
+        description="Without a table: the rule's slots, each analysed as a typed NULL column of its family.",
+    )
+
+    @model_validator(mode="after")
+    def _filter_source(self) -> "RowFilterValidationIn":
+        """Require *table_fqn* and *rule_id* together, a filter without them, and bounded mapping groups."""
+        if (self.rule_id is None) != (self.table_fqn is None):
+            raise ValueError("table_fqn and rule_id go together.")
+        if self.rule_id is None and self.row_filter is None:
+            raise ValueError("row_filter is required without rule_id.")
+        if any(len(group) > 200 for group in self.column_mappings):
+            raise ValueError("A mapping group has more than 200 slots.")
+        return self
+
+
+class RowFilterValidationOut(BaseModel):
+    """Whether Spark can analyse a row filter against a table. Never carries warehouse text."""
+
+    status: Literal["valid", "invalid", "unverified"] = Field(
+        description="valid: Spark analysed the filter; invalid: it could not; unverified: the check couldn't run."
+    )
+    reason: (
+        Literal[
+            "unsafe_sql",
+            "unbalanced_parentheses",
+            "analysis_error",
+            "unresolved_placeholder",
+            "table_unavailable",
+            "undeclared_column",
+            "not_applicable",
+        ]
+        | None
+    ) = None
+    error_class: str | None = Field(
+        default=None, description="Spark error class of an invalid filter, e.g. UNRESOLVED_COLUMN.WITH_SUGGESTION."
+    )
+    hint: str | None = Field(default=None, description="The task runner's fix hint for error_class, when it has one.")
+    message: str = Field(description="A generic summary; never includes the filter or data values.")

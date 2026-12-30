@@ -144,6 +144,13 @@ import { useJobPolling } from "@/hooks/use-job-polling";
 import { useUnsavedGuard } from "@/hooks/use-unsaved-guard";
 import { usePassThresholdEnabled } from "@/hooks/use-pass-threshold-enabled";
 import { useDefaultPassThreshold } from "@/hooks/use-default-pass-threshold";
+import { useRowFilterValidations } from "@/hooks/use-row-filter-validation";
+import {
+  countInvalidRowFilters,
+  hasPendingRowFilter,
+  rowFilterCheckBaseline,
+  type RuleRowFilterValidation,
+} from "@/components/apply-rules/rowFilterValidation";
 import { formatDateShort } from "@/lib/format-utils";
 import {
   LLM_PK_SUMMARY_KEY,
@@ -625,7 +632,22 @@ function MonitoredTableDetailPage() {
   // save. Schema drift and rules staged to map later are allowed, so they don't block.
   const attentionCount = useSubmitBlockingRuleCount(stagedRows, table.table_fqn);
   const needsAttention = attentionCount > 0;
-  const submitBlocked = submitDisabledNoChanges || needsDraftRun || needsAttention;
+  // Row filters are checked against the table as the author types (issue #1823):
+  // on an approved table only the changed ones, on a draft every one, so a filter
+  // saved in a draft is checked again. One Spark can't analyse would fail the run,
+  // so it blocks Submit, as does a check still running. Save as draft stays available.
+  const savedRulesApproved = table.status === "approved" && !detail.unapproved_rule_changes;
+  const { validations: rowFilterValidations, planning: rowFilterPlanning } = useRowFilterValidations(
+    stagedRows,
+    rowFilterCheckBaseline(baseline, savedRulesApproved),
+    table.table_fqn,
+    perms.canCreateRules,
+  );
+  const invalidRowFilterCount = countInvalidRowFilters(rowFilterValidations);
+  const hasInvalidRowFilter = invalidRowFilterCount > 0;
+  const rowFilterCheckPending = hasPendingRowFilter(rowFilterValidations, rowFilterPlanning);
+  const submitBlocked =
+    submitDisabledNoChanges || needsDraftRun || needsAttention || hasInvalidRowFilter || rowFilterCheckPending;
 
   return (
     <FadeIn>
@@ -692,10 +714,18 @@ function MonitoredTableDetailPage() {
                         </Button>
                       </span>
                     </TooltipTrigger>
-                    {(needsAttention || needsDraftRun || submitDisabledNoChanges) && (
+                    {(needsAttention ||
+                      hasInvalidRowFilter ||
+                      rowFilterCheckPending ||
+                      needsDraftRun ||
+                      submitDisabledNoChanges) && (
                       <TooltipContent side="bottom">
                         {needsAttention
                           ? t("monitoredTables.submitDisabledNeedsAttentionHint", { count: attentionCount })
+                          : hasInvalidRowFilter
+                          ? t("monitoredTables.submitDisabledInvalidRowFilterHint", { count: invalidRowFilterCount })
+                          : rowFilterCheckPending
+                          ? t("monitoredTables.submitDisabledRowFilterPendingHint")
                           : needsDraftRun
                           ? staleDraftRun
                             ? t("monitoredTables.submitDisabledStaleDraftRunHint")
@@ -980,6 +1010,7 @@ function MonitoredTableDetailPage() {
               stagedRows={stagedRows}
               setStagedRows={setStagedRows}
               canEdit={perms.canCreateRules}
+              rowFilterValidations={rowFilterValidations}
               initialJumpColumn={pendingColumnJump}
               onJumpColumnConsumed={() => setPendingColumnJump(null)}
             />
@@ -2137,6 +2168,7 @@ function ApplyRulesTab({
   stagedRows,
   setStagedRows,
   canEdit,
+  rowFilterValidations,
   initialJumpColumn,
   onJumpColumnConsumed,
 }: {
@@ -2151,6 +2183,10 @@ function ApplyRulesTab({
   stagedRows: AppliedRuleOut[];
   setStagedRows: (updater: (prev: AppliedRuleOut[]) => AppliedRuleOut[]) => void;
   canEdit: boolean;
+  /** Per-rule result of checking changed row filters against the table
+   *  (`useRowFilterValidations`, owned by the page so the header's Submit
+   *  gate reads the same answers). */
+  rowFilterValidations: Map<string, RuleRowFilterValidation>;
   /** Column to land on when this tab is entered via the About-tab schema
    *  row's "deep link" (item 1 / P19-F chip-jump handoff, reused across
    *  tabs) — opens the by-column lens straight to that column's card. Radix
@@ -2933,6 +2969,7 @@ function ApplyRulesTab({
                 onSeverityChange={(v) => handleSeverityChange(rule, v)}
                 onPassThresholdChange={(v) => handlePassThresholdChange(rule, v)}
                 onRowFilterChange={(v) => handleRowFilterChange(rule, v)}
+                rowFilterValidation={rowFilterValidations.get(rule.rule_id)}
                 onColumnThresholdChange={(column, value) => handleColumnThresholdChange(rule.rule_id, column, value)}
                 resolvedDefaultThreshold={rule.rule_pass_threshold ?? adminDefaultThreshold}
                 thresholdEnabled={thresholdEnabled}
