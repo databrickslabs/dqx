@@ -1,0 +1,71 @@
+bundle:
+  name: dqx_demo_bundle
+  engine: direct  # Requires Databricks CLI 0.279.0+, see https://docs.databricks.com/aws/en/dev-tools/bundles/direct
+
+# Scope per-run isolation in the state path, not the bundle name. The CLI warns
+# against interpolating variables into `bundle.name` because the name is part of
+# the state path; using `workspace.root_path` achieves the same parallel-run
+# isolation without the warning.
+workspace:
+  root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${var.run_id}/${bundle.target}
+
+targets:
+  aws:
+    variables:
+      instance_type: i3.2xlarge
+  azure:
+    default: true
+    variables:
+      instance_type: Standard_DS3_v2
+
+variables:  # Sets the default value of several notebook parameters
+  run_id:
+    description: Unique suffix for CI/test runs
+    default: local
+  demo_catalog:
+    description: Name of the catalog where demo data will be written
+    default: main
+  demo_schema:
+    description: Name of the schema where demo data will be written
+    default: default
+  maintenance_rules_file:
+    description: Name of the DQX rules file for the maintenance dataset
+    default: maintenance_data_quality_rules.yml
+  sensor_rules_file:
+    description: Name of the DQX rules file for the sensor dataset
+    default: sensor_data_quality_rules.yml
+  library_ref:
+    description: PyPi package name for installing DQX
+    default: databricks-labs-dqx
+  instance_type:
+    description: Instance type used to run the demo job.
+    default: Standard_DS3_v2
+
+resources:
+  jobs:
+    dqx_demo_job:
+      name: "[${workspace.current_user.userName}] DQX Demo Job (${var.run_id})"
+      tasks:
+        - task_key: dqx_demo_notebook
+          job_cluster_key: dqx_demo_cluster
+          libraries:
+            - pypi:
+                package: "${var.library_ref}"
+          notebook_task:
+            notebook_path: ./dqx_demo_notebook.py
+            base_parameters:  # Parameters are passed to the notebook; Default values are set in the `variables` section
+              demo_catalog: "${var.demo_catalog}"
+              demo_schema: "${var.demo_schema}"
+              maintenance_rules_file: "${var.maintenance_rules_file}"
+              sensor_rules_file: "${var.sensor_rules_file}"
+            source: WORKSPACE
+      job_clusters:
+        - job_cluster_key: dqx_demo_cluster
+          new_cluster:
+            num_workers: 1
+            node_type_id: "${var.instance_type}"
+            spark_version: 15.4.x-scala2.12
+            data_security_mode: SINGLE_USER
+
+      queue:
+        enabled: true

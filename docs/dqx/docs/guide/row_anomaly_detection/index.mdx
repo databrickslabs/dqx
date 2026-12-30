@@ -1,0 +1,272 @@
+---
+title: Row Anomaly Detection
+sidebar_position: 308
+---
+
+import Admonition from '@theme/Admonition';
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+import Deck from '@site/src/components/Deck';
+import { AvailableSinceVersion, FeatureLifecycleStage, FeatureTags } from '@site/src/components/FeatureTags';
+
+# Row Anomaly Detection
+
+<FeatureTags>
+  <FeatureLifecycleStage stage="alpha" heading={false} />
+  <AvailableSinceVersion productName="DQX" version="0.14.0" heading={false} />
+</FeatureTags>
+
+Find unusual rows using ML, without writing a rule or a numeric bound for each column. You give DQX a slice
+of data you consider good; it learns the patterns and flags rows that do not fit, with a breakdown of which
+columns drove each score.
+
+This page gets you running. [Tuning row anomaly detection](/docs/guide/row_anomaly_detection/tuning) covers
+making it good on your data.
+
+<Deck />
+
+## Should I use this?
+
+**Start with a rule, not a model.** If you can write down what "wrong" means — must not be null, must be
+inside a range, must match a format, must be unique, must be fresh — then a
+[quality check](/docs/reference/quality_checks) does it more precisely, more cheaply, and with an audit trail
+a model cannot give you. Browse the reference for the full set of built-in checks.
+
+Reach for anomaly detection for the thing a rule cannot state: **rows where every value is individually fine
+and the combination is wrong.** An amount, a quantity and a discount that each pass their own check, on a row
+nobody would have approved.
+
+It is measurably **weaker than a plain rule** when a single column is extreme on its own. Use a range check
+there. You can run both.
+
+### Or should you use something else?
+
+Three tools answer three different questions, and it is worth knowing which you have:
+
+| Question | Use |
+|---|---|
+| Did the data arrive at all, on time, and complete? | [Databricks Data Quality Monitoring](https://docs.databricks.com/aws/en/data-quality-monitoring/anomaly-detection) — table-level freshness and volume |
+| Is this specific value allowed? | [Quality checks](/docs/reference/quality_checks) — a rule you write |
+| Are these rows unusual, given everything else in them? | Row anomaly detection |
+
+DQM tells you the daily load landed with the row count you expected. A rule tells you every amount is
+positive. Neither sees a row where the amount, the quantity and the discount are each fine and the
+combination is not. That gap is what this fills, and it is why the three are complementary rather than
+alternatives.
+
+### Not what it is for
+
+Fraud, predictive maintenance, sentiment, diagnosis — anything needing labelled examples of the thing you are
+looking for. It answers *is this row unusual*, not *is this row fraudulent*.
+
+It also cannot tell you *why* a row is unusual in the business sense. It shows which column and which
+comparison drove the score; whether that is a broken pipeline or a real change in your business is yours to
+judge.
+
+<Admonition type="tip" title="Judge it on your own data">
+Train on a slice you consider good, score a slice you understand, and check that the rows it flags are ones
+you would actually want flagged. No benchmark substitutes for that.
+</Admonition>
+
+## The options, briefly
+
+Everything below is optional. If you omit both `columns` and `baseline_by`, DQX auto-discovers useful feature
+columns and may auto-discover a bounded grouping; naming `columns` keeps the comparison pooled unless you also
+set `baseline_by`. To force an explicitly pooled comparison while still using auto-discovered features, pass
+`baseline_by=[]`. The default detector is `"distribution"`.
+
+| Option | What it does | When you want it |
+|---|---|---|
+| `columns` | Which columns to learn from. Omit to auto-discover. | Narrow it when the table has columns that are irrelevant or ID-like |
+| `threshold` | How unusual a row must be to be flagged, as a percentile of what training saw. Default 95. | Always worth checking against how many rows someone can investigate |
+| `baseline_by` | Judges each metric against **its own group's** baseline rather than the whole table, so a quiet region is not flagged for being quiet. One model however many groups. | Your table mixes populations that are legitimately different — regions, products, machines, tenants |
+| `baseline_over_time` | Judges each metric against **what its own history expects at that point in time**, so a value can be ordinary in size and wrong for when it arrived. | Your metrics trend or follow a calendar, and "normal" depends on when |
+| `profile` | Which detector decides a row is unusual: `"distribution"` (default) judges a row by its own values, `"correlation"` by whether its metrics still relate to each other as they normally do. | Pick `"correlation"` when anomalies look like broken *relationships* rather than extreme values |
+| `enable_contributions` | Adds per-column shares of the evidence, and which comparison drove each one. On by default. | Leave on unless you need to skip the attribution cost |
+| `enable_ai_explanation` | Adds a plain-language explanation per anomaly group. On by default. | Leave on unless you have no serving endpoint |
+| `drift_threshold` | Warns when the data being scored no longer resembles training data. Off by default. | Turn on so you are told the input moved, rather than inferring it from alert volume |
+
+The three that change *what "normal" means* — `baseline_by`, `baseline_over_time` and `profile` — are
+independent of one another. Set any combination. Each is covered in full on
+[Tuning row anomaly detection](/docs/guide/row_anomaly_detection/tuning).
+
+## Prerequisites
+
+Install DQX with anomaly support:
+
+```bash
+pip install 'databricks-labs-dqx[anomaly]'
+```
+
+## Quick start
+
+Getting started is two steps: train once on recent "good" data, then run the same model as a check on new or incoming data. No configuration files or tuning required to begin. The example below uses defaults that work for most tables.
+
+<Admonition type="tip" title="Training data requirements">
+**Quantity**: 1,000+ rows preferred; quality and coverage matter more than raw count. **Quality**: Use clean, representative data; anomalies in training are learned as "normal." **Coverage**: Include all realistic scenarios (regions, time ranges, categories). Have a very large table? DQX samples a portion (default 30%, capped at 1M rows) to support practical training; sampling is an estimate of the training distribution, not a guarantee of model quality. See [Row Anomaly Detection in Quality Checks](/docs/reference/quality_checks#row-anomaly-detection) for full parameter details.
+</Admonition>
+
+Row anomaly detection requires Spark 3.5 or newer. Databricks Runtime 15.4 LTS or newer is recommended when you use AI explanations, because it provides the `ai_query` function.
+
+<Admonition type="warning" title="Exclude identifier columns">
+Avoid ID-like columns (for example, `order_id`, `user_id`) in anomaly training. IDs often look unique and can drown out real patterns, which makes the model less useful. If you need to keep them in your table, use `exclude_columns` or provide an explicit `columns` list of behavioral fields (amounts, counts, rates, timestamps).
+</Admonition>
+
+<Tabs>
+  <TabItem value="Python" label="Python" default>
+    ```python
+    import yaml
+    from databricks.labs.dqx.anomaly.anomaly_engine import AnomalyEngine
+    from databricks.labs.dqx.rule import DQDatasetRule
+    from databricks.labs.dqx.anomaly.check_funcs import has_no_row_anomalies
+    from databricks.labs.dqx.engine import DQEngine
+    from databricks.sdk import WorkspaceClient
+
+    ws = WorkspaceClient()
+    anomaly_engine = AnomalyEngine(ws)
+
+    # ----------------------------------------
+    # Train row anomaly detection model
+    # ----------------------------------------
+
+    model_name = anomaly_engine.train(
+      df=spark.table("catalog.schema.orders_training"),
+      model_name="catalog.schema.orders_monitor",  # stored in Unity Catalog and must be fully qualified name
+      columns=["amount", "quantity"],  # optional; omit to use all supported columns
+      registry_table="catalog.schema.dqx_anomaly_models",  # stored in Unity Catalog and must be fully qualified name
+    )
+
+    # ----------------------------------------
+    # Define using classes and apply checks
+    # ----------------------------------------
+
+    # Note that columns are not specified in the check; Scoring uses the columns the model was trained on
+    # has_no_row_anomalies is a dataset-level check, so use DQDatasetRule.
+    checks = [
+      DQDatasetRule(
+        criticality="error",
+        check_func=has_no_row_anomalies,
+        check_func_kwargs={
+          "model_name": "catalog.schema.orders_monitor",
+          "registry_table": "catalog.schema.dqx_anomaly_models",
+          # "threshold": 98,
+        }
+      ),
+      # you can define other checks as well
+    ]
+
+    dq_engine = DQEngine(ws, spark)
+    scored_df = dq_engine.apply_checks(spark.table("catalog.schema.orders"), checks)
+
+    # ----------------------------------------
+    # Define using metadata and apply checks
+    # ----------------------------------------
+
+    checks = yaml.safe_load("""
+      - criticality: error
+        check:
+          function: has_no_row_anomalies
+          arguments:
+            model_name: catalog.schema.orders_monitor
+            registry_table: catalog.schema.dqx_anomaly_models
+            threshold: 98.0  # optional
+      """)
+
+    dq_engine = DQEngine(ws, spark)
+    scored_df = dq_engine.apply_checks_by_metadata(spark.table("catalog.schema.orders"), checks)
+    ```
+  </TabItem>
+  <TabItem value="Workflows" label="Workflows">
+    Configure anomaly training per run config:
+
+    ```yaml
+    run_configs:
+    - name: orders
+      input_config:
+        location: catalog.schema.orders
+      # anomaly_config sits beside input_config, not inside it
+      anomaly_config:
+        columns: [amount, quantity]        # optional; omit to auto-discover
+        model_name: catalog.schema.orders_monitor
+        registry_table: catalog.schema.dqx_anomaly_models
+        baseline_by: [region, product]     # optional; judge each metric against its own group
+        profile: distribution                   # optional; "distribution" (default) or "correlation"
+        baseline_over_time: event_ts       # optional; time column to fit each metric's level along
+    ```
+
+    Every key mirrors an argument of `anomaly_engine.train()`, so a model trained by hand can be reproduced
+    by a scheduled run and vice versa. Omitting a key is the same as omitting that argument.
+
+    Then trigger the anomaly-trainer workflow via the CLI:
+
+    ```bash
+    # Train for all run configs
+    databricks labs dqx train-anomaly --timeout-minutes 60
+
+    # Train for a specific run config
+    databricks labs dqx train-anomaly --run-config orders --timeout-minutes 60
+    ```
+
+    When not using serverless clusters (`serverless_clusters: false`), you can override cluster configuration for the anomaly-trainer workflow in `config.yml` using `anomaly_override_clusters` (map job cluster names to existing cluster IDs) and optionally `anomaly_spark_conf` for Spark settings. See [Configuration file](/docs/installation/#configuration-file) for the full example.
+
+    Define checks separately (YAML, Python, etc.). See [Row Anomaly Detection in Quality Checks](/docs/reference/quality_checks#row-anomaly-detection).
+  </TabItem>
+</Tabs>
+
+## What you get out of the box in DQX
+
+Rows eligible for scoring are scored and enriched with the following fields. Rows excluded by `row_filter` or carrying an unseen `baseline_by` group can have null scores:
+- **Severity percentile (0–100)**: how unusual the row is compared to training data.
+- **Anomaly flag**: whether the row crosses your chosen threshold (default 95). The threshold is set from what DQX saw while *training*, not from the batch you are scoring. So a batch that genuinely contains more problems produces more alerts, instead of always flagging the same fixed share of rows. See [How to choose a threshold](/docs/guide/row_anomaly_detection/tuning#how-to-choose-a-threshold).
+- **Top contributors (explainability)**: which fields most influenced the anomaly score, so you can see *why* a row was flagged. This turns a black-box score into an actionable insight.
+
+The defaults are a starting point, not a finished configuration. `threshold=95` is a sensitivity that has to be judged against your own data and how many rows someone can actually investigate — the section on [choosing a threshold](/docs/guide/row_anomaly_detection/tuning#how-to-choose-a-threshold) shows how to count alerts at several cutoffs before committing to one.
+
+## Investigate anomalies
+
+Anomalies are reported the same way as other checks, using the `_errors` and `_warnings` reporting columns in the output data.
+However, when you run a row anomaly detection check, DQX also adds a `_dq_info` column that contains structured metadata from the ML model scoring which is useful if we want to understand why a particular row was marked as anomalous.
+
+The info column is an array of structs, with one element per anomaly detection check that was applied.
+
+Feature contributions are on by default and are computed only for anomalous rows (severity at or above the threshold). Non-anomalous rows carry a `null` contributions map, so the cost of computing them scales with the number of anomalies, not the table size. Set `enable_contributions=False` to skip them entirely for the fastest scoring. Severity percentiles are computed for scored rows, so you can still count would-be anomalies at other thresholds after scoring; rows excluded by `row_filter` or carrying an unseen group have null scores. If you want contributions (and AI explanations) for rows below your enforcement threshold, score with the lower exploration threshold and filter afterwards:
+
+```python
+DQDatasetRule(
+  criticality="error",
+  check_func=has_no_row_anomalies,
+  check_func_kwargs={
+    "model_name": "catalog.schema.orders_monitor",  # fully qualified name
+    "registry_table": "catalog.schema.dqx_anomaly_models",   # fully qualified name
+    # "enable_contributions": False,  # optional: skip contributions (also disables AI explanations)
+  }
+)
+```
+
+To review the top 20 unusual rows:
+
+```python
+import pyspark.sql.functions as F
+
+top = scored_df.orderBy(
+  F.col("_dq_info").getItem(0).getField("anomaly").getField("severity_percentile").desc()
+).limit(20)
+
+display(
+  top.select(
+    "transaction_id", "date", "amount", "quantity",
+    F.col("_dq_info").getItem(0).getField("anomaly").getField("severity_percentile").alias("severity_percentile"),
+    F.col("_dq_info").getItem(0).getField("anomaly").getField("contributions").alias("contributions"),
+  )
+)
+```
+
+Scores are normalized into `severity_percentile` (0–100). The anomaly threshold is a cutoff on that value (default 95), calibrated against the severity distribution seen during training, that you should tune to your data.
+
+## Next steps
+
+- [Tuning row anomaly detection](/docs/guide/row_anomaly_detection/tuning) — grouping, time, detectors,
+  thresholds, explanations and the FAQ.
+- [Quality checks reference](/docs/reference/quality_checks#row-anomaly-detection) — every parameter, in full.
+- [Troubleshooting](/docs/guide/row_anomaly_detection/troubleshooting) — when something is not working.
+- [Demos](/docs/demos) — runnable notebooks.

@@ -1,0 +1,340 @@
+# The checks used in the test are also showcased in the docs under /docs/reference/quality_checks.mdx
+# The checks should be kept up to date with the docs to make sure the documentation examples are validated.
+
+# is_unique check with string trimming enabled
+- criticality: error
+  check:
+    function: is_unique
+    arguments:
+      columns:
+      - col1
+      trim_strings: true
+
+# is_unique on multiple columns (composite key), nulls are distinct (default behavior)
+# eg. (1, NULL) not equals (1, NULL) and (NULL, NULL) not equals (NULL, NULL)
+- criticality: error
+  name: composite_key_col1_and_col2_is_not_unique
+  check:
+    function: is_unique
+    arguments:
+      columns:
+      - col1
+      - col2
+
+# is_unique on multiple columns (composite key), nulls are not distinct
+# eg. (1, NULL) equals (1, NULL) and (NULL, NULL) equals (NULL, NULL)
+- criticality: error
+  name: composite_key_col1_and_col2_is_not_unique_not_nulls_distinct
+  check:
+    function: is_unique
+    arguments:
+      columns:
+      - col1
+      - col2
+      nulls_distinct: False
+
+# is_aggr_not_greater_than check with aggregation over col2 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_not_greater_than
+    arguments:
+      column: col2
+      aggr_type: count # other types: sum, avg, min, max
+      limit: 10
+
+# is_aggr_not_greater_than check with aggregation over col2 grouped by col3 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_not_greater_than
+    arguments:
+      column: col2
+      aggr_type: count # other types: sum, avg, min, max
+      group_by:
+      - col3
+      limit: 10
+
+# is_aggr_not_less_than check with count aggregation over all rows
+- criticality: error
+  check:
+    function: is_aggr_not_less_than
+    arguments:
+      column: '*'
+      aggr_type: count
+      limit: 1
+
+# is_aggr_not_less_than check with aggregation over col2 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_not_less_than
+    arguments:
+      column: col2
+      aggr_type: count # other types: sum, avg, min, max
+      limit: 1
+
+# is_aggr_not_less_than check with aggregation over col2 grouped by col3 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_not_less_than
+    arguments:
+      column: col2
+      aggr_type: count # other types: sum, avg, min, max
+      group_by:
+      - col3
+      limit: 1
+
+# is_aggr_equal check with count aggregation over all rows
+- criticality: error
+  check:
+    function: is_aggr_equal
+    arguments:
+      column: '*'
+      aggr_type: count
+      limit: 3
+
+# is_aggr_equal check with aggregation over col2 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_equal
+    arguments:
+      column: col2
+      aggr_type: avg # other types: count, sum, min, max
+      limit: 2.0
+
+# is_aggr_equal check with aggregation over col2 grouped by col3 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_equal
+    arguments:
+      column: col2
+      aggr_type: sum # other types: count, avg, min, max
+      group_by:
+      - col5
+      limit: 6
+
+# is_aggr_not_equal check with count aggregation over all rows
+- criticality: error
+  check:
+    function: is_aggr_not_equal
+    arguments:
+      column: '*'
+      aggr_type: count
+      limit: 5
+
+# is_aggr_not_equal check with aggregation over col2 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_not_equal
+    arguments:
+      column: col2
+      aggr_type: avg # other types: count, sum, min, max
+      limit: 5.0
+
+# is_aggr_not_equal check with aggregation over col2 grouped by col3 (skip nulls)
+- criticality: error
+  check:
+    function: is_aggr_not_equal
+    arguments:
+      column: col2
+      aggr_type: sum # other types: count, avg, min, max
+      group_by:
+      - col3
+      limit: 10
+
+# foreign_key check using reference DataFrame
+- criticality: error
+  check:
+    function: foreign_key
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+
+# foreign_key check on composite key
+- criticality: error
+  check:
+    function: foreign_key
+    arguments:
+      columns:
+      - col1
+      - col2
+      ref_columns:
+      - ref_col1
+      - ref_col2
+      ref_df_name: ref_df_key
+
+# has_fuzzy_match check using levenshtein distance
+- criticality: error
+  check:
+    function: has_fuzzy_match
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+      fuzzy_matching_options:
+        max_distance: 1
+      broadcast_ref: true
+
+# has_fuzzy_match check using normalized levenshtein similarity
+- criticality: warn
+  check:
+    function: has_fuzzy_match
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+      fuzzy_matching_options:
+        method: levenshtein
+        min_similarity: 0.75
+        trim_strings: true
+
+# sql_query check with merge_columns (row-level validation)
+- criticality: error
+  check:
+    function: sql_query
+    arguments:
+      # sql query must return all merge_columns and condition column
+      query: SELECT col1, col2, SUM(col3) = 0 AS condition FROM {{ input_view }} GROUP BY col1, col2
+      input_placeholder: input_view  # name to be used in the sql query as `{{ input_view }}` to refer to the input DataFrame
+      merge_columns:  # columns used for merging with the input DataFrame
+        - col1
+        - col2
+      condition_column: condition  # the check fails if this column evaluates to True
+      msg: sql query check failed  # optional
+      name: sql_query_violation  # optional
+      negate: false  # optional, default False
+
+# sql_query check without merge_columns (dataset-level validation)
+- criticality: warn
+  check:
+    function: sql_query
+    arguments:
+      # sql query for dataset-level check - no merge_columns needed
+      query: SELECT COUNT(*) = 0 AS condition FROM {{ input_view }}
+      condition_column: condition  # the check fails if this column evaluates to True
+      msg: dataset has no records  # optional
+      name: dataset_is_empty  # optional
+
+# apply check to multiple columns
+- criticality: error
+  check:
+    function: is_unique # 'column' as first argument
+    for_each_column: # apply the check for each list of columns
+    - [col3, col5]
+    - [col1]
+
+# compare_datasets check
+- criticality: error
+  check:
+    function: compare_datasets
+    arguments:
+      columns:
+      - col1
+      - col2
+      ref_columns:
+      - ref_col1
+      - ref_col2
+      ref_df_name: ref_df_key
+
+# compare_datasets check with fuzzy row matching
+- criticality: error
+  check:
+    function: compare_datasets
+    arguments:
+      columns:
+      - col1
+      ref_columns:
+      - ref_col1
+      ref_df_name: ref_df_key
+      fuzzy_matching_options:
+        max_distance: 1
+
+# aggr_matches_dataset check — row count matches the reference dataset (validates ingestion completeness)
+- criticality: error
+  check:
+    function: aggr_matches_dataset
+    arguments:
+      column: '*'
+      aggr_type: count # other types: sum, avg, min, max, count_distinct, ...
+      ref_df_name: ref_df_key
+
+# is_data_fresh_per_time_window check
+- criticality: error
+  check:
+    function: is_data_fresh_per_time_window
+    arguments:
+      column: col6
+      window_minutes: 1
+      min_records_per_window: 1
+      lookback_windows: 3
+
+# has_no_gaps_per_time_window check
+- criticality: error
+  check:
+    function: has_no_gaps_per_time_window
+    arguments:
+      column: col6
+      window_minutes: 1440
+
+# has_valid_schema check
+- criticality: error
+  check:
+    function: has_valid_schema
+    arguments:
+      expected_schema: "col1 STRING, col2 INT, col3 INT"
+
+# has_no_outliers check
+- criticality: error
+  check:
+    function: has_no_outliers
+    arguments:
+      column: col2
+
+# has_no_aggr_outliers check — rolling-window sigma outlier on a time-series aggregate
+# Uses col5 (date) as the time column and col2 (int) as the metric.
+# With only one date bucket in the integration test data, warmup is never reached
+# so the check passes silently — which exercises the full code path without false positives.
+- criticality: warn
+  check:
+    function: has_no_aggr_outliers
+    arguments:
+      column: col2
+      time_column: col5
+      aggr_type: avg
+      lookback_num_intervals: 2
+      warmup_num_intervals: 2
+
+# is_in_distribution check — validates that the actual value distribution of a categorical
+# column stays within a Total Variation Distance of an expected distribution.
+# Uses col10 (int) which is constant (all 2s) in the integration fixture — matches {2: 1.0}
+# exactly (TVD=0) so the integration fixture passes at distance=0.0. The performance fixture
+# populates col10 with arbitrary integer values, so the same check can legitimately produce
+# violations there.
+- criticality: error
+  check:
+    function: is_in_distribution
+    arguments:
+      column: col10
+      distribution:
+        2: 1.0
+      distance: 0.0
+
+# Second entry exercises non-trivial TVD math with a residual bucket (sum<1) and a listed key
+# not present in the actual data (counted as 0). For col10 all 2s in the integration fixture:
+# actual 2=1.0, residual=0, expected 2=0.5, 3=0.3, residual=0.2 → TVD = 0.5*(0.5+0.3+0.2) = 0.5.
+# TVD=0.5 exceeds distance=0.1, so every row is flagged — this verifies the YAML/metadata path
+# catches a real distribution mismatch end-to-end, not just that the check runs.
+- criticality: error
+  check:
+    function: is_in_distribution
+    arguments:
+      column: col10
+      distribution:
+        2: 0.5
+        3: 0.3
+      distance: 0.1
