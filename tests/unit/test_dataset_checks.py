@@ -253,6 +253,85 @@ def test_sql_query_unsafe():
         )
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "CALL system.fn()",
+        "SELECT false AS condition; CALL system.fn()",
+        "WITH x AS (SELECT 1 AS a) MERGE INTO c.s.t USING x ON true WHEN MATCHED THEN DELETE",
+    ],
+)
+def test_sql_query_rejects_statements_that_are_not_read_only_queries(query):
+    with pytest.raises(UnsafeSqlQueryError, match="Provided SQL query is not safe for execution"):
+        DQDatasetRule(criticality="error", check_func=sql_query, check_func_kwargs={"query": query})
+
+
+def test_sql_query_validates_the_query_after_placeholder_substitution():
+    input_df = create_autospec(DataFrame)
+    input_df.isStreaming = False
+    spark = create_autospec(SparkSession)
+    rule = DQDatasetRule(
+        check_func=sql_query,
+        check_func_kwargs={"query": "SELECT false AS condition FROM {{ input_view }}", "name": "x; CALL system.fn()"},
+    )
+
+    with pytest.raises(UnsafeSqlQueryError, match="Resolved SQL query is not safe for execution"):
+        DQDatasetRuleExecutor(rule).apply(input_df, spark)
+
+    spark.sql.assert_not_called()
+
+
+@pytest.mark.parametrize("merge_columns", [None, ["id"]])
+@pytest.mark.parametrize(
+    "ending, expected_ending",
+    [(" -- a comment", " -- a comment"), (" -- a comment \\", " -- a comment \\"), (";", "")],
+)
+def test_sql_query_runs_the_query_as_a_subquery(merge_columns, ending, expected_ending):
+    input_df = create_autospec(DataFrame)
+    input_df.isStreaming = False
+    spark = create_autospec(SparkSession)
+    rule = DQDatasetRule(
+        check_func=sql_query,
+        check_func_kwargs={
+            "query": f"SELECT id, false AS condition FROM {{{{ input_view }}}}{ending}",
+            "merge_columns": merge_columns,
+        },
+    )
+
+    DQDatasetRuleExecutor(rule).apply(input_df, spark)
+
+    view_name = input_df.createOrReplaceTempView.call_args.args[0]
+    spark.sql.assert_called_once_with(
+        f"SELECT * FROM (\nSELECT id, false AS condition FROM {view_name}{expected_ending}\n\n) AS dqx_sql_query"
+    )
+
+
+@pytest.mark.parametrize("merge_columns", [None, ["id"]])
+def test_sql_query_runs_the_streaming_detection_query_as_a_subquery(merge_columns):
+    input_df = create_autospec(DataFrame)
+    input_df.isStreaming = True
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.isStreaming = False
+    ref_df = create_autospec(DataFrame)
+    rule = DQDatasetRule(
+        check_func=sql_query,
+        check_func_kwargs={
+            "query": "SELECT id, false AS condition FROM {{ ref }}",
+            "merge_columns": merge_columns,
+        },
+    )
+
+    DQDatasetRuleExecutor(rule).apply(input_df, spark, ref_dfs={"ref": ref_df})
+
+    queries = [call.args[0] for call in spark.sql.call_args_list]
+    assert len(queries) == 2
+    assert all(
+        query.startswith("SELECT * FROM (\nSELECT id, false AS condition FROM ")
+        and query.endswith("\n\n) AS dqx_sql_query")
+        for query in queries
+    )
+
+
 def test_sql_query_merge_columns_as_string_raises():
     """Ensure merge_columns must be provided as a sequence, not a single string."""
     with pytest.raises(

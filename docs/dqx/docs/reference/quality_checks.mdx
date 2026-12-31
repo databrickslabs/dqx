@@ -2397,6 +2397,20 @@ to such a column (for example `_errors` in a warning check), the view holds the 
 and the plan still doubles with each such check, as before. Column names are matched as whole words, ignoring case.
 </Admonition>
 
+<Admonition type="warning" title="SQL query safety">
+The `query` of a `sql_query` check must be a single read-only query that starts with `SELECT`, `WITH`, `VALUES`, `FROM`
+or `TABLE`. The following are rejected:
+
+* Statements containing unsafe keywords (e.g. `CALL`, `EXECUTE IMMEDIATE`, `COPY INTO`, `SET` or `INSERT`)
+* Statements containing a semicolon that is not the last non-whitespace character (e.g. `SELECT ...; -- comment`)
+* Statements containing `WITH` or `FROM` queries that contains `INSERT`, `UPDATE`, `DELETE` or `MERGE` keywords
+* Statements containing non-ASCII characters outside of string literals, backtick-quoted identifiers, or comments
+
+`DQEngine.validate_checks` reports an unsafe query as a validation error. This validation covers the statement type only. 
+Functions called inside a query (e.g. `http_request`, `reflect`, or user-defined functions) can have side effects. Run checks 
+as a Unity Catalog identity with limited, read-only grants to prevent execution of unsafe commands.
+</Admonition>
+
 **Compare datasets check**
 
 By default, duplicate-key groups are paired lazily: rows within each group are ordered by their compared

@@ -277,7 +277,7 @@ class SparkTableDataProvider:
         Execute a SQL query and return Spark DataFrame.
 
         This path is read-only by design: the query must pass *is_read_only_sql_statement* before it runs, so
-        only a single *SELECT*, *SHOW*, *DESCRIBE* or *WITH* query without comments is accepted. Every other
+        only a single read-only query (e.g. *SELECT* or *WITH*) or a *SHOW* or *DESCRIBE* statement is accepted. Every other
         statement, such as DELETE, DROP, CREATE, ALTER, VACUUM or EXECUTE IMMEDIATE, is rejected. Only the
         statement type is checked, not the functions a query calls. Run DQX's own DDL directly with *spark.sql*
         rather than through this method.
@@ -294,7 +294,7 @@ class SparkTableDataProvider:
         """
         if not is_read_only_sql_statement(query):
             raise UnsafeSqlQueryError(
-                "Unsafe SQL query: only a single SELECT, SHOW, DESCRIBE or WITH query can be run on this path"
+                "Unsafe SQL query: only a single read-only query, SHOW or DESCRIBE statement can be run on this path"
             )
         return self.spark.sql(query)
 

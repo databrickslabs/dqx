@@ -89,7 +89,7 @@ Full reference: <https://databrickslabs.github.io/dqx/docs/reference/quality_che
 **Search `check_funcs` first** — the built-ins cover null/empty, range, set membership, regex, referential, aggregate, uniqueness, schema, freshness, comparison, and outlier cases with typed error messages and tested edge handling. Drop down to SQL only when no built-in fits.
 
 - `sql_expression` — **row-level** SQL boolean expression. Use when one row's validity depends on its own columns.
-- `sql_query` — **dataset-level** SQL query against `{{ input_view }}`. Use for cross-row aggregates, joins to reference DataFrames, or anything needing `GROUP BY`. Queries are validated by `is_sql_query_safe()` — read-only `SELECT`, no DDL/DML.
+- `sql_query` — **dataset-level** SQL query against `{{ input_view }}`. Use for cross-row aggregates, joins to reference DataFrames, or anything needing `GROUP BY`. Queries are validated by `is_read_only_sql_statement()` and run as a subquery — a single read-only query (`SELECT`, `WITH`, `VALUES`, `FROM`, `TABLE`), no DDL/DML, no second statement.
 
 ```yaml
 # row-level: SQL expression evaluated per row

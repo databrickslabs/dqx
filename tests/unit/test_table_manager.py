@@ -182,6 +182,39 @@ def test_table_manager_run_sql_rejects_statements_that_are_not_read_only(query: 
     spark.sql.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "VALUES (1, 2)",
+        "FROM catalog.schema.table SELECT id",
+        "TABLE catalog.schema.table",
+        "-- a comment\nSELECT id FROM catalog.schema.table /* another */",
+        "SELECT /*+ BROADCAST(t) */ id FROM catalog.schema.table t",
+        "SHOW TBLPROPERTIES catalog.schema.table",
+        "DESCRIBE TABLE EXTENDED catalog.schema.table",
+        "SELECT 1;",
+    ],
+)
+def test_table_manager_run_sql_accepts_read_only_statements(query: str):
+    spark = create_autospec(SparkSession)
+    manager = TableManager(spark=spark)
+
+    manager.run_sql(query)
+
+    spark.sql.assert_called_once_with(query)
+
+
+@pytest.mark.parametrize("query", ["SELECT 1;;", "SELECT 1; SELECT 2", "SELECT 1; -- a comment"])
+def test_table_manager_run_sql_rejects_more_than_one_statement(query: str):
+    spark = create_autospec(SparkSession)
+    manager = TableManager(spark=spark)
+
+    with pytest.raises(UnsafeSqlQueryError, match="Unsafe SQL query"):
+        manager.run_sql(query)
+
+    spark.sql.assert_not_called()
+
+
 def test_table_manager_run_sql_accepts_keywords_used_as_names():
     spark = create_autospec(SparkSession)
     manager = TableManager(spark=spark)
