@@ -40,7 +40,6 @@ from databricks.labs.dqx.rule import (
 from databricks.labs.dqx.utils import (
     get_column_name_or_alias,
     is_spark_column,
-    is_sql_query_safe,
     safe_filter_expr,
     normalize_col_str,
     normalize_column_expr,
@@ -51,6 +50,7 @@ from databricks.labs.dqx.utils import (
     replace_template,
     to_lowercase,
 )
+from databricks.labs.dqx.sql_utils import is_read_only_sql_statement
 from databricks.labs.dqx.errors import (
     InvalidCheckError,
     MissingParameterError,
@@ -3151,7 +3151,7 @@ def sql_query(
         Tuple (condition column, apply function).
 
     Raises:
-        UnsafeSqlQueryError: if the SQL query fails the safety check (e.g., contains disallowed operations).
+        UnsafeSqlQueryError: if the SQL query is not a single read-only query (see *is_read_only_sql_statement*).
     """
     _validate_sql_query_params(query, merge_columns)
 
@@ -3193,19 +3193,18 @@ def sql_query(
         replacements.update(_register_referenced_dataframes(query, ref_dfs, unique_str))
 
         query_resolved = replace_template(query, replacements)
-        if not is_sql_query_safe(query_resolved):
-            # we only replace dict keys so there is no risk of SQL injection here,
-            # but we still want to ensure the query is safe to execute
+        if not is_read_only_sql_statement(query_resolved):
             raise UnsafeSqlQueryError(
-                "Resolved SQL query is not safe for execution. Please ensure it does not contain any unsafe operations."
+                "Resolved SQL query is not safe for execution. Please ensure it expresses a read-only statement, e.g. SELECT."
             )
+        query_to_run = _as_subquery(query_resolved)
 
         # A query that reads the streaming input returns a streaming result, which the aggregation and join below
         # cannot run on in Structured Streaming. A query over static reference data only is a supported stream-static
         # plan. Building the query plan reads no data, so this fails before the streaming query starts. The untouched
         # input is tested rather than df, whose plan grows with every previous check and costs more to analyze on
         # Spark Connect; df is streaming exactly when the input is.
-        if (input_df if input_df is not None else df).isStreaming and spark.sql(query_resolved).isStreaming:
+        if (input_df if input_df is not None else df).isStreaming and spark.sql(query_to_run).isStreaming:
             raise InvalidCheckError(
                 "sql_query reads the streaming input DataFrame, which Structured Streaming cannot aggregate or join "
                 "back to the input. Apply it to a batch DataFrame, or to each micro-batch inside foreachBatch. "
@@ -3215,11 +3214,11 @@ def sql_query(
         # When merge_columns is None, the check applies to all rows (dataset-level check)
         if merge_columns is None:
             return _apply_dataset_level_sql_check(
-                df, spark, query_resolved, condition_column, unique_condition_column, row_filter
+                df, spark, query_to_run, condition_column, unique_condition_column, row_filter
             )
 
         # Resolve the SQL query against the input DataFrame and any reference DataFrames
-        user_query_df = spark.sql(query_resolved).select(
+        user_query_df = spark.sql(query_to_run).select(
             *merge_columns, F.col(condition_column).alias(unique_condition_column)
         )
 
@@ -6998,6 +6997,22 @@ def _apply_dataset_level_sql_check(
     return result_df
 
 
+def _as_subquery(query: str) -> str:
+    """
+    Wraps a SQL query in a subquery, so Spark rejects any statement that is not a query before it runs.
+
+    The query is followed by an empty line, so a line comment at its end cannot hide the closing parenthesis, even
+    when it ends with a backslash, which Spark reads as continuing the comment onto the next line.
+
+    Args:
+        query: A single read-only SQL query, optionally ending with a semicolon.
+
+    Returns:
+        A query that selects every column of *query*.
+    """
+    return f"SELECT * FROM (\n{query.strip().removesuffix(';')}\n\n) AS dqx_sql_query"
+
+
 def _validate_sql_query_params(query: str, merge_columns: list[str] | None) -> None:
     """
     Validate SQL query parameters to ensure correctness and safety.
@@ -7011,9 +7026,9 @@ def _validate_sql_query_params(query: str, merge_columns: list[str] | None) -> N
         UnsafeSqlQueryError: If the SQL query is unsafe.
         InvalidParameterError: If merge_columns is provided but not a sequence of strings.
     """
-    if not is_sql_query_safe(query):
+    if not is_read_only_sql_statement(query):
         raise UnsafeSqlQueryError(
-            "Provided SQL query is not safe for execution. Please ensure it does not contain any unsafe operations."
+            "Provided SQL query is not safe for execution. It must be a single read-only query, e.g. SELECT."
         )
 
     if merge_columns is None:

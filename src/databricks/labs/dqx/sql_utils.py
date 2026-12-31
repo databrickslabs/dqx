@@ -29,7 +29,7 @@ _FORBIDDEN_SQL_KEYWORDS = (
     "zorder",
 )
 # Precompiled once at module scope (this helper is on the LLM / rule-validation hot path).
-_FORBIDDEN_SQL_KEYWORDS_PATTERN = re.compile(rf"\b(?:{'|'.join(_FORBIDDEN_SQL_KEYWORDS)})\b")
+_FORBIDDEN_SQL_KEYWORDS_PATTERN = re.compile(rf"\b(?:{'|'.join(_FORBIDDEN_SQL_KEYWORDS)})\b", re.IGNORECASE)
 # Matches SQL comments (line `-- ...`, block `/* ... */`), quoted string literals, and backtick-quoted
 # identifiers. Scanned left-to-right so a comment marker inside a string literal (e.g. '-- not a comment')
 # is correctly treated as data, and a quote inside a comment is treated as part of the comment.
@@ -169,6 +169,25 @@ def _has_nested_block_comment(query: str) -> bool:
     return False
 
 
+def _has_non_ascii_outside_literals(query: str) -> bool:
+    """
+    Returns True if *query* has a non-ASCII character outside string literals, backtick-quoted identifiers and
+    comments, otherwise False.
+
+    Spark upper-cases SQL text with Java's rules before it reads keywords, and some non-ASCII letters become ASCII
+    letters there (e.g. the dotless i becomes I), so a keyword could be spelled in a way that a scan of the text does
+    not match. Case mapping turns letters only into letters, so it cannot change where a literal, a quoted identifier
+    or a comment ends, and their content is never read as a keyword.
+
+    Args:
+        query: The SQL text to check.
+
+    Returns:
+        True if a non-ASCII character appears outside literals, quoted identifiers and comments, otherwise False.
+    """
+    return not query.isascii() and not _SQL_COMMENT_OR_LITERAL_PATTERN.sub(" ", query).isascii()
+
+
 def is_sql_query_safe(query: str) -> bool:
     """
     Returns True if the query contains no destructive SQL statement keyword, otherwise False.
@@ -178,8 +197,15 @@ def is_sql_query_safe(query: str) -> bool:
     is not mistaken for a statement. Comments are checked two ways so both a keyword *inside* a
     comment (e.g. a block comment around *delete*) and a keyword *split* by an empty block comment
     between its letters are caught. A query with a nested block comment is rejected, as Spark nests block
-    comments and could read what follows one differently from this scan. *SELECT* is allowed: filters may
-    legitimately use subqueries and are authored by trusted operators.
+    comments and could read what follows one differently from this scan.
+
+    *SELECT* is allowed: filters may legitimately use subqueries and are authored by trusted operators.
+
+    Queries with non-ASCII characters outside string literals, backtick-quoted identifiers and comments
+    are rejected. Non-ASCII column names must be backtick-quoted.
+
+    Use this for SQL expressions and filter predicates. A whole query that runs on its own, such as the query of
+    the *sql_query* check, must pass *is_read_only_sql_statement* instead, which allowlists the statement type.
 
     Args:
         query: The SQL query or filter predicate to validate.
@@ -191,10 +217,11 @@ def is_sql_query_safe(query: str) -> bool:
     # literal after a nested one (e.g. a quote Spark reads as comment text), and the scan could miss a statement.
     if "/*" in query and _has_nested_block_comment(query):
         return False
+    if _has_non_ascii_outside_literals(query):
+        return False
     # Strip quoted literals/identifiers so keywords appearing as data are not flagged, keeping comment
-    # text so a keyword hidden inside a comment (e.g. /* delete */) is still caught. Lowercase for a
-    # case-insensitive match.
-    with_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_keep_comments, query).lower()
+    # text so a keyword hidden inside a comment (e.g. /* delete */) is still caught.
+    with_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_keep_comments, query)
     if _FORBIDDEN_SQL_KEYWORDS_PATTERN.search(with_comments):
         return False
 
@@ -203,41 +230,35 @@ def is_sql_query_safe(query: str) -> bool:
     # common comment-free query (this helper is on the LLM / rule-validation hot path).
     if "--" not in with_comments and "/*" not in with_comments:
         return True
-    without_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).lower()
+    without_comments = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query)
     return not _FORBIDDEN_SQL_KEYWORDS_PATTERN.search(without_comments)
 
 
-# Statement types *is_read_only_sql_statement* accepts. An allowlist rather than a list of forbidden keywords:
-# a statement type missing from the list is rejected, not run, and the check reads only the leading keyword,
-# so column and function names such as *update* or *replace* don't matter.
-_READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "show", "describe", "desc"})
+# Statement types *is_read_only_sql_statement* accepts. Any statement type missing from the list is rejected.
+_READ_ONLY_STATEMENT_KEYWORDS = frozenset({"select", "with", "values", "from", "table", "show", "describe", "desc"})
+_DATA_CHANGING_KEYWORD_PATTERN = re.compile(r"\b(?:insert|update|delete|merge)\b", re.IGNORECASE)
 # The leading keyword, after any whitespace and opening parentheses (e.g. "(SELECT ...) UNION (SELECT ...)").
 _LEADING_KEYWORD_PATTERN = re.compile(r"[\s(]*([A-Za-z_]+)")
 
 
-def _has_comment(query: str) -> bool:
-    """Whether *query* has a line or block comment outside string literals and quoted identifiers."""
-    return any(match.group("comment") is not None for match in _SQL_COMMENT_OR_LITERAL_PATTERN.finditer(query))
-
-
 def is_read_only_sql_statement(query: str) -> bool:
     """
-    Returns True if *query* is a single read-only statement (*SELECT*, *SHOW*, *DESCRIBE* or a *WITH* query),
-    otherwise False.
+    Returns True if *query* is a single read-only statement, otherwise False.
 
-    The statement type is taken from the leading keyword, after whitespace and opening parentheses, and anything
-    not on the allowlist is rejected, including statements with side effects such as *EXECUTE IMMEDIATE*,
-    *VACUUM*, *RESTORE*, *COPY INTO*, *SET* or *CALL*. A semicolon outside literals is rejected, so a second
-    statement can't follow the first. A query with a comment, including an optimizer hint, is rejected too:
-    Spark's rules for where a comment ends (nested block comments, line comments ended by a carriage return or
-    continued by a backslash) are easy to get wrong, and a statement could hide behind one.
+    The statement type is taken from the leading keyword, after whitespace and opening parentheses, and must be
+    *SELECT*, *WITH*, *VALUES*, *FROM*, *TABLE*, *SHOW*, *DESCRIBE* or *DESC*. Anything else is rejected, qincluding
+    statements with side effects such as *CALL*, *EXECUTE IMMEDIATE*, *COPY INTO*, *VACUUM*, *RESTORE*, *SET* or
+    *CACHE*. A statement that starts with *WITH* or *FROM* is rejected if it contains *INSERT*, *UPDATE*, *DELETE* or
+    *MERGE*, the only statements that can follow a common table expression or a *FROM* clause; quote a column with such
+    a name in backticks. A semicolon is rejected, except one at the end, so a second statement can't follow the first.
 
-    A *WITH* query is accepted only if *is_sql_query_safe* also passes, because a common table expression can
-    precede *INSERT*, *MERGE*, *UPDATE* or *DELETE*. That check scans the whole query, so a *WITH* query that uses
-    a function or column name that is also a SQL keyword, such as *replace* or *update*, is rejected; write it
-    without the common table expression.
+    Keywords in string literals, backtick-quoted identifiers and comments are ignored. Comments end where Spark ends
+    them, and a statement with a nested block comment is rejected, as Spark nests block comments and could read what
+    follows one differently. A non-ASCII character outside string literals, backtick-quoted identifiers and comments
+    is rejected, so a non-ASCII name must be backtick-quoted.
 
-    Only the statement type is checked: a function called inside a *SELECT* is not.
+    Only the statement type is checked: a function called inside a *SELECT*, such as *http_request*, an *ai_*
+    function, *reflect* or a user-defined function, is not. Run statements as an identity with read-only grants.
 
     Args:
         query: The SQL statement to validate.
@@ -245,15 +266,13 @@ def is_read_only_sql_statement(query: str) -> bool:
     Returns:
         True if the statement is read-only, False otherwise.
     """
-    if _has_comment(query):
+    if ("/*" in query and _has_nested_block_comment(query)) or _has_non_ascii_outside_literals(query):
         return False
-    statement = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(_strip_literals_and_comments, query).strip()
-    if ";" in statement.rstrip(";"):
-        return False
+    statement = _SQL_COMMENT_OR_LITERAL_PATTERN.sub(" ", query.strip().removesuffix(";"))
     leading = _LEADING_KEYWORD_PATTERN.match(statement)
-    if leading is None:
+    if ";" in statement or leading is None:
         return False
     keyword = leading.group(1).lower()
-    if keyword == "with":
-        return is_sql_query_safe(query)
+    if keyword in {"with", "from"}:
+        return not _DATA_CHANGING_KEYWORD_PATTERN.search(statement)
     return keyword in _READ_ONLY_STATEMENT_KEYWORDS

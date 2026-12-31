@@ -6,6 +6,7 @@ import itertools
 from decimal import Decimal
 import pytest
 import pyspark.sql.functions as F
+from pyspark.errors import AnalysisException
 from pyspark.testing.utils import assertDataFrameEqual
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql.types import StructType, StructField, StringType, IntegerType, DoubleType
@@ -87,6 +88,36 @@ def test_sql_query_with_null_merge_columns(
         expected[tuple(row[:-1])] = "positive amount" if amount > 0 else None
 
     assert violations == expected
+
+
+@pytest.mark.parametrize("merge_columns", [None, ["id"]])
+@pytest.mark.parametrize("ending", [";", " -- a comment ending with a backslash \\"])
+def test_sql_query_runs_queries_with_comments_ctes_and_trailing_semicolons_or_comments(
+    spark: SparkSession, merge_columns, ending
+):
+    test_df = spark.createDataFrame([(1, 5), (2, -1)], "id: int, amount: int")
+    query = (
+        "-- the amounts must not be negative\n"
+        "WITH t AS (SELECT id, amount FROM {{ input_view }} /* every row */)\n"
+        f"SELECT id, amount < 0 AS condition FROM t WHERE id = 2{ending}"
+    )
+    condition, apply_method = sql_query(query, merge_columns=merge_columns, msg="negative amount")
+
+    actual = apply_method(test_df, spark, {}).select("id", condition.alias("violation"))
+
+    expected: dict[int, str | None] = {1: "negative amount", 2: "negative amount"}
+    if merge_columns:
+        expected[1] = None
+    assert {row["id"]: row["violation"] for row in actual.collect()} == expected
+
+
+@pytest.mark.parametrize("query", ["SHOW TABLES", "DESCRIBE TABLE {{ input_view }}"])
+def test_sql_query_rejects_inspection_statements_when_run_as_a_subquery(spark: SparkSession, query: str):
+    test_df = spark.createDataFrame([(1,)], "id: int")
+    _, apply_method = sql_query(query)
+
+    with pytest.raises(AnalysisException):
+        apply_method(test_df, spark, {}).collect()
 
 
 def test_has_no_outliers_int_numeric_types(spark: SparkSession):

@@ -1,3 +1,4 @@
+import pytest
 from pyspark.sql.functions import col
 from databricks.labs.dqx.engine import DQEngine, DQEngineCore
 
@@ -620,3 +621,24 @@ def test_unhashable_annotation_stays_lenient():
     checks = [{"criticality": "warn", "check": {"function": "custom", "arguments": {"column": "x", "arg1": 1}}}]
     status = DQEngine.validate_checks(checks, {"custom": custom})
     assert not status.has_errors, status
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "CALL system.fn()",
+        "SELECT 1 AS condition; DROP TABLE c.s.t",
+        "WITH x AS (SELECT 1 AS a) INSERT INTO c.s.t SELECT a FROM x",
+    ],
+)
+def test_sql_query_with_unsafe_query(query):
+    checks = [{"criticality": "error", "check": {"function": "sql_query", "arguments": {"query": query}}}]
+    status = DQEngine.validate_checks(checks)
+    assert status.has_errors
+    assert "Argument 'query' for function 'sql_query' is not a single read-only SQL query" in str(status)
+
+
+def test_sql_query_with_read_only_query():
+    query = "WITH x AS (SELECT count(*) AS n FROM {{ input_view }}) SELECT n = 0 AS condition FROM x -- empty input"
+    checks = [{"criticality": "error", "check": {"function": "sql_query", "arguments": {"query": query}}}]
+    assert not DQEngine.validate_checks(checks).has_errors

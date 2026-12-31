@@ -30,10 +30,10 @@ from open_data_contract_standard.model import DataQuality, SchemaObject
 
 from databricks.labs.dqx.utils import (
     escape_sql_string_literal,
-    is_sql_query_safe,
     quote_column_name,
     sanitize_for_logging,
 )
+from databricks.labs.dqx.sql_utils import is_read_only_sql_statement
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,7 @@ Number = int | float
 def sql_identifier(column_path: str) -> str:
     """Back-quote each segment of a (possibly dotted) column path for interpolation into generated SQL.
 
-    Every segment is quoted, plain names included: *is_sql_query_safe* ignores back-quoted identifiers,
+    Every segment is quoted, plain names included: *is_read_only_sql_statement* ignores back-quoted identifiers,
     so a property named after a blocked keyword (e.g. *delete*) is not mistaken for a SQL statement.
     Quoting uses *quote_column_name*, which doubles embedded backticks, so this never raises.
     """
@@ -950,7 +950,7 @@ class LibraryMetricRulesBuilder:
 
         query = measure.condition_query(unit, threshold)
         # Validate at generation time so a query the engine would reject at apply time is never emitted.
-        if not is_sql_query_safe(query):
+        if not is_read_only_sql_statement(query):
             return None
         return {"function": "sql_query", "arguments": {"query": query, "condition_column": "condition"}}
 

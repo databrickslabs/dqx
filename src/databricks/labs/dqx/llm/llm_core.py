@@ -12,7 +12,7 @@ from databricks.labs.dqx.llm.llm_utils import (
     create_optimizer_training_set_with_stats,
     extract_json_rules,
 )
-from databricks.labs.dqx.utils import is_sql_query_safe
+from databricks.labs.dqx.sql_utils import is_read_only_sql_statement
 from databricks.labs.dqx.llm.optimizers import BootstrapFewShotOptimizer
 from databricks.labs.dqx.llm.validators import RuleValidator
 
@@ -24,7 +24,7 @@ def _filter_unsafe_sql_rules(rules: object) -> list[dict]:
 
     Accepts a pre-parsed rules value and drops every rule where *check.function* is
     *sql_query* and the *query* argument is not a string or does not pass
-    *is_sql_query_safe*. All other rules are returned unchanged. Non-list input
+    *is_read_only_sql_statement*. All other rules are returned unchanged. Non-list input
     returns an empty list.
 
     Args:
@@ -54,7 +54,7 @@ def _filter_unsafe_sql_rules(rules: object) -> list[dict]:
             if not isinstance(query, str):
                 logger.warning(f"LLM-generated sql_query rule dropped: non-string query argument {query!r}")
                 continue
-            if not is_sql_query_safe(query):
+            if not is_read_only_sql_statement(query):
                 # Strip control characters before logging to prevent log injection (CWE-117)
                 safe_repr = repr(query.replace("\n", " ").replace("\r", " "))
                 logger.warning(f"LLM-generated sql_query rule dropped: unsafe SQL query {safe_repr}")

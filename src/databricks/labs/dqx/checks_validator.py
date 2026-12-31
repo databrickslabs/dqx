@@ -15,6 +15,7 @@ from pydantic import (
 )
 from pydantic_core import ErrorDetails, SchemaError
 
+from databricks.labs.dqx import check_funcs
 from databricks.labs.dqx.array_path import (
     ArrayPath,
     has_array_wildcard,
@@ -25,6 +26,7 @@ from databricks.labs.dqx.checks_resolver import resolve_check_function
 from databricks.labs.dqx.errors import InvalidCheckError, InvalidParameterError
 from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY, Criticality
 from databricks.labs.dqx.severity_threshold import SeverityThreshold
+from databricks.labs.dqx.sql_utils import is_read_only_sql_statement
 
 logger = logging.getLogger(__name__)
 
@@ -232,7 +234,22 @@ class CheckSpec(BaseModel):
                 return [f"function '{self.check.function}' is not defined: {check}"]
             return []
 
-        return self._validate_check_function_arguments(func, check)
+        return self._validate_check_function_arguments(func, check) + self._sql_query_errors(func, check)
+
+    def _sql_query_errors(self, func: Callable, check: dict) -> list[str]:
+        """Validate that the query of a *sql_query* check is a single read-only query.
+
+        Args:
+            func: The resolved check function.
+            check: The original check dict, included in messages for context.
+
+        Returns:
+            A single-element list with the error message, or an empty list when valid or not a *sql_query* check.
+        """
+        query = self.check.arguments.get("query")
+        if func is not check_funcs.sql_query or not isinstance(query, str) or is_read_only_sql_statement(query):
+            return []
+        return [f"Argument 'query' for function 'sql_query' is not a single read-only SQL query: {check}"]
 
     def _validate_check_function_arguments(self, func: Callable, check: dict) -> list[str]:
         """Validate the check arguments against the function signature.
