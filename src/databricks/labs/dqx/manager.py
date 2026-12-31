@@ -17,6 +17,7 @@ from databricks.labs.dqx.rule import (
     DQRule,
 )
 from databricks.labs.dqx.schema.dq_result_schema import dq_result_item_schema
+from databricks.labs.dqx.sql_utils import is_bare_identifier
 from databricks.labs.dqx.utils import (
     get_column_name_or_alias,
     is_simple_column_expression,
@@ -24,8 +25,6 @@ from databricks.labs.dqx.utils import (
     quote_column_name,
     is_sql_query_safe,
     safe_filter_expr,
-    VALID_UNQUOTED_IDENTIFIER_PATTERN,
-    ANSI_RESERVED_KEYWORDS,
     sanitize_for_logging,
 )
 
@@ -601,7 +600,7 @@ class DQRuleManager:
         case-variant column names), and ambiguous duplicates return False and are resolved by Spark. So are reserved
         keywords, which may not parse as bare identifiers (depending on the session's ANSI settings).
         """
-        if not VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(column) or column.lower() in ANSI_RESERVED_KEYWORDS:
+        if not is_bare_identifier(column):
             return False
         columns = self._check_input_column_names
         return columns.count(column) == 1 and sum(name.casefold() == column.casefold() for name in columns) == 1

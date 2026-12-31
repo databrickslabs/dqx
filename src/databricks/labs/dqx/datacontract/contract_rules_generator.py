@@ -50,12 +50,8 @@ from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.errors import InvalidPhysicalTypeError, ODCSContractError, ParameterError
 from databricks.labs.dqx.telemetry import telemetry_logger
 from databricks.labs.dqx.package_utils import missing_required_packages
-from databricks.labs.dqx.utils import (
-    ANSI_RESERVED_KEYWORDS,
-    VALID_UNQUOTED_IDENTIFIER_PATTERN,
-    quote_column_name,
-    sanitize_for_logging,
-)
+from databricks.labs.dqx.sql_utils import quote_identifier_if_needed
+from databricks.labs.dqx.utils import sanitize_for_logging
 
 # DQLLMEngine is referenced only as a type annotation. Eagerly importing it
 # requires installation of [llm] extras which may not be installed or wanted
@@ -1391,14 +1387,7 @@ class DataContractRulesGenerator(DQEngineBase):
     @staticmethod
     def _column_for_path(property_path: tuple[str, ...]) -> str:
         """Render a property path as a column expression, quoting names so literal dots stay distinct from struct paths."""
-        return ".".join(
-            (
-                name
-                if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS
-                else quote_column_name(name)
-            )
-            for name in property_path
-        )
+        return ".".join(quote_identifier_if_needed(name) for name in property_path)
 
     def _generate_rules_from_logical_type_options(
         self, prop: SchemaProperty, column: str, field_metadata: dict, default_criticality: str, opts: dict

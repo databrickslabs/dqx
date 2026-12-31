@@ -1,6 +1,7 @@
 import logging
 import datetime
 import json
+import re
 from decimal import Decimal
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -25,6 +26,8 @@ from databricks.labs.dqx.profiler.profiler import DQProfile
 from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.telemetry import telemetry_logger
 from databricks.labs.dqx.errors import InvalidParameterError, MissingParameterError
+from databricks.labs.dqx.sql_utils import quote_column_name, quote_identifier_if_needed
+from databricks.labs.dqx.utils import unquote_column_name
 
 # Conditional imports for LLM-assisted rules generation
 try:
@@ -58,6 +61,29 @@ _GEOMETRY_TYPE_CHECK_FUNCTIONS = {
     MULTIPOLYGON_TYPE: "is_multipolygon",
     GEOMETRYCOLLECTION_TYPE: "is_geometrycollection",
 }
+
+
+def _quote_profile_column(column: str) -> str:
+    """Quote each field of a profiled path, keeping already quoted fields (including literal dots) intact."""
+    return re.sub(
+        r"(`(?:[^`]|``)*`)(?=\.|$)|[^.]+",
+        lambda match: match.group(1) or quote_identifier_if_needed(match.group()),
+        column,
+    )
+
+
+def _quote_rule_columns(rule: dict, quote: Callable[[str], str]) -> None:
+    """Update column arguments only, leaving rule names, filters and literal values unchanged."""
+    check = rule["check"]
+    # has_no_outliers looks up the raw field name in the DataFrame schema on Spark Connect.
+    if check["function"] == "has_no_outliers":
+        return
+    args = check.get("arguments", {})
+    if isinstance(args.get("column"), str):
+        args["column"] = quote(args["column"])
+    for key in ("columns", "group_by", "ref_columns"):
+        if isinstance(args.get(key), list):
+            args[key] = [quote(col) if isinstance(col, str) else col for col in args[key]]
 
 
 class DQGenerator(DQEngineBase):
@@ -127,7 +153,8 @@ class DQGenerator(DQEngineBase):
         dq_rules = []
         for profile in profiles:
             rule_name = profile.name
-            column = profile.column
+            # Use the raw name for labels, but keep a quoted top-level name distinct from a struct path.
+            column = unquote_column_name(profile.column) if "." in profile.column else profile.column
             params = profile.parameters or {}
             dataset_filter = profile.filter
             if rule_name not in self._checks_mapping:
@@ -136,6 +163,8 @@ class DQGenerator(DQEngineBase):
             expr = self._checks_mapping[rule_name](column, criticality, **params)
 
             if expr:
+                quote = quote_column_name if column != profile.column else _quote_profile_column
+                _quote_rule_columns(expr, quote)
                 if dataset_filter is not None:
                     expr["filter"] = dataset_filter
                 dq_rules.append(expr)
@@ -217,6 +246,7 @@ class DQGenerator(DQEngineBase):
 
         logger.info(f"Generating DQ rules with LLM for input: '{user_input}'")
         schema_info = ""
+        column_refs = {name: _quote_profile_column(name) for name in summary_stats or {}}
         if input_config is not None:
             uc_metadata = unity_catalog_metadata.collect_unity_catalog_metadata(
                 input_config,
@@ -225,6 +255,8 @@ class DQGenerator(DQEngineBase):
                 config=self._resolve_uc_metadata_config(input_config, uc_metadata_config),
             )
             schema_info = unity_catalog_metadata.serialize_unity_catalog_metadata(uc_metadata)
+            # Schema names are top-level fields, so even a dot is part of the identifier.
+            column_refs.update({col["name"]: quote_identifier_if_needed(col["name"]) for col in uc_metadata["columns"]})
 
         prediction = self.llm_engine.detect_business_rules_with_llm(
             user_input=user_input,
@@ -237,6 +269,9 @@ class DQGenerator(DQEngineBase):
         # and returning them would raise `InvalidCheckError` at apply time.
         raw_rules = json.loads(prediction.quality_rules)
         dq_rules = self._filter_valid_rules(raw_rules)
+        for rule in dq_rules:
+            # Only exact matches are known identifiers. The model can also supply SQL expressions.
+            _quote_rule_columns(rule, lambda name: column_refs.get(name, name))
 
         if dq_rules:
             logger.info(f"Generated {len(dq_rules)} rules with LLM: {dq_rules}")

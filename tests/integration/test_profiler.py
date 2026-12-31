@@ -62,15 +62,18 @@ def test_profiler_profiles_column_names_containing_dots(spark, ws):
     )
 
     assert {"id", "X.Y Z.", "a.b"} <= set(stats)
-    assert DQProfile(name="is_not_null", column="a.b", description=None, parameters=None) in profiles
+    assert DQProfile(name="is_not_null", column="`a.b`", description=None, parameters=None) in profiles
     assert (
         DQProfile(
-            name="min_max", column="a.b", description="Real min/max values were used", parameters={"min": 10, "max": 30}
+            name="min_max",
+            column="`a.b`",
+            description="Real min/max values were used",
+            parameters={"min": 10, "max": 30},
         )
         in profiles
     )
     # The trailing-dot name also goes through the profile builders; it has a null, so is_not_null is not proposed.
-    trailing_dot_profiles = [profile for profile in profiles if profile.column == "X.Y Z."]
+    trailing_dot_profiles = [profile for profile in profiles if profile.column == "`X.Y Z.`"]
     assert trailing_dot_profiles
     assert all(profile.name != "is_not_null" for profile in trailing_dot_profiles)
 

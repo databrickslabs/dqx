@@ -69,6 +69,108 @@ def _strip_literals_and_comments(match: re.Match[str]) -> str:
     return "" if match.group("comment") is not None else " "
 
 
+VALID_UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Keywords that Spark SQL reserves in ANSI mode, from the keyword table in Spark's ANSI compliance docs:
+# https://spark.apache.org/docs/latest/sql-ref-ansi-compliance.html#sql-keywords-optional-disabled-by-default
+# With spark.sql.ansi.enforceReservedKeywords enabled, such a word cannot be used as a bare identifier, e.g. a
+# column named "order" must be back-quoted.
+ANSI_RESERVED_KEYWORDS = frozenset(
+    {
+        "all",
+        "and",
+        "any",
+        "as",
+        "authorization",
+        "both",
+        "call",
+        "case",
+        "cast",
+        "check",
+        "collate",
+        "collation",
+        "collations",
+        "column",
+        "constraint",
+        "create",
+        "cross",
+        "current_date",
+        "current_path",
+        "current_schema",
+        "current_time",
+        "current_timestamp",
+        "current_user",
+        "distinct",
+        "else",
+        "end",
+        "escape",
+        "except",
+        "execute",
+        "false",
+        "fetch",
+        "filter",
+        "for",
+        "foreign",
+        "from",
+        "full",
+        "grant",
+        "group",
+        "having",
+        "in",
+        "inner",
+        "intersect",
+        "into",
+        "is",
+        "join",
+        "lateral",
+        "leading",
+        "left",
+        "localtime",
+        "natural",
+        "not",
+        "null",
+        "offset",
+        "on",
+        "only",
+        "or",
+        "order",
+        "outer",
+        "overlaps",
+        "primary",
+        "recursive",
+        "references",
+        "right",
+        "select",
+        "session_user",
+        "some",
+        "sql",
+        "table",
+        "then",
+        "time",
+        "to",
+        "trailing",
+        "union",
+        "unique",
+        "unknown",
+        "user",
+        "using",
+        "when",
+        "where",
+        "with",
+        "within",
+    }
+)
+
+
+def is_bare_identifier(name: str) -> bool:
+    """Return whether a single name is safe unquoted even with ANSI reserved keywords enabled."""
+    return VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) is not None and name.lower() not in ANSI_RESERVED_KEYWORDS
+
+
+def quote_identifier_if_needed(name: str) -> str:
+    """Quote a single raw identifier when required, treating dots as literal characters."""
+    return name if is_bare_identifier(name) else quote_column_name(name)
+
+
 def quote_column_name(name: str) -> str:
     """
     Wraps a column name in backticks so it can be used as a SQL identifier.

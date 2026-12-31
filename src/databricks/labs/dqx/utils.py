@@ -29,7 +29,13 @@ from databricks.labs.blueprint.limiter import rate_limited
 from databricks.labs.dqx.errors import InvalidParameterError, UnsafeSqlQueryError
 
 # Re-exported: is_sql_query_safe and quote_column_name live in sql_utils; existing callers import them from here.
-from databricks.labs.dqx.sql_utils import is_sql_query_safe, quote_column_name, unquote_table_name
+from databricks.labs.dqx.sql_utils import (
+    ANSI_RESERVED_KEYWORDS,
+    VALID_UNQUOTED_IDENTIFIER_PATTERN,
+    is_sql_query_safe,
+    quote_column_name,
+    unquote_table_name,
+)
 from databricks.labs.dqx.table_manager import SparkTableDataProvider
 from databricks.sdk.errors import NotFound
 
@@ -93,96 +99,6 @@ T = TypeVar("T")
 COLUMN_NORMALIZE_EXPRESSION = re.compile("[^a-zA-Z0-9]+")
 COLUMN_PATTERN = re.compile(r"Column<'(.*?)(?: AS (\w+))?'>$", re.DOTALL)
 INVALID_COLUMN_NAME_PATTERN = re.compile(r"[\s,;{}\(\)\n\t=]+")
-VALID_UNQUOTED_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# Keywords that Spark SQL reserves in ANSI mode, from the keyword table in Spark's ANSI compliance docs:
-# https://spark.apache.org/docs/latest/sql-ref-ansi-compliance.html#sql-keywords-optional-disabled-by-default
-# With spark.sql.ansi.enforceReservedKeywords enabled, such a word cannot be used as a bare identifier, e.g. a
-# column named "order" must be back-quoted.
-ANSI_RESERVED_KEYWORDS = frozenset(
-    {
-        "all",
-        "and",
-        "any",
-        "as",
-        "authorization",
-        "both",
-        "call",
-        "case",
-        "cast",
-        "check",
-        "collate",
-        "collation",
-        "collations",
-        "column",
-        "constraint",
-        "create",
-        "cross",
-        "current_date",
-        "current_path",
-        "current_schema",
-        "current_time",
-        "current_timestamp",
-        "current_user",
-        "distinct",
-        "else",
-        "end",
-        "escape",
-        "except",
-        "execute",
-        "false",
-        "fetch",
-        "filter",
-        "for",
-        "foreign",
-        "from",
-        "full",
-        "grant",
-        "group",
-        "having",
-        "in",
-        "inner",
-        "intersect",
-        "into",
-        "is",
-        "join",
-        "lateral",
-        "leading",
-        "left",
-        "localtime",
-        "natural",
-        "not",
-        "null",
-        "offset",
-        "on",
-        "only",
-        "or",
-        "order",
-        "outer",
-        "overlaps",
-        "primary",
-        "recursive",
-        "references",
-        "right",
-        "select",
-        "session_user",
-        "some",
-        "sql",
-        "table",
-        "then",
-        "time",
-        "to",
-        "trailing",
-        "union",
-        "unique",
-        "unknown",
-        "user",
-        "using",
-        "when",
-        "where",
-        "with",
-        "within",
-    }
-)
 SQL_EXPRESSION_STRUCTURE_PATTERN = re.compile(r"""[()\[\]{},;'"`*]""")
 SQL_EXPRESSION_OPERATOR_PATTERN = re.compile(r"[-+/%<>=!&|~^]\s|\s[-+/%<>=!&|~^]")
 _UNRESOLVED_PLACEHOLDER_PATTERN = re.compile(r"\{\{[^}]*\}\}")
@@ -1273,4 +1189,6 @@ __all__ = [
     # Moved to sql_utils; re-exported so imports from databricks.labs.dqx.utils keep working, type checkers included.
     "is_sql_query_safe",
     "quote_column_name",
+    "ANSI_RESERVED_KEYWORDS",
+    "VALID_UNQUOTED_IDENTIFIER_PATTERN",
 ]

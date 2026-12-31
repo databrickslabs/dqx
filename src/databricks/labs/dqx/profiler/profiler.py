@@ -494,8 +494,10 @@ class DQProfiler(DQEngineBase):
         # get_columns_or_fields is already a dotted path ("struct.field") and is selected as one. If a table has
         # both a top-level column literally named "s.f" and a struct "s" with field "f", the top-level column wins.
         column_ref = quote_column_name(field_name) if field_name in df.columns else field_name
-        column_df = df.select(F.col(column_ref)).dropna()
+        column_df = df.select(F.col(column_ref))
         column_label = column_df.columns[0]
+        # Classic PySpark expands dropna() to the raw column names and parses literal dots as paths.
+        column_df = column_df.dropna(subset=[quote_column_name(column_label)])
         if is_text(field_type) and trim_strings:
             column_df = column_df.select(F.trim(F.col(quote_column_name(column_label))).alias(column_label))
         return column_df, column_label
@@ -579,6 +581,9 @@ class DQProfiler(DQEngineBase):
             for profile in result:
                 if semantic_type is not None and profile.semantic_type is None:
                     profile = dataclasses.replace(profile, semantic_type=semantic_type.name)
+                # A selected struct field has a leaf label. A dotted name retained in full is a literal column.
+                if "." in field.name and profile.column == field.name and field.name in column_df.columns:
+                    profile = dataclasses.replace(profile, column=quote_column_name(field.name))
                 dq_rules.append(profile)
                 metrics.update(self._min_max_metrics(profile))
                 # Refresh the frozen context so contextual builders registered after *min_max*
