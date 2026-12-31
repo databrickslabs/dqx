@@ -19,7 +19,7 @@ from databricks.labs.dqx.anomaly.ensemble_scorer import (
     score_ensemble_models_local,
 )
 from databricks.labs.dqx.anomaly.model_config import compute_config_hash
-from databricks.labs.dqx.anomaly.model_loader import check_model_staleness
+from databricks.labs.dqx.anomaly.model_loader import check_model_staleness, validate_model_uris
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
 from databricks.labs.dqx.anomaly.anomaly_llm_explainer import (
     ExplanationContext,
@@ -170,6 +170,7 @@ def score_global_model(
         config.drift_threshold_value,
     )
 
+    validate_model_uris(record, config.registry_table)
     model_uris = record.identity.model_uris
     if record.features.feature_metadata is None or trained_metadata is None:
         raise InvalidParameterError(f"Model {record.identity.model_name} missing feature_metadata")

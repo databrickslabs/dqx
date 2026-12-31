@@ -1,5 +1,6 @@
 """Load and validate sklearn anomaly models from MLflow."""
 
+import re
 import sys
 from datetime import datetime, timezone
 from typing import Any
@@ -13,6 +14,33 @@ from databricks.labs.dqx.anomaly.mlflow_registry import get_default_registry
 from databricks.labs.dqx.errors import ModelLoadError
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
 from databricks.labs.dqx.anomaly.validation import validate_sklearn_compatibility
+from databricks.labs.dqx.sql_utils import unquote_table_name
+
+
+def validate_model_uris(model_record: AnomalyModelRecord, registry_table: str) -> None:
+    """Check every model URI against the registered name and registry table before scoring."""
+    identity = model_record.identity
+    name = identity.model_name
+    if not isinstance(name, str) or not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", name):
+        raise ModelLoadError("Expected a fully qualified Unity Catalog model name.")
+    namespace = unquote_table_name(registry_table).rpartition(".")[0]
+    if name.rpartition(".")[0].lower() != namespace.lower():
+        raise ModelLoadError("The model must share the registry table's catalog and schema.")
+
+    if not isinstance(identity.model_uri, str):
+        raise ModelLoadError("Missing model URI in the anomaly registry.")
+    uris = identity.model_uris
+    ensemble = len(uris) > 1
+    if ensemble and identity.algorithm != f"IsolationForest_Ensemble_{len(uris)}":
+        raise ModelLoadError("Model URIs do not match the registered ensemble size.")
+    if not ensemble and identity.algorithm.startswith("IsolationForest_Ensemble"):
+        raise ModelLoadError("Missing ensemble members in the anomaly registry.")
+
+    for index, uri in enumerate(uris):
+        expected = f"{name}_ensemble_{index}" if ensemble else name
+        path, _, version = uri.rpartition("/")
+        if path != f"models:/{expected}" or not re.fullmatch("[0-9]+", version):
+            raise ModelLoadError("Expected a versioned Unity Catalog URI for the registered model.")
 
 
 def load_sklearn_model_with_error_handling(model_uri: str, model_record: AnomalyModelRecord) -> Any:
