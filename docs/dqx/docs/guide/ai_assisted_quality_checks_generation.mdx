@@ -31,6 +31,11 @@ The AI-assisted quality checks generation is available via the `DQGenerator` cla
 - Generating appropriate data quality rules that match the requirements using built-in and custom check functions.
 - Validating the generated rules to ensure they are syntactically correct.
 
+DQX adds backticks to special names in `column`, `columns`, `group_by`, and `ref_columns` only when they exactly match
+a column in the input schema or summary statistics. For example, a top-level schema column named `net.usd` is quoted
+as one identifier. The `has_no_outliers` check keeps the raw name for its schema lookup.
+Review model-generated filters and SQL expressions for missing backticks. DQX leaves their text unchanged.
+
 This approach is particularly useful when you have clear business requirements, but need help translating them into technical data quality rules.
 It's also useful for generating technical rules without requiring knowledge of DQX-specific syntax.
 

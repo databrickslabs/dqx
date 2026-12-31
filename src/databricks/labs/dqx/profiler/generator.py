@@ -26,7 +26,8 @@ from databricks.labs.dqx.profiler.profiler import DQProfile
 from databricks.labs.dqx.secrets import SecretResolver
 from databricks.labs.dqx.telemetry import telemetry_logger
 from databricks.labs.dqx.errors import InvalidParameterError, MissingParameterError
-from databricks.labs.dqx.utils import ANSI_RESERVED_KEYWORDS, VALID_UNQUOTED_IDENTIFIER_PATTERN, quote_column_name
+from databricks.labs.dqx.sql_utils import quote_column_name, quote_identifier_if_needed
+from databricks.labs.dqx.utils import unquote_column_name
 
 # Conditional imports for LLM-assisted rules generation
 try:
@@ -62,17 +63,11 @@ _GEOMETRY_TYPE_CHECK_FUNCTIONS = {
 }
 
 
-def _quote_identifier(name: str) -> str:
-    if VALID_UNQUOTED_IDENTIFIER_PATTERN.fullmatch(name) and name.lower() not in ANSI_RESERVED_KEYWORDS:
-        return name
-    return quote_column_name(name)
-
-
 def _quote_profile_column(column: str) -> str:
     """Quote each field of a profiled path, keeping already quoted fields (including literal dots) intact."""
     return re.sub(
         r"(`(?:[^`]|``)*`)(?=\.|$)|[^.]+",
-        lambda match: match.group(1) or _quote_identifier(match.group()),
+        lambda match: match.group(1) or quote_identifier_if_needed(match.group()),
         column,
     )
 
@@ -86,8 +81,9 @@ def _quote_rule_columns(rule: dict, quote: Callable[[str], str]) -> None:
     args = check.get("arguments", {})
     if isinstance(args.get("column"), str):
         args["column"] = quote(args["column"])
-    if isinstance(args.get("columns"), list):
-        args["columns"] = [quote(col) if isinstance(col, str) else col for col in args["columns"]]
+    for key in ("columns", "group_by", "ref_columns"):
+        if isinstance(args.get(key), list):
+            args[key] = [quote(col) if isinstance(col, str) else col for col in args[key]]
 
 
 class DQGenerator(DQEngineBase):
@@ -157,7 +153,8 @@ class DQGenerator(DQEngineBase):
         dq_rules = []
         for profile in profiles:
             rule_name = profile.name
-            column = profile.column
+            # Use the raw name for labels, but keep a quoted top-level name distinct from a struct path.
+            column = unquote_column_name(profile.column) if "." in profile.column else profile.column
             params = profile.parameters or {}
             dataset_filter = profile.filter
             if rule_name not in self._checks_mapping:
@@ -166,7 +163,8 @@ class DQGenerator(DQEngineBase):
             expr = self._checks_mapping[rule_name](column, criticality, **params)
 
             if expr:
-                _quote_rule_columns(expr, _quote_profile_column)
+                quote = quote_column_name if column != profile.column else _quote_profile_column
+                _quote_rule_columns(expr, quote)
                 if dataset_filter is not None:
                     expr["filter"] = dataset_filter
                 dq_rules.append(expr)
@@ -258,7 +256,7 @@ class DQGenerator(DQEngineBase):
             )
             schema_info = unity_catalog_metadata.serialize_unity_catalog_metadata(uc_metadata)
             # Schema names are top-level fields, so even a dot is part of the identifier.
-            column_refs.update({col["name"]: _quote_identifier(col["name"]) for col in uc_metadata["columns"]})
+            column_refs.update({col["name"]: quote_identifier_if_needed(col["name"]) for col in uc_metadata["columns"]})
 
         prediction = self.llm_engine.detect_business_rules_with_llm(
             user_input=user_input,

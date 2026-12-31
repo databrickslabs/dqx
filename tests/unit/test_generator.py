@@ -73,6 +73,7 @@ def test_generate_dq_rules_ai_assisted_keeps_valid_drops_invalid(generator, capl
     ("column", "expected"),
     [
         ("customer_id", "customer_id"),
+        ("`Long Name`", "`Long Name`"),
         ("Long Name", "`Long Name`"),
         ("gross-margin", "`gross-margin`"),
         ("amount (usd)", "`amount (usd)`"),
@@ -90,6 +91,16 @@ def test_generate_quotes_column_without_changing_rule_name_or_filter(generator, 
     assert rule["check"]["arguments"]["column"] == expected
     assert rule["name"] == f"{column}_is_null"
     assert rule["filter"] == profile.filter
+
+
+def test_generate_distinguishes_literal_dot_from_struct_path(generator):
+    literal, nested = generator.generate_dq_rules(
+        [DQProfile(name="is_not_null", column=column) for column in ("`net.usd`", "net.usd")]
+    )
+
+    assert literal["name"] == "net.usd_is_null"
+    assert literal["check"]["arguments"]["column"] == "`net.usd`"
+    assert nested["check"]["arguments"]["column"] == "net.usd"
 
 
 def test_generate_quotes_each_primary_key_column(generator):
@@ -119,6 +130,31 @@ def test_generate_ai_quotes_only_known_columns(generator):
         {"column": "coalesce(a, b)"},
         {"column": "gross-margin"},
     ]
+
+
+def test_generate_preserves_raw_outlier_column(generator):
+    (rule,) = generator.generate_dq_rules([DQProfile(name="has_no_outliers", column="amount (usd)")])
+    assert rule["check"]["arguments"]["column"] == "amount (usd)"
+
+
+def test_generate_ai_quotes_known_group_and_reference_columns(generator):
+    checks = [
+        {
+            "function": "is_aggr_not_greater_than",
+            "arguments": {"column": "id", "limit": 2, "group_by": ["Long Name", "year(ts)"]},
+        },
+        {
+            "function": "foreign_key",
+            "arguments": {"columns": ["id", "code"], "ref_columns": ["Long Name", "ref id"], "ref_df_name": "ref"},
+        },
+    ]
+    prediction = SimpleNamespace(quality_rules=json.dumps([{"check": check} for check in checks]), reasoning="test")
+    generator.llm_engine = SimpleNamespace(detect_business_rules_with_llm=lambda **_: prediction)
+
+    rules = generator.generate_dq_rules_ai_assisted(summary_stats={"Long Name": {}, "id": {}})
+
+    assert rules[0]["check"]["arguments"]["group_by"] == ["`Long Name`", "year(ts)"]
+    assert rules[1]["check"]["arguments"]["ref_columns"] == ["`Long Name`", "ref id"]
 
 
 def test_generate_has_no_outliers(generator, caplog):

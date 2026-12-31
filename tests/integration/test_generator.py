@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from databricks.labs.dqx.engine import DQEngine
 from databricks.labs.dqx.profiler.generator import DQGenerator
-from databricks.labs.dqx.profiler.profiler import DQProfile
+from databricks.labs.dqx.profiler.profiler import DQProfile, DQProfiler
 
 test_rules = [
     DQProfile(
@@ -63,6 +63,31 @@ def test_generated_checks_report_nulls_in_special_columns(ws, spark):
     errors = DQEngine(ws, spark).apply_checks_by_metadata(df, checks).first()["_errors"]
 
     assert {error["message"] for error in errors} == {f"Column '{column}' value is null" for column in columns}
+
+
+def test_profiled_literal_dot_nested_field_and_reserved_word(ws, spark):
+    good = spark.sql(
+        "SELECT n AS `net.usd`, named_struct('amount (usd)', n) AS sales, n AS `order` "
+        "FROM VALUES (1), (2), (3) AS t(n)"
+    )
+    _, profiles = DQProfiler(ws, spark).profile(
+        good, options={"sample_fraction": None, "llm_primary_key_detection": False, "remove_outliers": False}
+    )
+    checks = DQGenerator(ws, spark).generate_dq_rules([p for p in profiles if p.name == "is_not_null"])
+    assert {rule["name"]: rule["check"]["arguments"]["column"] for rule in checks} == {
+        "net.usd_is_null": "`net.usd`",
+        "sales.amount (usd)_is_null": "sales.`amount (usd)`",
+        "order_is_null": "`order`",
+    }
+
+    bad = spark.sql(
+        "SELECT CAST(NULL AS INT) AS `net.usd`, named_struct('usd', 1) AS net, "
+        "named_struct('amount (usd)', CAST(NULL AS INT)) AS sales, CAST(NULL AS INT) AS `order`"
+    )
+    errors = DQEngine(ws, spark).apply_checks_by_metadata(bad, checks).first()["_errors"]
+    assert {error["name"] for error in errors if error["message"].endswith("value is null")} == {
+        rule["name"] for rule in checks
+    }
 
 
 def test_generate_dq_rules(ws, spark):
