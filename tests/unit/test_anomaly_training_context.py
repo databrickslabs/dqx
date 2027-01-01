@@ -1,6 +1,6 @@
 """Action-free validation at the public training service boundary."""
 
-from unittest.mock import create_autospec
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
@@ -93,5 +93,17 @@ def test_excluded_comparison_basis_fails_before_discovery(training_inputs, basis
             **({} if via_params else options),
         )
 
+    assert not df.mock_calls
+    assert not spark.mock_calls
+
+
+def test_training_rejects_other_model_namespace(training_inputs: tuple[MagicMock, MagicMock]) -> None:
+    spark, df = training_inputs
+    with pytest.raises(InvalidParameterError) as error:
+        AnomalyTrainingService(spark).build_context(
+            df, "catalog.other.model", "catalog.schema.registry", columns=["amount"], params=None, exclude_columns=None
+        )
+    assert "catalog.other.model" in str(error.value)
+    assert "catalog.schema" in str(error.value)
     assert not df.mock_calls
     assert not spark.mock_calls

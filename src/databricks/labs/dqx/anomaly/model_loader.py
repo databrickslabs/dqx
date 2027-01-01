@@ -11,21 +11,19 @@ import mlflow
 import mlflow.sklearn
 
 from databricks.labs.dqx.anomaly.mlflow_registry import get_default_registry
-from databricks.labs.dqx.errors import ModelLoadError
+from databricks.labs.dqx.errors import InvalidParameterError, ModelLoadError
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
-from databricks.labs.dqx.anomaly.validation import validate_sklearn_compatibility
-from databricks.labs.dqx.sql_utils import unquote_table_name
+from databricks.labs.dqx.anomaly.validation import validate_model_name, validate_sklearn_compatibility
 
 
 def validate_model_uris(model_record: AnomalyModelRecord, registry_table: str) -> None:
     """Check every model URI against the registered name and registry table before scoring."""
     identity = model_record.identity
     name = identity.model_name
-    if not isinstance(name, str) or not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", name):
-        raise ModelLoadError("Expected a fully qualified Unity Catalog model name.")
-    namespace = unquote_table_name(registry_table).rpartition(".")[0]
-    if name.rpartition(".")[0].lower() != namespace.lower():
-        raise ModelLoadError("The model must share the registry table's catalog and schema.")
+    try:
+        validate_model_name(name, registry_table)
+    except InvalidParameterError as error:
+        raise ModelLoadError(str(error)) from error
 
     if not isinstance(identity.model_uri, str):
         raise ModelLoadError("Missing model URI in the anomaly registry.")

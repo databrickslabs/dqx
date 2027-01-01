@@ -144,6 +144,7 @@ def score_global_model(
         )
 
     check_model_staleness(record, config.model_name)
+    validate_model_uris(record, config.registry_table)
 
     df_filtered = apply_row_filter(df, config.row_filter)
     # Marked here rather than on the scored frame: by then the projection has dropped the caller's time
@@ -170,7 +171,6 @@ def score_global_model(
         config.drift_threshold_value,
     )
 
-    validate_model_uris(record, config.registry_table)
     model_uris = record.identity.model_uris
     if record.features.feature_metadata is None or trained_metadata is None:
         raise InvalidParameterError(f"Model {record.identity.model_name} missing feature_metadata")

@@ -37,6 +37,9 @@ _SECOND = "models:/catalog.schema.model_ensemble_1/23"
         (_TABLE, _MODEL, "IsolationForest", "models:/catalog.schema.model/1#fragment", []),
         (_TABLE, _MODEL, "IsolationForest", "models:/catalog.schema.model/1\n", []),
         (_TABLE, _MODEL, "IsolationForest", "models:/catalog.schema.other/1", []),
+        (_TABLE, _MODEL, "IsolationForest", "models:/catalog.schema.Model/1", []),
+        (_TABLE, "catalog.schema.café", "IsolationForest", "models:/catalog.schema.café/1", []),
+        (_TABLE, "catalog.schema.my model", "IsolationForest", "models:/catalog.schema.my model/1", []),
         (_TABLE, "other.schema.model", "IsolationForest", "models:/other.schema.model/1", []),
         (_TABLE, "catalog.other.model", "IsolationForest", "models:/catalog.other.model/1", []),
         (_TABLE, "catalog.schema.a%2Fb", "IsolationForest", "models:/catalog.schema.a%2Fb/1", []),
@@ -114,3 +117,18 @@ def test_scoring_model_uris(
             assert load.call_args_list == [call(member) for member in expected]
     finally:
         set_default_registry(original)
+
+
+def test_invalid_model_rejected_before_drift(anomaly_model_record: AnomalyModelRecord) -> None:
+    record = anomaly_model_record
+    record.identity.model_name = "catalog.schema.bad\nname"
+    record.training.baseline_stats = {"a": {"mean": 0.0}}
+    config = ScoringConfig(
+        ["a", "b"], record.identity.model_name, "catalog.other\rname.registry", 95.0, ["row_id"], drift_threshold=3.0
+    )
+    df = create_autospec(DataFrame, instance=True)
+    with pytest.raises(ModelLoadError) as error:
+        score_global_model(df, record, config)
+    assert r"catalog.schema.bad\nname" in str(error.value)
+    assert r"catalog.other\rname" in str(error.value)
+    assert not df.mock_calls
