@@ -4252,7 +4252,7 @@ checks = [
 
 **Parameters**
 - `model_name`: Model name (required, the model is stored in Unity Catalog, therefore fully qualified name must be provided: `catalog.schema.table`).
-- `registry_table`: Registry table (required, fully qualified Unity Catalog table name: `catalog.schema.table`).
+- `registry_table`: Registry table (required, fully qualified Unity Catalog table name: `catalog.schema.table`). Training and scoring require the model to share the table’s catalog and schema. DQX checks that each URI names a numeric version of the registered model or its indexed ensemble member before loading any model. Each part of the model name must use only ASCII letters, digits, underscores and hyphens. Models whose names require quoting, such as names with spaces, can no longer be scored. The registry table name can still use backticks.
 - `threshold`: Finite severity percentile threshold in `[0, 100)` (default 95).
 - `row_filter`: Optional SQL expression to filter rows before scoring.
 - `drift_threshold`: Optional float (e.g. 3.0) to enable drift detection; default None (disabled). When set, a warning is emitted if the distribution of the *input features* at check time deviates from the baseline statistics recorded at training; the warning names the drifted columns. It does not look at the anomaly scores themselves. Batches smaller than 1,000 rows are skipped, because per-column statistics are too noisy to compare at that size. A value of 3.0 corresponds to roughly 3-sigma deviation from training statistics. See the section below for more details.

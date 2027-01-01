@@ -1,5 +1,13 @@
 # Version changelog
 
+## Unreleased
+
+### DQX Core
+
+BREAKING CHANGES!
+
+- Row anomaly detection ([#1925](https://github.com/databrickslabs/dqx/issues/1925)) now requires the model and registry table to share a catalog and schema for training and scoring. Models whose names require quoting, such as names with spaces, can no longer be scored. Use only ASCII letters, digits, underscores and hyphens in each part of the model name.
+
 ## 0.18.0
 
 ### DQX Core

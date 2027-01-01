@@ -8,6 +8,7 @@
 import collections
 import collections.abc
 import math
+import re
 import warnings
 from typing import Literal, overload
 import sklearn
@@ -30,6 +31,8 @@ from databricks.labs.dqx.anomaly.transformers import (
 )
 from databricks.labs.dqx.config import AnomalyParams
 from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.sql_utils import unquote_table_name
+from databricks.labs.dqx.utils import sanitize_for_logging
 
 
 # =============================================================================
@@ -42,6 +45,22 @@ def validate_spark_version(spark: SparkSession) -> None:
     major, minor, *_ = spark.version.split(".")
     if int(major) < 3 or (int(major) == 3 and int(minor) < 5):
         raise InvalidParameterError(f"Anomaly detection requires Spark >= 3.5. Found Spark {major}.{minor}.")
+
+
+def validate_model_name(model_name: str, registry_table: str) -> None:
+    """Require a URI-safe model name in the registry table's Unity Catalog namespace."""
+    namespace = unquote_table_name(registry_table).rpartition(".")[0]
+    safe_name = sanitize_for_logging(str(model_name))
+    safe_namespace = sanitize_for_logging(namespace)
+    if not isinstance(model_name, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", model_name
+    ):
+        raise InvalidParameterError(
+            f"Invalid model name '{safe_name}' for registry namespace '{safe_namespace}'. "
+            "Use catalog.schema.name with only ASCII letters, digits, underscores and hyphens."
+        )
+    if model_name.rpartition(".")[0].lower() != namespace.lower():
+        raise InvalidParameterError(f"Model '{safe_name}' must be in the registry namespace '{safe_namespace}'.")
 
 
 def validate_fully_qualified_name(value: str, *, label: str) -> None:

@@ -19,7 +19,7 @@ from databricks.labs.dqx.anomaly.ensemble_scorer import (
     score_ensemble_models_local,
 )
 from databricks.labs.dqx.anomaly.model_config import compute_config_hash
-from databricks.labs.dqx.anomaly.model_loader import check_model_staleness
+from databricks.labs.dqx.anomaly.model_loader import check_model_staleness, validate_model_uris
 from databricks.labs.dqx.anomaly.model_registry import AnomalyModelRecord
 from databricks.labs.dqx.anomaly.anomaly_llm_explainer import (
     ExplanationContext,
@@ -144,6 +144,7 @@ def score_global_model(
         )
 
     check_model_staleness(record, config.model_name)
+    validate_model_uris(record, config.registry_table)
 
     df_filtered = apply_row_filter(df, config.row_filter)
     # Marked here rather than on the scored frame: by then the projection has dropped the caller's time

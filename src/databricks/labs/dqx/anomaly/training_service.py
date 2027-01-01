@@ -52,6 +52,7 @@ from databricks.labs.dqx.anomaly.validation import (
     validate_baseline_over_time,
     validate_columns,
     validate_fully_qualified_name,
+    validate_model_name,
     validate_baseline_columns,
     validate_generated_feature_names,
     validate_spark_version,
@@ -349,6 +350,9 @@ class AnomalyTrainingService:
                 "registry_table is required and must be fully qualified as 'catalog.schema.table'."
             )
 
+        validate_fully_qualified_name(registry_table, label="registry_table")
+        validate_model_name(model_name, registry_table)
+
         exclude_list = exclude_columns or []
         if exclude_list:
             df_columns = set(df.columns)
@@ -459,8 +463,6 @@ class AnomalyTrainingService:
         baseline_by: list[str] | None,
     ) -> None:
         """Validate and prepare training configuration."""
-        validate_fully_qualified_name(model_name, label="model_name")
-        validate_fully_qualified_name(registry_table, label="registry_table")
         safe_model_name = sanitize_for_logging(model_name)
 
         if self._model_exists_in_uc(model_name):

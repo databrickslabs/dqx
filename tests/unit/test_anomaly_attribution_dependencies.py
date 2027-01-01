@@ -107,8 +107,11 @@ from databricks.labs.dqx.anomaly.scoring_config import ScoringConfig
 from databricks.labs.dqx.anomaly.scoring_strategies import GlobalModelScoringStrategy
 from databricks.labs.dqx.errors import InvalidParameterError
 
+uri = "models:/catalog.schema.model/1"
+if algorithm == "IsolationForest_Ensemble_3":
+    uri = ",".join(f"models:/catalog.schema.model_ensemble_{i}/1" for i in range(3))
 record = AnomalyModelRecord(
-    identity=ModelIdentity("catalog.schema.model", "models:/catalog.schema.model/1", algorithm, "run"),
+    identity=ModelIdentity("catalog.schema.model", uri, algorithm, "run"),
     training=TrainingMetadata(["amount"], {}, 100, datetime(2024, 1, 1)),
     features=FeatureEngineering(),
     grouping=GroupingConfig(config_hash=compute_config_hash(["amount"], None)),
