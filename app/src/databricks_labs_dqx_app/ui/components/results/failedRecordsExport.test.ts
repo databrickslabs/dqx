@@ -125,6 +125,18 @@ describe("buildFailedRecordsCsv", () => {
     ]);
     expect(csv).toBe('note,Failed Rules\n"a\rb",');
   });
+
+  it("prefixes a formula-like value with ' but not a signed number", () => {
+    const csv = buildFailedRecordsCsv([
+      {
+        record_key: "k",
+        row_values: { a: '=HYPERLINK("x")', b: "-5", c: "-1.0E-5", d: "@SUM(1)", e: "-2+3" },
+        failed_columns: [],
+        failures: [{ rule_name: "+cmd" }],
+      },
+    ]);
+    expect(csv.split("\n")[1]).toBe(`"'=HYPERLINK(""x"")",-5,-1.0E-5,'@SUM(1),'-2+3,'+cmd`);
+  });
 });
 
 describe("buildFailedRecordsXlsx", () => {

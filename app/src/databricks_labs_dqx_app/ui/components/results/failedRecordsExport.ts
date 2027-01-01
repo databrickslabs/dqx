@@ -59,9 +59,12 @@ export function distinctRules(row: FailingRecord): string {
 }
 
 /** CSV-escape a cell: quote it if it has a comma, quote, CR or LF; double up
- *  embedded quotes. */
+ *  embedded quotes. A cell a spreadsheet would run as a formula gets a
+ *  leading '; signed numbers such as -5 are left alone. */
 function csvCell(v: string): string {
-  return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  const formula = /^[=+\-@\t\r]/.test(v) && !/^[+-]\d+(\.\d+)?([eE][+-]?\d+)?$/.test(v);
+  const safe = formula ? `'${v}` : v;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 
 /** Build a CSV of the failing records: every source column (derived from the

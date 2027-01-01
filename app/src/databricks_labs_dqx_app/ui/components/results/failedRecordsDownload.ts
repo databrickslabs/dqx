@@ -19,8 +19,9 @@ export interface ExportLimits {
   retryDelaysMs: readonly number[];
 }
 
-/** Download limits. maxChars bounds tab memory; maxXlsxCells is roughly what
- *  SheetJS can write in a browser. */
+/** Download limits. maxChars is a soft bound on tab memory (row values only,
+ *  checked between pages); maxXlsxCells is roughly what SheetJS can write in
+ *  a browser. */
 export const EXPORT_LIMITS: ExportLimits = {
   pageRows: 5000,
   maxRows: EXPORT_ROW_LIMIT,
@@ -78,6 +79,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 function isRetryable(error: unknown): boolean {
+  // no status: a network error or assertContinues, both can be transient
   const status = isAxiosError(error) ? error.response?.status : undefined;
   return status === undefined || status >= 500 || status === 429;
 }

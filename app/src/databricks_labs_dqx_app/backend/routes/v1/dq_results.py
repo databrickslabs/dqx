@@ -119,6 +119,7 @@ _ALL_ROLES = [UserRole.ADMIN, UserRole.RULE_APPROVER, UserRole.RULE_AUTHOR, User
 
 _RUNS_LIMIT = 50
 # Failed-rows page caps; INLINE results abort above 25 MiB.
+# Row 1 is never cut, so a single row over that limit still fails its page.
 _FAILED_ROWS_PAGE_MAX = 5000
 _FAILED_ROWS_PAGE_BYTES = 8 * 1024 * 1024
 _FAILED_ROWS_ROW_OVERHEAD_BYTES = 256
