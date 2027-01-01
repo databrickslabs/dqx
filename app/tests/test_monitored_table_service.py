@@ -1077,6 +1077,24 @@ class TestRollupStatus:
         # Already-matching target => no UPDATE emitted.
         sql.execute.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "materialized",
+        [
+            [["ar1-0", "approved"], ["ar2-0", "approved"]],
+            # A newly published rule adds a draft check to a table under review.
+            [["ar1-0", "approved"], ["ar2-0", "draft"]],
+            [["ar1-0", "draft"]],
+        ],
+    )
+    def test_a_review_is_never_ended_by_a_roll_up(self, svc, sql, materialized):
+        # Submit can force a removal-only edit into review with no pending
+        # check; only the table-level approve/reject/withdraw may end it.
+        _rollup_dispatch(sql, table_status="pending_approval", materialized=materialized)
+        table = svc.rollup_status("b1", "alice@x")
+        assert table is not None
+        assert table.status == "pending_approval"
+        sql.execute.assert_not_called()
+
     def test_no_materialized_checks_leaves_status_untouched(self, svc, sql):
         _rollup_dispatch(sql, table_status="approved", materialized=[])
 

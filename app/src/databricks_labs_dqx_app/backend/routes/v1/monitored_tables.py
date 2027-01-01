@@ -317,7 +317,7 @@ def get_monitored_table(
     svc: Annotated[MonitoredTableService, Depends(get_monitored_table_service)],
     obo_ws: Annotated[WorkspaceClient, Depends(get_obo_ws)],
     tag_suggestions: Annotated[TagSuggestionService, Depends(get_tag_suggestion_service)],
-    version_svc: Annotated[MonitoredTableVersionService | None, Depends(get_monitored_table_version_service)] = None,
+    version_svc: Annotated[MonitoredTableVersionService, Depends(get_monitored_table_version_service)],
 ) -> MonitoredTableDetailOut:
     """Get a monitored table binding plus its applied rules (joined to rule name/dimension/severity tags).
 
@@ -1541,17 +1541,53 @@ def _transition_binding_checks(
     )
 
 
-def _unapproved_rule_changes(version_svc: MonitoredTableVersionService | None, detail: MonitoredTableDetail) -> bool:
-    """Whether an approved table's applied rules changed since its approved version (best-effort)."""
+def _unapproved_rule_changes(version_svc: MonitoredTableVersionService, detail: MonitoredTableDetail) -> bool:
+    """Whether an approved table's saved applied rules differ from its approved version.
+
+    The detail page's hint for enabling "Submit for review". Only an
+    ``approved`` table needs it (any other status can already be submitted),
+    and a failed comparison reads as changed, so the page still loads and the
+    user can still submit. Submit decides for itself — see :func:`_submit_changes_approved_version`.
+    """
     table = detail.table
-    if version_svc is None or table.status != "approved" or table.version <= 0:
+    if table.status != "approved" or table.version <= 0:
         return False
     try:
         return version_svc.changed_since_version(table.binding_id, table.version, detail)
     except Exception:
-        # Display/review hint only: a failed comparison must not break the read or the submit.
-        logger.warning("Couldn't compare %s with its approved version", table.binding_id, exc_info=True)
-        return False
+        # !r escapes newlines and control characters in the id (no forged log lines).
+        logger.warning(
+            f"Couldn't compare monitored table {table.binding_id!r} with its approved version", exc_info=True
+        )
+        return True
+
+
+def _submit_changes_approved_version(
+    version_svc: MonitoredTableVersionService, monitored_tables_svc: MonitoredTableService, binding_id: str
+) -> bool:
+    """Whether a submit must be reviewed because it changes what the approved version runs.
+
+    Asked whenever the table has an approved version, whatever its status: a
+    table that removed every rule rolls up to ``draft``, and one that was
+    withdrawn or rejected is stored as ``draft`` / ``rejected``, yet in each
+    case the approved version keeps running the old rules. This reads the
+    table again, so it compares the rules as just materialized; an edit saved
+    after that read isn't covered. A failed comparison counts as a
+    change: an extra review is safer than a skipped one, and the submit still
+    succeeds — also when reading the table again fails.
+    """
+    try:
+        detail = monitored_tables_svc.get(binding_id)
+        if detail is None or detail.table.version <= 0:
+            return False
+        return version_svc.changed_since_version(binding_id, detail.table.version, detail)
+    except Exception:
+        # !r escapes newlines and control characters in the id (no forged log lines).
+        logger.warning(
+            f"Couldn't compare monitored table {binding_id!r} with its approved version; sending it to review",
+            exc_info=True,
+        )
+        return True
 
 
 def _rollup_binding_status(monitored_tables_svc: MonitoredTableService, binding_id: str) -> str:
@@ -1580,6 +1616,7 @@ def _approve_binding_checks(
     binding_id: str,
     approver: str,
     *,
+    has_approved_version: bool,
     rationale: str | None = None,
 ) -> tuple[MonitoredTable, int, int | None]:
     """Approve a binding's ``pending_approval`` checks, roll up, and freeze a version.
@@ -1588,7 +1625,8 @@ def _approve_binding_checks(
     approve) and :func:`submit_monitored_table` (auto-approve under the
     ``auto_bypass`` / ``disabled`` approvals modes). Assumes the binding's
     checks are already at ``pending_approval`` (the submit half puts them there).
-    Returns ``(table, approved_count, new_version)``.
+    *has_approved_version* is whether the table had an approved version before
+    this approval. Returns ``(table, approved_count, new_version)``.
     """
     approved = _transition_binding_checks(
         monitored_tables_svc,
@@ -1598,9 +1636,19 @@ def _approve_binding_checks(
         to_status="approved",
         user_email=approver,
     )
+    status = _rollup_binding_status(monitored_tables_svc, binding_id)
+    if (
+        status == "draft"
+        and has_approved_version
+        and not monitored_tables_svc.list_materialized_rule_statuses(binding_id)
+    ):
+        # Approving a review that removed every rule from an approved table
+        # approves the now-empty version frozen below; the roll-up alone reads
+        # "no checks" as draft. A table never approved stays draft.
+        status = "approved"
     table = monitored_tables_svc.set_status(
         binding_id,
-        _rollup_binding_status(monitored_tables_svc, binding_id),
+        status,
         approver,
         rationale=rationale,
         set_rationale=True,
@@ -1687,12 +1735,16 @@ def submit_monitored_table(
             user_email=user_email,
         )
         status = _rollup_binding_status(monitored_tables_svc, binding_id)
-        if status == "approved" and (
-            gate_detail.table.status != "approved" or _unapproved_rule_changes(version_svc, gate_detail)
+        reentering_review = status == "approved" and gate_detail.table.status != "approved"
+        if status != "pending_approval" and (
+            reentering_review or _submit_changes_approved_version(version_svc, monitored_tables_svc, binding_id)
         ):
-            # A rejected or withdrawn review must re-enter review even when its
-            # remaining checks are all approved. For an approved table, detect
-            # removal-only edits whose frozen version still runs the old set.
+            # A table that isn't approved yet (never approved, or a withdrawn or
+            # rejected review) goes to review even when its checks are all
+            # approved: only a table-level approval freezes the version runs
+            # use. Otherwise no check is pending (rules were only removed, or
+            # every rule was), but the approved version still runs the old
+            # rules — review the change.
             status = "pending_approval"
         table = monitored_tables_svc.set_status(
             binding_id,
@@ -1733,6 +1785,7 @@ def submit_monitored_table(
                 version_svc,
                 binding_id,
                 mark_auto_approver(user_email),
+                has_approved_version=gate_detail.table.version > 0,
                 rationale=rationale,
             )
             history.record(
@@ -1817,6 +1870,7 @@ def approve_monitored_table(
             version_svc,
             binding_id,
             user_email,
+            has_approved_version=detail.table.version > 0,
             rationale=rationale,
         )
         history.record(
