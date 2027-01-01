@@ -6,9 +6,8 @@ import {
   buildFailedRecordsXlsx,
   columnsFromRows,
   distinctRules,
-  collectFailedRowPages,
+  EXCEL_CELL_MAX_CHARS,
   EXPORT_ROW_LIMIT,
-  FAILED_ROWS_DOWNLOAD_PAGE_SIZE,
   failedRecordsFilename,
   toFailingRecords,
 } from "./failedRecordsExport";
@@ -119,18 +118,69 @@ describe("buildFailedRecordsCsv", () => {
     // Embedded quotes are doubled.
     expect(lines[2]).toBe('2,,"say ""hi""",');
   });
+
+  it("quotes a value holding a lone carriage return", () => {
+    const csv = buildFailedRecordsCsv([
+      { record_key: "k", row_values: { note: "a\rb" }, failed_columns: [], failures: [] },
+    ]);
+    expect(csv).toBe('note,Failed Rules\n"a\rb",');
+  });
+
+  it("prefixes a formula-like value with ' but not a signed number", () => {
+    const csv = buildFailedRecordsCsv([
+      {
+        record_key: "k",
+        row_values: { a: '=HYPERLINK("x")', b: "-5", c: "-1.0E-5", d: "@SUM(1)", e: "-2+3" },
+        failed_columns: [],
+        failures: [{ rule_name: "+cmd" }],
+      },
+    ]);
+    expect(csv.split("\n")[1]).toBe(`"'=HYPERLINK(""x"")",-5,-1.0E-5,'@SUM(1),'-2+3,'+cmd`);
+  });
 });
 
 describe("buildFailedRecordsXlsx", () => {
   it("round-trips a workbook with sheet 'Failed records' and the CSV's columns", () => {
-    const buf = buildFailedRecordsXlsx(rows);
-    expect(buf.byteLength).toBeGreaterThan(0);
-    const book = XLSX.read(buf, { type: "array" });
+    const { bytes, truncatedCells } = buildFailedRecordsXlsx(rows);
+    expect(bytes.byteLength).toBeGreaterThan(0);
+    expect(truncatedCells).toBe(0);
+    const book = XLSX.read(bytes, { type: "array" });
     expect(book.SheetNames).toContain("Failed records");
     const aoa = XLSX.utils.sheet_to_json<string[]>(book.Sheets["Failed records"], { header: 1 });
     expect(aoa[0]).toEqual(["id", "note", "extra", "Failed Rules"]);
     expect(aoa[1].slice(0, 2)).toEqual(["1", "a, b"]);
     expect(aoa[1][3]).toBe("Not null, Positive");
+  });
+
+  it("shortens a value longer than Excel's cell limit instead of throwing", () => {
+    const { bytes, truncatedCells } = buildFailedRecordsXlsx([
+      {
+        record_key: "k",
+        row_values: { id: "1", payload: "x".repeat(40_000) },
+        failed_columns: [],
+        failures: [],
+      },
+    ]);
+    expect(truncatedCells).toBe(1);
+    const book = XLSX.read(bytes, { type: "array" });
+    const aoa = XLSX.utils.sheet_to_json<string[]>(book.Sheets["Failed records"], { header: 1 });
+    expect(aoa[1][1]).toBe(`${"x".repeat(EXCEL_CELL_MAX_CHARS - 1)}…`);
+  });
+
+  it("does not cut a surrogate pair in half when it shortens a cell", () => {
+    // The emoji's two code units straddle the cut, so the cell stops before it.
+    const prefix = "x".repeat(EXCEL_CELL_MAX_CHARS - 2);
+    const { bytes } = buildFailedRecordsXlsx([
+      {
+        record_key: "k",
+        row_values: { payload: `${prefix}\u{1F600} and more text` },
+        failed_columns: [],
+        failures: [],
+      },
+    ]);
+    const book = XLSX.read(bytes, { type: "array" });
+    const aoa = XLSX.utils.sheet_to_json<string[]>(book.Sheets["Failed records"], { header: 1 });
+    expect(aoa[1][0]).toBe(`${prefix}…`);
   });
 });
 
@@ -147,82 +197,7 @@ describe("failedRecordsFilename", () => {
 });
 
 describe("EXPORT_ROW_LIMIT", () => {
-  it("matches the backend's failed-rows cap", () => {
+  it("is the export's record cap", () => {
     expect(EXPORT_ROW_LIMIT).toBe(100000);
-  });
-});
-
-describe("collectFailedRowPages", () => {
-  const row = (key: string) => ({
-    record_key: key,
-    row_values: { id: key },
-    failed_columns: [],
-    failures: [{ rule_name: "Value must be unique" }],
-  });
-
-  it("pages until the reported total even when a page is shorter than limit", async () => {
-    const calls: Array<{ offset: number; limit: number }> = [];
-    const pages: Record<number, ReturnType<typeof row>[]> = {
-      0: [row("a"), row("b")],
-      2: [row("c"), row("d")],
-      4: [row("e")],
-    };
-    const out = await collectFailedRowPages(
-      async ({ offset, limit }) => {
-        calls.push({ offset, limit });
-        return { rows: pages[offset] ?? [], total: 5 };
-      },
-      { pageSize: 1000 },
-    );
-    expect(out.map((r) => r.record_key)).toEqual(["a", "b", "c", "d", "e"]);
-    expect(calls).toEqual([
-      { offset: 0, limit: 1000 },
-      { offset: 2, limit: 1000 },
-      { offset: 4, limit: 1000 },
-    ]);
-  });
-
-  it("stops on a short page when total is not larger", async () => {
-    const calls: number[] = [];
-    const out = await collectFailedRowPages(
-      async ({ offset }) => {
-        calls.push(offset);
-        return { rows: [row("only")], total: 1 };
-      },
-      { pageSize: 1000 },
-    );
-    expect(out).toHaveLength(1);
-    expect(calls).toEqual([0]);
-  });
-
-  it("keeps paging while a page is full when total is unknown", async () => {
-    const calls: number[] = [];
-    const out = await collectFailedRowPages(
-      async ({ offset, limit }) => {
-        calls.push(offset);
-        if (offset === 0) return { rows: [row("a"), row("b")], total: null, run_id: "run-1" };
-        return { rows: [row("c")], total: null, run_id: "run-1" };
-      },
-      { pageSize: 2 },
-    );
-    expect(out.map((r) => r.record_key)).toEqual(["a", "b", "c"]);
-    expect(calls).toEqual([0, 2]);
-  });
-
-  it("pins run_id from the first page onto later requests", async () => {
-    const runIds: Array<string | undefined> = [];
-    await collectFailedRowPages(
-      async ({ offset, limit, run_id }) => {
-        runIds.push(run_id);
-        if (offset === 0) return { rows: [row("a"), row("b")], total: 3, run_id: "run-9" };
-        return { rows: [row("c")], total: 3, run_id: "run-9" };
-      },
-      { pageSize: 2 },
-    );
-    expect(runIds).toEqual([undefined, "run-9"]);
-  });
-
-  it("requests 5000-row pages by default", () => {
-    expect(FAILED_ROWS_DOWNLOAD_PAGE_SIZE).toBe(5000);
   });
 });

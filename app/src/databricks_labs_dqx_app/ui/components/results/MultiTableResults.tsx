@@ -7,7 +7,6 @@ import { ChevronDown, Loader2 } from "lucide-react";
 import {
   useGetTableResults,
   useGetDqResultsFailedRows,
-  getDqResultsFailedRows,
   useListResultDimensionsSuspense,
   useListResultSeveritiesSuspense,
   type EntityResultsOut,
@@ -29,7 +28,8 @@ import { FilterChips } from "@/components/results/FilterChips";
 import { ResultsFacetFilter, type FacetFilterOption } from "@/components/results/ResultsFacetFilters";
 import { FailingRecordsTable } from "@/components/results/FailingRecordsTable";
 import { DownloadFailedRecordsMenu } from "@/components/results/DownloadFailedRecordsMenu";
-import { collectFailedRowPages, toFailingRecords } from "@/components/results/failedRecordsExport";
+import { downloadRunId } from "@/components/results/failedRecordsDownload";
+import { toFailingRecords } from "@/components/results/failedRecordsExport";
 import { perTableBreachMarkers } from "@/components/results/breachMarkers";
 import { toCountSeries } from "@/components/results/countSeries";
 import { RunModeSelect, includeDraftsParam } from "@/components/results/RunModeSelect";
@@ -761,19 +761,6 @@ export function MultiTableResultsSection({
     },
   );
 
-  const fetchAllFailedRows = async () => {
-    if (!selectedFqn) return [];
-    return collectFailedRowPages(async ({ offset, limit, run_id }) => {
-      const res = await getDqResultsFailedRows(selectedFqn, {
-        ...failedRowsParams,
-        run_id,
-        offset,
-        limit,
-      });
-      return res.data;
-    });
-  };
-
   const toRows = (groups: EntityResultsOut["by_dimension"]) =>
     (groups ?? []).map((g) => ({
       label: g.label ?? null,
@@ -1394,7 +1381,12 @@ export function MultiTableResultsSection({
                 </button>
                 {selectedFqn && !failedRows?.suppressed && (
                   <DownloadFailedRecordsMenu
-                    fetchRows={fetchAllFailedRows}
+                    tableFqn={selectedFqn}
+                    runId={downloadRunId({
+                      shownRunId: failedRows?.run_id,
+                      isPlaceholderData: failedRowsQuery.isPlaceholderData,
+                    })}
+                    params={failedRowsParams}
                     tableName={selectedTable}
                   />
                 )}

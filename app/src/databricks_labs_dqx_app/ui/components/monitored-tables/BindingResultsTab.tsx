@@ -19,7 +19,6 @@ import {
   useGetMonitoredTable,
   useGetTableColumns,
   useListRegistryRules,
-  getDqResultsFailedRows,
   type EntityResultsOut,
   type RunsOut,
   type TrendPointOut,
@@ -46,7 +45,8 @@ import { DimensionBreakdown } from "@/components/results/DimensionBreakdown";
 import { FilterChips } from "@/components/results/FilterChips";
 import { FailingRecordsTable } from "@/components/results/FailingRecordsTable";
 import { DownloadFailedRecordsMenu } from "@/components/results/DownloadFailedRecordsMenu";
-import { collectFailedRowPages, toFailingRecords } from "@/components/results/failedRecordsExport";
+import { downloadRunId } from "@/components/results/failedRecordsDownload";
+import { toFailingRecords } from "@/components/results/failedRecordsExport";
 import { toCountSeries } from "@/components/results/countSeries";
 import { computeSchemaDriftSummary } from "@/components/apply-rules/schemaDrift";
 
@@ -820,17 +820,6 @@ function ResultsBody({
 
   const failingRows = toFailingRecords(failedRows?.rows);
 
-  const fetchAllFailedRows = async () =>
-    collectFailedRowPages(async ({ offset, limit, run_id }) => {
-      const res = await getDqResultsFailedRows(tableFqn, {
-        ...failedRowsParams,
-        run_id: run_id ?? failedRowsParams.run_id,
-        offset,
-        limit,
-      });
-      return res.data;
-    });
-
   /** A small per-widget spinner overlay for the over-time charts (F1). */
   const ChartFrame = ({
     loading,
@@ -1114,7 +1103,13 @@ function ResultsBody({
               </button>
               {!failedRows?.suppressed && (
                 <DownloadFailedRecordsMenu
-                  fetchRows={fetchAllFailedRows}
+                  tableFqn={tableFqn}
+                  runId={downloadRunId({
+                    pickedRunId: failedRowsRunId,
+                    shownRunId: failedRows?.run_id,
+                    isPlaceholderData: failedRowsQuery.isPlaceholderData,
+                  })}
+                  params={failedRowsParams}
                   tableName={tableName}
                 />
               )}
