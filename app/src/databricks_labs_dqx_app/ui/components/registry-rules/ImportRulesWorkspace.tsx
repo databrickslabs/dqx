@@ -42,7 +42,7 @@ import {
   SQL_CHECK_PREFIX,
 } from "@/lib/import-registry-rules";
 import {
-  defaultReuseRuleIds,
+  reuseRuleIdsAfterLookup,
   groupSimilarRules,
   previewSimilarRules,
   type SimilarRuleChoice,
@@ -126,6 +126,9 @@ function YamlImportCard({ onDone }: { onDone: () => void }) {
   // True while a similar-rule lookup is scheduled or in flight — Import must
   // wait so reuseRuleIds matches the YAML currently on screen.
   const [similarLookupPending, setSimilarLookupPending] = useState(false);
+  // Imported rules of the last finished lookup, so a repeat lookup of the same
+  // rules keeps the user's reuse ticks instead of resetting them to defaults.
+  const lookedUpInputsRef = useRef<CreateRegistryRuleIn[]>([]);
 
   useEffect(() => {
     const inputs =
@@ -133,6 +136,7 @@ function YamlImportCard({ onDone }: { onDone: () => void }) {
         ? parseChecksForImport(parsedChecks, checkFunctions, t, "human").rules
         : [];
     if (inputs.length === 0) {
+      lookedUpInputsRef.current = [];
       setSimilar({ inputs: [], choices: [] });
       setSimilarLookupPending(false);
       return;
@@ -144,11 +148,17 @@ function YamlImportCard({ onDone }: { onDone: () => void }) {
         .then((matches) => {
           if (cancelled) return;
           const choices = groupSimilarRules(matches, inputs);
+          const previousInputs = lookedUpInputsRef.current;
+          lookedUpInputsRef.current = inputs;
           setSimilar({ inputs, choices });
-          setReuseRuleIds(defaultReuseRuleIds(choices, inputs));
+          setReuseRuleIds((selection) =>
+            reuseRuleIdsAfterLookup({ inputs: previousInputs, selection }, choices, inputs),
+          );
         })
         .catch(() => {
-          if (!cancelled) setSimilar({ inputs: [], choices: [] });
+          if (cancelled) return;
+          lookedUpInputsRef.current = [];
+          setSimilar({ inputs: [], choices: [] });
         })
         .finally(() => {
           if (!cancelled) setSimilarLookupPending(false);
@@ -189,9 +199,11 @@ function YamlImportCard({ onDone }: { onDone: () => void }) {
 
   const syncYamlFromTextarea = () => {
     const value = textareaRef.current?.value ?? yamlText;
-    if (value !== yamlText) {
-      setYamlText(value);
-    }
+    // onChange already parsed the text on screen. Parsing it again (e.g. on
+    // blur when the user clicks a reuse checkbox) would restart the
+    // similar-rule lookup for nothing.
+    if (value === yamlText) return;
+    setYamlText(value);
     parseYaml(value);
   };
 

@@ -1,5 +1,7 @@
 import pytest
+from databricks.labs.blueprint.installation import MockInstallation
 from databricks.labs.dqx.config import (
+    DQSecret,
     WorkspaceConfig,
     RunConfig,
     BaseChecksStorageConfig,
@@ -258,7 +260,7 @@ def test_profiler_config_accepts_dict_sample_fraction():
 # Test LLMModelConfig
 def test_llm_model_config_defaults():
     config = LLMModelConfig()
-    assert config.model_name == "databricks/databricks-claude-sonnet-4-5"
+    assert config.model_name == "databricks/databricks-claude-sonnet-5-5"
     assert config.api_key == ""
     assert config.api_base == ""
 
@@ -296,10 +298,19 @@ def test_llm_model_config_rejects_invalid_max_tokens(bad):
         LLMModelConfig(max_tokens=bad)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("bad", [-0.1, -1, True, None])
+@pytest.mark.parametrize("bad", [-0.1, -1, True, "0.5"])
 def test_llm_model_config_rejects_invalid_temperature(bad):
-    with pytest.raises(InvalidParameterError, match="temperature must be a non-negative number"):
+    with pytest.raises(InvalidParameterError, match="temperature must be a non-negative number or None"):
         LLMModelConfig(temperature=bad)  # type: ignore[arg-type]
+
+
+def test_llm_model_config_temperature_defaults_to_unset():
+    # Unset means the request leaves temperature out: the default model (Claude Sonnet 5.5) rejects it.
+    assert LLMModelConfig().temperature is None
+
+
+def test_llm_model_config_accepts_zero_temperature():
+    assert LLMModelConfig(temperature=0.0).temperature == 0.0
 
 
 def test_llm_model_config_accepts_valid_budget_values():
@@ -318,13 +329,13 @@ def test_llm_model_config_custom_values():
     assert config.api_key == "secret_scope/secret_key"
     assert config.api_base == "https://api.openai.com"
     assert config.max_tokens == 1000
-    assert config.temperature == 0.0
+    assert config.temperature is None
     assert config.timeout == 30.0
 
 
 def test_llm_model_config_budget_overrides():
     config = LLMModelConfig(max_tokens=500, temperature=0.7, timeout=15.0)
-    assert config.model_name == "databricks/databricks-claude-sonnet-4-5"
+    assert config.model_name == "databricks/databricks-claude-sonnet-5-5"
     assert config.api_key == ""
     assert config.api_base == ""
     assert config.max_tokens == 500
@@ -333,19 +344,75 @@ def test_llm_model_config_budget_overrides():
 
 
 def test_llm_model_config_api_base_stored_verbatim():
-    # api_base is consumed by the LLM rule-generation / profiler path (URL or a
-    # secret_scope/secret_key reference resolved downstream); the anomaly AI-explanation path
-    # uses model_name -> a Databricks Model Serving endpoint and ignores api_base. It is stored
-    # as-is with no validation here.
+    # api_base is consumed by the LLM rule-generation / profiler path (URL, a DQSecret reference,
+    # or a legacy secret_scope/secret_key string read by the profiler workflow); the anomaly
+    # AI-explanation path uses model_name -> a Databricks Model Serving endpoint and ignores
+    # api_base. It is stored as-is with no validation here.
     assert LLMModelConfig(api_base="my_scope/my_key").api_base == "my_scope/my_key"
     assert LLMModelConfig(api_base="https://api.openai.com").api_base == "https://api.openai.com"
+
+
+def test_llm_model_config_accepts_secret_references():
+    config = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base=DQSecret("my_scope", "api_base"))
+    assert config.api_key == DQSecret("my_scope", "api_key")
+    assert config.api_base == DQSecret("my_scope", "api_base")
+
+
+def test_llm_model_config_with_resolved_secrets_returns_resolved_copy():
+    config = LLMModelConfig(
+        model_name="custom-model", api_key=DQSecret("my_scope", "api_key"), api_base="https://api.openai.com"
+    )
+
+    resolved = config.with_resolved_secrets(lambda value: "plain-key" if isinstance(value, DQSecret) else value)
+
+    assert resolved == LLMModelConfig(model_name="custom-model", api_key="plain-key", api_base="https://api.openai.com")
+    # The reference in the original config is not replaced by its value.
+    assert config.api_key == DQSecret("my_scope", "api_key")
+
+
+def test_llm_model_config_repr_leaves_out_api_key_and_api_base():
+    config = LLMModelConfig(model_name="custom-model", api_key="plain-key", api_base="https://private-host/serving")
+
+    assert "plain-key" not in repr(config)
+    assert "plain-key" not in f"{config}"
+    assert "private-host" not in repr(config)
+    assert "custom-model" in repr(config)
+
+
+def test_workspace_config_round_trips_llm_secret_references():
+    model = LLMModelConfig(api_key=DQSecret("my_scope", "api_key"), api_base="https://api.openai.com/v1")
+    installation = MockInstallation()
+
+    installation.save(WorkspaceConfig(run_configs=[RunConfig()], llm_config=LLMConfig(model=model)))
+
+    assert installation.load(WorkspaceConfig).llm_config.model == model
+
+
+def test_workspace_config_loads_llm_credentials_from_config_file():
+    # A secret reference is an object with scope and key; a plain string is kept as a string.
+    installation = MockInstallation(
+        {
+            "config.yml": {
+                "version": 1,
+                "run_configs": [{"name": "default"}],
+                "llm_config": {
+                    "model": {"api_key": {"scope": "my_scope", "key": "api_key"}, "api_base": "my_scope/api_base"}
+                },
+            }
+        }
+    )
+
+    model = installation.load(WorkspaceConfig).llm_config.model
+
+    assert model.api_key == DQSecret("my_scope", "api_key")
+    assert model.api_base == "my_scope/api_base"
 
 
 # Test LLMConfig
 def test_llm_config_defaults():
     config = LLMConfig()
     assert isinstance(config.model, LLMModelConfig)
-    assert config.model.model_name == "databricks/databricks-claude-sonnet-4-5"
+    assert config.model.model_name == "databricks/databricks-claude-sonnet-5-5"
 
 
 def test_llm_config_with_custom_model():
@@ -362,6 +429,7 @@ def test_extra_params_defaults():
     assert config.run_time_overwrite is None
     assert config.run_id_overwrite is None
     assert config.suppress_skipped is False
+    assert config.eagerly_validate_checks is True
 
 
 def test_extra_params_custom_values():
@@ -380,6 +448,11 @@ def test_extra_params_custom_values():
 def test_extra_params_suppress_skipped():
     config = ExtraParams(suppress_skipped=True)
     assert config.suppress_skipped is True
+
+
+def test_extra_params_eagerly_validate_checks_disabled():
+    config = ExtraParams(eagerly_validate_checks=False)
+    assert config.eagerly_validate_checks is False
 
 
 # Test WorkspaceConfig.as_dict()

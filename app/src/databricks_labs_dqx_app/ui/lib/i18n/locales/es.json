@@ -72,6 +72,11 @@
           "unknown": "No se pudieron ejecutar estos comandos. Cópialos y ejecútalos en el SQL Editor (en la barra lateral de Databricks), o envíalos al propietario del catálogo o del esquema."
         }
       }
+    },
+    "approvalNotice": {
+      "title": "No se ejecutará hasta que se apruebe",
+      "descriptionTable": "Las ejecuciones programadas usan las últimas reglas aprobadas y esta tabla aún no tiene ninguna. Puedes guardar la programación ahora; empezará a ejecutarse cuando se apruebe la tabla.",
+      "descriptionCollection": "Las ejecuciones programadas usan la última versión aprobada y esta colección aún no tiene ninguna. Puedes guardar la programación ahora; empezará a ejecutarse cuando se apruebe la colección."
     }
   },
   "lifecycle": {
@@ -131,7 +136,8 @@
     "relativeJustNow": "justo ahora",
     "relativeMinutesAgo": "hace {{count}}m",
     "relativeHoursAgo": "hace {{count}}h",
-    "relativeDaysAgo": "hace {{count}}d",
+    "relativeDaysAgo_one": "hace {{count}}d",
+    "relativeDaysAgo_other": "hace {{count}}d",
     "search": "Buscar…",
     "noMatches": "Sin coincidencias",
     "dqScoreFilter": {
@@ -391,7 +397,7 @@
     "aiSettingsEndpointLabel": "Modelo de IA",
     "aiSettingsEndpointHint": "Modelo de Unity Gateway usado para las funciones de IA.",
     "aiSettingsManageLink": "Manage in AI Gateway",
-    "aiSettingsEndpointPlaceholder": "p. ej. system.ai.claude-sonnet-4-5",
+    "aiSettingsEndpointPlaceholder": "p. ej. system.ai.claude-sonnet-5-5",
     "aiSettingsSelectEndpointPlaceholder": "Selecciona un modelo",
     "aiSettingsNoEndpointsFound": "No se encontraron modelos",
     "aiSettingsCustomEndpointOption": "{{value}} (actual — no está en la lista de modelos)",
@@ -599,7 +605,8 @@
     "stopRun": "Detener Ejecución",
     "stopAll": "Detener Todo ({{done}}/{{total}})",
     "runProfile": "Ejecutar Perfilado",
-    "runTables": "Ejecutar {{count}} Tablas",
+    "runTables_one": "Ejecutar {{count}} Tabla",
+    "runTables_other": "Ejecutar {{count}} Tablas",
     "advancedOptions": "Opciones Avanzadas",
     "rowFilter": "Filtro de Filas (cláusula SQL WHERE)",
     "rowFilterPlaceholder": "ej. status = 'active' AND year >= 2024",
@@ -655,8 +662,10 @@
     "permissionHint": "Pide al administrador del workspace que conceda los permisos necesarios de Unity Catalog y vuelve a intentarlo.",
     "permissionHintBatch": "Pide al administrador del workspace que conceda los permisos necesarios de Unity Catalog en las tablas seleccionadas y vuelve a intentarlo.",
     "permissionHintTable": "Pide al administrador del workspace que conceda los permisos necesarios de Unity Catalog en esta tabla.",
-    "jobsSubmitted": "{{count}} trabajos de perfilado enviados",
-    "moreFailed": "… y {{count}} tabla(s) más fallaron al enviarse",
+    "jobsSubmitted_one": "{{count}} trabajo de perfilado enviado",
+    "jobsSubmitted_other": "{{count}} trabajos de perfilado enviados",
+    "moreFailed_one": "… y {{count}} tabla más falló al enviarse",
+    "moreFailed_other": "… y {{count}} tablas más fallaron al enviarse",
     "runCanceled": "Ejecución de perfilado cancelada",
     "failedCancelRun": "Error al cancelar ejecución",
     "canceledFor": "Perfilado cancelado para {{table}}",
@@ -667,12 +676,14 @@
     "generatedRules": "Reglas Generadas ({{count}})",
     "viewInDrafts": "Ver en Borradores y Revisión",
     "savedToDrafts": "Guardado en Borradores",
-    "addSelected": "Agregar {{count}} Seleccionadas",
+    "addSelected_one": "Agregar {{count}} Seleccionada",
+    "addSelected_other": "Agregar {{count}} Seleccionadas",
     "selectedOf": "{{selected}} de {{newCount}} nuevas seleccionadas",
     "alreadyInCatalog": "({{count}} ya en catálogo)",
     "addedBadge": "Agregada",
     "noRulesGenerated": "No se generaron reglas a partir de los datos de perfilado.",
-    "savedAsDrafts": "{{count}} reglas guardadas como borradores para {{table}}",
+    "savedAsDrafts_one": "{{count}} regla guardada como borrador para {{table}}",
+    "savedAsDrafts_other": "{{count}} reglas guardadas como borradores para {{table}}",
     "failedAddRules": "Error al agregar reglas",
     "failedSubmit": "Error al enviar trabajo de perfilado",
     "headerFunction": "Función",
@@ -996,7 +1007,8 @@
     "yamlCommentsOnly": "Solo se encontraron comentarios — pega al menos una regla que comience con un guion (-).",
     "yamlEmptyList": "La lista YAML está vacía — añade al menos una entrada de regla.",
     "yamlInvalidEntry": "La regla {{index}} está incompleta o no es válida. Cada elemento de la lista debe ser un objeto de verificación con un campo check.function.",
-    "validationFoundErrors": "La validación encontró {{count}} error(es)",
+    "validationFoundErrors_one": "La validación encontró {{count}} error",
+    "validationFoundErrors_other": "La validación encontró {{count}} errores",
     "allValid": "Todas las verificaciones son válidas",
     "failedValidate": "Error al validar verificaciones",
     "selectTargetTable": "Selecciona una tabla destino para la ejecución de prueba",
@@ -1514,7 +1526,8 @@
     "csv": "CSV",
     "excel": "Excel",
     "maxExport": "Máximo {{count}} filas por exportación",
-    "downloadSampleRows": "Descargar {{count}} filas de muestra:",
+    "downloadSampleRows_one": "Descargar {{count}} fila de muestra:",
+    "downloadSampleRows_other": "Descargar {{count}} filas de muestra:",
     "loadingQuarantine": "Cargando datos de cuarentena...",
     "noInvalidRows": "No hay filas inválidas para mostrar",
     "errorsHeader": "Errores",
@@ -1556,7 +1569,8 @@
   },
   "labelFilter": {
     "allLabels": "Todas las Etiquetas",
-    "labelsCount": "{{count}} etiquetas",
+    "labelsCount_one": "{{count}} etiqueta",
+    "labelsCount_other": "{{count}} etiquetas",
     "searchLabels": "Buscar etiquetas…",
     "noLabelsFound": "No se encontraron etiquetas en la vista actual.",
     "noMatches": "Sin coincidencias para \"{{query}}\".",
@@ -1659,6 +1673,7 @@
     "ownerPlaceholder": "Responsable",
     "statusDraft": "Borrador",
     "statusPendingApproval": "Pendiente de aprobación",
+    "pendingBannerBody": "Los cambios de esta regla se han enviado y esperan la revisión de un aprobador. No se aplicarán hasta que se aprueben.",
     "statusApproved": "Aprobada",
     "statusRejected": "Rechazada",
     "statusDeprecated": "Obsoleta",
@@ -1831,6 +1846,7 @@
     "toastUpdated": "Regla actualizada.",
     "saveFailed": "No se pudo guardar la regla.",
     "toastSavedSubmitFailed": "La regla se guardó, pero no se pudo enviar a revisión: {{error}}",
+    "toastSavedApproveFailed": "La regla se guardó, pero no se pudo aprobar: {{error}}",
     "submitNoRevisionTooltip": "No hay nada que revisar: este cambio se aplica en cuanto lo guardas. Solo los cambios en la lógica o los metadatos de la regla crean una nueva versión que aprobar.",
     "dialogSrDescription": "Crea o edita una regla de calidad de datos reutilizable.",
     "createTitle": "Nueva regla del registro",
@@ -1959,13 +1975,14 @@
     "lowcodeValueParametersHeader": "Parámetros",
     "lowcodeValueColumnsAndParameters": "Columnas y parámetros",
     "lowcodeValueClearColumn": "Usar un valor literal",
-    "lowcodeValueNoColumns": "Sin columnas compatibles",
+    "lowcodeValueNoColumns": "Sin variables compatibles",
     "lowcodeQuantileTitle": "Cuantil (0–1)",
     "lowcodeGroupByLabel": "Agrupar por",
     "lowcodeFilterLabel": "Filtro",
     "lowcodeGroupByPlaceholder": "Elige columnas para agrupar…",
     "lowcodeGroupByNoColumns": "Declara primero las columnas para habilitar la agrupación",
     "lowcodeGroupBySearch": "Buscar columnas…",
+    "lowcodeValueSearchPlaceholder": "Buscar variables…",
     "lowcodeGroupByEmpty": "No hay columnas coincidentes.",
     "lowcodeGroupByClear": "Borrar selección",
     "lowcodeJoinsLabel": "Uniones",
@@ -2127,7 +2144,8 @@
     "filterDimensions": "Dimensiones",
     "filterSeverities": "Severidades",
     "filterOwners": "Propietarios",
-    "filterLabels": "Etiquetas"
+    "filterLabels": "Etiquetas",
+    "actionEditAndApprove": "Editar y aprobar"
   },
   "monitoredTables": {
     "breadcrumb": "Tablas",
@@ -2902,7 +2920,8 @@
     "suggestedNote": "Propietario de la tabla",
     "clearSelection": "Borrar selección",
     "startTyping": "Empieza a escribir para buscar.",
-    "typeMore": "Escribe al menos {{count}} caracteres.",
+    "typeMore_one": "Escribe al menos {{count}} carácter.",
+    "typeMore_other": "Escribe al menos {{count}} caracteres.",
     "searching": "Buscando…",
     "noResults": "No se encontraron resultados.",
     "user": "Usuario",
@@ -3455,7 +3474,8 @@
     "relativeDueNow": "pendiente ahora",
     "relativeInMinutes": "en {{count}} min",
     "relativeInHours": "en {{count}} h",
-    "relativeInDays": "en {{count}} d",
+    "relativeInDays_one": "en {{count}} d",
+    "relativeInDays_other": "en {{count}} d",
     "selectRowAria": "Seleccionar {{name}}",
     "selectedCount": "{{count}} seleccionadas",
     "clearSelection": "Borrar selección",
@@ -3495,7 +3515,9 @@
     "pickCollectionTitle": "Añadir colección",
     "pickCollectionDescription": "Elige la colección que ejecuta esta programación. Todas sus tablas se ejecutan según la programación.",
     "pickCollectionSearch": "Buscar colecciones",
-    "pickCollectionEmpty": "Ninguna colección coincide."
+    "pickCollectionEmpty": "Ninguna colección coincide.",
+    "awaitingApproval": "Pendiente de aprobación",
+    "awaitingApprovalHint": "Esta programación empezará a ejecutarse cuando tenga una versión aprobada."
   },
   "tableChanges": {
     "pendingTitle": "Cambios pendientes",
@@ -3539,10 +3561,22 @@
     "onlyChanges": "Mostrar solo los cambios",
     "unchangedLines_one": "{{count}} línea sin cambios",
     "unchangedLines_other": "{{count}} líneas sin cambios",
+    "unchangedChecks_one": "{{count}} comprobación sin cambios",
+    "unchangedChecks_other": "{{count}} comprobaciones sin cambios",
     "approvedVersion": "Aprobada (v{{version}})",
     "filterByStatus": "Filtrar por estado",
     "draftAt": "Borrador ({{at}})",
-    "loading": "Cargando el historial…"
+    "loading": "Cargando el historial…",
+    "checkRollup": {
+      "modified_one": "{{count}} comprobación modificada",
+      "modified_other": "{{count}} comprobaciones modificadas",
+      "added_one": "{{count}} comprobación añadida",
+      "added_other": "{{count}} comprobaciones añadidas",
+      "removed_one": "{{count}} comprobación eliminada",
+      "removed_other": "{{count}} comprobaciones eliminadas"
+    },
+    "renamed": "renombrado {{from}} → {{to}}",
+    "unnamedCheck": "Comprobación sin nombre"
   },
   "savedViews": {
     "title": "Vistas guardadas",
@@ -3596,6 +3630,5 @@
       "share": "No se pudo compartir la vista",
       "shareDuplicate": "Ya existe una vista de la organización con este nombre. Cámbiale el nombre primero.",
       "payloadTooLarge": "Esta vista es demasiado grande para guardarla. Quita algunos valores de filtro e inténtalo de nuevo."
-    }
-  }
+    }  }
 }

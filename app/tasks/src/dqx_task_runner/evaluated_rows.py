@@ -129,13 +129,40 @@ def build_evaluated_rows_metric(checks: list[dict[str, object]]) -> str | None:
     return plan_evaluated_rows(checks).observed_metric
 
 
-def _analyses(df: DataFrame, *cols: Column) -> bool:
+_DATETIME_UNIT_HINT = (
+    "a date-part unit such as YEAR must be written without quotes, e.g. dateadd(YEAR, -3, current_date())"
+)
+_ERROR_HINTS = {"INVALID_PARAMETER_VALUE.DATETIME_UNIT": _DATETIME_UNIT_HINT}
+_UNKNOWN_ERROR_CLASS = "UNKNOWN"
+
+
+def _error_class(exc: PySparkException) -> str | None:
+    # PySpark 4 renamed getErrorClass to getCondition (and deprecated the old name).
+    get_condition = getattr(exc, "getCondition", None)
+    error_class = get_condition() if callable(get_condition) else exc.getErrorClass()
+    return error_class if isinstance(error_class, str) else None
+
+
+def _analysis_failure(df: DataFrame, *cols: Column) -> str | None:
+    """Analyse *cols* as one aggregate over *df* without running a job.
+
+    Returns:
+        None when Spark can analyse them, otherwise the Spark error class (a stable identifier such as
+        *UNRESOLVED_COLUMN.WITH_SUGGESTION*, never the filter text or the data) or *UNKNOWN*.
+    """
     try:
         _ = df.agg(*cols).schema  # analysis only; no Spark job runs
     # The Spark Connect exception classes subclass these, so one clause covers classic and Connect.
-    except (AnalysisException, ParseException):
-        return False
-    return True
+    except (AnalysisException, ParseException) as exc:
+        return _error_class(exc) or _UNKNOWN_ERROR_CLASS
+    return None
+
+
+def _failure_details(error_classes: Iterable[str]) -> str:
+    """Message suffix naming the Spark error classes, plus a hint for the ones with a known fix."""
+    unique = sorted(set(error_classes))
+    hints = "".join(f" Hint: {_ERROR_HINTS[c]}." for c in unique if c in _ERROR_HINTS)
+    return f" (Spark error: {', '.join(unique)}).{hints}"
 
 
 def prepare_evaluated_rows(df: DataFrame, checks: list[dict[str, object]]) -> EvaluatedRowsPlan:
@@ -159,19 +186,29 @@ def prepare_evaluated_rows(df: DataFrame, checks: list[dict[str, object]]) -> Ev
     if not plan.filters:
         return plan
     counts = [_count_where(row_filter, f"_f{i}") for i, (_, row_filter) in enumerate(plan.filters)]
-    if not _analyses(df, *counts):
+    if _analysis_failure(df, *counts) is not None:
         # Narrow down to the failing check(s) so the error names them; still analysis only.
-        failing = [name for (name, _), count in zip(plan.filters, counts) if not _analyses(df, count)]
+        failures = [
+            (name, error_class)
+            for (name, _), count in zip(plan.filters, counts)
+            if (error_class := _analysis_failure(df, count)) is not None
+        ]
+        if not failures:
+            failures = [(name, _UNKNOWN_ERROR_CLASS) for name, _ in plan.filters]
         raise InvalidCheckError(
-            f"Can't count the rows evaluated by filtered check(s) {_quoted_names(failing or [n for n, _ in plan.filters])}: "
+            f"Can't count the rows evaluated by filtered check(s) {_quoted_names(n for n, _ in failures)}: "
             "the filter could not be analysed against the input data"
+            f"{_failure_details(c for _, c in failures)}"
         )
-    if plan.observed_metric is not None and not _analyses(df, F.expr(plan.observed_metric)):
-        observed_names = [name for name, f in plan.filters if (name, f) not in plan.separate_filters]
-        raise InvalidCheckError(
-            f"Can't count the rows evaluated by filtered check(s) {_quoted_names(observed_names)}: "
-            "the evaluated-rows metric could not be analysed against the input data"
-        )
+    if plan.observed_metric is not None:
+        metric_error_class = _analysis_failure(df, F.expr(plan.observed_metric))
+        if metric_error_class is not None:
+            observed_names = [name for name, f in plan.filters if (name, f) not in plan.separate_filters]
+            raise InvalidCheckError(
+                f"Can't count the rows evaluated by filtered check(s) {_quoted_names(observed_names)}: "
+                "the evaluated-rows metric could not be analysed against the input data"
+                f"{_failure_details([metric_error_class])}"
+            )
     return plan
 
 

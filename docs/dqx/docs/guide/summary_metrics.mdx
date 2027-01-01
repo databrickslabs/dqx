@@ -30,7 +30,7 @@ DQX automatically captures the following built-in metrics for every data quality
 | `error_row_count`        | `int`                                           | Number of rows that failed error-level checks                       |
 | `warning_row_count`      | `int`                                           | Number of rows that triggered warning-level checks                  |
 | `valid_row_count`        | `int`                                           | Number of rows that passed all checks (have no errors and warnings) |
-| `check_metrics`          | `string` (JSON)                                 | Per-check breakdown of error, warning, and checked row counts, stored as a JSON array of structs: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "user_metadata": {...}}, ...]`. Automatically included when checks are applied. See [Per-Check Metrics](#per-check-metrics). |
+| `check_metrics`          | `string` (JSON)                                 | Per-check breakdown of error, warning, checked row counts and violation rate, stored as a JSON array of structs: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "violation_rate": R, "severity": "...", "user_metadata": {...}}, ...]`. Automatically included when checks are applied. See [Per-Check Metrics](#per-check-metrics). |
 
 ### Per-Check Metrics
 
@@ -42,13 +42,13 @@ When checks are applied, DQX automatically includes a `check_metrics` metric tha
 
 `check_metrics` contains an entry for **every applied check**, not only the ones that failed. Checks that never triggered still appear with `error_count` and `warning_count` set to `0`. This differs from the row-level `_errors` / `_warnings` columns, which list only the checks that failed for a given row. As a result, the breakdown is derived from the applied checks (their names, fingerprints, and filters), so it cannot be reconstructed from the data alone — a check with zero violations leaves no trace in `_errors` / `_warnings`.
 
-The `check_metrics` value is a JSON-serialized array of structs, with one entry per applied check (here `passenger_incorrect_count` was applied but never triggered):
+The `check_metrics` value is a JSON-serialized array of structs, with one entry per applied check (here `passenger_incorrect_count` was applied but never triggered). Only `name_is_not_null_and_not_empty` and `passenger_incorrect_count` set [severity thresholds](#severity-thresholds), so only they have a `severity`:
 
 ```json
 [
-  {"check_name": "id_is_not_null", "rule_fingerprint": "c7cdc9ef...", "error_count": 5, "warning_count": 0, "checked_count": 100, "user_metadata": {"owner": "data-eng", "team": "ingest"}},
-  {"check_name": "name_is_not_null_and_not_empty", "rule_fingerprint": "8a41f0d2...", "error_count": 0, "warning_count": 3, "checked_count": 100},
-  {"check_name": "passenger_incorrect_count", "rule_fingerprint": "3e9b72aa...", "error_count": 0, "warning_count": 0, "checked_count": 40}
+  {"check_name": "id_is_not_null", "rule_fingerprint": "c7cdc9ef...", "error_count": 5, "warning_count": 0, "checked_count": 100, "violation_rate": 5.0, "user_metadata": {"owner": "data-eng", "team": "ingest"}},
+  {"check_name": "name_is_not_null_and_not_empty", "rule_fingerprint": "8a41f0d2...", "error_count": 0, "warning_count": 3, "checked_count": 100, "violation_rate": 3.0, "severity": "warn"},
+  {"check_name": "passenger_incorrect_count", "rule_fingerprint": "3e9b72aa...", "error_count": 0, "warning_count": 0, "checked_count": 40, "violation_rate": 0.0, "severity": "pass"}
 ]
 ```
 
@@ -58,6 +58,8 @@ Each entry contains:
 - `error_count` — number of rows where this check triggered an error (`0` if no rows failed the check)
 - `warning_count` — number of rows where this check triggered a warning (`0` if no rows failed the check)
 - `checked_count` — number of rows the check was applied to: rows matching the check's filter (the `filter` field, or a `row_filter` passed in the check function arguments), or all input rows when the check has no filter. This applies to row-level and dataset-level checks alike; for dataset-level checks it counts input rows, not groups. It is `0` when the check is skipped (e.g. because its columns or filter cannot be resolved). Skipped checks are still marked as `skipped` in `_errors` / `_warnings` unless `suppress_skipped` is enabled. Use it with `error_count` / `warning_count` to compute a per-check failure rate.
+- `violation_rate` — the rows this check flagged, as a percentage of the rows this check was applied to (`checked_count`), rounded to 2 decimals (e.g. `33.33`). Both numbers are row counts for the same check. For example, if `email_is_not_null` flags 300 rows out of 1,000 checked, its `violation_rate` is `30.0`. A check has a single `criticality`, so the flagged rows are the ones in its `error_count` or in its `warning_count`, whichever applies. A row is counted at most once per check, so the rate never exceeds 100, and a row that fails several checks is counted once in each of them. It is `null` when `checked_count` is `0`, for example when the check is skipped. Results written before DQX 0.14.0 are matched by check name, so when checks of both criticalities share a name, a row reported as both an error and a warning is counted once.
+- `severity` — the grade of the check's violation rate against its [severity thresholds](#severity-thresholds): `"error"`, `"warn"` or `"pass"`, or `null` when `violation_rate` is `null`. Only present when the check sets `severity_warn_if` or `severity_error_if`.
 - `user_metadata` — the check's own `user_metadata`, with values converted to strings the same way as in the row-level `_errors` / `_warnings` results (e.g. `true`, `0.95`). Only present when set on the check. Run-level metadata is stored separately in the `user_metadata` column of the metrics table.
 
 Error and warning counts are matched to row-level results by `rule_fingerprint`, so two checks with the same name get separate counts. When `compute_summary_metrics` runs on results written before DQX 0.14.0 (which have no `rule_fingerprint` in `_errors` / `_warnings`), counts are matched by check name instead.
@@ -73,16 +75,69 @@ SELECT
   check.warning_count,
   check.checked_count,
   check.error_count / NULLIF(check.checked_count, 0) AS error_rate,
+  check.violation_rate,
+  check.severity,
   check.user_metadata
 FROM main.analytics.dq_metrics
 LATERAL VIEW explode(
   from_json(
     metric_value,
-    'array<struct<check_name:string,rule_fingerprint:string,error_count:bigint,warning_count:bigint,checked_count:bigint,user_metadata:map<string,string>>>'
+    'array<struct<check_name:string,rule_fingerprint:string,error_count:bigint,warning_count:bigint,checked_count:bigint,violation_rate:double,severity:string,user_metadata:map<string,string>>>'
   )
 ) AS check
 WHERE metric_name = 'check_metrics'
 ```
+
+### Severity Thresholds
+
+<FeatureTags>
+  <AvailableSinceVersion version="0.19.0" heading={false} />
+</FeatureTags>
+
+A check reports every violating row at its declared `criticality`. To judge a check by how many rows it flags across the whole dataset, set one or both of these optional fields on the check:
+
+- `severity_warn_if` — the check is graded `"warn"` when its violation rate meets this condition.
+- `severity_error_if` — the check is graded `"error"` when its violation rate meets this condition. It takes precedence over `severity_warn_if`.
+
+Each condition is an operator (`>=` or `>`) followed by a percentage between 0 and 100, for example `">= 5"` or `"> 12.5"`. Only these two operators are accepted because a check is graded worse as its violation rate grows. DQX validates the format when a rule is built and when metadata checks are validated. The thresholds don't change which rows are reported or at what criticality: the check still adds violating rows to the `_errors` or `_warnings` reporting columns at its `criticality`, and the thresholds add the `severity` field to the summary metrics check's entry in `check_metrics`, which is `"pass"` when no condition is met. The conditions are compared with the unrounded violation rate, so `"> 0"` grades any violation even when the reported `violation_rate` rounds to `0.0`.
+
+For example, to report every row with a missing email as a warning, but grade the check as an error once more than 20% of the rows are affected:
+
+<Tabs>
+  <TabItem value="Python" label="Python" default>
+    ```python
+    from databricks.labs.dqx import check_funcs
+    from databricks.labs.dqx.rule import DQRowRule
+
+    checks = [
+        DQRowRule(
+            name="email_is_not_null",
+            criticality="warn",
+            check_func=check_funcs.is_not_null,
+            column="email",
+            severity_warn_if=">= 5",
+            severity_error_if="> 20",
+        ),
+    ]
+    ```
+  </TabItem>
+  <TabItem value="YAML" label="YAML">
+    ```yaml
+    - name: email_is_not_null
+      criticality: warn
+      check:
+        function: is_not_null
+        arguments:
+          column: email
+      severity_warn_if: ">= 5"
+      severity_error_if: "> 20"
+    ```
+  </TabItem>
+</Tabs>
+
+If 300 of 1,000 rows have no email, the check's entry in `check_metrics` contains `"error_count": 0, "warning_count": 300, "violation_rate": 30.0, "severity": "error"`. You can read the `severity` field in your own reporting or alerting queries on the metrics table, as in the query above.
+
+The thresholds are part of the rule fingerprint when they are set, so adding or changing a threshold creates a new rule set version in checks storage. Rules without thresholds keep their existing fingerprints.
 
 ### Custom Metrics
 
@@ -468,7 +523,7 @@ Persist the checked data as a table so the result columns are available downstre
   </TabItem>
 </Tabs>
 
-See the [Lakeflow pipeline demo](https://github.com/databrickslabs/dqx/blob/v0.17.2/demos/dqx_dlt_demo.py) for a complete example, or the [quarantine variant](https://github.com/databrickslabs/dqx/blob/v0.17.2/demos/dqx_dlt_demo_quarantine.py) that splits valid and invalid records into separate tables.
+See the [Lakeflow pipeline demo](https://github.com/databrickslabs/dqx/blob/v0.18.0/demos/dqx_dlt_demo.py) for a complete example, or the [quarantine variant](https://github.com/databrickslabs/dqx/blob/v0.18.0/demos/dqx_dlt_demo_quarantine.py) that splits valid and invalid records into separate tables.
 
 <Admonition type="warning" title="Incremental materialized views">
 `compute_summary_metrics` stamps each metrics row with a `run_id` and `run_time`. Without static values these are non-deterministic across pipeline runs. To enable incremental updates to the metrics, override the *run_time_overwrite* and *run_id_overwrite* with static values when creating the `DQEngine` by passing `ExtraParams`.
@@ -508,7 +563,7 @@ Compute metrics per micro-batch using a [foreachBatch sink](https://docs.databri
   </TabItem>
 </Tabs>
 
-See the [Lakeflow foreachBatch sink demo](https://github.com/databrickslabs/dqx/blob/v0.17.2/demos/dqx_dlt_demo_foreach_batch.py) and its [quarantine variant](https://github.com/databrickslabs/dqx/blob/v0.17.2/demos/dqx_dlt_demo_foreach_batch_quarantine.py) for complete examples.
+See the [Lakeflow foreachBatch sink demo](https://github.com/databrickslabs/dqx/blob/v0.18.0/demos/dqx_dlt_demo_foreach_batch.py) and its [quarantine variant](https://github.com/databrickslabs/dqx/blob/v0.18.0/demos/dqx_dlt_demo_foreach_batch_quarantine.py) for complete examples.
 
 ##### Using a windowed streaming table (per-window history)
 
@@ -672,7 +727,7 @@ Summary metrics can be written and centralized in a delta table. The metrics tab
 | `checks_location`     | `STRING`              | Location where checks are stored (table name or file path), if known.                                                                                                                                                                                                                                                                                                    |
 | `rule_set_fingerprint`| `STRING`              | SHA-256 fingerprint of the rule set used for this run. Enables correlation with checks storage and results. Populated automatically when applying checks or saving results.                                                                                                                                                                                              |
 | `metric_name`         | `STRING`              | Name of the metric (e.g., 'input_row_count').                                                                                                                                                                                                                                                                                                                            |
-| `metric_value`        | `STRING`              | Value of the metric. All values are stored as strings — numeric metrics (e.g. `input_row_count`) are string-encoded integers, and `check_metrics` is a JSON string: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "user_metadata": {...}}, ...]` (`user_metadata` only when set on the check; see [Per-Check Metrics](#per-check-metrics)). Cast to the appropriate type when querying (e.g. `CAST(metric_value AS INT)` for counts, or parse JSON for `check_metrics`).    |
+| `metric_value`        | `STRING`              | Value of the metric. All values are stored as strings — numeric metrics (e.g. `input_row_count`) are string-encoded integers, and `check_metrics` is a JSON string: `[{"check_name": "...", "rule_fingerprint": "...", "error_count": N, "warning_count": N, "checked_count": N, "violation_rate": R, "severity": "...", "user_metadata": {...}}, ...]` (`severity` only when the check sets a severity threshold, `user_metadata` only when set on the check; see [Per-Check Metrics](#per-check-metrics)). Cast to the appropriate type when querying (e.g. `CAST(metric_value AS INT)` for counts, or parse JSON for `check_metrics`).    |
 | `run_time`            | `TIMESTAMP`           | Run timestamp when the summary metrics were calculated.                                                                                                                                                                                                                                                                                                                  |
 | `error_column_name`   | `STRING`              | Name of the error column in the output or quarantine table containing per row quality checking results (default: '_errors').                                                                                                                                                                                                                                             |
 | `warning_column_name` | `STRING`              | Name of the warning column in the output or quarantine table containing per row quality checking results (default: '_warnings').                                                                                                                                                                                                                                         |

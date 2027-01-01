@@ -590,13 +590,16 @@ function ResultsBody({
   const sevRanks = Object.fromEntries(severities.map((s) => [s.name, s.rank]));
 
   // Failing records: NON-suspense so filter changes refetch only this section.
+  const failedRowsParams = {
+    ...facetQueryParams(filters),
+    run_id: failedRowsRunId,
+    include_drafts: draftsParam,
+  };
   const failedRowsQuery = useGetDqResultsFailedRows(
     tableFqn,
     {
-      ...facetQueryParams(filters),
-      run_id: failedRowsRunId,
+      ...failedRowsParams,
       limit: 200,
-      include_drafts: draftsParam,
     },
     {
       query: { placeholderData: keepPreviousData, ...RESULTS_QUERY_OPTIONS },
@@ -1106,7 +1109,7 @@ function ResultsBody({
                     shownRunId: failedRows?.run_id,
                     isPlaceholderData: failedRowsQuery.isPlaceholderData,
                   })}
-                  includeDrafts={draftsParam}
+                  params={failedRowsParams}
                   tableName={tableName}
                 />
               )}
@@ -1123,7 +1126,7 @@ function ResultsBody({
               ) : (
                 <FailingRecordsTable
                   rows={failingRows}
-                  total={failedRows?.total}
+                  total={failedRows?.total ?? undefined}
                   loading={failedRowsQuery.isFetching || failedRowsQuery.isPending}
                   severityColors={sevColors}
                   severityRanks={sevRanks}

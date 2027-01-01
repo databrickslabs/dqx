@@ -6,6 +6,10 @@ import type { RuleParameter } from "@/lib/api";
 import { parameterInputFamily } from "@/lib/apply-time-params";
 import { TypedCell } from "@/components/rules/test/TypedCell";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+
+// Radix Select items cannot carry an empty value, so "no value" uses a sentinel.
+const BOOLEAN_NONE_VALUE = "__none__";
 
 // No native number spinner: it's tiny, crowds the value and the lock icon,
 // and stepping by 1 isn't useful for thresholds or limits.
@@ -195,6 +199,51 @@ export function ParameterValueInput({
   // `fill` stretches to the parent.
   const valueCh = clampCh((value || nonePlaceholder).length, VALUE_MIN_CH, VALUE_MAX_CH);
   const cellStyle = fill ? undefined : { width: `calc(${valueCh}ch + 1rem)` };
+  if (family === "boolean") {
+    return (
+      <span
+        className={cn(
+          "inline-flex h-6 items-center rounded-md border bg-background pr-0.5",
+          fill ? "w-full min-w-0" : "max-w-full shrink-0",
+          disabled && "opacity-60",
+          invalid && "border-destructive",
+          className,
+        )}
+        aria-label={ariaLabel}
+      >
+        <Select
+          value={value === "" ? BOOLEAN_NONE_VALUE : value}
+          onValueChange={(next) => onChange(next === BOOLEAN_NONE_VALUE ? "" : next)}
+          disabled={disabled}
+        >
+          <SelectTrigger
+            className="h-6 min-w-[5rem] border-0 bg-transparent py-0 px-2 font-mono text-xs shadow-none dark:bg-transparent dark:hover:bg-transparent"
+            aria-label={ariaLabel ?? t("ruleTest.cellBooleanLabel")}
+          >
+            <SelectValue placeholder={nonePlaceholder} />
+          </SelectTrigger>
+          <SelectContent position="popper">
+            <SelectItem value={BOOLEAN_NONE_VALUE} className="text-xs">
+              {nonePlaceholder}
+            </SelectItem>
+            <SelectItem value="true" className="font-mono text-xs">
+              true
+            </SelectItem>
+            <SelectItem value="false" className="font-mono text-xs">
+              false
+            </SelectItem>
+            {/* A stored value that isn't exactly true/false (e.g. "True" from an import) stays visible. */}
+            {value !== "" && value !== "true" && value !== "false" && (
+              <SelectItem value={value} className="font-mono text-xs">
+                {value}
+              </SelectItem>
+            )}
+          </SelectContent>
+        </Select>
+        {lock ? <LockAffordance {...lock} /> : null}
+      </span>
+    );
+  }
   if (type === "list" || type === "ref_column") {
     return (
       <span className={cn(fill ? "inline-flex w-full min-w-0" : "inline-flex min-w-[12rem] max-w-full", invalid && "[&>div]:border-destructive", className)} aria-label={ariaLabel}>

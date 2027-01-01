@@ -14,6 +14,12 @@ coverage:
         target: auto
         threshold: 0.5% # The minimum coverage threshold for the patch
 
+# PRs only run the test suites of the boundaries they change (see .github/scripts/changed-boundaries.sh),
+# so a flag that was not uploaded keeps its last known coverage instead of dropping out of the report.
+flag_management:
+  default_rules:
+    carryforward: true
+
 component_management:
   default_rules:
     statuses:
@@ -37,6 +43,17 @@ component_management:
         - type: project
           target: auto
           threshold: 2.0%
+    # How much of the anomaly package AnomalyDetection-Core alone covers (its flags only). Informational:
+    # it shows what a pull request that skips AnomalyDetection-Extended actually tests.
+    - component_id: anomaly_core
+      name: dqx-anomaly-core
+      paths:
+        - src/databricks/labs/dqx/anomaly/**
+      flag_regexes:
+        - "^anomaly(-serverless)?$"
+      statuses:
+        - type: project
+          informational: true
     - component_id: app
       name: dqx-app
       paths:

@@ -728,9 +728,13 @@ export function MultiTableResultsSection({
   // Single-table invalid samples (E2). The hook is always called (rules of
   // hooks) but disabled until a single table is selected. Per-table row-level
   // fetch via the Task 7 OBO-gated failed-rows endpoint (FQN-keyed).
+  const failedRowsParams = {
+    ...facetQueryParams(filters),
+    include_drafts: draftsParam,
+  };
   const failedRowsQuery = useGetDqResultsFailedRows(
     selectedFqn ?? "",
-    { limit: 200, include_drafts: draftsParam },
+    { ...failedRowsParams, limit: 200 },
     {
       query: {
         enabled: Boolean(selectedFqn),
@@ -1382,7 +1386,7 @@ export function MultiTableResultsSection({
                       shownRunId: failedRows?.run_id,
                       isPlaceholderData: failedRowsQuery.isPlaceholderData,
                     })}
-                    includeDrafts={draftsParam}
+                    params={failedRowsParams}
                     tableName={selectedTable}
                   />
                 )}
@@ -1405,7 +1409,7 @@ export function MultiTableResultsSection({
                 ) : (
                   <FailingRecordsTable
                     rows={failingRows}
-                    total={failedRows?.total}
+                    total={failedRows?.total ?? undefined}
                     loading={failedRowsQuery.isFetching || failedRowsQuery.isPending}
                     severityColors={sevColors}
                     severityRanks={sevRanks}

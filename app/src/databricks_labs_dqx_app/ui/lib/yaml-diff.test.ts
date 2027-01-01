@@ -1,5 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { alignKeys, diffLines, inlineChange, itemRows, itemStatus, toYaml, unifiedRows } from "./yaml-diff";
+import { alignKeys, diffLines, inlineChange, itemRows, itemStatus, toYaml, unifiedRows, yamlKeyPaths } from "./yaml-diff";
+
+describe("yamlKeyPaths", () => {
+  test("a line's path is the keys above it, list items included", () => {
+    expect(yamlKeyPaths(["check:", "  function: f", "  arguments:", "    column: id", "  - x", "name: n"])).toEqual([
+      "check",
+      "check.function",
+      "check.arguments",
+      "check.arguments.column",
+      "check.arguments[]",
+      "name",
+    ]);
+  });
+});
+
+describe("diffLines key-aware pairing", () => {
+  test("a renamed value pairs with its own key, not with an unrelated removed line", () => {
+    // Position pairing would put `x: 1` opposite `name: B`; the key path pairs `name:` with `name:`.
+    const rows = diffLines("x: 1\nname: A", "name: B");
+    const modified = rows.find((r) => r.left?.tag === "removed" && r.right?.tag === "added");
+    expect(modified?.left?.text).toBe("name: A");
+    expect(modified?.right?.text).toBe("name: B");
+    expect(rows.filter((r) => r.left?.text === "x: 1")).toEqual([
+      { left: { text: "x: 1", tag: "removed" }, right: null },
+    ]);
+  });
+
+  test("the rename is one modified line with its changed word marked on each side", () => {
+    const [row] = diffLines("name: id_not_null", "name: id_check").filter((r) => r.left && r.right);
+    expect(row.left && row.right && inlineChange(row.left.text, row.right.text).changed).toBe("id_not_null");
+    expect(row.left && row.right && inlineChange(row.right.text, row.left.text).changed).toBe("id_check");
+  });
+});
 
 describe("diffLines", () => {
   test("pairs a changed line opposite its replacement", () => {

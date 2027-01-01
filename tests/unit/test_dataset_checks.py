@@ -178,6 +178,49 @@ def test_compare_datasets_rejects_streaming_dataframes(streaming_side: str, rais
         apply(df, spark, {"ref_df": ref_df})
 
 
+def _streaming_dataframe() -> DataFrame:
+    """A DataFrame that compare_datasets rejects as soon as it reads it, which shows where it read from."""
+    frame = create_autospec(DataFrame, instance=True)
+    frame.isStreaming = True
+    return frame
+
+
+def test_ref_table_reads_a_supplied_dataframe_when_ref_dfs_resolve_ref_tables():
+    _, apply = check_funcs.compare_datasets(columns=["id"], ref_columns=["id"], ref_table="cat.sch.ref")
+    df = create_autospec(DataFrame, instance=True)
+    df.isStreaming = False
+    spark = create_autospec(SparkSession, instance=True)
+
+    with pytest.raises(InvalidParameterError, match="does not support streaming inputs"):
+        apply(df, spark, check_funcs.RefTableDataFrames({"cat.sch.ref": _streaming_dataframe()}))
+    spark.table.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "resolves_ref_tables, supplied_name",
+    [
+        (False, "cat.sch.ref"),  # a plain dict only serves ref_df_name
+        (True, "cat.sch.other"),  # opted in, but nothing is supplied under this table's name
+    ],
+)
+def test_ref_table_reads_the_catalog_unless_a_dataframe_is_supplied_for_it(
+    resolves_ref_tables: bool, supplied_name: str
+):
+    _, apply = check_funcs.compare_datasets(columns=["id"], ref_columns=["id"], ref_table="cat.sch.ref")
+    df = create_autospec(DataFrame, instance=True)
+    df.isStreaming = False
+    supplied = create_autospec(DataFrame, instance=True)
+    ref_dfs: dict[str, DataFrame] = (
+        check_funcs.RefTableDataFrames({supplied_name: supplied}) if resolves_ref_tables else {supplied_name: supplied}
+    )
+    spark = create_autospec(SparkSession, instance=True)
+    spark.table.return_value = _streaming_dataframe()
+
+    with pytest.raises(InvalidParameterError, match="does not support streaming inputs"):
+        apply(df, spark, ref_dfs)
+    spark.table.assert_called_once_with("cat.sch.ref")
+
+
 def test_sql_query_empty_merge_columns():
     """Test that empty list for merge_columns is treated the same as None (dataset-level check)."""
     # Should not raise an error - empty list is normalized to None
@@ -794,6 +837,7 @@ def test_mad_bounds_are_built_without_driver_action():
 def test_dataset_sql_query_builds_lazy_single_row_validation():
     current_df = create_autospec(DataFrame)
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
     spark = create_autospec(SparkSession)
     rule = DQDatasetRule(
         check_func=check_funcs.sql_query,
@@ -810,11 +854,14 @@ def test_dataset_sql_query_builds_lazy_single_row_validation():
 
 def test_sql_query_runs_on_result_of_previous_checks():
     current_df = create_autospec(DataFrame)
+    current_df.columns = ["id", "_errors"]
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
+    original_df.columns = ["id"]
     spark = create_autospec(SparkSession)
     rule = DQDatasetRule(
         check_func=check_funcs.sql_query,
-        check_func_kwargs={"query": "SELECT count(*) > 0 AS condition FROM {{ input_view }} WHERE _errors IS NULL"},
+        check_func_kwargs={"query": "SELECT count(*) > 0 AS condition FROM {{ input_view }} WHERE _ERRORS IS NULL"},
     )
 
     DQDatasetRuleExecutor(rule).apply(current_df, spark, input_df=original_df)
@@ -823,9 +870,32 @@ def test_sql_query_runs_on_result_of_previous_checks():
     original_df.createOrReplaceTempView.assert_not_called()
 
 
+@pytest.mark.parametrize("merge_columns", [None, ["id"]])
+def test_sql_query_runs_on_input_when_not_referring_to_added_columns(merge_columns):
+    current_df = create_autospec(DataFrame)
+    current_df.columns = ["id", "_errors"]
+    original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
+    original_df.columns = ["id"]
+    spark = create_autospec(SparkSession)
+    rule = DQDatasetRule(
+        check_func=check_funcs.sql_query,
+        check_func_kwargs={
+            "query": "SELECT id, id_errors IS NULL AS condition FROM {{ input_view }}",
+            "merge_columns": merge_columns,
+        },
+    )
+
+    DQDatasetRuleExecutor(rule).apply(current_df, spark, input_df=original_df)
+
+    original_df.createOrReplaceTempView.assert_called_once()
+    current_df.createOrReplaceTempView.assert_not_called()
+
+
 def test_sql_query_registers_only_referenced_dataframes():
     current_df = create_autospec(DataFrame)
     original_df = create_autospec(DataFrame)
+    original_df.isStreaming = False
     used_ref = create_autospec(DataFrame)
     unused_ref = create_autospec(DataFrame)
     spark = create_autospec(SparkSession)
@@ -954,3 +1024,75 @@ def _count_expression() -> Column:
 
 def _add_no_condition(df: DataFrame) -> DataFrame:
     return df
+
+
+def test_compare_datasets_fuzzy_match_rejects_empty_key_columns():
+    with pytest.raises(InvalidParameterError, match="requires at least one key column"):
+        check_funcs.compare_datasets([], [], "ref_df", fuzzy_matching_options={"max_distance": 1})
+
+
+def test_has_fuzzy_match_rejects_empty_key_columns():
+    with pytest.raises(InvalidParameterError, match="requires at least one key column"):
+        check_funcs.has_fuzzy_match([], [], {"max_distance": 1}, "ref_df")
+
+
+@pytest.mark.parametrize(
+    "negate, expected_name", [(False, "a_has_no_fuzzy_match_in_ref_ref_a"), (True, "a_has_fuzzy_match_in_ref_ref_a")]
+)
+def test_has_fuzzy_match_result_name(negate, expected_name):
+    rule = DQDatasetRule(
+        check_func=check_funcs.has_fuzzy_match,
+        columns=["a"],
+        check_func_kwargs={
+            "ref_columns": ["ref_a"],
+            "ref_df_name": "ref_df",
+            "fuzzy_matching_options": {"max_distance": 1},
+            "negate": negate,
+        },
+    )
+    assert rule.name == expected_name
+
+
+def test_has_fuzzy_match_requires_fuzzy_match():
+    with pytest.raises(MissingParameterError, match="'fuzzy_matching_options' is required"):
+        DQDatasetRule(
+            check_func=check_funcs.has_fuzzy_match,
+            columns=["a"],
+            check_func_kwargs={"ref_columns": ["a"], "ref_df_name": "ref_df", "fuzzy_matching_options": None},
+        )
+
+
+@pytest.mark.parametrize(
+    "ref_df_name, ref_table, ref_columns, expected_exception, expected_message",
+    [
+        ("ref_df", "table", ["a"], InvalidParameterError, "Both 'ref_df_name' and 'ref_table' were provided"),
+        (None, None, ["a"], MissingParameterError, "Either 'ref_df_name' or 'ref_table' is required"),
+        (None, "table", ["a", "b"], InvalidParameterError, "'columns' has 1 entries but 'ref_columns' has 2"),
+    ],
+)
+def test_has_fuzzy_match_reference_exceptions(
+    ref_df_name, ref_table, ref_columns, expected_exception, expected_message
+):
+    with pytest.raises(expected_exception, match=expected_message):
+        check_funcs.has_fuzzy_match(["a"], ref_columns, {"max_distance": 1}, ref_df_name, ref_table)
+
+
+def test_has_fuzzy_match_rejects_streaming_dataframes():
+    _, apply = check_funcs.has_fuzzy_match(["a"], ["a"], {"max_distance": 1}, "ref_df")
+    df = create_autospec(DataFrame, instance=True)
+    df.isStreaming = True
+    ref_df = create_autospec(DataFrame, instance=True)
+    spark = create_autospec(SparkSession, instance=True)
+    with pytest.raises(InvalidParameterError, match="does not support streaming inputs"):
+        apply(df, spark, {"ref_df": ref_df})
+
+
+@pytest.mark.parametrize("conflict", [{"check_missing_records": True}, {"raise_on_duplicate_keys": True}])
+def test_compare_datasets_rejects_fuzzy_match_with_incompatible_options(conflict):
+    with pytest.raises(InvalidParameterError, match="Fuzzy matching cannot be combined"):
+        check_funcs.compare_datasets(["id"], ["id"], "ref_df", fuzzy_matching_options={"max_distance": 1}, **conflict)
+
+
+def test_compare_datasets_rejects_invalid_fuzzy_match():
+    with pytest.raises(InvalidParameterError, match="Unknown 'fuzzy_matching_options' options: threshold"):
+        check_funcs.compare_datasets(["id"], ["id"], "ref_df", fuzzy_matching_options={"threshold": 1})

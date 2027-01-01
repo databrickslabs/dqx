@@ -130,6 +130,17 @@ def test_gate_allows_exact_setup_authentication_and_health_routes(gated_client: 
     assert gated_client.get("/api/v1/config/workspace-host").status_code == 200
 
 
+def test_gate_blocks_normal_api_while_startup_checks_run(
+    gated_app: tuple[FastAPI, SetupRuntime, list[str]], gated_client: TestClient
+) -> None:
+    _, runtime, dependency_calls = gated_app
+    runtime.publish(SetupReport(state=SetupState.CHECKING, steps=()))
+
+    assert gated_client.get("/api/v1/home/stats").status_code == 503
+    assert dependency_calls == []
+    assert gated_client.get("/api/v1/setup/status").status_code == 200
+
+
 def test_gate_blocks_database_backed_current_user_role(
     gated_app: tuple[FastAPI, SetupRuntime, list[str]], gated_client: TestClient
 ) -> None:

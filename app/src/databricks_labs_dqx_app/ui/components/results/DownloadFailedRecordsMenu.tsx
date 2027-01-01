@@ -9,7 +9,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { getDqResultsFailedRows } from "@/lib/api";
+import { getDqResultsFailedRows, type GetDqResultsFailedRowsParams } from "@/lib/api";
 import { failedRecordsFilename, type ExportFormat } from "./failedRecordsExport";
 import {
   outcomeNotices,
@@ -21,7 +21,7 @@ import {
 /**
  * "Download ▾" dropdown for the failed-records export. Lives inline with the
  * subheader (Failed Records / Invalid samples). On either item, it pages
- * through the WHOLE undrilled set (not the 200-capped, filtered
+ * through the WHOLE filtered set (not the 200-capped
  * on-screen rows), then builds the file named
  * `<friendly table>_<YYYY-MM-DD>_invalid_records`. Shows the count while
  * fetching; click it to cancel.
@@ -29,15 +29,15 @@ import {
 export function DownloadFailedRecordsMenu({
   tableFqn,
   runId,
-  includeDrafts,
+  params,
   tableName,
 }: {
   /** Table to export. */
   tableFqn: string;
   /** Run to export; latest when omitted. */
   runId?: string | null;
-  /** Count draft runs too. */
-  includeDrafts?: boolean;
+  /** Filters of the on-screen query. */
+  params?: GetDqResultsFailedRowsParams;
   /** Friendly table name (not catalog.schema.table) for the filename. */
   tableName?: string | null;
 }) {
@@ -56,7 +56,7 @@ export function DownloadFailedRecordsMenu({
   }) => {
     const res = await getDqResultsFailedRows(
       tableFqn,
-      { run_id: pageRunId, after, limit, include_drafts: includeDrafts },
+      { ...params, run_id: pageRunId, after, limit },
       { signal },
     );
     return res.data;

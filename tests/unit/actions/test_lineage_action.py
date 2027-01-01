@@ -152,3 +152,23 @@ def test_execute_escapes_single_quotes_in_the_inlined_table_name(monkeypatch) ->
     assert queries
     assert all("'cat.sch.o\\'brien'" in query for query in queries)
     assert not any("o''brien" in query for query in queries)
+
+
+def test_execute_rejects_lineage_location_with_trailing_newline(caplog) -> None:
+    """A location with a trailing newline isn't a table name (TABLE_PATTERN ends with \\Z, as quote_table_name
+    requires) nor a storage path, so the write fails with a config error before anything is written, and no
+    COMMENT ON statement runs."""
+    spark = create_autospec(SparkSession, instance=True)
+    spark.createDataFrame.return_value = _mock_empty_dataframe()
+    spark.sql.return_value = _mock_empty_dataframe()
+
+    action = CollectLineageAction(
+        output_config=OutputConfig(location="cat.sch.lineage\n"),
+        config=LineageActionConfig(column_upstream=None, column_downstream=None),
+    )
+    with caplog.at_level("WARNING", logger=lineage_mod.__name__):
+        result = action.execute(_make_context(input_location="cat.sch.src"), _make_services(spark=spark))
+
+    assert result.status == ActionStatus.CONFIG_ERROR
+    assert any("Invalid output location" in record.getMessage() for record in caplog.records)
+    assert not any("COMMENT ON" in call.args[0] for call in spark.sql.call_args_list)

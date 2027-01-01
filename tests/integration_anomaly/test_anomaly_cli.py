@@ -7,6 +7,7 @@ from databricks.labs.dqx.cli import logs, train_anomaly
 from databricks.labs.dqx.errors import InvalidConfigError
 
 
+@pytest.mark.anomaly_core
 def test_train_anomaly_cli(spark, setup_anomaly_deployed_workflow, caplog):
     """Run the anomaly-trainer workflow via the CLI command and verify the model is in the registry."""
     installation_ctx, run_config, registry_table, model_name = setup_anomaly_deployed_workflow()

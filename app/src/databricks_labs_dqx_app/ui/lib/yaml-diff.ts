@@ -32,11 +32,85 @@ export interface DiffRow {
   right: DiffCell | null;
 }
 
+/** A diff line with the YAML key path it sits under (see yamlKeyPaths). */
+interface Op {
+  text: string;
+  tag: LineTag;
+  path: string;
+}
+
+const YAML_KEY = /^("[^"]*"|'[^']*'|[^\s"'#][^:]*?):(?=\s|$)/;
+
+/**
+ * The YAML key path of each line: `check.arguments.column` for the line
+ * `column: id` under `check:` / `arguments:`. A list item's content sits
+ * after its dash, so `- name: x` is a key at that column. A line with no key
+ * (a list scalar) takes its parent's path with `[]` appended.
+ */
+export function yamlKeyPaths(lines: string[]): string[] {
+  const stack: { column: number; key: string }[] = [];
+  return lines.map((line) => {
+    const indent = /^ */.exec(line)?.[0].length ?? 0;
+    const dashes = /^ *((?:- +)*)/.exec(line)?.[1].length ?? 0;
+    const column = indent + dashes;
+    while (stack.length && stack[stack.length - 1].column >= column) stack.pop();
+    const ancestors = stack.map((entry) => entry.key);
+    const match = YAML_KEY.exec(line.slice(column));
+    if (!match) return `${ancestors.join(".")}[]`;
+    const key = match[1].replace(/^["']|["']$/g, "");
+    stack.push({ column, key });
+    return [...ancestors, key].join(".");
+  });
+}
+
+/**
+ * Pairs the removed and added lines of one change hunk. Lines under the same
+ * key path (a `name:` line with a `name:` line) are paired first, in order,
+ * so a changed value meets its own key even when the hunk also holds an
+ * unrelated removed line. The lines between those pairs are paired by position.
+ */
+function pairHunk(removed: Op[], added: Op[]): DiffRow[] {
+  const anchors: [number, number][] = [];
+  let from = 0;
+  removed.forEach((line, ri) => {
+    const ai = added.findIndex((candidate, idx) => idx >= from && candidate.path === line.path);
+    if (ai >= 0) {
+      anchors.push([ri, ai]);
+      from = ai + 1;
+    }
+  });
+  const stops: [number, number][] = [...anchors, [removed.length, added.length]];
+  const rows: DiffRow[] = [];
+  let r0 = 0;
+  let a0 = 0;
+  for (const [ri, ai] of stops) {
+    const gapRemoved = removed.slice(r0, ri);
+    const gapAdded = added.slice(a0, ai);
+    const max = Math.max(gapRemoved.length, gapAdded.length);
+    for (let k = 0; k < max; k++) {
+      rows.push({
+        left: gapRemoved[k] ? toCell(gapRemoved[k]) : null,
+        right: gapAdded[k] ? toCell(gapAdded[k]) : null,
+      });
+    }
+    if (ri < removed.length) rows.push({ left: toCell(removed[ri]), right: toCell(added[ai]) });
+    r0 = ri + 1;
+    a0 = ai + 1;
+  }
+  return rows;
+}
+
+function toCell(op: Op): DiffCell {
+  return { text: op.text, tag: op.tag };
+}
+
 export function diffLines(previous: string, proposed: string): DiffRow[] {
   const a = previous.length ? previous.split("\n") : [];
   const b = proposed.length ? proposed.split("\n") : [];
   const n = a.length;
   const m = b.length;
+  const pathsA = yamlKeyPaths(a);
+  const pathsB = yamlKeyPaths(b);
 
   // lcs[i][j] = length of LCS of a[i:] and b[j:]
   const lcs: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
@@ -46,46 +120,49 @@ export function diffLines(previous: string, proposed: string): DiffRow[] {
     }
   }
 
-  const ops: DiffCell[] = [];
+  const ops: Op[] = [];
   let i = 0;
   let j = 0;
   while (i < n && j < m) {
     if (a[i] === b[j]) {
-      ops.push({ text: a[i], tag: "equal" });
+      ops.push({ text: a[i], tag: "equal", path: pathsA[i] });
       i++;
       j++;
     } else if (lcs[i + 1][j] >= lcs[i][j + 1]) {
-      ops.push({ text: a[i], tag: "removed" });
+      ops.push({ text: a[i], tag: "removed", path: pathsA[i] });
       i++;
     } else {
-      ops.push({ text: b[j], tag: "added" });
+      ops.push({ text: b[j], tag: "added", path: pathsB[j] });
       j++;
     }
   }
-  while (i < n) ops.push({ text: a[i++], tag: "removed" });
-  while (j < m) ops.push({ text: b[j++], tag: "added" });
+  while (i < n) {
+    ops.push({ text: a[i], tag: "removed", path: pathsA[i] });
+    i++;
+  }
+  while (j < m) {
+    ops.push({ text: b[j], tag: "added", path: pathsB[j] });
+    j++;
+  }
 
   const rows: DiffRow[] = [];
   let k = 0;
   while (k < ops.length) {
     if (ops[k].tag === "equal") {
-      const cell = ops[k];
+      const cell = toCell(ops[k]);
       rows.push({ left: cell, right: cell });
       k++;
       continue;
     }
-    // Gather the contiguous run of non-equal ops and pair removed with added.
-    const removed: DiffCell[] = [];
-    const added: DiffCell[] = [];
+    // Gather the contiguous run of non-equal ops (one change hunk) and pair its lines.
+    const removed: Op[] = [];
+    const added: Op[] = [];
     while (k < ops.length && ops[k].tag !== "equal") {
       if (ops[k].tag === "removed") removed.push(ops[k]);
       else added.push(ops[k]);
       k++;
     }
-    const max = Math.max(removed.length, added.length);
-    for (let r = 0; r < max; r++) {
-      rows.push({ left: removed[r] ?? null, right: added[r] ?? null });
-    }
+    rows.push(...pairHunk(removed, added));
   }
   return rows;
 }

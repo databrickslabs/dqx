@@ -1477,7 +1477,7 @@ class TestFailedRowsShapeAndFilters:
             )
         ]
         body = client.get(FAILED_ROWS_URL).json()
-        assert body["total"] == 1
+        assert body["total"] is None
         row = body["rows"][0]
         assert row["record_key"] == "q1"
         assert row["row_values"] == {"id": "1", "amount": None}
@@ -1684,11 +1684,11 @@ class TestFailedRowsTrueTotal:
         body = client.get(FAILED_ROWS_URL, params={"run_id": "r2"}).json()
         assert body["total"] == 960  # r2's count, not r1's (1) or the sample size
 
-    def test_missing_metrics_falls_back_to_sample_count(self, client, sql_mock):
-        # dq_metrics has no row for the run — degrade to the scanned count
-        # rather than reporting a wrong or empty total.
+    def test_missing_metrics_reports_unknown_total(self, client, sql_mock):
+        # dq_metrics has no row for the run — do not pretend the page size
+        # is the full set (downloads would stop after one page).
         sql_dispatch(sql_mock, quarantine_rows=[quarantine_row("q1")], metrics_rows=[])
-        assert client.get(FAILED_ROWS_URL).json()["total"] == 1
+        assert client.get(FAILED_ROWS_URL).json()["total"] is None
 
     def test_faceted_total_skips_metrics_read(self, client, sql_mock):
         # With filters active the true FILTERED count can't come from the
@@ -1755,9 +1755,9 @@ class TestFailedRowsPaging:
         assert body["next_cursor"] == expected_cursor
         assert body["run_id"] == "r1"
 
-    def test_empty_run_has_no_run_id_even_when_pinned(self, client, sql_mock):
+    def test_empty_run_keeps_the_pinned_run_id(self, client, sql_mock):
         sql_dispatch(sql_mock, quarantine_rows=[])
-        assert client.get(FAILED_ROWS_URL, params={"run_id": "r1"}).json() == EMPTY_FAILED_ROWS
+        assert client.get(FAILED_ROWS_URL, params={"run_id": "r1"}).json() == {**EMPTY_FAILED_ROWS, "run_id": "r1"}
 
     def test_after_pushes_the_keyset_predicate_for_the_pinned_run(self, client, sql_mock):
         assert client.get(FAILED_ROWS_URL, params={"run_id": "r1", "after": self.CURSOR}).status_code == 200
@@ -1790,7 +1790,7 @@ class TestFailedRowsPaging:
         obo_sql_mock.query.side_effect = RuntimeError("PERMISSION_DENIED")
         resp = client.get(FAILED_ROWS_URL, params={"run_id": "r1", "after": self.CURSOR})
         assert resp.status_code == 200
-        assert resp.json() == EMPTY_FAILED_ROWS
+        assert resp.json() == {**EMPTY_FAILED_ROWS, "run_id": "r1"}
         obo_ws_mock.tables.get.assert_not_called()
         sql_mock.query_dicts.assert_not_called()
 
@@ -1800,7 +1800,7 @@ class TestFailedRowsPaging:
         )
         resp = client.get(FAILED_ROWS_URL, params={"run_id": "r1", "after": self.CURSOR})
         assert resp.status_code == 200
-        assert resp.json() == {**EMPTY_FAILED_ROWS, "suppressed": True}
+        assert resp.json() == {**EMPTY_FAILED_ROWS, "suppressed": True, "run_id": "r1"}
         sql_mock.query_dicts.assert_not_called()
 
     @pytest.mark.parametrize("facet", [{}, {"rule": "c1"}])
@@ -1811,7 +1811,7 @@ class TestFailedRowsPaging:
             metrics_rows=[metrics_row(FQN, "r1", input_rows=5000, valid_rows=200)],
         )
         body = client.get(FAILED_ROWS_URL, params={"run_id": "r1", "after": self.CURSOR, **facet}).json()
-        assert body["total"] == 2
+        assert body["total"] is None
         assert sql_mock.query_dicts.call_count == 1
         stmt = _quarantine_stmt(sql_mock)
         assert "total_count" not in stmt
@@ -1961,7 +1961,7 @@ class TestIncludeDrafts:
         # published run's rows.
         sql_dispatch(sql_mock, quarantine_rows=[quarantine_row("q1")])
         body = client.get(FAILED_ROWS_URL).json()
-        assert body["total"] == 1
+        assert body["rows"]
         stmt = _quarantine_stmt(sql_mock)
         assert "dq_quarantine_records" in stmt
         assert (
@@ -1976,7 +1976,7 @@ class TestIncludeDrafts:
         # filter drops from the resolve subselect) — never the run count.
         sql_dispatch(sql_mock, quarantine_rows=[quarantine_row("q1")])
         body = client.get(FAILED_ROWS_URL, params={"include_drafts": "true"}).json()
-        assert body["total"] == 1
+        assert body["rows"]
         stmt = _quarantine_stmt(sql_mock)
         assert "run_mode" not in stmt
         assert SHAPING_VIEW_NAME in stmt
@@ -2040,7 +2040,7 @@ class TestFailedRowsRunScoping:
         self._two_run_dispatch(sql_mock)
         body = client.get(FAILED_ROWS_URL).json()
         assert [r["record_key"] for r in body["rows"]] == ["q-new"]
-        assert body["total"] == 1
+        assert body["total"] is None
 
     def test_default_never_uses_the_stacking_in_subselect(self, client, sql_mock):
         sql_dispatch(sql_mock, quarantine_rows=[quarantine_row("q1")])

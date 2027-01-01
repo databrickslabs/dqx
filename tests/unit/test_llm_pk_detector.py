@@ -1,10 +1,12 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 import pytest
 import pandas as pd  # type: ignore
 from pyspark.sql import SparkSession
 
 from databricks.labs.dqx.config import InputConfig, LLMModelConfig
-from databricks.labs.dqx.llm.llm_pk_detector import LLMPrimaryKeyDetector, PredictionResult
+from databricks.labs.dqx.errors import InvalidParameterError
+from databricks.labs.dqx.llm.llm_pk_detector import DuplicateValidator, LLMPrimaryKeyDetector, PredictionResult
+from databricks.labs.dqx.llm.llm_pk_engine import DQLLMPrimaryKeyEngine
 from databricks.labs.dqx.table_manager import TableManager
 from databricks.labs.dqx.profiler.profiler import DQProfiler
 
@@ -207,6 +209,17 @@ def test_profiler_detect_pk_with_llm(mock_workspace_client, mock_spark):
     assert result["table"] == "test_table"
 
 
+def test_profiler_detect_pk_with_llm_drops_quoted_temp_view(mock_workspace_client, mock_spark):
+    profiler = DQProfiler(mock_workspace_client, mock_spark, llm_model_config=LLMModelConfig(model_name="test-model"))
+    profiler.llm_engine = create_autospec(DQLLMPrimaryKeyEngine, instance=True)
+    profiler.llm_engine.detect_primary_keys_with_llm.return_value = {"success": True}
+
+    profiler.detect_primary_keys_with_llm(input_config=InputConfig(location="/Volumes/c/s/v/data", format="delta"))
+
+    view_name = profiler.llm_engine.detect_primary_keys_with_llm.call_args.args[0]
+    mock_spark.sql.assert_called_once_with(f"DROP VIEW IF EXISTS `{view_name}`")
+
+
 def test_detect_primary_key_composite(mock_spark):
     """Test detection of composite primary key."""
     mock_table_definition = """
@@ -284,3 +297,92 @@ def _create_mock_spark_results():
     pk_res.toPandas.return_value = pd.DataFrame()
     dup_res.toPandas.return_value = pd.DataFrame()
     return col_res, pk_res, dup_res
+
+
+def test_duplicate_validator_quotes_table_and_columns():
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.toPandas.return_value = pd.DataFrame()
+    validator = DuplicateValidator(TableManager(spark=spark))
+
+    result = validator.validate("catalog.schema.orders", ["order_id", "line`no"], [], {})
+
+    assert result.valid
+    query = spark.sql.call_args.args[0]
+    assert "FROM `catalog`.`schema`.`orders`" in query
+    assert "GROUP BY `order_id`, `line``no`" in query
+
+
+def test_duplicate_validator_rejects_injected_table_name():
+    spark = create_autospec(SparkSession)
+    validator = DuplicateValidator(TableManager(spark=spark))
+
+    with pytest.raises(InvalidParameterError, match="Invalid table or view name"):
+        validator.validate("catalog.schema.orders; DROP TABLE catalog.schema.other", ["order_id"], [], {})
+
+    spark.sql.assert_not_called()
+
+
+def test_detect_primary_keys_reports_invalid_table_name_as_metadata_error(mock_spark):
+    """A repository that doesn't validate names must not let an invalid name reach the duplicate validator,
+    which raises on it; detection reports a clean metadata error instead."""
+    detector = LLMPrimaryKeyDetector(
+        table_manager=MockTableManager(mock_spark, "CREATE TABLE orders (order_id BIGINT)", "Table: orders"),
+        predictor=MockPredictor(primary_key_columns=["order_id"], confidence="high", reasoning="unique id"),
+        show_live_reasoning=False,
+    )
+
+    result = detector.detect_primary_keys_with_llm(table="catalog.schema.orders; DROP TABLE catalog.schema.other")
+
+    assert result["success"] is False
+    assert result["final_status"] == "metadata_error"
+    assert "Invalid table or view name" in result["error"]
+
+
+class FailingQueryTableManager(MockTableManager):
+    """Test double whose metadata lookups succeed but whose SQL queries fail."""
+
+    def run_sql(self, query: str):
+        raise RuntimeError("PERMISSION_DENIED")
+
+
+def test_duplicate_validator_reports_a_failed_uniqueness_query() -> None:
+    spark = create_autospec(SparkSession)
+    spark.sql.side_effect = RuntimeError("PERMISSION_DENIED")
+    result: dict = {}
+
+    validation = DuplicateValidator(TableManager(spark=spark)).validate(
+        "catalog.schema.orders", ["order_id"], [], result
+    )
+
+    assert not validation.valid
+    assert not validation.should_retry
+    assert validation.status == "duplicate_check_failed"
+    assert "has_duplicates" not in result
+
+
+def test_detect_primary_keys_does_not_report_an_unverified_key(mock_spark):
+    """A key whose uniqueness query failed is not reported as detected, so no is_unique rule is generated."""
+    detector = LLMPrimaryKeyDetector(
+        table_manager=FailingQueryTableManager(mock_spark, "CREATE TABLE orders (order_id BIGINT)", "Table: orders"),
+        predictor=MockPredictor(primary_key_columns=["order_id"], confidence="high", reasoning="unique id"),
+        show_live_reasoning=False,
+    )
+
+    result = detector.detect_primary_keys_with_llm(table="catalog.schema.orders")
+
+    assert result["success"] is False
+    assert result["final_status"] == "duplicate_check_failed"
+    assert "Couldn't verify" in result["error"]
+
+
+def test_duplicate_validator_sanitizes_predicted_column_names_in_logs(caplog):
+    spark = create_autospec(SparkSession)
+    spark.sql.return_value.toPandas.return_value = pd.DataFrame()
+
+    with caplog.at_level("DEBUG", logger="databricks.labs.dqx.llm.llm_pk_detector"):
+        DuplicateValidator(TableManager(spark=spark)).validate("catalog.schema.orders", ["id\nFORGED"], [], {})
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert messages
+    assert not any("\n" in message for message in messages)
+    assert any("id\\nFORGED" in message for message in messages)

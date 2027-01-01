@@ -1,7 +1,7 @@
 import logging
 import functools as ft
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, get_origin, get_args
 
 from pydantic import (
@@ -15,8 +15,16 @@ from pydantic import (
 )
 from pydantic_core import ErrorDetails, SchemaError
 
+from databricks.labs.dqx.array_path import (
+    ArrayPath,
+    has_array_wildcard,
+    is_array_path_supported,
+    unsupported_array_path_message,
+)
 from databricks.labs.dqx.checks_resolver import resolve_check_function
-from databricks.labs.dqx.rule import Criticality
+from databricks.labs.dqx.errors import InvalidCheckError, InvalidParameterError
+from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY, Criticality
+from databricks.labs.dqx.severity_threshold import SeverityThreshold
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +121,34 @@ class CheckSpec(BaseModel):
     # and regress released behaviour. Keep it permissive to preserve the load -> apply round-trip.
     user_metadata: dict[str, Any] | None = None
     message_expr: str | None = None
+    severity_warn_if: str | None = None
+    severity_error_if: str | None = None
+
+    @field_validator("severity_warn_if", "severity_error_if", mode="before")
+    @classmethod
+    def _valid_severity_threshold(cls, value: object, info: ValidationInfo) -> object:
+        """Validate a severity threshold the same way the rule does when it is built.
+
+        Runs before the string type check so a threshold of the wrong type is reported with the same message as
+        a malformed one.
+
+        Args:
+            value: The raw threshold value.
+            info: Pydantic validation info carrying the field name.
+
+        Returns:
+            The unmodified value.
+
+        Raises:
+            ValueError: If the threshold is set but is not a valid threshold string.
+        """
+        if value is None:
+            return value
+        try:
+            SeverityThreshold.parse(value, str(info.field_name))
+        except InvalidParameterError as exc:
+            raise ValueError(str(exc)) from exc
+        return value
 
     @model_validator(mode="after")
     def _validate_semantics(self, info: ValidationInfo) -> "CheckSpec":
@@ -220,8 +256,41 @@ class CheckSpec(BaseModel):
                 else:
                     effective_arguments["column"] = col_or_cols
                 errors.extend(self._validate_func_args(effective_arguments, func, check, func_parameters))
+                errors.extend(self._array_path_errors(effective_arguments, func, check, func_parameters))
             return errors
-        return self._validate_func_args(effective_arguments, func, check, func_parameters)
+        errors = self._validate_func_args(effective_arguments, func, check, func_parameters)
+        return errors + self._array_path_errors(effective_arguments, func, check, func_parameters)
+
+    def _array_path_errors(
+        self, arguments: dict, func: Callable, check: dict, func_parameters: Mapping[str, inspect.Parameter]
+    ) -> list[str]:
+        """Validate the array path in the *column* argument, the same way the rule does when it is built.
+
+        Only row-level checks taking a *column* parameter apply checks to array elements. The path is parsed, and
+        the check function must support array paths. Whether the path matches the data is checked when the
+        checks are applied.
+
+        Args:
+            arguments: The effective check arguments.
+            func: The resolved check function.
+            check: The original check dict, included in messages for context.
+            func_parameters: The parameters of the check function.
+
+        Returns:
+            A list of error messages (empty if *column* is not an array path or the path is valid).
+        """
+        column = arguments.get("column")
+        if not isinstance(column, str) or not has_array_wildcard(column) or "column" not in func_parameters:
+            return []
+        if CHECK_FUNC_REGISTRY.get(self.check.function) == "dataset":
+            return []
+        try:
+            ArrayPath.parse(column)
+        except InvalidCheckError as exc:
+            return [f"{exc} Check details: {check}"]
+        if not is_array_path_supported(func):
+            return [f"{unsupported_array_path_message(func, column)} Check details: {check}"]
+        return []
 
     @staticmethod
     def _validate_func_args(arguments: dict, func: Callable, check: dict, func_parameters: Any) -> list[str]:
@@ -602,6 +671,8 @@ class ChecksValidator:
             return [ChecksValidator._translate_for_each_column_error(error_type, check)]
         if loc == "check -> arguments" and error_type == "dict_type":
             return [f"'arguments' should be a dictionary in the 'check' block: {check}"]
+        if loc in {"severity_warn_if", "severity_error_if"} and error_type == "value_error":
+            return [f"{msg.replace('Value error, ', '', 1)} Check details: {check}"]
         # Fallback: name the offending field so the message stays actionable, matching the
         # field-level precision the DQRule model reports at apply time (e.g. "check -> function").
         if loc:

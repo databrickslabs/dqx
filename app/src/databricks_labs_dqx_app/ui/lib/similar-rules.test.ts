@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RegistryRuleOut } from "@/lib/api";
 import type { BatchImportRuleMatch } from "@/lib/api-custom";
-import { defaultReuseRuleIds, groupSimilarRules, parameterSummary } from "./similar-rules";
+import { defaultReuseRuleIds, groupSimilarRules, parameterSummary, reuseRuleIdsAfterLookup } from "./similar-rules";
 
 function rule(ruleId: string): RegistryRuleOut {
   return { rule_id: ruleId } as RegistryRuleOut;
@@ -50,6 +50,38 @@ describe("defaultReuseRuleIds", () => {
   test("does not reuse a rule that sets a parameter to a different value", () => {
     const choices = [{ rule: { ...rule("upper"), definition: caseOf("upper") } as RegistryRuleOut, inputIndexes: [0] }];
     expect([...defaultReuseRuleIds(choices, [{ definition: caseOf("lower") }])]).toEqual([]);
+  });
+});
+
+describe("reuseRuleIdsAfterLookup", () => {
+  const allowed = (values: string[]) => ({ parameters: [{ name: "allowed", type: "list" as const, value: values }] });
+  const existing = { ...rule("plans"), definition: allowed(["free", "pro"]) } as RegistryRuleOut;
+  const inputs = [{ definition: allowed(["free", "trial"]) }];
+  const choices = [{ rule: existing, inputIndexes: [0] }];
+
+  test("keeps the user's ticks when the same rules are looked up again", () => {
+    // Different allowed values: reuse is opt-in, so the default is unticked.
+    expect([...defaultReuseRuleIds(choices, inputs)]).toEqual([]);
+    const ticked = new Set(["plans"]);
+    // e.g. the YAML box loses focus and the unchanged text is parsed again.
+    const again = [{ definition: allowed(["free", "trial"]) }];
+    expect([...reuseRuleIdsAfterLookup({ inputs, selection: ticked }, choices, again)]).toEqual(["plans"]);
+  });
+
+  test("keeps an untick of a default reuse when the same rules are looked up again", () => {
+    const equal = [{ definition: allowed(["free", "pro"]) }];
+    expect([...defaultReuseRuleIds(choices, equal)]).toEqual(["plans"]);
+    expect([...reuseRuleIdsAfterLookup({ inputs: equal, selection: new Set() }, choices, equal)]).toEqual([]);
+  });
+
+  test("drops ticks for rules that are no longer offered", () => {
+    const selection = new Set(["plans", "gone"]);
+    expect([...reuseRuleIdsAfterLookup({ inputs, selection }, choices, inputs)]).toEqual(["plans"]);
+  });
+
+  test("falls back to the defaults when the imported rules changed", () => {
+    const edited = [{ definition: allowed(["free", "pro"]) }];
+    expect([...reuseRuleIdsAfterLookup({ inputs, selection: new Set() }, choices, edited)]).toEqual(["plans"]);
   });
 });
 

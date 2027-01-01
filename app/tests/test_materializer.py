@@ -2152,6 +2152,65 @@ class TestRenderAppliedChecks:
         registry.get_versions_many.return_value = {}
         assert materializer.render_applied_checks("cat.schema.t", [applied]) == []
 
+    def test_deleted_rule_still_renders_from_its_pinned_snapshot(self, materializer, registry):
+        # Deleting a registry rule removes its dq_rules row but keeps its version
+        # snapshots, so an approved table version still shows the rule it had.
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            pinned_version=1,
+            column_mapping=[{"column": "customer_id"}],
+            mapping_hash="h",
+        )
+        snapshot = _version_snapshot().model_copy(update={"mode": "dqx_native"})
+        registry.get_rules_many.return_value = {}  # the rule was deleted
+        registry.get_versions_many.return_value = {("r1", 1): snapshot}
+
+        checks = materializer.render_applied_checks("cat.schema.customers", [applied])
+
+        expected, _ = render_check(
+            mode="dqx_native",
+            version=snapshot,
+            group={"column": "customer_id"},
+            effective_severity="High",
+            per_application_tags={},
+            registry_rule_id="r1",
+            registry_version=1,
+            applied_rule_id="ar1",
+            app_settings=_app_settings_stub(),
+        )
+        assert checks == [expected]
+
+    def test_deleted_rule_with_a_legacy_snapshot_renders_nothing(self, materializer, registry):
+        # Snapshots written before the mode was frozen need the live rule's mode.
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            pinned_version=1,
+            column_mapping=[{"column": "c"}],
+            mapping_hash="h",
+        )
+        registry.get_rules_many.return_value = {}
+        registry.get_versions_many.return_value = {("r1", 1): _version_snapshot()}  # mode not frozen
+        assert materializer.render_applied_checks("cat.schema.t", [applied]) == []
+
+    def test_live_render_still_skips_a_deleted_rule(self, materializer, registry, monitored_tables):
+        # Only frozen versions render without the live rule; a draft render doesn't.
+        applied = AppliedRule(
+            id="ar1",
+            binding_id="b1",
+            rule_id="r1",
+            pinned_version=1,
+            column_mapping=[{"column": "c"}],
+            mapping_hash="h",
+        )
+        monitored_tables.get.return_value = _detail(applied)
+        registry.get_rule.return_value = None
+        registry.get_version.return_value = _version_snapshot().model_copy(update={"mode": "dqx_native"})
+        assert materializer.render_binding_checks("b1") == []
+
 
 class TestRenderBindingChecksCountsMany:
     """``render_binding_checks_counts_many`` — the BATCHED draft check-count path (B2-141).

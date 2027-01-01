@@ -68,6 +68,7 @@ function useTableChanges(
     status: c.status,
     before: c.before ?? [],
     after: c.after ?? [],
+    perCheck: true,
   }));
   return {
     sides,

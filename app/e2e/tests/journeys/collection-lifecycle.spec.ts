@@ -3,7 +3,6 @@ import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures";
 import { e2eName } from "../../support/names";
 import { SAMPLE_TABLES } from "../../support/sample-tables";
-import { knownBug } from "../../support/known-bugs";
 import { dialogWithHeading, expectNewSuccessfulRun, expectToast, openStudio } from "../../support/ui";
 
 // Journeys: a data product owner builds a collection from two approved tables,
@@ -126,21 +125,15 @@ test.describe("Collection lifecycle", () => {
     await page.getByRole("button", { name: "Save as draft" }).click();
     await expectToast(page, "Saved as draft.");
 
-    // Known Studio bug (race, 7/7 on 0.1.2): clicking "Submit for review" right
-    // after "Save as draft" — before the editor has refetched the saved members —
-    // fails with "Data product member not found: <id>": submit replays the
-    // removal the save already persisted. Waiting a few seconds or reloading
-    // first avoids it, which is why it's easy to miss by hand.
-    // When fixed, remove the wrapper and keep these steps as the journey.
-    await knownBug('submitting straight after saving a revised collection fails with "Data product member not found"', async () => {
-      await page.getByRole("button", { name: "Submit for review" }).click();
-      await expectToast(page, "Submitted for review.");
-      await studio.approveCollection(productId);
-      await expect.poll(async () => (await studio.getCollection(productId))?.members.map((m) => m.binding_id)).toEqual([
-        warehouse.binding_id,
-      ]);
-      await openStudio(page, `/collections/${productId}?tab=history`);
-      await expect(page.getByRole("tabpanel", { name: "History" })).toContainText(/v2|Version 2/);
-    });
+    // Submit straight after the save: this used to race the editor's refetch
+    // and fail with "Data product member not found" (fixed in #1666).
+    await page.getByRole("button", { name: "Submit for review" }).click();
+    await expectToast(page, "Submitted for review.");
+    await studio.approveCollection(productId);
+    await expect.poll(async () => (await studio.getCollection(productId))?.members.map((m) => m.binding_id)).toEqual([
+      warehouse.binding_id,
+    ]);
+    await openStudio(page, `/collections/${productId}?tab=history`);
+    await expect(page.getByRole("tabpanel", { name: "History" })).toContainText(/v2|Version 2/);
   });
 });
